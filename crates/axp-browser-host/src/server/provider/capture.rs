@@ -55,6 +55,7 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
         .acquire()
         .await
         .map_err(|_| exec_failed("capture semaphore closed"))?;
+    let _offscreen_permit = state.acquire_capture_gate_permit().map_err(map_host_err)?;
 
     let mut barrier = open_capture_barrier(req.expected_viewport_rev, tab.viewport_rev)?;
     let (max_width, max_height) = scaled_canvas_bounds(req.scale);

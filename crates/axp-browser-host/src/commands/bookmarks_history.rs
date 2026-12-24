@@ -24,6 +24,19 @@ pub struct BookmarkRemoveResult {
     pub dry_run: bool,
 }
 
+/// Authoritative outcome returned by [`BrowserCommandService::clear_bookmarks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearBookmarksResult {
+    /// Whether bookmarks were cleared (`false` on `dry_run`).
+    pub cleared: bool,
+    /// Number of bookmarks removed (`0` on `dry_run`).
+    pub removed_count: usize,
+    /// Authoritative host state revision after the command (or current on `dry_run`).
+    pub revision: u64,
+    /// Whether this result is a non-mutating `dry_run` preview.
+    pub dry_run: bool,
+}
+
 /// Authoritative outcome returned by [`BrowserCommandService::clear_history`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClearHistoryResult {
@@ -153,6 +166,54 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         let result = BookmarkRemoveResult {
             id: id.to_owned(),
             removed,
+            revision,
+            dry_run: false,
+        };
+        self.record_idempotency(opts, digest, &result)?;
+        Ok(result)
+    }
+
+    /// Remove all bookmarks from `BrowserStore`.
+    pub fn clear_bookmarks(
+        &self,
+        _actor: &ActorContext,
+        opts: &ExecOptions,
+    ) -> Result<ClearBookmarksResult, HostError> {
+        self.check_expected_uri_revision(BOOKMARKS_URI, opts)?;
+        let digest =
+            CommandIdempotencyStore::canonical_request_digest("bookmarks.clear", &json!({}));
+        if let Some(replayed) = self.lookup_idempotency::<ClearBookmarksResult>(opts, &digest)? {
+            return Ok(replayed);
+        }
+        if opts.dry_run {
+            return Ok(ClearBookmarksResult {
+                cleared: false,
+                removed_count: 0,
+                revision: self.state.uri_revision(BOOKMARKS_URI),
+                dry_run: true,
+            });
+        }
+        let daily = self.state.persistent_store();
+        let store = daily.store();
+        let bookmarks = store
+            .list_bookmarks()
+            .map_err(|err| HostError::Storage(err.to_string()))?;
+        let mut removed_count = 0usize;
+        for bookmark in &bookmarks {
+            if store
+                .remove_bookmark(&bookmark.id)
+                .map_err(|err| HostError::Storage(err.to_string()))?
+                .is_some()
+            {
+                removed_count += 1;
+            }
+        }
+        daily.bump_revision();
+        let revision = self.state.next_rev();
+        self.state.notify_state_changed(BOOKMARKS_URI, revision);
+        let result = ClearBookmarksResult {
+            cleared: true,
+            removed_count,
             revision,
             dry_run: false,
         };

@@ -113,7 +113,9 @@ pub struct TabRecord {
     pub muted: bool,
 }
 
-pub(crate) use crate::server::options::BrowserServerOptions;
+pub(crate) use crate::server::options::{
+    BrowserServerOptions, CapturePermitGate, CapturePermitToken,
+};
 
 /// Shared state owned by the in-process `browser.*` AXP provider and state provider.
 pub struct BrowserServerState<A: EngineAdapter + 'static> {
@@ -161,6 +163,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     pub(super) presentation_mode: StdMutex<PresentationMode>,
     presentation_token: StdMutex<Option<String>>,
     capture_semaphore: Arc<Semaphore>,
+    capture_permit_gate: Option<Arc<dyn CapturePermitGate>>,
 }
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
@@ -282,6 +285,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             presentation_mode: StdMutex::new(PresentationMode::HeadlessVirtual),
             presentation_token: StdMutex::new(None),
             capture_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CAPTURES)),
+            capture_permit_gate: options.capture_permit_gate,
         })
     }
 
@@ -324,6 +328,16 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub(crate) fn capture_semaphore(&self) -> &Arc<Semaphore> {
         &self.capture_semaphore
+    }
+
+    /// Acquire an optional offscreen capture permit from the configured gate.
+    pub(crate) fn acquire_capture_gate_permit(
+        &self,
+    ) -> Result<Option<CapturePermitToken>, HostError> {
+        self.capture_permit_gate
+            .as_deref()
+            .map(CapturePermitGate::try_acquire_permit)
+            .transpose()
     }
 
     /// Update the measured logical viewport dimensions and window attachment state.

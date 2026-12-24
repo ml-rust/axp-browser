@@ -20,7 +20,7 @@ mod tab_snapshot;
 mod transport;
 pub(crate) mod ui_state;
 
-pub use options::BrowserServerOptions;
+pub use options::{BrowserServerOptions, CapturePermitGate, CapturePermitToken};
 pub use provider::{
     BROWSER_CAPABILITIES, M1_BROWSER_CAPABILITIES, build_browser_provider,
     detect_challenge_interstitial, detect_challenge_interstitial_multi,

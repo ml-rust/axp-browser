@@ -1,6 +1,9 @@
 //! Headless offscreen presentation context with bounded capture concurrency.
 
-use axp_browser_offscreen::{CaptureGuard, CapturePermit, OffscreenError, OffscreenWindow};
+use std::sync::Arc;
+
+use axp_browser_host::{CapturePermitGate, CapturePermitToken, HostError};
+use axp_browser_offscreen::{CaptureGuard, OffscreenWindow};
 
 /// Default logical width for the headless presentation window.
 pub const DEFAULT_OFFSCREEN_WIDTH: u32 = 1280;
@@ -13,8 +16,7 @@ pub const DEFAULT_MAX_CONCURRENT_CAPTURES: usize = 4;
 #[derive(Debug)]
 pub struct HeadlessPresentationContext {
     window: OffscreenWindow,
-    capture_guard: CaptureGuard,
-    max_concurrent_captures: usize,
+    capture_guard: Arc<CaptureGuard>,
 }
 
 impl HeadlessPresentationContext {
@@ -24,8 +26,7 @@ impl HeadlessPresentationContext {
         let bounded_concurrency = max_concurrent_captures.max(1);
         Self {
             window: OffscreenWindow::new(window_id, width, height),
-            capture_guard: CaptureGuard::new(bounded_concurrency),
-            max_concurrent_captures: bounded_concurrency,
+            capture_guard: Arc::new(CaptureGuard::new(bounded_concurrency)),
         }
     }
 
@@ -39,27 +40,20 @@ impl HeadlessPresentationContext {
             DEFAULT_MAX_CONCURRENT_CAPTURES,
         )
     }
+}
 
-    /// Return the underlying offscreen window.
-    #[must_use]
-    pub fn window(&self) -> &OffscreenWindow {
-        &self.window
-    }
-
-    /// Return the configured upper bound on concurrent offscreen captures.
-    #[must_use]
-    pub fn max_concurrent_captures(&self) -> usize {
-        self.max_concurrent_captures
-    }
-
-    /// Return the number of currently active capture permits.
-    #[must_use]
-    pub fn in_flight_captures(&self) -> usize {
-        self.capture_guard.in_flight()
-    }
-
-    /// Attempt to acquire a bounded capture permit without blocking.
-    pub fn try_acquire_capture(&self) -> Result<CapturePermit<'_>, OffscreenError> {
-        self.capture_guard.try_acquire()
+impl CapturePermitGate for HeadlessPresentationContext {
+    fn try_acquire_permit(&self) -> Result<CapturePermitToken, HostError> {
+        if self.window.width == 0 || self.window.height == 0 {
+            return Err(HostError::Server(format!(
+                "offscreen window {} has zero dimensions",
+                self.window.window_id
+            )));
+        }
+        let permit = self
+            .capture_guard
+            .try_acquire_owned()
+            .map_err(|err| HostError::Server(format!("offscreen capture gate: {err}")))?;
+        Ok(Box::new(permit))
     }
 }

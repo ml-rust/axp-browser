@@ -104,7 +104,7 @@
     "cleanup": {
       "capability": "browser.bookmarks",
       "params": {
-        "action": "list"
+        "action": "clear"
       }
     }
   },

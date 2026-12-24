@@ -8,7 +8,7 @@
     "/mnt/tmp/axp-browser-restart-probe/axp.sock",
     "--enforce-agent-grants"
   ],
-  "endpoint": "http://127.0.0.1:18492",
+  "endpoint": "unix:///mnt/tmp/axp-browser-restart-probe/axp.sock",
   "token": null,
   "state_uri": "state://browser/settings",
   "startup_timeout_ms": 10000,

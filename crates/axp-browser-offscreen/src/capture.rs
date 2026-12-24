@@ -1,5 +1,6 @@
 //! Bounded concurrency guard and multi-target PNG capture router for [`OffscreenWindow`].
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axp_browser_compositor::{
@@ -46,6 +47,19 @@ impl CaptureGuard {
 
     /// Attempt to acquire a capture permit without blocking.
     pub fn try_acquire(&self) -> Result<CapturePermit<'_>, OffscreenError> {
+        self.try_acquire_slot()?;
+        Ok(CapturePermit { guard: self })
+    }
+
+    /// Attempt to acquire an owned capture permit without blocking.
+    pub fn try_acquire_owned(self: &Arc<Self>) -> Result<OwnedCapturePermit, OffscreenError> {
+        self.try_acquire_slot()?;
+        Ok(OwnedCapturePermit {
+            guard: Arc::clone(self),
+        })
+    }
+
+    fn try_acquire_slot(&self) -> Result<(), OffscreenError> {
         let mut current = self.active.load(Ordering::Acquire);
         loop {
             if current >= self.max_concurrent {
@@ -57,7 +71,7 @@ impl CaptureGuard {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(CapturePermit { guard: self }),
+                Ok(_) => return Ok(()),
                 Err(observed) => current = observed,
             }
         }
@@ -71,6 +85,18 @@ pub struct CapturePermit<'a> {
 }
 
 impl Drop for CapturePermit<'_> {
+    fn drop(&mut self) {
+        self.guard.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Owned RAII permit released automatically when dropped.
+#[derive(Debug)]
+pub struct OwnedCapturePermit {
+    guard: Arc<CaptureGuard>,
+}
+
+impl Drop for OwnedCapturePermit {
     fn drop(&mut self) {
         self.guard.active.fetch_sub(1, Ordering::AcqRel);
     }

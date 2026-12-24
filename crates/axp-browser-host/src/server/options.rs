@@ -9,6 +9,16 @@ use axp_browser_store::BrowserStore;
 use crate::profile_registry::ProfileRegistry;
 use crate::receipts::ReceiptLedger;
 
+/// Opaque owned RAII token returned by [`CapturePermitGate::try_acquire_permit`].
+pub type CapturePermitToken = Box<dyn Send + Sync>;
+
+/// Host-side gate enforcing bounded offscreen capture concurrency without
+/// coupling `axp-browser-host` directly to `axp-browser-offscreen`.
+pub trait CapturePermitGate: Send + Sync {
+    /// Attempt to acquire a capture permit without blocking.
+    fn try_acquire_permit(&self) -> Result<CapturePermitToken, crate::HostError>;
+}
+
 /// Optional host wiring overrides for [`crate::BrowserServerState::with_options`].
 pub struct BrowserServerOptions {
     /// Optional durable action receipt ledger. Defaults to an in-memory ledger.
@@ -35,6 +45,8 @@ pub struct BrowserServerOptions {
     pub mcp_bootstrap_token: Option<String>,
     /// Allow loopback HTTP downloads (for local fixtures/testing).
     pub allow_loopback_downloads: bool,
+    /// Optional capture permit gate bounding concurrent `browser.capture` operations.
+    pub capture_permit_gate: Option<Arc<dyn CapturePermitGate>>,
 }
 
 impl Default for BrowserServerOptions {
@@ -60,6 +72,7 @@ impl BrowserServerOptions {
             mcp_edge: false,
             mcp_bootstrap_token: None,
             allow_loopback_downloads: false,
+            capture_permit_gate: None,
         }
     }
 
@@ -93,6 +106,10 @@ impl std::fmt::Debug for BrowserServerOptions {
                 &self.mcp_bootstrap_token.is_some(),
             )
             .field("allow_loopback_downloads", &self.allow_loopback_downloads)
+            .field(
+                "has_capture_permit_gate",
+                &self.capture_permit_gate.is_some(),
+            )
             .finish()
     }
 }

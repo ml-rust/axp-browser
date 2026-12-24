@@ -61,6 +61,10 @@ mod tests {
     #[test]
     fn builds_chrome_tree_with_tabs_omnibox_panes_and_agent_banner() {
         let mut state = ShellState::new("default", Some("https://example.com"));
+        state.apply_host_tab_sync(
+            &[(42, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(42),
+        );
         if let Some(ws) = state.active_workspace_mut() {
             ws.tabs[0].agent_active = true;
         }
@@ -70,8 +74,8 @@ mod tests {
 
         assert!(roles.iter().any(|(_, r)| *r == Role::Window));
         assert!(roles.iter().any(|(_, r)| *r == Role::TextInput));
-        assert!(roles.contains(&(tab_node_id(1), Role::Tab)));
-        assert!(roles.contains(&(pane_node_id(1), Role::Document)));
+        assert!(roles.contains(&(tab_node_id(42), Role::Tab)));
+        assert!(roles.contains(&(pane_node_id(42), Role::Document)));
         assert!(roles.iter().any(|(_, r)| *r == Role::Status));
         assert!(update.tree.is_some());
     }

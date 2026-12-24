@@ -417,11 +417,12 @@ pub struct ShellState {
     pub update_ready: Option<(String, String)>,
     pub(crate) host_backed: bool,
     pub(crate) pending_control_commands: Vec<ShellControlCommand>,
-    pub(crate) next_tab_id: u64,
 }
 
 impl ShellState {
-    /// Create a new [`ShellState`] with a default profile, main workspace, and initial tab.
+    /// Create a new host-backed [`ShellState`] with a default profile and main workspace.
+    ///
+    /// No local tab IDs are minted; tabs arrive via [`Self::apply_host_tab_sync`].
     #[must_use]
     pub fn new(profile_id: &str, initial_url: Option<&str>) -> Self {
         let settings = BrowserSettings {
@@ -445,20 +446,12 @@ impl ShellState {
             }
             None => "about:blank".to_owned(),
         };
-        let initial_tab = TabItem {
-            tab_id: 1,
-            title: start_url.clone(),
-            url: start_url.clone(),
-            is_pinned: false,
-            tls_secure: start_url.starts_with("https://"),
-            agent_active: false,
-        };
         let workspace = Workspace {
             id: "main".to_owned(),
             name: "Main".to_owned(),
-            tabs: vec![initial_tab],
-            active_tab_id: Some(1),
-            split_layout: Some(SplitNode::Leaf { tab_id: 1 }),
+            tabs: Vec::new(),
+            active_tab_id: None,
+            split_layout: None,
         };
         let accent_rgb = settings.accent_rgb;
         let profile = ProfileContainer {
@@ -508,19 +501,11 @@ impl ShellState {
             report_site_category: BrokenSiteCategory::Layout,
             report_site_url: None,
             update_ready: None,
-            host_backed: false,
+            host_backed: true,
             pending_control_commands: Vec::new(),
-            next_tab_id: 2,
         };
         state.sync_from_settings();
         state
-    }
-
-    /// Ensure the next allocated tab identifier is at least `min_id`.
-    pub(crate) fn set_min_next_tab_id(&mut self, min_id: u64) {
-        if self.next_tab_id < min_id {
-            self.next_tab_id = min_id;
-        }
     }
 
     /// Return a shared reference to the currently active profile.
@@ -612,131 +597,39 @@ impl ShellState {
         Ok(())
     }
 
-    /// Open a new tab in the active workspace and focus it.
+    /// Request opening a new tab via [`ShellControlCommand::CreateTab`].
     ///
-    /// In host-backed mode, emits [`ShellControlCommand::CreateTab`] without minting a local tab
-    /// identifier and returns `0` until the host reconciles tabs via `apply_host_tab_sync`.
-    pub fn open_tab(&mut self, title: &str, url: &str) -> u64 {
-        if self.host_backed {
-            self.pending_control_commands
-                .push(ShellControlCommand::CreateTab {
-                    url: (!url.is_empty()).then(|| url.to_owned()),
-                });
-            return 0;
-        }
-        let tab_id = self.next_tab_id;
-        self.next_tab_id = self.next_tab_id.saturating_add(1);
-        let item = TabItem {
-            tab_id,
-            title: title.to_owned(),
-            url: url.to_owned(),
-            is_pinned: false,
-            tls_secure: url.starts_with("https://"),
-            agent_active: false,
-        };
-        if let Some(ws) = self.active_workspace_mut() {
-            ws.tabs.push(item);
-            ws.active_tab_id = Some(tab_id);
-            if ws.split_layout.is_none() {
-                ws.split_layout = Some(SplitNode::Leaf { tab_id });
-            }
-        }
-        self.omnibox.text = url.to_owned();
-        tab_id
+    /// Never mints a local tab identifier; returns `0` until the host reconciles tabs via
+    /// `apply_host_tab_sync`.
+    pub fn open_tab(&mut self, _title: &str, url: &str) -> u64 {
+        self.pending_control_commands
+            .push(ShellControlCommand::CreateTab {
+                url: (!url.is_empty()).then(|| url.to_owned()),
+            });
+        0
     }
 
-    /// Close a tab by ID in the active workspace and update split layout / active tab.
+    /// Request closing `tab_id` via [`ShellControlCommand::CloseTab`].
     ///
-    /// In host-backed mode, emits [`ShellControlCommand::CloseTab`] and returns `false` until the
-    /// host confirms removal via `apply_host_tab_sync`.
+    /// Returns `false` until the host confirms removal via `apply_host_tab_sync`.
     pub fn close_tab(&mut self, tab_id: u64) -> bool {
-        if self.host_backed {
-            self.pending_control_commands
-                .push(ShellControlCommand::CloseTab { tab_id });
-            return false;
-        }
-        let next_url = {
-            let Some(ws) = self.active_workspace_mut() else {
-                return false;
-            };
-            let prev_len = ws.tabs.len();
-            ws.tabs.retain(|t| t.tab_id != tab_id);
-            if ws.tabs.len() == prev_len {
-                return false;
-            }
-            ws.split_layout = ws
-                .split_layout
-                .take()
-                .and_then(|tree| tree.remove_tab(tab_id));
-            if ws.active_tab_id == Some(tab_id) {
-                ws.active_tab_id = ws.tabs.last().map(|t| t.tab_id);
-            }
-            if ws.split_layout.is_none()
-                && let Some(active) = ws.active_tab_id
-            {
-                ws.split_layout = Some(SplitNode::Leaf { tab_id: active });
-            }
-            ws.active_tab_id
-                .and_then(|id| ws.tabs.iter().find(|t| t.tab_id == id))
-                .map(|t| t.url.clone())
-        };
-        match next_url {
-            Some(url) => self.omnibox.text = url,
-            None => self.omnibox.text.clear(),
-        }
-        true
+        self.pending_control_commands
+            .push(ShellControlCommand::CloseTab { tab_id });
+        false
     }
 
-    /// Split the active tab pane along `axis`, creating a new tab inside the new pane.
-    pub fn split_active_tab(&mut self, axis: SplitAxis, url: &str) -> Result<u64, ShellError> {
-        if self.host_backed {
-            self.pending_control_commands
-                .push(ShellControlCommand::CreateTab {
-                    url: (!url.is_empty()).then(|| url.to_owned()),
-                });
-            return Err(ShellError::InvalidState(
-                "host-backed split awaits host tab creation".to_owned(),
-            ));
-        }
-        let active_id = self
-            .active_workspace()
-            .and_then(|ws| ws.active_tab_id)
-            .ok_or_else(|| ShellError::InvalidState("no active tab to split".to_owned()))?;
-        let new_tab_id = self.next_tab_id;
-        self.next_tab_id = self.next_tab_id.saturating_add(1);
-        let item = TabItem {
-            tab_id: new_tab_id,
-            title: url.to_owned(),
-            url: url.to_owned(),
-            is_pinned: false,
-            tls_secure: url.starts_with("https://"),
-            agent_active: false,
-        };
-        let ws = self
-            .active_workspace_mut()
-            .ok_or_else(|| ShellError::InvalidState("no active workspace".to_owned()))?;
-        ws.tabs.push(item);
-        match ws.split_layout.as_mut() {
-            Some(tree) => {
-                if !tree.split_tab(active_id, new_tab_id, axis, 0.5) {
-                    *tree = SplitNode::Split {
-                        axis,
-                        ratio: 0.5,
-                        first: Box::new(SplitNode::Leaf { tab_id: active_id }),
-                        second: Box::new(SplitNode::Leaf { tab_id: new_tab_id }),
-                    };
-                }
-            }
-            None => {
-                ws.split_layout = Some(SplitNode::Split {
-                    axis,
-                    ratio: 0.5,
-                    first: Box::new(SplitNode::Leaf { tab_id: active_id }),
-                    second: Box::new(SplitNode::Leaf { tab_id: new_tab_id }),
-                });
-            }
-        }
-        Ok(new_tab_id)
+    /// Request splitting the active tab pane by emitting [`ShellControlCommand::CreateTab`].
+    ///
+    /// Never mints a local tab identifier; returns an error indicating the host must supply the
+    /// created tab identifier via `apply_host_tab_sync`.
+    pub fn split_active_tab(&mut self, _axis: SplitAxis, url: &str) -> Result<u64, ShellError> {
+        self.pending_control_commands
+            .push(ShellControlCommand::CreateTab {
+                url: (!url.is_empty()).then(|| url.to_owned()),
+            });
+        Err(ShellError::InvalidState(
+            "host-backed split awaits host tab creation".to_owned(),
+        ))
     }
 }
 
@@ -806,7 +699,17 @@ mod tests {
     #[test]
     fn command_palette_fuzzy_matches_entries() {
         let mut state = ShellState::new("default", Some("https://example.com"));
-        state.open_tab("Rust Lang", "https://www.rust-lang.org");
+        state.apply_host_tab_sync(
+            &[
+                (10, "Example".to_owned(), "https://example.com".to_owned()),
+                (
+                    11,
+                    "Rust Lang".to_owned(),
+                    "https://www.rust-lang.org".to_owned(),
+                ),
+            ],
+            Some(11),
+        );
         state.command_palette.query = "rst".to_owned();
         let hits = state.command_palette.matching_entries(&state);
         assert!(hits.iter().any(|e| e.label == "Rust Lang"));

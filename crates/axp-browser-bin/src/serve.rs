@@ -400,7 +400,8 @@ async fn serve_in_process(
         server_options.receipts.as_ref(),
     )?;
     server_options.profile_registry = Some(registry);
-    let _offscreen = init_headless_presentation()?;
+    let offscreen_ctx = Arc::new(offscreen::HeadlessPresentationContext::default_headless());
+    server_options.capture_permit_gate = Some(offscreen_ctx);
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
@@ -532,6 +533,8 @@ async fn serve_multiprocess(
     )?;
     server_options.profile_registry = Some(Arc::clone(&registry));
     server_options.sandbox_report = probe_multiprocess_sandbox(sandbox, allow_degraded_sandbox);
+    let offscreen_ctx = Arc::new(offscreen::HeadlessPresentationContext::default_headless());
+    server_options.capture_permit_gate = Some(offscreen_ctx);
     let engine = Arc::new(MultiProcessEngine::with_profile_registry(config, registry));
     let (app_state, server_state) =
         build_browser_app_state_and_state_with_options(Arc::clone(&engine), server_options)
@@ -545,7 +548,6 @@ async fn serve_multiprocess(
         server_state,
         shutdown_rx.clone(),
     )?;
-    let _offscreen = init_headless_presentation()?;
     let shutdown = wait_for_shutdown(shutdown_rx);
     eprintln!(
         "axp-browser serving AXP 1.0 (multiprocess) on {}",
@@ -670,23 +672,6 @@ fn start_sideband_server<A: axp_browser_host::EngineAdapter + 'static>(
         return Err("--sideband-socket is only supported on Linux".to_owned());
     }
     Ok(None)
-}
-
-fn init_headless_presentation() -> Result<offscreen::HeadlessPresentationContext, String> {
-    let ctx = offscreen::HeadlessPresentationContext::default_headless();
-    let permit = ctx
-        .try_acquire_capture()
-        .map_err(|err| format!("failed to initialize offscreen capture guard: {err}"))?;
-    drop(permit);
-    let window = ctx.window();
-    eprintln!(
-        "axp-browser offscreen window={}x{} max_captures={} in_flight={}",
-        window.width,
-        window.height,
-        ctx.max_concurrent_captures(),
-        ctx.in_flight_captures(),
-    );
-    Ok(ctx)
 }
 
 async fn stop_sideband_server(sideband: Option<(PathBuf, tokio::task::JoinHandle<()>)>) {

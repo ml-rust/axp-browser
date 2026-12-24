@@ -596,6 +596,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let settings = BrowserSettings::default();
         let mut state = ShellState::with_settings("default", None, settings, Some(dir.clone()));
+        state.apply_host_tab_sync(
+            &[(10, "Welcome".to_owned(), WELCOME_URL.to_owned())],
+            Some(10),
+        );
         assert_eq!(
             state.active_tab().map(|t| t.url.as_str()),
             Some(WELCOME_URL)
@@ -641,6 +645,10 @@ mod tests {
     #[test]
     fn settings_theme_zoom_and_custom_rule_editing() {
         let mut state = ShellState::new("default", Some(SETTINGS_URL));
+        state.apply_host_tab_sync(
+            &[(10, "Settings".to_owned(), SETTINGS_URL.to_owned())],
+            Some(10),
+        );
         let dark_rect = find_hit(
             &state,
             &InternalHitTarget::SelectTheme(ThemePreference::Dark),

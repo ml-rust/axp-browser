@@ -19,6 +19,9 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Persisted tab entry inside a [`JournalWorkspace`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalTab {
+    /// Host-assigned tab identifier at snapshot time.
+    #[serde(default)]
+    pub tab_id: u64,
     /// Tab title at snapshot time.
     pub title: String,
     /// Tab URL at snapshot time.
@@ -97,6 +100,7 @@ impl SessionJournal {
                             .copied()
                             .unwrap_or((0.0, 0.0));
                         JournalTab {
+                            tab_id: t.tab_id,
                             title: t.title.clone(),
                             url: t.url.clone(),
                             is_pinned: t.is_pinned,
@@ -192,15 +196,13 @@ impl SessionJournal {
         if snapshot.version != JOURNAL_SCHEMA_VERSION || snapshot.workspaces.is_empty() {
             return;
         }
-        let mut next_tab_id = 1u64;
         let mut restored_workspaces = Vec::with_capacity(snapshot.workspaces.len());
         state.scroll_offsets.clear();
 
         for jws in &snapshot.workspaces {
             let mut tabs = Vec::with_capacity(jws.tabs.len());
             for jtab in &jws.tabs {
-                let tab_id = next_tab_id;
-                next_tab_id = next_tab_id.saturating_add(1);
+                let tab_id = jtab.tab_id;
                 let tls_secure = jtab.url.starts_with("https://");
                 tabs.push(TabItem {
                     tab_id,
@@ -249,7 +251,6 @@ impl SessionJournal {
             profile.workspaces = restored_workspaces;
             profile.active_workspace_id = active_ws_id;
         }
-        state.set_min_next_tab_id(next_tab_id);
     }
 }
 

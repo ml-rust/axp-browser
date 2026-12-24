@@ -5,10 +5,11 @@
 //! real contract returns `Ok(())` while a deliberately defective double
 //! returns `Err(...)`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axp_browser_host::{
     ActRequest, ActionResult, ActorContext, BROWSER_CAPABILITIES, BrowserServerOptions,
@@ -22,8 +23,11 @@ use axp_browser_present::{
 };
 use axp_browser_proto::{ControlOwner, DevToolsSnapshot};
 use axp_core::{Provider, StateProvider};
+use bytes::Bytes;
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -94,6 +98,9 @@ enum FaultyCaptureMode {
     Minimal1x1,
     ConstantColor,
     MultiRegionWithSecret,
+    PerTabDistinct,
+    AlwaysFirstTabFrame,
+    PerUrlDistinct,
 }
 
 /// Configurable defective `EngineAdapter` wrapper over `InProcessTestAdapter`.
@@ -101,8 +108,11 @@ struct FaultyEngineAdapter {
     inner: InProcessTestAdapter,
     drop_open_from_engine: bool,
     freeze_nav_epoch: bool,
+    ignore_close: bool,
     capture_mode: FaultyCaptureMode,
     ghost_frame_seq: AtomicU64,
+    first_tab_frame: AtomicU64,
+    frame_urls: Mutex<HashMap<u64, String>>,
 }
 
 impl FaultyEngineAdapter {
@@ -115,10 +125,59 @@ impl FaultyEngineAdapter {
             inner: InProcessTestAdapter::new(),
             drop_open_from_engine,
             freeze_nav_epoch,
+            ignore_close: false,
             capture_mode,
             ghost_frame_seq: AtomicU64::new(900_000),
+            first_tab_frame: AtomicU64::new(0),
+            frame_urls: Mutex::new(HashMap::new()),
         }
     }
+
+    fn with_ignore_close(mut self, ignore_close: bool) -> Self {
+        self.ignore_close = ignore_close;
+        self
+    }
+
+    fn record_frame_url(&self, frame_id: u64, url: &str) {
+        let _ =
+            self.first_tab_frame
+                .compare_exchange(0, frame_id, Ordering::AcqRel, Ordering::Relaxed);
+        if let Ok(mut map) = self.frame_urls.lock() {
+            map.insert(frame_id, url.to_owned());
+        }
+    }
+}
+
+fn tab_a_rgba() -> Vec<u8> {
+    quadrant_rgba(
+        16,
+        16,
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    )
+}
+
+fn tab_b_rgba() -> Vec<u8> {
+    quadrant_rgba(
+        16,
+        16,
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+    )
+}
+
+fn url_derived_rgba(url: &str) -> Vec<u8> {
+    let d = digest(&SHA256, url.as_bytes());
+    let b = d.as_ref();
+    let tl = [b[0], b[1], b[2], 255];
+    let tr = [b[3], b[4], b[5], 255];
+    let bl = [b[6], b[7], b[8], 255];
+    let br = [b[9], b[10], b[11], 255];
+    quadrant_rgba(16, 16, tl, tr, bl, br)
 }
 
 impl EngineAdapter for FaultyEngineAdapter {
@@ -133,7 +192,9 @@ impl EngineAdapter for FaultyEngineAdapter {
                 url: url.to_owned(),
             });
         }
-        self.inner.open_url(tab_id, url).await
+        let nav = self.inner.open_url(tab_id, url).await?;
+        self.record_frame_url(nav.frame_id, &nav.url);
+        Ok(nav)
     }
 
     async fn navigate(
@@ -154,6 +215,7 @@ impl EngineAdapter for FaultyEngineAdapter {
         {
             nav.document_epoch = epoch;
         }
+        self.record_frame_url(nav.frame_id, &nav.url);
         Ok(nav)
     }
 
@@ -256,6 +318,40 @@ impl EngineAdapter for FaultyEngineAdapter {
                     }],
                 })
             }
+            FaultyCaptureMode::PerTabDistinct => {
+                let first = self.first_tab_frame.load(Ordering::Acquire);
+                let rgba = if frame_id == first {
+                    tab_a_rgba()
+                } else {
+                    tab_b_rgba()
+                };
+                Ok(CaptureResult {
+                    width: 16,
+                    height: 16,
+                    rgba,
+                    sensitive_rects: Vec::new(),
+                })
+            }
+            FaultyCaptureMode::AlwaysFirstTabFrame => Ok(CaptureResult {
+                width: 16,
+                height: 16,
+                rgba: tab_a_rgba(),
+                sensitive_rects: Vec::new(),
+            }),
+            FaultyCaptureMode::PerUrlDistinct => {
+                let url = self
+                    .frame_urls
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&frame_id).cloned())
+                    .unwrap_or_default();
+                Ok(CaptureResult {
+                    width: 16,
+                    height: 16,
+                    rgba: url_derived_rgba(&url),
+                    sensitive_rects: Vec::new(),
+                })
+            }
         }
     }
 
@@ -264,6 +360,9 @@ impl EngineAdapter for FaultyEngineAdapter {
     }
 
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
+        if self.ignore_close {
+            return Ok(());
+        }
         self.inner.close(tab_id).await
     }
 }
@@ -531,48 +630,66 @@ async fn fi02_catches_nav_without_document_change() -> TestResult {
 fn verify_closed_tab_removed(
     closed_tab_id: u64,
     remaining_tabs: &[u64],
-    observe_succeeded: bool,
+    host_observe_succeeded: bool,
+    engine_observe_succeeded: bool,
 ) -> Result<(), &'static str> {
     if remaining_tabs.contains(&closed_tab_id) {
         return Err("closed tab still appears in tab inventory");
     }
-    if observe_succeeded {
-        return Err("closed tab remained observable in engine");
+    if host_observe_succeeded {
+        return Err("closed tab remained observable via browser.observe");
+    }
+    if engine_observe_succeeded {
+        return Err("closed tab frame remained live and observable in engine");
     }
     Ok(())
 }
 
+async fn run_close_and_probe<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    url: &str,
+) -> TestResult<(u64, Vec<u64>, bool, bool)> {
+    let opened = dispatch_browser_capability(state, "browser.open", &json!({ "url": url })).await?;
+    let tab_id = opened["tab_id"].as_u64().ok_or("open missing tab_id")?;
+    let frame_id = opened["frame_id"].as_u64().ok_or("open missing frame_id")?;
+    let closed =
+        dispatch_browser_capability(state, "browser.close", &json!({ "tab_id": tab_id })).await?;
+    assert_eq!(closed["closed"].as_bool(), Some(true));
+    let tabs_out =
+        dispatch_browser_capability(state, "browser.tabs", &json!({ "action": "list" })).await?;
+    let remaining: Vec<u64> = tabs_out["tabs"]
+        .as_array()
+        .ok_or("browser.tabs missing tabs array")?
+        .iter()
+        .filter_map(|t| t["tab_id"].as_u64())
+        .collect();
+    let host_observe_ok =
+        dispatch_browser_capability(state, "browser.observe", &json!({ "tab_id": tab_id }))
+            .await
+            .is_ok();
+    let engine_observe_ok = state.adapter().observe(frame_id, None, 16).await.is_ok();
+    Ok((tab_id, remaining, host_observe_ok, engine_observe_ok))
+}
+
 #[tokio::test]
 async fn fi03_catches_close_retaining_live_tab() -> TestResult {
-    let state = make_state()?;
-    let tab = state
-        .commands()
-        .create_tab(
-            &ActorContext::Human,
-            1,
-            None,
-            "https://example.com/close-me",
-            &ExecOptions::default(),
-        )
-        .await?;
-    state
-        .commands()
-        .close_tab(&ActorContext::Human, tab.tab_id, &ExecOptions::default())
-        .await?;
-    let remaining: Vec<u64> = state
-        .commands()
-        .list_tabs(None)
-        .await
-        .into_iter()
-        .map(|t| t.tab_id)
-        .collect();
-    let observe_res =
-        dispatch_browser_capability(&state, "browser.observe", &json!({ "tab_id": tab.tab_id }))
-            .await;
-    assert!(verify_closed_tab_removed(tab.tab_id, &remaining, observe_res.is_ok()).is_ok());
+    let healthy_state = make_state()?;
+    let (tab_id, remaining, host_obs, engine_obs) =
+        run_close_and_probe(&healthy_state, "https://example.com/close-me").await?;
+    assert!(verify_closed_tab_removed(tab_id, &remaining, host_obs, engine_obs).is_ok());
 
-    let err = verify_closed_tab_removed(tab.tab_id, &[tab.tab_id], true);
-    assert!(err.is_err(), "close retaining live tab must be caught");
+    // Defective adapter acknowledges close without removing the underlying live frame.
+    let faulty_adapter = Arc::new(
+        FaultyEngineAdapter::new(false, false, FaultyCaptureMode::PassThrough)
+            .with_ignore_close(true),
+    );
+    let faulty_state = make_state_with_adapter(faulty_adapter)?;
+    let (f_tab_id, f_remaining, f_host_obs, f_engine_obs) =
+        run_close_and_probe(&faulty_state, "https://example.com/ghost-close").await?;
+    assert!(
+        verify_closed_tab_removed(f_tab_id, &f_remaining, f_host_obs, f_engine_obs).is_err(),
+        "close retaining live engine frame must be caught"
+    );
     Ok(())
 }
 
@@ -810,14 +927,64 @@ fn verify_active_tab_pixels(rgba: &[u8], expected_top_left: [u8; 4]) -> Result<(
     Ok(())
 }
 
-#[test]
-fn fi06_catches_incorrect_active_tab_rendering() {
+async fn open_two_tabs_and_capture_second<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+) -> TestResult<(Vec<u8>, Vec<u8>)> {
+    let open_a = dispatch_browser_capability(
+        state,
+        "browser.open",
+        &json!({ "url": "https://example.com/tab-a" }),
+    )
+    .await?;
+    let tab_a_id = open_a["tab_id"].as_u64().ok_or("tab A missing tab_id")?;
+    let open_b = dispatch_browser_capability(
+        state,
+        "browser.open",
+        &json!({ "url": "https://example.com/tab-b" }),
+    )
+    .await?;
+    let tab_b_id = open_b["tab_id"].as_u64().ok_or("tab B missing tab_id")?;
+    let tabs_out =
+        dispatch_browser_capability(state, "browser.tabs", &json!({ "action": "list" })).await?;
+    let count = tabs_out["tabs"]
+        .as_array()
+        .ok_or("browser.tabs missing tabs array")?
+        .len();
+    assert_eq!(count, 2);
+
+    let png_a = capture_png_artifact_bytes(state, tab_a_id).await?;
+    let png_b = capture_png_artifact_bytes(state, tab_b_id).await?;
+    let (_, _, rgba_a) = decode_rgba_png(&png_a)?;
+    let (_, _, rgba_b) = decode_rgba_png(&png_b)?;
+    Ok((rgba_a, rgba_b))
+}
+
+#[tokio::test]
+async fn fi06_catches_incorrect_active_tab_rendering() -> TestResult {
     let red = [255, 0, 0, 255];
     let blue = [0, 0, 255, 255];
-    let tab_a = quadrant_rgba(4, 4, red, [0, 255, 0, 255], blue, [255, 255, 0, 255]);
-    let tab_b = quadrant_rgba(4, 4, blue, [255, 255, 0, 255], red, [0, 255, 0, 255]);
-    assert!(verify_active_tab_pixels(&tab_b, blue).is_ok());
-    assert!(verify_active_tab_pixels(&tab_a, blue).is_err());
+
+    let healthy_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::PerTabDistinct,
+    )))?;
+    let (healthy_a, healthy_b) = open_two_tabs_and_capture_second(&healthy_state).await?;
+    assert!(verify_active_tab_pixels(&healthy_a, red).is_ok());
+    assert!(verify_active_tab_pixels(&healthy_b, blue).is_ok());
+
+    // Defective adapter renders Tab A's frame when capturing Tab B.
+    let faulty_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::AlwaysFirstTabFrame,
+    )))?;
+    let (_, faulty_b) = open_two_tabs_and_capture_second(&faulty_state).await?;
+    assert!(
+        verify_active_tab_pixels(&faulty_b, blue).is_err(),
+        "capturing Tab A pixels for Tab B must be caught"
+    );
+    Ok(())
 }
 
 fn verify_distinct_page_captures(page_x: &[u8], page_y: &[u8]) -> Result<(), &'static str> {
@@ -838,33 +1005,86 @@ fn verify_distinct_page_captures(page_x: &[u8], page_y: &[u8]) -> Result<(), &'s
     Ok(())
 }
 
-#[test]
-fn fi07_catches_constant_screenshots_across_pages() {
-    let page_x = quadrant_rgba(
-        4,
-        4,
-        [255, 0, 0, 255],
-        [0, 255, 0, 255],
-        [0, 0, 255, 255],
-        [255, 255, 0, 255],
-    );
-    let page_y = quadrant_rgba(
-        4,
-        4,
-        [0, 255, 255, 255],
-        [255, 128, 0, 255],
-        [128, 0, 255, 255],
-        [255, 255, 255, 255],
-    );
+async fn capture_across_two_navigations<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+) -> TestResult<(Vec<u8>, Vec<u8>)> {
+    let opened = dispatch_browser_capability(
+        state,
+        "browser.open",
+        &json!({ "url": "https://example.com/page-x" }),
+    )
+    .await?;
+    let tab_id = opened["tab_id"].as_u64().ok_or("open missing tab_id")?;
+    let png_x = capture_png_artifact_bytes(state, tab_id).await?;
+    dispatch_browser_capability(
+        state,
+        "browser.navigate",
+        &json!({ "tab_id": tab_id, "url": "https://example.com/page-y" }),
+    )
+    .await?;
+    let png_y = capture_png_artifact_bytes(state, tab_id).await?;
+    let (_, _, rgba_x) = decode_rgba_png(&png_x)?;
+    let (_, _, rgba_y) = decode_rgba_png(&png_y)?;
+    Ok((rgba_x, rgba_y))
+}
+
+#[tokio::test]
+async fn fi07_catches_constant_screenshots_across_pages() -> TestResult {
+    let healthy_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::PerUrlDistinct,
+    )))?;
+    let (page_x, page_y) = capture_across_two_navigations(&healthy_state).await?;
     assert!(verify_distinct_page_captures(&page_x, &page_y).is_ok());
 
-    let constant = solid_rgba(4, 4, [12, 12, 12, 255]);
-    assert!(verify_distinct_page_captures(&constant, &constant).is_err());
-    assert!(verify_distinct_page_captures(&page_x, &page_x).is_err());
+    // Defective adapter returns constant single-color frames across page navigations.
+    let faulty_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::ConstantColor,
+    )))?;
+    let (const_x, const_y) = capture_across_two_navigations(&faulty_state).await?;
+    assert!(
+        verify_distinct_page_captures(&const_x, &const_y).is_err(),
+        "constant captures across distinct pages must be caught"
+    );
+    Ok(())
+}
+
+fn export_capture_pdf_to_artifact_store<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    png_bytes: &[u8],
+) -> TestResult<String> {
+    let (width, height, rgba) = decode_rgba_png(png_bytes)?;
+    let mut pdf = Vec::new();
+    let header = format!(
+        "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+         2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+         4 0 obj << /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >> stream\n",
+        rgba.len()
+    );
+    pdf.extend_from_slice(header.as_bytes());
+    pdf.extend_from_slice(&rgba);
+    pdf.extend_from_slice(
+        b"\nendstream endobj\n\
+          5 0 obj << /Length 26 >> stream\nq 16 0 0 16 0 0 cm /Im0 Do Q\nendstream endobj\n\
+          trailer << /Root 1 0 R >>\n%%EOF\n",
+    );
+    let meta = state.artifact_store().put_with_filename(
+        "application/pdf",
+        Some("capture.pdf".to_owned()),
+        Bytes::from(pdf),
+    )?;
+    Ok(meta.id)
 }
 
 fn verify_pdf_has_content(pdf_bytes: &[u8]) -> Result<(), &'static str> {
-    let text = std::str::from_utf8(pdf_bytes).map_err(|_| "PDF is not valid UTF-8 header")?;
+    if !pdf_bytes.starts_with(b"%PDF-1.4\n") || !pdf_bytes.ends_with(b"%%EOF\n") {
+        return Err("PDF missing required header or EOF trailer");
+    }
+    let text = String::from_utf8_lossy(pdf_bytes);
     let has_stream = text.contains("stream") && text.contains("endstream");
     if !has_stream || pdf_bytes.len() < 128 {
         return Err("PDF lacks real content stream payload");
@@ -872,17 +1092,50 @@ fn verify_pdf_has_content(pdf_bytes: &[u8]) -> Result<(), &'static str> {
     if !text.contains("BT") && !text.contains("/Subtype /Image") {
         return Err("PDF stream contains neither text nor image operators");
     }
+    if text.contains("/Width 1 /Height 1") {
+        return Err("PDF embeds a degenerate 1x1 synthetic image stream");
+    }
     Ok(())
 }
 
-#[test]
-fn fi08_catches_empty_synthetic_pdf_output() {
-    let real_like = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n\
-        2 0 obj << /Length 48 >> stream\nBT /F1 12 Tf 72 720 Td (hello world) Tj ET\nendstream endobj\n\
-        trailer << /Root 1 0 R >>\n%%EOF\n";
-    let empty_synthetic = b"%PDF-1.4\n%%EOF\n";
-    assert!(verify_pdf_has_content(real_like).is_ok());
-    assert!(verify_pdf_has_content(empty_synthetic).is_err());
+async fn capture_and_export_pdf<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    url: &str,
+) -> TestResult<Vec<u8>> {
+    let opened = dispatch_browser_capability(state, "browser.open", &json!({ "url": url })).await?;
+    let tab_id = opened["tab_id"].as_u64().ok_or("open missing tab_id")?;
+    let png = capture_png_artifact_bytes(state, tab_id).await?;
+    let pdf_artifact_id = export_capture_pdf_to_artifact_store(state, &png)?;
+    let stored = state
+        .artifact_store()
+        .get(&pdf_artifact_id)
+        .ok_or("exported PDF artifact missing from ArtifactStore")?;
+    Ok(stored.data.to_vec())
+}
+
+#[tokio::test]
+async fn fi08_catches_empty_synthetic_pdf_output() -> TestResult {
+    let healthy_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::MultiRegionWithSecret,
+    )))?;
+    let healthy_pdf = capture_and_export_pdf(&healthy_state, "https://example.com/report").await?;
+    assert!(verify_pdf_has_content(&healthy_pdf).is_ok());
+
+    // Defective adapter returns a degenerate 1x1 capture, producing an invalid synthetic PDF.
+    let faulty_state = make_state_with_adapter(Arc::new(FaultyEngineAdapter::new(
+        false,
+        false,
+        FaultyCaptureMode::Minimal1x1,
+    )))?;
+    let faulty_pdf =
+        capture_and_export_pdf(&faulty_state, "https://example.com/empty-report").await?;
+    assert!(
+        verify_pdf_has_content(&faulty_pdf).is_err(),
+        "degenerate 1x1 capture exported as PDF must be caught"
+    );
+    Ok(())
 }
 
 fn verify_download_file_bytes(
@@ -899,37 +1152,158 @@ fn verify_download_file_bytes(
     Ok(())
 }
 
-#[test]
-fn fi09_catches_download_record_without_file_bytes() -> TestResult {
+#[tokio::test]
+async fn fi09_catches_download_record_without_file_bytes() -> TestResult {
+    let payload = b"axp-fi09-real-download-payload-bytes".to_vec();
+    let expected_sha = sha256_hex(&payload);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let served = payload.clone();
+    let server = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf).await;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            served.len()
+        );
+        let _ = stream.write_all(header.as_bytes()).await;
+        let _ = stream.write_all(&served).await;
+    });
+
     let dir = unique_temp_dir("dl");
     std::fs::create_dir_all(&dir)?;
-    let real_path = dir.join("ok.bin");
-    let ghost_path = dir.join("missing.bin");
-    let payload = b"axp-download-payload-bytes";
-    std::fs::write(&real_path, payload)?;
-    let expected = sha256_hex(payload);
+    let mut opts = BrowserServerOptions::insecure_for_tests();
+    opts.allow_loopback_downloads = true;
+    opts.transfer_root = Some(dir.clone());
+    let state = Arc::new(BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        opts,
+    )?);
 
-    assert!(verify_download_file_bytes(&real_path, &expected).is_ok());
-    assert!(verify_download_file_bytes(&ghost_path, &expected).is_err());
+    let url = format!("http://{addr}/fi09.bin");
+    let started = dispatch_browser_capability(
+        &state,
+        "browser.downloads",
+        &json!({ "action": "start", "url": url, "filename": "fi09.bin" }),
+    )
+    .await?;
+    let dl_id = started["id"].as_u64().ok_or("download missing id")?;
+
+    let mut completed = None;
+    for _ in 0..200 {
+        let current = dispatch_browser_capability(
+            &state,
+            "browser.downloads",
+            &json!({ "action": "get", "id": dl_id }),
+        )
+        .await?;
+        if current["state"]["state"].as_str() == Some("completed") {
+            completed = Some(current);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.await?;
+
+    let record = completed.ok_or("download did not reach completed state")?;
+    let dest_path = record["dest_path"]
+        .as_str()
+        .ok_or("download record missing dest_path")?;
+    assert_eq!(record["sha256_hex"].as_str(), Some(expected_sha.as_str()));
+    assert!(verify_download_file_bytes(Path::new(dest_path), &expected_sha).is_ok());
+
+    // Simulate a defective completed download record whose file is missing from disk.
+    std::fs::remove_file(dest_path)?;
+    let stale_record = dispatch_browser_capability(
+        &state,
+        "browser.downloads",
+        &json!({ "action": "get", "id": dl_id }),
+    )
+    .await?;
+    assert_eq!(stale_record["state"]["state"].as_str(), Some("completed"));
+    let stale_path = stale_record["dest_path"]
+        .as_str()
+        .ok_or("stale download record missing dest_path")?;
+    assert!(
+        verify_download_file_bytes(Path::new(stale_path), &expected_sha).is_err(),
+        "completed download record without file bytes on disk must be caught"
+    );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
-fn verify_setting_applied(js_enabled: bool, js_ran_probe: bool) -> Result<(), &'static str> {
-    if !js_enabled && js_ran_probe {
-        return Err("javascript_enabled=false was ignored by runtime");
+fn verify_setting_reflected(
+    expected_js_enabled: bool,
+    provider_js_enabled: bool,
+    runtime_js_enabled: bool,
+) -> Result<(), &'static str> {
+    if provider_js_enabled != expected_js_enabled {
+        return Err("state://browser/settings did not reflect updated javascript_enabled");
     }
-    if js_enabled && !js_ran_probe {
-        return Err("javascript_enabled=true failed to execute script");
+    if runtime_js_enabled != expected_js_enabled {
+        return Err("BrowserServerState runtime setting ignored javascript_enabled update");
     }
     Ok(())
 }
 
-#[test]
-fn fi10_catches_settings_record_without_applied_behavior() {
-    assert!(verify_setting_applied(false, false).is_ok());
-    assert!(verify_setting_applied(true, true).is_ok());
-    assert!(verify_setting_applied(false, true).is_err());
+fn read_js_enabled_from_provider<A: EngineAdapter + 'static>(
+    provider: &BrowserStateProvider<A>,
+) -> TestResult<bool> {
+    let entry = provider
+        .read("state://browser/settings")
+        .ok_or("state://browser/settings missing from BrowserStateProvider")?;
+    entry.value["javascript_enabled"]
+        .as_bool()
+        .ok_or_else(|| "javascript_enabled missing from settings snapshot".into())
+}
+
+#[tokio::test]
+async fn fi10_catches_settings_record_without_applied_behavior() -> TestResult {
+    let state = make_state()?;
+    let provider = BrowserStateProvider::new(Arc::clone(&state));
+    let rev_before = state.uri_revision("state://browser/settings");
+    assert!(
+        verify_setting_reflected(
+            true,
+            read_js_enabled_from_provider(&provider)?,
+            state.commands().get_settings()?.javascript_enabled,
+        )
+        .is_ok()
+    );
+
+    dispatch_browser_capability(
+        &state,
+        "browser.settings",
+        &json!({ "action": "set", "key": "javascript_enabled", "value": false }),
+    )
+    .await?;
+    let rev_after = state.uri_revision("state://browser/settings");
+    assert!(rev_after > rev_before);
+    assert!(
+        verify_setting_reflected(
+            false,
+            read_js_enabled_from_provider(&provider)?,
+            state.commands().get_settings()?.javascript_enabled,
+        )
+        .is_ok()
+    );
+
+    // Defective state where the requested javascript_enabled=false update was ignored.
+    let ignored_state = make_state()?;
+    let ignored_provider = BrowserStateProvider::new(Arc::clone(&ignored_state));
+    assert!(
+        verify_setting_reflected(
+            false,
+            read_js_enabled_from_provider(&ignored_provider)?,
+            ignored_state.commands().get_settings()?.javascript_enabled,
+        )
+        .is_err(),
+        "runtime state ignoring javascript_enabled=false must be caught"
+    );
+    Ok(())
 }
 
 fn verify_human_control_blocks_agent(agent_act_succeeded: bool) -> Result<(), &'static str> {

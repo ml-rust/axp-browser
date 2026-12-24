@@ -699,6 +699,10 @@ mod tests {
     #[test]
     fn downloads_scene_hit_tests_pause_and_clear_finished() {
         let mut state = ShellState::new("default", Some(DOWNLOADS_URL));
+        state.apply_host_tab_sync(
+            &[(10, "Downloads".to_owned(), DOWNLOADS_URL.to_owned())],
+            Some(10),
+        );
         state.downloads.push(DownloadEntry {
             id: 1,
             filename: "done.zip".to_owned(),

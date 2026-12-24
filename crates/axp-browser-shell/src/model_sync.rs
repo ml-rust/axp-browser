@@ -90,7 +90,6 @@ impl ShellState {
             update_ready: None,
             host_backed: true,
             pending_control_commands: Vec::new(),
-            next_tab_id: 0,
         };
         state.sync_from_settings();
         state
@@ -122,14 +121,12 @@ impl ShellState {
         tabs: &[(u64, String, String)],
         active_tab_id: Option<u64>,
     ) {
-        let mut max_id = 0u64;
         let synced_url = {
             let Some(ws) = self.active_workspace_mut() else {
                 return;
             };
             let mut next_tabs = Vec::with_capacity(tabs.len());
             for (tab_id, title, url) in tabs {
-                max_id = max_id.max(*tab_id);
                 let prev = ws.tabs.iter().find(|t| t.tab_id == *tab_id);
                 next_tabs.push(TabItem {
                     tab_id: *tab_id,
@@ -158,9 +155,6 @@ impl ShellState {
                 .and_then(|id| ws.tabs.iter().find(|t| t.tab_id == id))
                 .map(|t| t.url.clone())
         };
-        if max_id > 0 {
-            self.set_min_next_tab_id(max_id.saturating_add(1));
-        }
         if !self.omnibox.focused {
             self.omnibox.text = synced_url.unwrap_or_default();
         }

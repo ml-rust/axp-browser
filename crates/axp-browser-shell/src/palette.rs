@@ -279,6 +279,14 @@ mod tests {
             "default",
             Some("https://user:secret@example.com/path/page?token=123#frag"),
         );
+        state.apply_host_tab_sync(
+            &[(
+                10,
+                "Example".to_owned(),
+                "https://user:secret@example.com/path/page?token=123#frag".to_owned(),
+            )],
+            Some(10),
+        );
         state.command_palette.query = "report broken".to_owned();
         let hits = state.command_palette.matching_entries(&state);
         assert!(
@@ -292,8 +300,10 @@ mod tests {
             Some("https://example.com/path/page")
         );
         assert_eq!(
-            state.active_tab().map(|t| t.url.as_str()),
-            Some(REPORT_SITE_URL)
+            state.drain_control_commands(),
+            vec![axp_browser_proto::ShellControlCommand::CreateTab {
+                url: Some(REPORT_SITE_URL.to_owned()),
+            }]
         );
     }
 
@@ -302,6 +312,14 @@ mod tests {
         let mut state = ShellState::new(
             "default",
             Some("https://user:secret@example.com/path/page?token=123#frag"),
+        );
+        state.apply_host_tab_sync(
+            &[(
+                10,
+                "Example".to_owned(),
+                "https://user:secret@example.com/path/page?token=123#frag".to_owned(),
+            )],
+            Some(10),
         );
         state.command_palette.open = true;
         state.command_palette.query = "broken".to_owned();
@@ -315,8 +333,10 @@ mod tests {
             Some("https://example.com/path/page")
         );
         assert_eq!(
-            state.active_tab().map(|t| t.url.as_str()),
-            Some(REPORT_SITE_URL)
+            state.drain_control_commands(),
+            vec![axp_browser_proto::ShellControlCommand::CreateTab {
+                url: Some(REPORT_SITE_URL.to_owned()),
+            }]
         );
     }
 }

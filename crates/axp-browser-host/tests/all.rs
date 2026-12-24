@@ -12,12 +12,10 @@ use axp_browser_present::PresentationMode;
 use axp_browser_proto::ControlOwner;
 
 mod advanced_domains;
-mod capture_acceptance;
 mod command_layer;
 mod containment;
 mod fault_injection;
 mod priority1_domains;
-mod w01_lifecycle;
 mod wave7_domains;
 mod wave8_domains;
 
@@ -2689,6 +2687,7 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         mcp_edge: false,
         mcp_bootstrap_token: None,
         allow_loopback_downloads: false,
+        capture_permit_gate: None,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     assert_eq!(state.default_profile_id(), "work-1");

@@ -109,7 +109,7 @@ mod tests {
     use super::*;
     use crate::chrome_paint::render_browser_frame;
     use crate::error::ShellError;
-    use crate::model::{SidebarMode, SplitAxis};
+    use crate::model::{SidebarMode, SplitAxis, SplitNode};
 
     fn rects_overlap(a: PixelRect, b: PixelRect) -> bool {
         let a_r = a.x.saturating_add(a.width);
@@ -127,7 +127,13 @@ mod tests {
     #[test]
     fn all_sidebar_modes_compute_non_overlapping_regions() {
         let mut state = ShellState::new("default", Some("https://example.com"));
-        state.open_tab("Docs", "https://docs.example.com");
+        state.apply_host_tab_sync(
+            &[
+                (10, "Example".to_owned(), "https://example.com".to_owned()),
+                (11, "Docs".to_owned(), "https://docs.example.com".to_owned()),
+            ],
+            Some(11),
+        );
 
         for mode in [
             SidebarMode::VerticalExpanded,
@@ -169,15 +175,34 @@ mod tests {
     #[test]
     fn hit_test_chrome_reports_tabs_omnibox_banner_and_pane_local_coords() {
         let mut state = ShellState::new("default", Some("https://example.com"));
-        let second = state.open_tab("Second", "https://second.example.com");
-        state
-            .split_active_tab(SplitAxis::Horizontal, "https://right.example.com")
-            .expect("split");
-        if let Some(tab) = state
-            .active_workspace_mut()
-            .and_then(|w| w.tabs.iter_mut().find(|t| t.tab_id == second))
-        {
-            tab.agent_active = true;
+        let second = 20u64;
+        let right = 21u64;
+        state.apply_host_tab_sync(
+            &[
+                (10, "Example".to_owned(), "https://example.com".to_owned()),
+                (
+                    second,
+                    "Second".to_owned(),
+                    "https://second.example.com".to_owned(),
+                ),
+                (
+                    right,
+                    "Right".to_owned(),
+                    "https://right.example.com".to_owned(),
+                ),
+            ],
+            Some(second),
+        );
+        if let Some(ws) = state.active_workspace_mut() {
+            ws.split_layout = Some(SplitNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                first: Box::new(SplitNode::Leaf { tab_id: second }),
+                second: Box::new(SplitNode::Leaf { tab_id: right }),
+            });
+            if let Some(tab) = ws.tabs.iter_mut().find(|t| t.tab_id == second) {
+                tab.agent_active = true;
+            }
         }
 
         let layout = compute_chrome_layout(&state, 1000, 600);
@@ -222,6 +247,10 @@ mod tests {
     #[test]
     fn render_browser_frame_paints_accent_banner_web_pane_and_checks_budget() {
         let mut state = ShellState::new("default", Some("https://example.com"));
+        state.apply_host_tab_sync(
+            &[(10, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(10),
+        );
         if let Some(p) = state.active_profile_mut() {
             p.meta.accent_rgb = [20, 180, 90];
         }

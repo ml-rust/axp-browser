@@ -754,7 +754,11 @@ mod tests {
     #[test]
     fn hit_test_permission_infobar_hits_all_buttons() {
         let mut state = ShellState::new("default", Some("https://example.com"));
-        let tab_id = state.active_tab().map(|t| t.tab_id).unwrap_or(1);
+        state.apply_host_tab_sync(
+            &[(10, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(10),
+        );
+        let tab_id = 10;
         state.permissions.push(sample_prompt(
             "req-1",
             tab_id,

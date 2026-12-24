@@ -447,15 +447,13 @@
       ]
     },
     {
-      "id": "tabs-new-dry-run",
+      "id": "tabs-new-normal",
       "capability": "browser.tabs",
       "operation": "new",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "new",
-        "url": "https://example.org/",
-        "dry_run": true
+        "url": "about:blank"
       },
       "expect_status": "exited",
       "observe_state_uris": [
@@ -467,21 +465,21 @@
       "predicates": [
         {
           "uri": "state://browser/tabs",
-          "op": "unchanged_from_before"
+          "pointer": "/tabs",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "permissions-revoke-dry-run",
+      "id": "permissions-set-normal",
       "capability": "browser.permissions",
-      "operation": "revoke",
-      "variant": "dry_run",
-      "dry_run": true,
+      "operation": "set",
+      "variant": "normal",
       "params": {
-        "action": "revoke",
+        "action": "set",
         "origin": "https://example.org",
         "permission": "geolocation",
-        "dry_run": true
+        "decision": "deny"
       },
       "expect_status": "exited",
       "observe_state_uris": [
@@ -493,7 +491,33 @@
       "predicates": [
         {
           "uri": "state://browser/permissions",
-          "op": "unchanged_from_before"
+          "pointer": "/total_count",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "permissions-revoke-normal",
+      "capability": "browser.permissions",
+      "operation": "revoke",
+      "variant": "normal",
+      "params": {
+        "action": "revoke",
+        "origin": "https://example.org",
+        "permission": "geolocation"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/permissions"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/permissions",
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
@@ -583,8 +607,7 @@
         {
           "uri": "state://browser/tabs",
           "pointer": "/active_tab_id",
-          "op": "equals",
-          "expected": 1
+          "op": "changed_from_before"
         },
         {
           "uri": "state://browser/tabs",
@@ -618,6 +641,7 @@
       "predicates": [
         {
           "uri": "state://browser/tabs",
+          "pointer": "/active_tab_id",
           "op": "unchanged_from_before"
         }
       ]
@@ -661,6 +685,7 @@
       "predicates": [
         {
           "uri": "state://browser/tabs",
+          "pointer": "/active_tab_id",
           "op": "unchanged_from_before"
         }
       ]
@@ -683,6 +708,7 @@
       "predicates": [
         {
           "uri": "state://browser/tabs",
+          "pointer": "/active_tab_id",
           "op": "unchanged_from_before"
         }
       ]
@@ -755,51 +781,47 @@
       ]
     },
     {
-      "id": "navigate-tab1-dry-run",
+      "id": "navigate-tab1-normal",
       "capability": "browser.navigate",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "tab_id": 1,
-        "url": "about:blank",
-        "dry_run": true
+        "url": "https://example.org/"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/tabs"
       ],
       "unaffected_state_uris": [
-        "state://browser/tabs",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/tabs",
-          "op": "unchanged_from_before"
+          "pointer": "/tabs/0/url",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "close-tab1-dry-run",
+      "id": "close-tab2-normal",
       "capability": "browser.close",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
-        "tab_id": 1,
-        "dry_run": true
+        "tab_id": 2
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/tabs"
       ],
       "unaffected_state_uris": [
-        "state://browser/tabs",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/tabs",
-          "op": "unchanged_from_before"
+          "pointer": "/tabs",
+          "op": "changed_from_before"
         }
       ]
     },
@@ -832,237 +854,241 @@
       ]
     },
     {
-      "id": "cookies-set-dry-run",
+      "id": "cookies-set-normal",
       "capability": "browser.cookies",
       "operation": "set",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "set",
         "url": "https://example.org/",
-        "name": "probe_cookie",
-        "value": "dry-run",
-        "dry_run": true
+        "name": "scenario_cookie",
+        "value": "v1"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/cookies"
       ],
       "unaffected_state_uris": [
-        "state://browser/cookies",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/cookies",
-          "op": "unchanged_from_before"
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "ui-shortcut-invoke-dry-run",
+      "id": "ui-chrome-control-invoke-normal",
+      "capability": "browser.ui.chrome_control_invoke",
+      "variant": "normal",
+      "params": {
+        "control_id": "opaque:d95ca454c75277b8"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/ui"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/ui",
+          "pointer": "/state/theme_dark",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "ui-shortcut-invoke-normal",
       "capability": "browser.ui.shortcut_invoke",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
-        "shortcut": "Ctrl+Shift+D",
-        "dry_run": true
+        "shortcut": "Ctrl+Shift+D"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/ui"
       ],
       "unaffected_state_uris": [
-        "state://browser/ui",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/ui",
-          "op": "unchanged_from_before"
+          "pointer": "/state/theme_dark",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "ui-menu-invoke-dry-run",
+      "id": "ui-menu-invoke-normal",
       "capability": "browser.ui.menu_invoke",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
-        "menu_id": "view.toggle_theme",
-        "dry_run": true
+        "menu_id": "view.toggle_sidebar"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/ui"
       ],
       "unaffected_state_uris": [
-        "state://browser/ui",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/ui",
-          "op": "unchanged_from_before"
+          "pointer": "/state/sidebar_mode",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "history-clear-dry-run",
+      "id": "history-clear-normal",
       "capability": "browser.history",
       "operation": "clear",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
-        "action": "clear",
-        "dry_run": true
+        "action": "clear"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/history"
       ],
       "unaffected_state_uris": [
-        "state://browser/history",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/history",
-          "op": "unchanged_from_before"
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "downloads-start-dry-run",
+      "id": "downloads-start-normal",
       "capability": "browser.downloads",
       "operation": "start",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "start",
         "url": "https://example.invalid/probe.bin",
-        "filename": "probe.bin",
-        "dry_run": true
+        "filename": "probe.bin"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/downloads"
       ],
       "unaffected_state_uris": [
-        "state://browser/downloads",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/downloads",
-          "op": "unchanged_from_before"
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "profiles-create-dry-run",
+      "id": "profiles-create-normal",
       "capability": "browser.profiles",
       "operation": "create",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "create",
-        "profile_id": "probe-dry-run",
-        "dry_run": true
+        "profile_id": "scenario-profile"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/profiles"
       ],
       "unaffected_state_uris": [
-        "state://browser/profiles",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/profiles",
-          "op": "unchanged_from_before"
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "tab-groups-create-dry-run",
+      "id": "tab-groups-create-normal",
       "capability": "browser.tab_groups",
       "operation": "create",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "create",
-        "title": "Dry Run Group",
-        "color": "blue",
-        "dry_run": true
+        "title": "Scenario Group",
+        "color": "blue"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/tab_groups"
       ],
       "unaffected_state_uris": [
-        "state://browser/tab_groups",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/tab_groups",
-          "op": "unchanged_from_before"
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "workspaces-create-dry-run",
+      "id": "workspaces-create-normal",
       "capability": "browser.workspaces",
       "operation": "create",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "create",
-        "name": "Dry Run Workspace",
-        "dry_run": true
+        "name": "Scenario Workspace"
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/workspaces"
       ],
       "unaffected_state_uris": [
-        "state://browser/workspaces",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/workspaces",
-          "op": "unchanged_from_before"
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
     {
-      "id": "privacy-clear-dry-run",
+      "id": "privacy-clear-normal",
       "capability": "browser.privacy",
       "operation": "clear_browsing_data",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "action": "clear_browsing_data",
         "clear_cookies": true,
-        "clear_history": true,
-        "dry_run": true
+        "clear_history": false
       },
       "expect_status": "exited",
       "observe_state_uris": [
         "state://browser/cookies"
       ],
       "unaffected_state_uris": [
-        "state://browser/cookies",
         "state://browser/history",
         "state://browser/settings"
       ],
       "predicates": [
         {
           "uri": "state://browser/cookies",
-          "op": "unchanged_from_before"
+          "pointer": "/total_count",
+          "op": "changed_from_before"
         }
       ]
     },
@@ -1147,15 +1173,13 @@
       ]
     },
     {
-      "id": "control-takeover-dry-run",
+      "id": "control-takeover-normal",
       "capability": "browser.control",
       "operation": "request_control",
-      "variant": "dry_run",
-      "dry_run": true,
+      "variant": "normal",
       "params": {
         "tab_id": 1,
-        "action": "request_control",
-        "dry_run": true
+        "action": "request_control"
       },
       "expect_status": "exited",
       "observe_state_uris": [
@@ -1167,7 +1191,8 @@
       "predicates": [
         {
           "uri": "state://host/presence",
-          "op": "unchanged_from_before"
+          "pointer": "/control_generation",
+          "op": "changed_from_before"
         }
       ]
     }

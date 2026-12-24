@@ -7,7 +7,7 @@ mod parity;
 mod recorder;
 mod session;
 
-pub use capture::{CaptureGuard, CaptureOutput, CapturePermit, capture_target};
+pub use capture::{CaptureGuard, CaptureOutput, CapturePermit, OwnedCapturePermit, capture_target};
 pub use error::OffscreenError;
 pub use parity::{
     A11yProjectionSummary, DifferentialRunResult, ModeSnapshot, ParityMismatch, ParityMode,

@@ -14,10 +14,32 @@ use axp_browser_shell::{
 #[test]
 fn shell_workflow_state_a11y_and_control_end_to_end() {
     let mut state = ShellState::new("default", Some("https://example.com"));
-    let second_tab = state.open_tab("Docs", "https://docs.example.com");
-    let split_tab = state
-        .split_active_tab(SplitAxis::Vertical, "https://api.example.com")
-        .expect("split active tab");
+    let second_tab = 11u64;
+    let split_tab = 12u64;
+    state.apply_host_tab_sync(
+        &[
+            (10, "Example".to_owned(), "https://example.com".to_owned()),
+            (
+                second_tab,
+                "Docs".to_owned(),
+                "https://docs.example.com".to_owned(),
+            ),
+            (
+                split_tab,
+                "API".to_owned(),
+                "https://api.example.com".to_owned(),
+            ),
+        ],
+        Some(second_tab),
+    );
+    if let Some(ws) = state.active_workspace_mut() {
+        ws.split_layout = Some(SplitNode::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.5,
+            first: Box::new(SplitNode::Leaf { tab_id: second_tab }),
+            second: Box::new(SplitNode::Leaf { tab_id: split_tab }),
+        });
+    }
 
     let work_ws = Workspace {
         id: "work".to_owned(),
@@ -72,23 +94,26 @@ fn shell_workflow_state_a11y_and_control_end_to_end() {
             .any(|(_, node)| node.role() == Role::Status)
     );
 
-    let auth = ShellControlAuth::new(b"secret-session-token".to_vec()).expect("auth");
+    assert_control_auth_and_damage_pack(second_tab).expect("control auth and damage pack");
+}
+
+fn assert_control_auth_and_damage_pack(second_tab: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let auth = ShellControlAuth::new(b"secret-session-token".to_vec())?;
     let switch_cmd = ShellControlCommand::SwitchWorkspace {
         profile_id: "default".to_owned(),
         workspace_id: "main".to_owned(),
         tab_id: Some(second_tab),
     };
-    let encoded = encode_control_frame(&switch_cmd).expect("encode");
+    let encoded = encode_control_frame(&switch_cmd)?;
     assert!(encoded.len() <= MAX_CONTROL_FRAME_BYTES + 4);
-    let decoded = decode_control_frame(&encoded).expect("decode");
+    let decoded = decode_control_frame(&encoded)?;
     assert_eq!(decoded, switch_cmd);
     assert!(matches!(
         auth.authorize(None, &decoded),
         Err(ShellError::PrivilegedActionDenied(_))
     ));
     assert_eq!(
-        auth.authorize(Some(b"secret-session-token"), &decoded)
-            .expect("privileged switch"),
+        auth.authorize(Some(b"secret-session-token"), &decoded)?,
         ControlPrivilege::PrivilegedShell
     );
 
@@ -103,18 +128,29 @@ fn shell_workflow_state_a11y_and_control_end_to_end() {
             width: 3,
             height: 2,
         },
-    )
-    .expect("pack")
-    .expect("non-empty");
+    )?
+    .ok_or("expected non-empty packed damage")?;
     assert_eq!(packed.bytes_per_row % 256, 0);
     assert_eq!(packed.rect.width, 3);
     assert_eq!(packed.rect.height, 2);
+    Ok(())
 }
 
 #[test]
 fn chrome_render_and_tab_click_hit_testing() {
     let mut state = ShellState::new("default", Some("https://example.com"));
-    let second_tab = state.open_tab("Docs", "https://docs.example.com");
+    let second_tab = 11u64;
+    state.apply_host_tab_sync(
+        &[
+            (10, "Example".to_owned(), "https://example.com".to_owned()),
+            (
+                second_tab,
+                "Docs".to_owned(),
+                "https://docs.example.com".to_owned(),
+            ),
+        ],
+        Some(second_tab),
+    );
     if let Some(profile) = state.active_profile_mut() {
         profile.meta.accent_rgb = [32, 164, 240];
     }
@@ -329,6 +365,10 @@ fn export_gui_proof_ppms() {
 
     // 1. Welcome Light (Sidebar)
     let mut welcome = ShellState::with_settings("default", None, BrowserSettings::default(), None);
+    welcome.apply_host_tab_sync(
+        &[(10, "Welcome".to_owned(), WELCOME_URL.to_owned())],
+        Some(10),
+    );
     welcome.theme_mode = ThemeMode::Light;
     welcome.sidebar_mode = SidebarMode::VerticalExpanded;
     assert_eq!(welcome.active_tab().expect("tab").url, WELCOME_URL);
@@ -337,6 +377,10 @@ fn export_gui_proof_ppms() {
 
     // 2. Settings Appearance Light (Sidebar)
     let mut settings_light = ShellState::new("default", Some(SETTINGS_URL));
+    settings_light.apply_host_tab_sync(
+        &[(10, "Settings".to_owned(), SETTINGS_URL.to_owned())],
+        Some(10),
+    );
     settings_light.theme_mode = ThemeMode::Light;
     settings_light.sidebar_mode = SidebarMode::VerticalExpanded;
     settings_light.active_settings_category = SettingsCategory::Appearance;
@@ -350,9 +394,23 @@ fn export_gui_proof_ppms() {
 
     // 3. Settings Content Blocking Dark (Tabs on Top)
     let mut settings_dark = ShellState::new("default", Some(SETTINGS_URL));
-    let settings_tab_id = settings_dark.active_tab().expect("settings tab").tab_id;
-    let _ = settings_dark.open_tab("Docs", "https://docs.browsr.dev");
-    let _ = settings_dark.open_tab("GitHub", "https://github.com/ml-rust/axp-browser");
+    let settings_tab_id = 10u64;
+    settings_dark.apply_host_tab_sync(
+        &[
+            (
+                settings_tab_id,
+                "Settings".to_owned(),
+                SETTINGS_URL.to_owned(),
+            ),
+            (11, "Docs".to_owned(), "https://docs.browsr.dev".to_owned()),
+            (
+                12,
+                "GitHub".to_owned(),
+                "https://github.com/ml-rust/axp-browser".to_owned(),
+            ),
+        ],
+        Some(settings_tab_id),
+    );
     let _ = settings_dark.switch_to("default", "main", Some(settings_tab_id));
     settings_dark.theme_mode = ThemeMode::Dark;
     settings_dark.sidebar_mode = SidebarMode::TopTabStrip;
@@ -362,6 +420,10 @@ fn export_gui_proof_ppms() {
 
     // 4. Profile Switcher Popover Light (10 profiles)
     let mut popover = ShellState::new("default", Some(WELCOME_URL));
+    popover.apply_host_tab_sync(
+        &[(10, "Welcome".to_owned(), WELCOME_URL.to_owned())],
+        Some(10),
+    );
     popover.theme_mode = ThemeMode::Light;
     popover.sidebar_mode = SidebarMode::VerticalExpanded;
     for i in 1..=9 {
@@ -395,7 +457,13 @@ fn session_journal_round_trip_and_corrupt_fallback() {
     let journal = SessionJournal::new(dir_path.join("session-journal.json"));
 
     let mut state = ShellState::new("default", Some("https://example.com"));
-    state.open_tab("Docs", "https://docs.example");
+    state.apply_host_tab_sync(
+        &[
+            (10, "Example".to_owned(), "https://example.com".to_owned()),
+            (11, "Docs".to_owned(), "https://docs.example".to_owned()),
+        ],
+        Some(11),
+    );
     if let Some(tab_id) = state.active_tab().map(|t| t.tab_id) {
         state.scroll_offsets.insert(tab_id, (12.5, 420.0));
     }
@@ -534,6 +602,10 @@ fn home_button_layout_respects_show_home_button_setting() {
     let layout_shown = compute_chrome_layout(&state, 1024, 640);
     assert!(layout_shown.home_button.is_some());
 
+    state.apply_host_tab_sync(
+        &[(10, "Blank".to_owned(), "about:blank".to_owned())],
+        Some(10),
+    );
     state.open_home();
     assert_eq!(
         state.active_tab().map(|t| t.url.as_str()),
@@ -685,11 +757,25 @@ fn window_manager_detach_and_cross_window_move_preserve_state() {
 
     let mut mgr = WindowManager::new();
     let w1 = mgr.create_window("work", Some("https://first.example.test"));
-    let t2 = {
+    let t2 = 22u64;
+    {
         let win = mgr.window_mut(w1).expect("window 1");
-        let id = win.open_tab("Second Tab", "https://second.example.test/page");
-        win.scroll_offsets.insert(id, (12.5, 420.0));
-        id
+        win.apply_host_tab_sync(
+            &[
+                (
+                    21,
+                    "First Tab".to_owned(),
+                    "https://first.example.test".to_owned(),
+                ),
+                (
+                    t2,
+                    "Second Tab".to_owned(),
+                    "https://second.example.test/page".to_owned(),
+                ),
+            ],
+            Some(t2),
+        );
+        win.scroll_offsets.insert(t2, (12.5, 420.0));
     };
     assert_eq!(mgr.window_count(), 1);
 

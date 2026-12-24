@@ -57,18 +57,17 @@ impl WindowManager {
             (extracted.tab, extracted.profile_id, extracted.scroll_offset)
         };
         let new_id = self.create_window(&profile_id, Some(&tab.url));
-        if let Some(dst) = self.windows.get_mut(&new_id)
-            && let Some(ws) = dst.active_workspace_mut()
-            && let Some(first) = ws.tabs.first_mut()
-        {
-            let new_tab_id = first.tab_id;
-            first.title = tab.title;
-            first.url = tab.url;
-            first.is_pinned = tab.is_pinned;
-            first.tls_secure = tab.tls_secure;
-            first.agent_active = tab.agent_active;
+        if let Some(dst) = self.windows.get_mut(&new_id) {
+            let moved_id = tab.tab_id;
+            let moved_url = tab.url.clone();
+            if let Some(ws) = dst.active_workspace_mut() {
+                ws.tabs.push(tab);
+                ws.active_tab_id = Some(moved_id);
+                ws.split_layout = Some(SplitNode::Leaf { tab_id: moved_id });
+            }
+            dst.omnibox.text = moved_url;
             if let Some(offset) = scroll_offset {
-                dst.scroll_offsets.insert(new_tab_id, offset);
+                dst.scroll_offsets.insert(moved_id, offset);
             }
         }
         self.close_if_empty_and_not_last(src_window);
@@ -96,16 +95,18 @@ impl WindowManager {
             return false;
         };
         if let Some(dst) = self.windows.get_mut(&dst_window) {
-            let new_tab_id = dst.open_tab(&tab.title, &tab.url);
-            if let Some(ws) = dst.active_workspace_mut()
-                && let Some(inserted) = ws.tabs.iter_mut().find(|t| t.tab_id == new_tab_id)
-            {
-                inserted.is_pinned = tab.is_pinned;
-                inserted.tls_secure = tab.tls_secure;
-                inserted.agent_active = tab.agent_active;
+            let moved_id = tab.tab_id;
+            let moved_url = tab.url.clone();
+            if let Some(ws) = dst.active_workspace_mut() {
+                ws.tabs.push(tab);
+                ws.active_tab_id = Some(moved_id);
+                if ws.split_layout.is_none() {
+                    ws.split_layout = Some(SplitNode::Leaf { tab_id: moved_id });
+                }
             }
+            dst.omnibox.text = moved_url;
             if let Some(offset) = scroll_offset {
-                dst.scroll_offsets.insert(new_tab_id, offset);
+                dst.scroll_offsets.insert(moved_id, offset);
             }
         }
         self.close_if_empty_and_not_last(src_window);

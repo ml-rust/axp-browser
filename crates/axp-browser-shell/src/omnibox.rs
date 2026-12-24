@@ -127,6 +127,10 @@ mod tests {
     #[test]
     fn omnibox_enter_emits_navigate_and_updates_active_tab() {
         let mut state = ShellState::new("default", Some("https://start.test"));
+        state.apply_host_tab_sync(
+            &[(10, "Start".to_owned(), "https://start.test".to_owned())],
+            Some(10),
+        );
         state.omnibox.focused = true;
         state.omnibox.text = "https://example.test/docs".to_owned();
 

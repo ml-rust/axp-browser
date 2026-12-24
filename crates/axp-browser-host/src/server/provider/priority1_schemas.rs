@@ -75,7 +75,7 @@ fn register_bookmarks<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["list", "add", "remove"] },
+            "action": { "type": "string", "enum": ["list", "add", "remove", "clear"] },
             "id": { "type": "string" },
             "url": { "type": "string" },
             "title": { "type": "string" },
@@ -90,7 +90,7 @@ fn register_bookmarks<A: EngineAdapter + 'static>(
     });
     builder.capability_with_meta(
         BROWSER_BOOKMARKS,
-        "List, add, or remove persisted browser bookmarks.",
+        "List, add, remove, or clear persisted browser bookmarks.",
         "browser.bookmarks(action: string, id?: string, url?: string, title?: string, folder_id?: string, query?: string, dry_run?: boolean): object",
         schema,
         None,

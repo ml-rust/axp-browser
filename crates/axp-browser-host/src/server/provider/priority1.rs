@@ -107,7 +107,7 @@ pub(crate) async fn handle_windows<A: EngineAdapter + 'static>(
     }
 }
 
-/// Handle `browser.bookmarks` (`list`, `add`, `remove`).
+/// Handle `browser.bookmarks` (`list`, `add`, `remove`, `clear`).
 pub(crate) async fn handle_bookmarks<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
@@ -146,8 +146,15 @@ pub(crate) async fn handle_bookmarks<A: EngineAdapter + 'static>(
                 .map_err(map_host_err)?;
             InProcessOutput::json(&result)
         }
+        "clear" => {
+            let result = state
+                .commands()
+                .clear_bookmarks(&actor, &opts)
+                .map_err(map_host_err)?;
+            InProcessOutput::json(&result)
+        }
         other => Err(invalid_params(format!(
-            "unsupported bookmarks action `{other}`; expected list, add, or remove"
+            "unsupported bookmarks action `{other}`; expected list, add, remove, or clear"
         ))),
     }
 }

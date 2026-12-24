@@ -623,7 +623,6 @@ if CRATES_DIR.is_dir():
         crate_name = rel.parts[1]
         if crate_name in SYNTHETIC_ARTIFACT_ALLOWED_CRATES:
             continue
-        is_host_src = rel.parts[:3] == ("crates", "axp-browser-host", "src")
         raw_lines = rs_file.read_text(encoding="utf-8").splitlines()
         for lineno, line in enumerate(non_test_prefix(raw_lines), start=1):
             if line.strip().startswith("//"):
@@ -634,13 +633,12 @@ if CRATES_DIR.is_dir():
                         f"{rel}:{lineno}: synthetic artifact `{token}` is forbidden outside "
                         f"{sorted(SYNTHETIC_ARTIFACT_ALLOWED_CRATES)}"
                     )
-            if is_host_src:
-                match = RAW_PNG_MAGIC_RE.search(line)
-                if match:
-                    errors.append(
-                        f"{rel}:{lineno}: hardcoded raw PNG magic bytes `{match.group(0)}` "
-                        f"are forbidden in host production code"
-                    )
+            match = RAW_PNG_MAGIC_RE.search(line)
+            if match:
+                errors.append(
+                    f"{rel}:{lineno}: hardcoded raw PNG magic bytes `{match.group(0)}` "
+                    f"are forbidden outside {sorted(SYNTHETIC_ARTIFACT_ALLOWED_CRATES)}"
+                )
 
 # (b) Inline base64 / data URL ban (HI-5) in provider non-test code
 PROVIDER_DIR = CRATES_DIR / "axp-browser-host" / "src" / "server" / "provider"
@@ -664,12 +662,19 @@ if PROVIDER_DIR.is_dir():
                         f"{rel}:{lineno}: inline data URL `{token}` is forbidden in provider (HI-5)"
                     )
 
-# (c) Desktop split-brain ban
-DESKTOP_SPLIT_BRAIN_RE = re.compile(r"\b(?:const\s+DESKTOP_TAB_ID|struct\s+DesktopNavState)\b")
+# (c) Desktop/shell split-brain ban
+DESKTOP_SPLIT_BRAIN_RE = re.compile(
+    r"\b(?:const\s+DESKTOP_TAB_ID|struct\s+DesktopNavState|next_tab_id)\b"
+)
 DIRECT_SEND_INPUT_RE = re.compile(r"\.adapter\(\)\s*\.\s*send_input\(")
-BIN_SRC_DIR = CRATES_DIR / "axp-browser-bin" / "src"
-if BIN_SRC_DIR.is_dir():
-    for rs_file in sorted(BIN_SRC_DIR.rglob("*.rs")):
+SPLIT_BRAIN_SRC_DIRS = [
+    CRATES_DIR / "axp-browser-bin" / "src",
+    CRATES_DIR / "axp-browser-shell" / "src",
+]
+for src_dir in SPLIT_BRAIN_SRC_DIRS:
+    if not src_dir.is_dir():
+        continue
+    for rs_file in sorted(src_dir.rglob("*.rs")):
         rel = rs_file.relative_to(ROOT)
         if "tests" in rel.parts:
             continue
@@ -680,7 +685,7 @@ if BIN_SRC_DIR.is_dir():
             match = DESKTOP_SPLIT_BRAIN_RE.search(line)
             if match:
                 errors.append(
-                    f"{rel}:{lineno}: desktop split-brain symbol `{match.group(0)}` is forbidden"
+                    f"{rel}:{lineno}: desktop/shell split-brain symbol `{match.group(0)}` is forbidden"
                 )
             if is_desktop_control and DIRECT_SEND_INPUT_RE.search(line):
                 errors.append(
