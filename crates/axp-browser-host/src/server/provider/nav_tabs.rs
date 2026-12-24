@@ -370,27 +370,35 @@ async fn handle_tabs_close_extra<A: EngineAdapter + 'static>(
         session_id: state.active_session_id(),
     };
     let opts = tabs_exec_opts(params)?;
+    let keep_count = params
+        .get("keep_count")
+        .and_then(Value::as_u64)
+        .map_or(1usize, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let mut snapshots = state.list_snapshots();
     snapshots.sort_by_key(|s| s.tab_id);
-    let primary_id = snapshots.first().map(|s| s.tab_id);
+    let primary_id = if keep_count > 0 {
+        snapshots.first().map(|s| s.tab_id)
+    } else {
+        None
+    };
     let mut closed_ids = Vec::new();
-    if let Some(keep_id) = primary_id {
-        for snap in snapshots.into_iter().skip(1) {
-            if !opts.dry_run {
-                state
-                    .commands()
-                    .close_tab(&actor, snap.tab_id, &opts)
-                    .await
-                    .map_err(map_host_err)?;
-            }
-            closed_ids.push(snap.tab_id);
-        }
+    for snap in snapshots.into_iter().skip(keep_count) {
         if !opts.dry_run {
-            let _ = state
+            state
                 .commands()
-                .activate_tab(&actor, 1, keep_id, &opts)
-                .await;
+                .close_tab(&actor, snap.tab_id, &opts)
+                .await
+                .map_err(map_host_err)?;
         }
+        closed_ids.push(snap.tab_id);
+    }
+    if let Some(keep_id) = primary_id
+        && !opts.dry_run
+    {
+        let _ = state
+            .commands()
+            .activate_tab(&actor, 1, keep_id, &opts)
+            .await;
     }
     InProcessOutput::json(&json!({
         "kept_tab_id": primary_id,

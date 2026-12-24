@@ -637,6 +637,7 @@ fn register_tabs<A: EngineAdapter + 'static>(
             "tab_id": { "type": "integer", "minimum": 1 },
             "url": { "type": "string" },
             "profile_id": { "type": "string" },
+            "keep_count": { "type": "integer", "minimum": 0 },
             "expected_revision": { "type": "integer", "minimum": 0 },
             "idempotency_key": { "type": "string", "minLength": 1 },
             "dry_run": { "type": "boolean" }

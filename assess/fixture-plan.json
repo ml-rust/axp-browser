@@ -202,7 +202,8 @@
     "cleanup": {
       "capability": "browser.tabs",
       "params": {
-        "action": "close_extra"
+        "action": "close_extra",
+        "keep_count": 0
       }
     }
   }
