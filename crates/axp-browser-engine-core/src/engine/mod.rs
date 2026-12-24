@@ -17,6 +17,8 @@ mod frame_font;
 mod frame_state;
 mod frame_tree;
 mod iframe_ingest;
+mod iframe_input;
+mod iframe_paint;
 mod ime;
 mod input;
 mod ipc_loop;

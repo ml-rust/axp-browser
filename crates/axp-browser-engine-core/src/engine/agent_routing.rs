@@ -123,12 +123,8 @@ fn is_javascript_url(url: &str) -> bool {
 
 fn error_document_dom(message: &str) -> SlabDom {
     let mut dom = SlabDom::new();
-    let body = dom.alloc_slot(
-        NodeKind::Element {
-            tag: "body".to_owned(),
-        },
-        Vec::new(),
-    );
+    let tag = "body".to_owned();
+    let body = dom.alloc_slot(NodeKind::Element { tag }, Vec::new());
     let text = dom.alloc_slot(NodeKind::Text(message.to_owned()), Vec::new());
     dom.append_child(body, text);
     let root = dom.document_slot();
@@ -279,6 +275,8 @@ pub(super) fn finalize_cross_origin_iframe(
         allow_scripts,
         epoch,
         dom: child_dom,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
         session_storage: HashMap::new(),
         pending_cookie_writes: Vec::new(),
         module_sources: Arc::new(HashMap::new()),

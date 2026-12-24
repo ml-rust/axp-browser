@@ -16,8 +16,8 @@ use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{JsFetchResponse, JsRunOutcome, RafMode};
 use crate::layout::LayoutTree;
-use crate::project::{collect_sensitive_wire_rects, find_wire_refs_with_layout};
-use crate::raster::{PaintContext, render_rgba_with_font_resolver};
+use crate::project::find_wire_refs_with_layout;
+use crate::raster::PaintContext;
 use crate::subresource::SubresourceBuffer;
 
 use super::bench::collect_ordered_scripts;
@@ -360,6 +360,8 @@ impl CoreRenderer {
             ime_seq: 0,
             ime_cancelled: false,
             focused_slot: None,
+            focused_frame_id: None,
+            last_pointer_xy: None,
             hovered_slot: None,
             pointer_down_slot: None,
             video_frames: HashMap::new(),
@@ -658,7 +660,7 @@ impl CoreRenderer {
             }));
         }
         frame.ensure_layout_fresh();
-        let patch = crate::project::project_snapshot_with_layout_and_focus(
+        let mut patch = crate::project::project_snapshot_with_layout_and_focus(
             &frame.dom,
             &frame.layout,
             &frame.styles,
@@ -670,6 +672,7 @@ impl CoreRenderer {
             max_nodes,
             frame.focused_slot.map(|(idx, _)| idx),
         );
+        super::iframe_paint::append_child_frame_observations(frame, &mut patch, max_nodes);
         Ok(RendererToHost::Observation(WireObservation::Patch(patch)))
     }
 
@@ -684,7 +687,7 @@ impl CoreRenderer {
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         frame.ensure_layout_fresh();
-        let matches = find_wire_refs_with_layout(
+        let mut matches = find_wire_refs_with_layout(
             &frame.dom,
             &frame.styles,
             frame.frame_id,
@@ -693,6 +696,7 @@ impl CoreRenderer {
             query,
             limit,
         );
+        super::iframe_paint::append_child_frame_find_matches(frame, query, limit, &mut matches);
         Ok(RendererToHost::FindResult { frame_id, matches })
     }
 
@@ -720,26 +724,15 @@ impl CoreRenderer {
             video_frames: Some(&frame.video_frames),
             canvas_frames: Some(&frame.canvas_frames),
         };
-        let raster = render_rgba_with_font_resolver(
-            &frame.dom,
-            &frame.layout,
-            &frame.styles,
+        super::iframe_paint::capture_frame_with_iframes(
+            frame,
+            max_width,
+            max_height,
             &paint_ctx,
             |fam, weight, italic| {
                 self.active_font_for_style(fam.or(doc_font_style.family.as_deref()), weight, italic)
             },
-            max_width,
-            max_height,
-        )?;
-        let (w, h) = (raster.width, raster.height);
-        let sensitive_rects =
-            collect_sensitive_wire_rects(&frame.dom, &frame.layout, &frame.styles, w, h);
-        Ok(RendererToHost::CaptureFrame {
-            width: w,
-            height: h,
-            rgba: raster.rgba,
-            sensitive_rects,
-        })
+        )
     }
 
     pub(super) fn handle_subresource_chunk(

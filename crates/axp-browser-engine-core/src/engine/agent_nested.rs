@@ -221,6 +221,8 @@ pub(super) fn finalize_nested_agent_iframe(
         allow_scripts,
         epoch,
         dom: child_dom,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
         session_storage: HashMap::new(),
         pending_cookie_writes: Vec::new(),
         module_sources: Arc::new(HashMap::new()),

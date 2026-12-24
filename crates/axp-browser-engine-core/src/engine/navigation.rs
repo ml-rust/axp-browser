@@ -196,6 +196,8 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.pending_cookie_sync = None;
     frame.child_frames = commit.built.child_frames;
     frame.frame_tree = commit.built.frame_tree;
+    frame.focused_frame_id = None;
+    frame.last_pointer_xy = None;
     frame.agent_pool = super::agent_pool::AgentPool::new();
     frame.port_table = super::port_table::MessagePortTable::new();
     frame.pending_iframes.clear();

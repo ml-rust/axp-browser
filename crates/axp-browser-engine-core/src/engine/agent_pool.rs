@@ -75,6 +75,8 @@ pub(crate) struct HostedAgentDoc {
     pub(crate) allow_scripts: bool,
     pub(crate) epoch: u64,
     pub(crate) dom: SlabDom,
+    pub(crate) scroll_x: f32,
+    pub(crate) scroll_y: f32,
     pub(crate) session_storage: HashMap<String, String>,
     pub(crate) pending_cookie_writes: Vec<(String, String)>,
     pub(crate) module_sources: Arc<HashMap<String, String>>,
@@ -173,9 +175,41 @@ impl AgentPool {
         None
     }
 
+    /// Immutable borrow of the [`OriginAgent`] for `key`, if present.
+    #[must_use]
+    pub(crate) fn get_agent(&self, key: &AgentKey) -> Option<&OriginAgent> {
+        self.agents.get(key)
+    }
+
     /// Mutably borrow the [`OriginAgent`] for `key`, if present.
     pub(crate) fn get_agent_mut(&mut self, key: &AgentKey) -> Option<&mut OriginAgent> {
         self.agents.get_mut(key)
+    }
+
+    /// Look up the [`HostedAgentDoc`] currently backing `(iframe_slot, generation)`.
+    #[must_use]
+    pub(crate) fn doc_for_iframe_slot(
+        &self,
+        iframe_slot: u32,
+        generation: u32,
+    ) -> Option<&HostedAgentDoc> {
+        self.agents.values().find_map(|agent| {
+            agent
+                .docs
+                .values()
+                .find(|doc| doc.iframe_slot == iframe_slot && doc.generation == generation)
+        })
+    }
+
+    /// Look up the `frame_id` of the [`HostedAgentDoc`] currently backing `(iframe_slot, generation)`.
+    #[must_use]
+    pub(crate) fn frame_id_for_iframe_slot(
+        &self,
+        iframe_slot: u32,
+        generation: u32,
+    ) -> Option<u64> {
+        self.doc_for_iframe_slot(iframe_slot, generation)
+            .map(|doc| doc.frame_id)
     }
 
     /// Mutably iterate over all active `(AgentKey, OriginAgent)` pairs.
@@ -217,6 +251,8 @@ mod tests {
             allow_scripts: true,
             epoch: 1,
             dom: SlabDom::new(),
+            scroll_x: 0.0,
+            scroll_y: 0.0,
             session_storage: HashMap::new(),
             pending_cookie_writes: Vec::new(),
             module_sources: Arc::new(HashMap::new()),

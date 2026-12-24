@@ -225,6 +225,13 @@ pub(super) fn render_scene(
         }
     }
 
+    let clear_color = scene_resources
+        .dom
+        .zip(scene_resources.styles)
+        .and_then(|(dom, styles)| document_canvas_background(dom, styles))
+        .map_or(AlphaColor::WHITE, |c| {
+            AlphaColor::<Srgb>::from_rgba8(c.r, c.g, c.b, c.a)
+        });
     ctx.flush();
     let mut target = Pixmap::new(w_u16, h_u16);
     let mut resources = Resources::new();
@@ -232,11 +239,34 @@ pub(super) fn render_scene(
         &mut target,
         &mut resources,
         RasterizerSettings {
-            target_init: TargetInit::Clear(AlphaColor::WHITE),
+            target_init: TargetInit::Clear(clear_color),
             ..Default::default()
         },
     );
     Ok(target.take_rgba8(ImageAlphaType::Alpha))
+}
+
+fn document_canvas_background(dom: &SlabDom, styles: &StyleMap) -> Option<Color> {
+    let mut body_bg = None;
+    for slot in dom.iter_slots() {
+        let Some(tag) = slot.tag() else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case("html")
+            && let Some(bg) = styles.get(&slot.slot_index).and_then(|s| s.background)
+            && bg.a > 0
+        {
+            return Some(bg);
+        }
+        if tag.eq_ignore_ascii_case("body")
+            && body_bg.is_none()
+            && let Some(bg) = styles.get(&slot.slot_index).and_then(|s| s.background)
+            && bg.a > 0
+        {
+            body_bg = Some(bg);
+        }
+    }
+    body_bg
 }
 
 fn paint_single_box(

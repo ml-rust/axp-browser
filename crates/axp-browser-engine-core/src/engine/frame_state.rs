@@ -53,6 +53,8 @@ pub(super) struct FrameState {
     pub(super) ime_seq: u64,
     pub(super) ime_cancelled: bool,
     pub(super) focused_slot: Option<(u32, u32)>,
+    pub(super) focused_frame_id: Option<u64>,
+    pub(super) last_pointer_xy: Option<(u32, u32)>,
     pub(super) hovered_slot: Option<(u32, u32)>,
     pub(super) pointer_down_slot: Option<(u32, u32)>,
     pub(super) video_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
@@ -110,6 +112,8 @@ impl FrameState {
         self.pending_cancelled_fetch_ids.clear();
         self.pending_cookie_writes.clear();
         self.pending_cookie_sync = None;
+        self.focused_frame_id = None;
+        self.last_pointer_xy = None;
     }
 
     pub(super) fn interaction_state(&self) -> InteractionState {
@@ -219,7 +223,7 @@ pub(super) fn build_document_state(
     {
         initial_tree.set_name(0, name);
     }
-    let (outcome, last_script_error, child_frames, frame_tree, js_actor) = if has_scripts {
+    let (outcome, last_script_error, mut child_frames, mut frame_tree, js_actor) = if has_scripts {
         let mut actor = JsRealmActor::new(document_epoch);
         let turn_state = TurnState {
             dom: std::mem::take(&mut dom),
@@ -267,6 +271,12 @@ pub(super) fn build_document_state(
         viewport.scroll_x = x.max(0.0);
         viewport.scroll_y = y.max(0.0);
     }
+    super::iframe_paint::populate_static_srcdoc_children(
+        &dom,
+        url,
+        &mut child_frames,
+        &mut frame_tree,
+    );
     let styles = compute_styles(&dom);
     let layout_start = std::time::Instant::now();
     let layout = compute_layout(&dom, &styles, viewport);

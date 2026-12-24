@@ -31,6 +31,15 @@ impl CoreRenderer {
             super::frame_state::schemeful_site(&frame.url),
             normalized_origin(&frame.url),
         );
+        if let Some(routed) = super::iframe_input::try_route_iframe_input(
+            frame,
+            &event,
+            &self.fetch_cache,
+            &mut self.local_storage_by_origin,
+            &mut self.pending_fetch_meta,
+        ) {
+            return Ok(RendererToHost::InputOutcome(routed));
+        }
         let local_storage = self.local_storage_by_origin.entry(key).or_default();
         let outcome = match event {
             WireInputEvent::PointerMove { x, y } => handle_pointer_move(frame, x, y),

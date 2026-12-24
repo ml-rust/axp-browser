@@ -29,6 +29,8 @@ pub(super) const DEFAULT_CONTROL_HEIGHT: f32 = 24.0;
 pub(super) const DEFAULT_TEXT_HEIGHT: f32 = 20.0;
 pub(super) const DEFAULT_VIDEO_WIDTH: f32 = 300.0;
 pub(super) const DEFAULT_VIDEO_HEIGHT: f32 = 150.0;
+pub(super) const DEFAULT_IFRAME_WIDTH: f32 = 300.0;
+pub(super) const DEFAULT_IFRAME_HEIGHT: f32 = 150.0;
 pub(super) const DEFAULT_AUDIO_WIDTH: f32 = 300.0;
 pub(super) const DEFAULT_AUDIO_HEIGHT: f32 = 24.0;
 
@@ -710,6 +712,11 @@ pub(super) fn intrinsic_media_size(slot: &NodeSlot) -> Option<(f32, f32)> {
     if tag.eq_ignore_ascii_case("video") || tag.eq_ignore_ascii_case("canvas") {
         let w = parse_media_dim(slot.attr("width"), DEFAULT_VIDEO_WIDTH);
         let h = parse_media_dim(slot.attr("height"), DEFAULT_VIDEO_HEIGHT);
+        return Some((w, h));
+    }
+    if tag.eq_ignore_ascii_case("iframe") {
+        let w = parse_media_dim(slot.attr("width"), DEFAULT_IFRAME_WIDTH);
+        let h = parse_media_dim(slot.attr("height"), DEFAULT_IFRAME_HEIGHT);
         return Some((w, h));
     }
     if tag.eq_ignore_ascii_case("audio") {
