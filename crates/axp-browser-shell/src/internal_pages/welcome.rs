@@ -2,11 +2,11 @@
 
 use axp_browser_proto::ShieldMode;
 
-use crate::chrome::PixelRect;
-use crate::chrome_icons::draw_browsr_logo;
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
 use crate::model::ShellState;
+use crate::shell::icons::draw_browsr_logo;
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::VectorPainter;
 
 use super::actions::InternalHitTarget;
 use super::widgets::{
@@ -20,7 +20,7 @@ pub(super) fn build_welcome_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let col_w = 680u32.min(rect.width.saturating_sub(32));
@@ -92,7 +92,7 @@ fn build_welcome_header(
     col_x: u32,
     mut y: u32,
     col_w: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
 ) -> u32 {
     if let Some(p) = painter {
         draw_browsr_logo(p, f64::from(col_x + col_w / 2), f64::from(y + 24), 48.0);
@@ -132,7 +132,7 @@ fn build_welcome_privacy_cta(
     col_x: u32,
     mut y: u32,
     col_w: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let shield_on = state.settings.content_blocking.shield_mode != ShieldMode::Off;

@@ -2,11 +2,11 @@
 
 use axp_browser_proto::{ACCENT_SWATCHES, LayoutPreference, SearchEngine};
 
-use crate::chrome::PixelRect;
-use crate::chrome_font::GLYPH_H;
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
 use crate::model::{ShellState, ThemeMode};
+use crate::shell::font_bitmap::GLYPH_H;
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::VectorPainter;
 use crate::tokens::tokens_for_theme;
 
 use super::actions::InternalHitTarget;
@@ -78,7 +78,7 @@ impl PageScene {
     ) {
         let s = text.into();
         let sc = scale.max(1);
-        let tw = crate::chrome_font_vector::measure_text_width(&s, sc as f32).ceil() as u32;
+        let tw = crate::shell::font_vector::measure_text_width(&s, sc as f32).ceil() as u32;
         let x = rect.x.saturating_add(rect.width.saturating_sub(tw) / 2);
         let text_h = GLYPH_H.saturating_mul(sc);
         let y = rect
@@ -97,7 +97,7 @@ pub(super) fn build_search_grid(
     x: u32,
     y: u32,
     w: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) -> u32 {
     let cols = 3u32;
@@ -135,7 +135,7 @@ pub(super) fn build_layout_cards(
     x: u32,
     y: u32,
     w: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) -> u32 {
     let gap = 10u32;
@@ -174,7 +174,7 @@ fn draw_layout_wireframe(
     painter: &mut VectorPainter,
     card: PixelRect,
     layout: LayoutPreference,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     active: bool,
 ) {
@@ -237,7 +237,7 @@ pub(super) fn build_accent_swatches(
     state: &ShellState,
     x: u32,
     y: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
 ) -> u32 {
     let step = 38u32;
     let cy = f64::from(y) + SWATCH_RADIUS + 3.0;
@@ -273,7 +273,7 @@ pub(super) fn build_toggle_row(
     label: &str,
     on: bool,
     target: InternalHitTarget,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) -> u32 {
     paint_option_card(painter.as_deref_mut(), rect, false, palette, accent);
@@ -326,7 +326,7 @@ pub(super) fn paint_option_card(
     painter: Option<&mut VectorPainter>,
     rect: PixelRect,
     selected: bool,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let Some(p) = painter else {
@@ -348,10 +348,10 @@ pub(super) fn paint_option_card(
     );
 }
 
-pub(super) fn dummy_palette() -> ChromePalette {
+pub(super) fn dummy_palette() -> ShellPalette {
     let t = tokens_for_theme(ThemeMode::Light);
     let z = [0, 0, 0, 255];
-    ChromePalette {
+    ShellPalette {
         bg: z,
         panel: t.panel,
         sidebar_bg: z,

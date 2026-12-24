@@ -2,8 +2,8 @@
 
 use std::time::Instant;
 
-use crate::chrome::ChromeHitTarget;
 use crate::model::{ShellState, SidebarMode};
+use crate::shell::layout::ShellHitTarget;
 use crate::tokens::{
     MOTION_MENU_MS, MOTION_SHEET_MS, SIDEBAR_COMPACT_WIDTH, SIDEBAR_EXPANDED_WIDTH, ease_standard,
 };
@@ -15,9 +15,9 @@ const SIDEBAR_SETTLE_PX: f32 = 0.25;
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiInteractionState {
     /// Currently hovered chrome target, if any.
-    pub hovered: Option<ChromeHitTarget>,
+    pub hovered: Option<ShellHitTarget>,
     /// Currently pressed chrome target, if any.
-    pub pressed: Option<ChromeHitTarget>,
+    pub pressed: Option<ShellHitTarget>,
     /// Animated sidebar width in logical pixels.
     pub sidebar_width_px: f32,
     /// Animated popover opacity in `[0.0, 1.0]`.
@@ -178,20 +178,20 @@ impl UiInteractionState {
 
     /// Return `true` when `target` is currently hovered.
     #[must_use]
-    pub fn is_hovered(&self, target: &ChromeHitTarget) -> bool {
+    pub fn is_hovered(&self, target: &ShellHitTarget) -> bool {
         self.hovered.as_ref() == Some(target)
     }
 
     /// Return `true` when `target` is currently pressed.
     #[must_use]
-    pub fn is_pressed(&self, target: &ChromeHitTarget) -> bool {
+    pub fn is_pressed(&self, target: &ShellHitTarget) -> bool {
         self.pressed.as_ref() == Some(target)
     }
 
     /// Update hovered chrome target (ignoring content panes). Returns `true` if it changed.
-    pub fn update_hover(&mut self, hit: Option<&ChromeHitTarget>) -> bool {
+    pub fn update_hover(&mut self, hit: Option<&ShellHitTarget>) -> bool {
         let next = hit
-            .filter(|t| !matches!(t, ChromeHitTarget::ContentPane { .. }))
+            .filter(|t| !matches!(t, ShellHitTarget::ContentPane { .. }))
             .cloned();
         if self.hovered != next {
             self.hovered = next;
@@ -202,9 +202,9 @@ impl UiInteractionState {
     }
 
     /// Update pressed chrome target (ignoring content panes). Returns `true` if it changed.
-    pub fn update_press(&mut self, hit: Option<&ChromeHitTarget>, pressed: bool) -> bool {
+    pub fn update_press(&mut self, hit: Option<&ShellHitTarget>, pressed: bool) -> bool {
         let next = if pressed {
-            hit.filter(|t| !matches!(t, ChromeHitTarget::ContentPane { .. }))
+            hit.filter(|t| !matches!(t, ShellHitTarget::ContentPane { .. }))
                 .cloned()
         } else {
             None

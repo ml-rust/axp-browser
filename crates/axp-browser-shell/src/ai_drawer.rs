@@ -1,9 +1,9 @@
 //! Opt-in AI assistant drawer state and vector renderer for the desktop shell.
 
-use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, clamp_scale_factor, lerp_rgba, scale_u32};
+use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, lerp_rgba, scale_u32};
 
 const DRAWER_MAX_W: u32 = 320;
 const DRAWER_RADIUS: f64 = 12.0;
@@ -164,7 +164,7 @@ pub(crate) fn draw_ai_drawer(
     ch: u32,
     drawer: &AiDrawerState,
     content_rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     scale: f32,
 ) {
@@ -262,7 +262,7 @@ fn draw_ai_drawer_labels(
     drawer: &AiDrawerState,
     rect: PixelRect,
     input_rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     visible: &[AiMessage],
     s: f32,
 ) {
@@ -344,7 +344,7 @@ fn draw_ai_drawer_messages(
     inner_w: u32,
     mut card_y: u32,
     msg_limit_y: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     visible: &[AiMessage],
     s: f32,
 ) {
@@ -378,7 +378,7 @@ fn draw_ai_drawer_input_label(
     ch: u32,
     drawer: &AiDrawerState,
     input_rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     s: f32,
 ) {
     let prompt_text = if drawer.input.is_empty() {

@@ -5,13 +5,13 @@ use winit::event::{ElementState, KeyEvent, MouseScrollDelta};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::app::ShellLaunchConfig;
-use crate::chrome::{ChromeHitTarget, ChromeLayout};
 use crate::context_menu::ContextMenuAction;
 use crate::devtools::DevToolsTab;
 use crate::file_dialog::{FileDialogFilter, FileDialogMode, FileDialogRequest};
 use crate::internal_pages::{handle_internal_key, open_or_focus_settings, toggle_theme_mode};
 use crate::model::{ShellState, SidebarMode, SplitAxis};
 use crate::palette::execute_selected_palette_entry;
+use crate::shell::layout::{ShellHitTarget, ShellLayout};
 
 impl std::fmt::Debug for ShellLaunchConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -443,13 +443,13 @@ pub(crate) enum ChromeClickOutcome {
     Takeover { tab_id: u64, agent_active: bool },
 }
 
-/// Dispatch a left-click on a chrome [`ChromeHitTarget`].
+/// Dispatch a left-click on a chrome [`ShellHitTarget`].
 pub(crate) fn apply_chrome_left_click(
     state: &mut ShellState,
-    hit: ChromeHitTarget,
+    hit: ShellHitTarget,
 ) -> ChromeClickOutcome {
     match hit {
-        ChromeHitTarget::Tab(tab_id) => {
+        ShellHitTarget::Tab(tab_id) => {
             state.custom_rule_editor_focused = false;
             let profile_id = state.active_profile_id.clone();
             if let Some(ws_id) = state.active_workspace().map(|ws| ws.id.clone()) {
@@ -457,36 +457,36 @@ pub(crate) fn apply_chrome_left_click(
             }
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::Omnibox => {
+        ShellHitTarget::Omnibox => {
             state.custom_rule_editor_focused = false;
             state.omnibox.focused = true;
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::ThemeToggle => {
+        ShellHitTarget::ThemeToggle => {
             toggle_theme_mode(state);
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::SettingsButton => {
+        ShellHitTarget::SettingsButton => {
             open_or_focus_settings(state);
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::Home => {
+        ShellHitTarget::Home => {
             state.open_home();
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::NewTabButton => {
+        ShellHitTarget::NewTabButton => {
             state.open_tab("New Tab", "about:blank");
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::LayoutToggle => {
+        ShellHitTarget::LayoutToggle => {
             state.cycle_tab_layout();
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::ProfileButton => {
+        ShellHitTarget::ProfileButton => {
             state.toggle_profile_switcher();
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::ProfileSwitcherItem(profile_id) => {
+        ShellHitTarget::ProfileSwitcherItem(profile_id) => {
             if state.select_profile(&profile_id) {
                 state.custom_rule_editor_focused = false;
                 ChromeClickOutcome::Redraw
@@ -494,7 +494,7 @@ pub(crate) fn apply_chrome_left_click(
                 ChromeClickOutcome::None
             }
         }
-        ChromeHitTarget::TakeoverBanner => {
+        ShellHitTarget::TakeoverBanner => {
             let Some(ws) = state.active_workspace_mut() else {
                 return ChromeClickOutcome::None;
             };
@@ -510,13 +510,13 @@ pub(crate) fn apply_chrome_left_click(
                 agent_active: tab.agent_active,
             }
         }
-        ChromeHitTarget::DevToolsTab(tab) => {
+        ShellHitTarget::DevToolsTab(tab) => {
             state.devtools.set_active_tab(tab);
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::ContentPane { .. }
-        | ChromeHitTarget::ChromeBackground
-        | ChromeHitTarget::DevToolsBody => ChromeClickOutcome::None,
+        ShellHitTarget::ContentPane { .. }
+        | ShellHitTarget::ChromeBackground
+        | ShellHitTarget::DevToolsBody => ChromeClickOutcome::None,
     }
 }
 
@@ -534,7 +534,7 @@ pub(crate) fn wheel_row_delta(delta: MouseScrollDelta) -> isize {
 /// Apply a wheel event to chrome popovers/docks if hit, returning `true` when consumed.
 pub(crate) fn apply_chrome_wheel(
     state: &mut ShellState,
-    layout: Option<&ChromeLayout>,
+    layout: Option<&ShellLayout>,
     cx: f32,
     cy: f32,
     delta: MouseScrollDelta,

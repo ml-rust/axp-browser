@@ -3,11 +3,11 @@
 use accesskit::Role;
 use axp_browser_present::DamageRect;
 use axp_browser_shell::{
-    ChromeHitTarget, ControlPrivilege, DARK_TOKENS, DevToolsTab, LIGHT_TOKENS,
-    MAX_CONTROL_FRAME_BYTES, MAX_VISIBLE_PROFILE_ROWS, PaneRect, ProfileMeta, ShellControlAuth,
-    ShellControlCommand, ShellError, ShellState, SidebarMode, SplitAxis, SplitNode, TabItem,
-    ThemeMode, Workspace, build_chrome_a11y_tree, compute_chrome_layout, decode_control_frame,
-    encode_control_frame, hit_test_chrome, pack_damage_subrect, pane_node_id, profile_preset,
+    ControlPrivilege, DARK_TOKENS, DevToolsTab, LIGHT_TOKENS, MAX_CONTROL_FRAME_BYTES,
+    MAX_VISIBLE_PROFILE_ROWS, PaneRect, ProfileMeta, ShellControlAuth, ShellControlCommand,
+    ShellError, ShellHitTarget, ShellState, SidebarMode, SplitAxis, SplitNode, TabItem, ThemeMode,
+    Workspace, build_shell_a11y_tree, compute_shell_layout, decode_control_frame,
+    encode_control_frame, hit_test_shell, pack_damage_subrect, pane_node_id, profile_preset,
     render_browser_frame, tab_node_id,
 };
 
@@ -77,7 +77,7 @@ fn shell_workflow_state_a11y_and_control_end_to_end() {
     state
         .switch_to("work", "work", Some(42))
         .expect("switch profile");
-    let tree = build_chrome_a11y_tree(&state, "AXP Browser — Work");
+    let tree = build_shell_a11y_tree(&state, "AXP Browser — Work");
     assert!(
         tree.nodes
             .iter()
@@ -182,8 +182,8 @@ fn chrome_render_and_tab_click_hit_testing() {
         .find(|(id, _)| *id == second_tab)
         .expect("second tab rect");
     assert_eq!(
-        hit_test_chrome(&layout, tab_rect.x as f32 + 4.0, tab_rect.y as f32 + 4.0),
-        ChromeHitTarget::Tab(second_tab)
+        hit_test_shell(&layout, tab_rect.x as f32 + 4.0, tab_rect.y as f32 + 4.0),
+        ShellHitTarget::Tab(second_tab)
     );
 }
 
@@ -239,16 +239,16 @@ fn profile_switcher_handles_twelve_plus_profiles_with_search_and_scroll() {
     assert_eq!(state.profiles.len(), 13);
     assert!(state.toggle_profile_switcher());
 
-    let layout = compute_chrome_layout(&state, 1280, 720);
+    let layout = compute_shell_layout(&state, 1280, 720);
     assert!(layout.profile_switcher_popover.is_some());
     assert_eq!(layout.profile_switcher_rows.len(), MAX_VISIBLE_PROFILE_ROWS);
     assert_eq!(
-        hit_test_chrome(
+        hit_test_shell(
             &layout,
             layout.profile_button.x as f32 + 4.0,
             layout.profile_button.y as f32 + 4.0
         ),
-        ChromeHitTarget::ProfileButton
+        ShellHitTarget::ProfileButton
     );
 
     // Scroll down and click the last visible row to switch profile and close popover.
@@ -265,12 +265,12 @@ fn profile_switcher_handles_twelve_plus_profiles_with_search_and_scroll() {
         .clone();
     assert_eq!(target_id, "client-09");
     assert_eq!(
-        hit_test_chrome(
+        hit_test_shell(
             &scrolled_layout,
             target_rect.x as f32 + 6.0,
             target_rect.y as f32 + 6.0
         ),
-        ChromeHitTarget::ProfileSwitcherItem("client-09".to_owned())
+        ShellHitTarget::ProfileSwitcherItem("client-09".to_owned())
     );
     assert!(state.select_profile(&target_id));
     assert_eq!(state.active_profile_id, "client-09");
@@ -289,23 +289,23 @@ fn top_tab_strip_renders_zero_sidebar_and_layout_toggle_switches_mode() {
     let mut state = ShellState::new("default", Some("https://example.com"));
     state.sidebar_mode = SidebarMode::TopTabStrip;
 
-    let top_layout = compute_chrome_layout(&state, 1200, 720);
+    let top_layout = compute_shell_layout(&state, 1200, 720);
     assert!(top_layout.sidebar.is_none());
     assert!(top_layout.top_tab_strip.is_some());
     assert_eq!(top_layout.accent_rail.width, 0);
     assert_eq!(top_layout.content.x, 8);
     assert_eq!(top_layout.content.width, 1184);
     assert_eq!(
-        hit_test_chrome(
+        hit_test_shell(
             &top_layout,
             top_layout.layout_toggle_button.x as f32 + 4.0,
             top_layout.layout_toggle_button.y as f32 + 4.0
         ),
-        ChromeHitTarget::LayoutToggle
+        ShellHitTarget::LayoutToggle
     );
 
     assert_eq!(state.cycle_tab_layout(), SidebarMode::VerticalExpanded);
-    let side_layout = compute_chrome_layout(&state, 1200, 720);
+    let side_layout = compute_shell_layout(&state, 1200, 720);
     assert!(side_layout.sidebar.is_some());
     assert!(side_layout.top_tab_strip.is_none());
     assert!(side_layout.content.width < 1200);
@@ -595,12 +595,12 @@ fn internal_manager_surfaces_render_light_and_dark_themes() {
 #[test]
 fn home_button_layout_respects_show_home_button_setting() {
     let mut state = ShellState::new("default", Some("about:blank"));
-    let layout_hidden = compute_chrome_layout(&state, 1024, 640);
+    let layout_hidden = compute_shell_layout(&state, 1024, 640);
     assert!(layout_hidden.home_button.is_none());
 
     state.settings.show_home_button = true;
     state.settings.home_url = "https://home.example".to_owned();
-    let layout_shown = compute_chrome_layout(&state, 1024, 640);
+    let layout_shown = compute_shell_layout(&state, 1024, 640);
     assert!(layout_shown.home_button.is_some());
 
     state.apply_host_tab_sync(
@@ -650,7 +650,7 @@ fn rendr_shell_compositor_tracks_damage_and_skips_static_frames() {
     use axp_browser_shell::RendrShellCompositor;
 
     let state = ShellState::new("default", Some("https://example.com"));
-    let layout = compute_chrome_layout(&state, 320, 240);
+    let layout = compute_shell_layout(&state, 320, 240);
     let mut comp = RendrShellCompositor::new(&layout, &LIGHT_TOKENS).expect("create compositor");
 
     let initial = comp.composite_frame().expect("first composite");
@@ -931,7 +931,7 @@ fn rendr_shell_compositor_sync_skips_static_redraws() {
     use axp_browser_shell::{RendrShellCompositor, tokens_for_theme};
 
     let state = ShellState::new("default", Some("https://example.test"));
-    let layout = compute_chrome_layout(&state, 640, 480);
+    let layout = compute_shell_layout(&state, 640, 480);
     let tokens = tokens_for_theme(ThemeMode::Light);
     let mut comp = RendrShellCompositor::new(&layout, &tokens).expect("create compositor");
 

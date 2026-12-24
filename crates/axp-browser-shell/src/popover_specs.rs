@@ -1,10 +1,10 @@
 //! Declarative `map.js` popover menu row tables and lookup specs.
 
-use crate::chrome_icons::ChromeIcon;
 use crate::popovers::{MenuRowKind, MenuSpec};
+use crate::shell::icons::UiIcon;
 
 const fn act(
-    icon: ChromeIcon,
+    icon: UiIcon,
     label: &'static str,
     target: &'static str,
     shortcut: Option<&'static str>,
@@ -18,7 +18,7 @@ const fn act(
     }
 }
 
-const fn sub(icon: ChromeIcon, label: &'static str, target: &'static str) -> MenuRowKind {
+const fn sub(icon: UiIcon, label: &'static str, target: &'static str) -> MenuRowKind {
     MenuRowKind::Action {
         icon,
         label,
@@ -31,235 +31,210 @@ const fn sub(icon: ChromeIcon, label: &'static str, target: &'static str) -> Men
 const SEP: MenuRowKind = MenuRowKind::Separator;
 
 const PROFILE_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Home, "Personal", "profile0", None),
-    act(ChromeIcon::SlidersHorizontal, "Work", "profile1", None),
-    act(ChromeIcon::Star, "Studio", "profile2", None),
-    act(ChromeIcon::ShieldOutline, "Guest window", "guest", None),
-    act(ChromeIcon::Activity, "Temporary profile", "temporary", None),
+    act(UiIcon::Home, "Personal", "profile0", None),
+    act(UiIcon::SlidersHorizontal, "Work", "profile1", None),
+    act(UiIcon::Star, "Studio", "profile2", None),
+    act(UiIcon::ShieldOutline, "Guest window", "guest", None),
+    act(UiIcon::Activity, "Temporary profile", "temporary", None),
     SEP,
-    act(ChromeIcon::NewTab, "Create profile", "create-profile", None),
-    act(ChromeIcon::Settings, "Manage profiles", "profiles", None),
+    act(UiIcon::NewTab, "Create profile", "create-profile", None),
+    act(UiIcon::Settings, "Manage profiles", "profiles", None),
 ];
 
 const SPACE_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Mountain, "Travel", "space0", None),
-    act(ChromeIcon::Camera, "Photos", "space1", None),
-    act(ChromeIcon::BookOpen, "Reading", "space2", None),
+    act(UiIcon::Mountain, "Travel", "space0", None),
+    act(UiIcon::Camera, "Photos", "space1", None),
+    act(UiIcon::BookOpen, "Reading", "space2", None),
     SEP,
-    act(ChromeIcon::NewTab, "New space", "create-space", None),
-    act(ChromeIcon::Settings, "Manage spaces", "spaces", None),
+    act(UiIcon::NewTab, "New space", "create-space", None),
+    act(UiIcon::Settings, "Manage spaces", "spaces", None),
 ];
 
 const MOVE_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Mountain, "Travel", "move0", None),
-    act(ChromeIcon::Camera, "Photos", "move1", None),
-    act(ChromeIcon::BookOpen, "Reading", "move2", None),
-    act(ChromeIcon::NewTab, "New space", "create-space", None),
+    act(UiIcon::Mountain, "Travel", "move0", None),
+    act(UiIcon::Camera, "Photos", "move1", None),
+    act(UiIcon::BookOpen, "Reading", "move2", None),
+    act(UiIcon::NewTab, "New space", "create-space", None),
 ];
 
 const PROFILEKEY_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Home, "Personal", "profile0", Some("Alt 1")),
-    act(
-        ChromeIcon::SlidersHorizontal,
-        "Work",
-        "profile1",
-        Some("Alt 2"),
-    ),
-    act(ChromeIcon::Star, "Studio", "profile2", Some("Alt 3")),
+    act(UiIcon::Home, "Personal", "profile0", Some("Alt 1")),
+    act(UiIcon::SlidersHorizontal, "Work", "profile1", Some("Alt 2")),
+    act(UiIcon::Star, "Studio", "profile2", Some("Alt 3")),
 ];
 
 const ROUTING_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::SlidersHorizontal, "Work", "profile1", None),
-    act(ChromeIcon::Home, "Personal", "profile0", None),
-    act(ChromeIcon::ShieldOutline, "Guest", "guest", None),
+    act(UiIcon::SlidersHorizontal, "Work", "profile1", None),
+    act(UiIcon::Home, "Personal", "profile0", None),
+    act(UiIcon::ShieldOutline, "Guest", "guest", None),
     SEP,
-    act(ChromeIcon::Settings, "Link rules", "routes", None),
+    act(UiIcon::Settings, "Link rules", "routes", None),
 ];
 
 const MENU_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::NewTab, "New tab", "new", Some("Ctrl T")),
-    act(ChromeIcon::AppWindow, "New window", "home", None),
-    act(ChromeIcon::Moon, "Private window", "private", None),
+    act(UiIcon::NewTab, "New tab", "new", Some("Ctrl T")),
+    act(UiIcon::AppWindow, "New window", "home", None),
+    act(UiIcon::Moon, "Private window", "private", None),
     SEP,
-    sub(ChromeIcon::Clock, "History", "history-pop"),
-    act(ChromeIcon::Download, "Downloads", "downloads", None),
-    sub(ChromeIcon::Star, "Bookmarks", "bookmark-menu"),
-    act(ChromeIcon::Puzzle, "Extensions", "extensions-pop", None),
-    sub(ChromeIcon::ZoomIn, "Zoom", "zoom"),
-    act(ChromeIcon::FileText, "Print", "print", None),
-    act(ChromeIcon::Search, "Find in page", "find", Some("Ctrl F")),
+    sub(UiIcon::Clock, "History", "history-pop"),
+    act(UiIcon::Download, "Downloads", "downloads", None),
+    sub(UiIcon::Star, "Bookmarks", "bookmark-menu"),
+    act(UiIcon::Puzzle, "Extensions", "extensions-pop", None),
+    sub(UiIcon::ZoomIn, "Zoom", "zoom"),
+    act(UiIcon::FileText, "Print", "print", None),
+    act(UiIcon::Search, "Find in page", "find", Some("Ctrl F")),
     SEP,
-    sub(ChromeIcon::Layers, "More tools", "submenu"),
-    act(ChromeIcon::Settings, "Settings", "general", None),
-    act(ChromeIcon::Info, "About browsr", "about", None),
+    sub(UiIcon::Layers, "More tools", "submenu"),
+    act(UiIcon::Settings, "Settings", "general", None),
+    act(UiIcon::Info, "About browsr", "about", None),
 ];
 
 const TAB_MENU_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Reload, "Reload", "reload", None),
-    act(ChromeIcon::FileText, "Duplicate", "duplicate", None),
-    act(ChromeIcon::Pin, "Toggle pin", "pin", None),
-    act(ChromeIcon::Close, "Mute tab", "mute", None),
-    act(ChromeIcon::SplitPane, "Open in split", "split", None),
-    sub(ChromeIcon::FolderOpen, "Move to space", "move"),
-    act(ChromeIcon::FolderOpen, "Group tabs", "create-group", None),
+    act(UiIcon::Reload, "Reload", "reload", None),
+    act(UiIcon::FileText, "Duplicate", "duplicate", None),
+    act(UiIcon::Pin, "Toggle pin", "pin", None),
+    act(UiIcon::Close, "Mute tab", "mute", None),
+    act(UiIcon::SplitPane, "Open in split", "split", None),
+    sub(UiIcon::FolderOpen, "Move to space", "move"),
+    act(UiIcon::FolderOpen, "Group tabs", "create-group", None),
     SEP,
-    act(ChromeIcon::Close, "Close tab", "close-tab", None),
+    act(UiIcon::Close, "Close tab", "close-tab", None),
 ];
 
 const PAGE_MENU_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Back, "Back", "back", None),
-    act(ChromeIcon::Reload, "Reload", "reload", None),
-    act(ChromeIcon::Star, "Bookmark page", "bookmark", None),
-    act(ChromeIcon::Download, "Save page", "save", None),
-    act(ChromeIcon::FileText, "Print", "print", None),
-    act(ChromeIcon::Globe, "Translate", "translate", None),
-    act(ChromeIcon::FileText, "View source", "sources", None),
-    act(ChromeIcon::SlidersHorizontal, "Inspect", "elements", None),
+    act(UiIcon::Back, "Back", "back", None),
+    act(UiIcon::Reload, "Reload", "reload", None),
+    act(UiIcon::Star, "Bookmark page", "bookmark", None),
+    act(UiIcon::Download, "Save page", "save", None),
+    act(UiIcon::FileText, "Print", "print", None),
+    act(UiIcon::Globe, "Translate", "translate", None),
+    act(UiIcon::FileText, "View source", "sources", None),
+    act(UiIcon::SlidersHorizontal, "Inspect", "elements", None),
 ];
 
 const LINK_MENU_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::NewTab, "Open in new tab", "new", None),
-    act(ChromeIcon::SplitPane, "Open beside", "split", None),
-    act(ChromeIcon::Search, "Peek", "peek", None),
-    act(ChromeIcon::FolderOpen, "Open in space", "move", None),
-    act(ChromeIcon::Download, "Save link as...", "download", None),
-    act(ChromeIcon::Globe, "Copy link address", "copy", None),
+    act(UiIcon::NewTab, "Open in new tab", "new", None),
+    act(UiIcon::SplitPane, "Open beside", "split", None),
+    act(UiIcon::Search, "Peek", "peek", None),
+    act(UiIcon::FolderOpen, "Open in space", "move", None),
+    act(UiIcon::Download, "Save link as...", "download", None),
+    act(UiIcon::Globe, "Copy link address", "copy", None),
 ];
 
 const IMAGE_MENU_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Camera, "Open image", "article", None),
-    act(ChromeIcon::FileText, "Copy image", "copy", None),
-    act(ChromeIcon::Globe, "Copy image address", "copy", None),
-    act(ChromeIcon::Download, "Save image as...", "download", None),
-    act(
-        ChromeIcon::SlidersHorizontal,
-        "Inspect image",
-        "elements",
-        None,
-    ),
+    act(UiIcon::Camera, "Open image", "article", None),
+    act(UiIcon::FileText, "Copy image", "copy", None),
+    act(UiIcon::Globe, "Copy image address", "copy", None),
+    act(UiIcon::Download, "Save image as...", "download", None),
+    act(UiIcon::SlidersHorizontal, "Inspect image", "elements", None),
 ];
 
 const VIDEO_MENU_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Activity, "Play or pause", "media", None),
-    act(ChromeIcon::Close, "Mute", "mute", None),
-    act(ChromeIcon::LayoutGrid, "Picture in picture", "pip", None),
-    act(ChromeIcon::LayoutGrid, "Fullscreen", "fullscreen", None),
-    act(ChromeIcon::FileText, "Copy video URL", "copy", None),
+    act(UiIcon::Activity, "Play or pause", "media", None),
+    act(UiIcon::Close, "Mute", "mute", None),
+    act(UiIcon::LayoutGrid, "Picture in picture", "pip", None),
+    act(UiIcon::LayoutGrid, "Fullscreen", "fullscreen", None),
+    act(UiIcon::FileText, "Copy video URL", "copy", None),
 ];
 
 const SELECTION_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::FileText, "Copy", "copy", Some("Ctrl C")),
-    act(ChromeIcon::Search, "Search selection", "suggest", None),
-    act(ChromeIcon::Globe, "Translate selection", "translate", None),
-    act(ChromeIcon::Globe, "Share text", "share", None),
+    act(UiIcon::FileText, "Copy", "copy", Some("Ctrl C")),
+    act(UiIcon::Search, "Search selection", "suggest", None),
+    act(UiIcon::Globe, "Translate selection", "translate", None),
+    act(UiIcon::Globe, "Share text", "share", None),
 ];
 
 const BOOKMARK_MENU_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Star, "Edit bookmark", "bookmark", None),
-    act(ChromeIcon::SidebarToggle, "Bookmarks bar", "bookbar", None),
-    act(ChromeIcon::BookOpen, "All bookmarks", "bookmarks", None),
+    act(UiIcon::Star, "Edit bookmark", "bookmark", None),
+    act(UiIcon::SidebarToggle, "Bookmarks bar", "bookbar", None),
+    act(UiIcon::BookOpen, "All bookmarks", "bookmarks", None),
     SEP,
-    sub(ChromeIcon::FolderOpen, "Travel", "folder-menu"),
-    act(ChromeIcon::Mountain, "Alpine sunrise", "article", None),
+    sub(UiIcon::FolderOpen, "Travel", "folder-menu"),
+    act(UiIcon::Mountain, "Alpine sunrise", "article", None),
 ];
 
 const FOLDER_MENU_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Mountain, "Lake route", "article", None),
-    act(ChromeIcon::FileText, "Trip notes", "notes", None),
-    act(ChromeIcon::NewTab, "Open all in split", "split", None),
+    act(UiIcon::Mountain, "Lake route", "article", None),
+    act(UiIcon::FileText, "Trip notes", "notes", None),
+    act(UiIcon::NewTab, "Open all in split", "split", None),
 ];
 
 const HISTORY_POP_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Reload, "Reopen closed tab", "restore", None),
-    act(ChromeIcon::Activity, "North shore trail", "article", None),
-    act(ChromeIcon::Activity, "Trip notes", "notes", None),
-    act(ChromeIcon::Activity, "All history", "history", None),
+    act(UiIcon::Reload, "Reopen closed tab", "restore", None),
+    act(UiIcon::Activity, "North shore trail", "article", None),
+    act(UiIcon::Activity, "Trip notes", "notes", None),
+    act(UiIcon::Activity, "All history", "history", None),
 ];
 
 const DOWNLOADS_POP_ROWS: &[MenuRowKind] = &[
     act(
-        ChromeIcon::FileText,
+        UiIcon::FileText,
         "Trail guide.pdf (2.4 MB)",
         "downloads",
         None,
     ),
-    act(
-        ChromeIcon::Close,
-        "Survey.zip (Failed)",
-        "download-error",
-        None,
-    ),
-    act(ChromeIcon::FolderOpen, "Show downloads", "downloads", None),
+    act(UiIcon::Close, "Survey.zip (Failed)", "download-error", None),
+    act(UiIcon::FolderOpen, "Show downloads", "downloads", None),
 ];
 
 const EXTENSIONS_POP_ROWS: &[MenuRowKind] = &[
     act(
-        ChromeIcon::ShieldOutline,
+        UiIcon::ShieldOutline,
         "Tracker guard",
         "extension-detail",
         None,
     ),
     act(
-        ChromeIcon::SlidersHorizontal,
+        UiIcon::SlidersHorizontal,
         "Key ring",
         "extension-detail",
         None,
     ),
-    act(ChromeIcon::Puzzle, "AXP exporter", "extension-detail", None),
-    act(
-        ChromeIcon::Settings,
-        "Manage extensions",
-        "extensions",
-        None,
-    ),
+    act(UiIcon::Puzzle, "AXP exporter", "extension-detail", None),
+    act(UiIcon::Settings, "Manage extensions", "extensions", None),
 ];
 
 const ZOOM_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Close, "Zoom out", "smaller", Some("Ctrl -")),
-    act(ChromeIcon::NewTab, "Zoom in", "larger", Some("Ctrl +")),
-    act(ChromeIcon::Reload, "Reset to 100%", "resetzoom", None),
-    act(ChromeIcon::LayoutGrid, "Fullscreen", "fullscreen", None),
+    act(UiIcon::Close, "Zoom out", "smaller", Some("Ctrl -")),
+    act(UiIcon::NewTab, "Zoom in", "larger", Some("Ctrl +")),
+    act(UiIcon::Reload, "Reset to 100%", "resetzoom", None),
+    act(UiIcon::LayoutGrid, "Fullscreen", "fullscreen", None),
 ];
 
 const PERMISSION_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Camera, "Allow this time", "allow", None),
-    act(ChromeIcon::Activity, "Ask next time", "dismiss", None),
-    act(
-        ChromeIcon::ShieldOutline,
-        "Block for this site",
-        "deny",
-        None,
-    ),
+    act(UiIcon::Camera, "Allow this time", "allow", None),
+    act(UiIcon::Activity, "Ask next time", "dismiss", None),
+    act(UiIcon::ShieldOutline, "Block for this site", "deny", None),
 ];
 
 const AUTOFILL_ROWS: &[MenuRowKind] = &[
     act(
-        ChromeIcon::SlidersHorizontal,
+        UiIcon::SlidersHorizontal,
         "alex@example.test",
         "unlock",
         None,
     ),
     act(
-        ChromeIcon::SlidersHorizontal,
+        UiIcon::SlidersHorizontal,
         "studio@example.test",
         "unlock",
         None,
     ),
-    act(ChromeIcon::Settings, "Password manager", "passwords", None),
+    act(UiIcon::Settings, "Password manager", "passwords", None),
 ];
 
 const TRANSLATE_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Globe, "Translate page", "translated", None),
-    act(ChromeIcon::Globe, "Choose language", "languages", None),
-    act(ChromeIcon::Close, "Never for this site", "dismiss", None),
+    act(UiIcon::Globe, "Translate page", "translated", None),
+    act(UiIcon::Globe, "Choose language", "languages", None),
+    act(UiIcon::Close, "Never for this site", "dismiss", None),
 ];
 
 const SHARE_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::FileText, "Copy address", "copy", None),
-    act(ChromeIcon::FileText, "Email link", "share-mail", None),
-    act(ChromeIcon::LayoutGrid, "Send to device", "devices", None),
+    act(UiIcon::FileText, "Copy address", "copy", None),
+    act(UiIcon::FileText, "Email link", "share-mail", None),
+    act(UiIcon::LayoutGrid, "Send to device", "devices", None),
     act(
-        ChromeIcon::SidebarToggle,
+        UiIcon::SidebarToggle,
         "System share sheet",
         "system-share",
         None,
@@ -267,44 +242,34 @@ const SHARE_ROWS: &[MenuRowKind] = &[
 ];
 
 const SUBMENU_ROWS: &[MenuRowKind] = &[
+    act(UiIcon::FileText, "Developer tools", "network", Some("F12")),
+    act(UiIcon::Activity, "Task manager", "tasks", None),
+    act(UiIcon::Camera, "Capture region", "capture", None),
     act(
-        ChromeIcon::FileText,
-        "Developer tools",
-        "network",
-        Some("F12"),
-    ),
-    act(ChromeIcon::Activity, "Task manager", "tasks", None),
-    act(ChromeIcon::Camera, "Capture region", "capture", None),
-    act(
-        ChromeIcon::SlidersHorizontal,
+        UiIcon::SlidersHorizontal,
         "Keyboard shortcuts",
         "shortcuts",
         None,
     ),
-    act(ChromeIcon::Puzzle, "Agent sessions", "sessions-axp", None),
+    act(UiIcon::Puzzle, "Agent sessions", "sessions-axp", None),
 ];
 
 const IDENTITY_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Shield, "Connection secure", "certificate", None),
+    act(UiIcon::Shield, "Connection secure", "certificate", None),
+    act(UiIcon::ShieldOutline, "Site controls", "permissions", None),
     act(
-        ChromeIcon::ShieldOutline,
-        "Site controls",
-        "permissions",
-        None,
-    ),
-    act(
-        ChromeIcon::Globe,
+        UiIcon::Globe,
         "Site data (3.1 MB)",
         "storage-settings",
         None,
     ),
-    act(ChromeIcon::Settings, "Permission history", "audit", None),
+    act(UiIcon::Settings, "Permission history", "audit", None),
 ];
 
 const TAB_HOVER_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Activity, "Last used 4 min ago", "article", None),
+    act(UiIcon::Activity, "Last used 4 min ago", "article", None),
     act(
-        ChromeIcon::Activity,
+        UiIcon::Activity,
         "47 MB (Sleeping)",
         "performance-settings",
         None,
@@ -312,49 +277,39 @@ const TAB_HOVER_ROWS: &[MenuRowKind] = &[
 ];
 
 const TOOLTIP_ROWS: &[MenuRowKind] = &[act(
-    ChromeIcon::FileText,
+    UiIcon::FileText,
     "Copy URL",
     "copy",
     Some("Ctrl Shift C"),
 )];
 
 const WINDOW_MENU_ROWS: &[MenuRowKind] = &[
-    act(
-        ChromeIcon::SidebarToggle,
-        "Toggle sidebar",
-        "toggle-side",
-        None,
-    ),
-    act(ChromeIcon::LayoutGrid, "Tab overview", "overview", None),
-    act(
-        ChromeIcon::LayoutGrid,
-        "Enter fullscreen",
-        "fullscreen",
-        None,
-    ),
-    act(ChromeIcon::Settings, "Appearance", "appearance", None),
+    act(UiIcon::SidebarToggle, "Toggle sidebar", "toggle-side", None),
+    act(UiIcon::LayoutGrid, "Tab overview", "overview", None),
+    act(UiIcon::LayoutGrid, "Enter fullscreen", "fullscreen", None),
+    act(UiIcon::Settings, "Appearance", "appearance", None),
 ];
 
 const SEARCH_OPTIONS_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Search, "DuckDuckGo", "use0", None),
-    act(ChromeIcon::Globe, "Google", "use1", None),
-    act(ChromeIcon::Globe, "Brave Search", "use2", None),
-    act(ChromeIcon::Settings, "Manage engines", "engines", None),
+    act(UiIcon::Search, "DuckDuckGo", "use0", None),
+    act(UiIcon::Globe, "Google", "use1", None),
+    act(UiIcon::Globe, "Brave Search", "use2", None),
+    act(UiIcon::Settings, "Manage engines", "engines", None),
 ];
 
 const DEV_CONTEXT_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::FileText, "Copy URL", "copy", None),
-    act(ChromeIcon::FileText, "Copy as fetch", "copy", None),
-    act(ChromeIcon::Download, "Save HAR", "har", None),
-    act(ChromeIcon::Search, "Filter by origin", "network", None),
-    act(ChromeIcon::Activity, "Show timing", "timing", None),
+    act(UiIcon::FileText, "Copy URL", "copy", None),
+    act(UiIcon::FileText, "Copy as fetch", "copy", None),
+    act(UiIcon::Download, "Save HAR", "har", None),
+    act(UiIcon::Search, "Filter by origin", "network", None),
+    act(UiIcon::Activity, "Show timing", "timing", None),
 ];
 
 const AGENT_POP_ROWS: &[MenuRowKind] = &[
-    act(ChromeIcon::Activity, "Pause", "paused", None),
-    act(ChromeIcon::ShieldOutline, "Take over", "takeover", None),
-    act(ChromeIcon::Activity, "View activity", "activity-log", None),
-    act(ChromeIcon::Close, "Disconnect", "disconnect", None),
+    act(UiIcon::Activity, "Pause", "paused", None),
+    act(UiIcon::ShieldOutline, "Take over", "takeover", None),
+    act(UiIcon::Activity, "View activity", "activity-log", None),
+    act(UiIcon::Close, "Disconnect", "disconnect", None),
 ];
 
 /// Complete list of all popover and menu IDs defined in `map.js`.

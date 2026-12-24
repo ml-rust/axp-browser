@@ -1,11 +1,11 @@
 //! Vector Find-in-Page (`Ctrl+F`) bar and highlight overlay renderer.
 
-use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
-use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::model::ShellState;
+use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::icons::{UiIcon, draw_icon};
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
 
 const FIND_BAR_RADIUS: f64 = 10.0;
 const FIND_BAR_W: u32 = 336;
@@ -21,7 +21,7 @@ pub(crate) fn draw_find_bar_and_highlights(
     ch: u32,
     state: &ShellState,
     content: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     scale: f32,
 ) {
@@ -58,7 +58,7 @@ pub(crate) fn draw_find_bar_and_highlights(
     let icon_cy = f64::from(card.y) + f64::from(card.height) * 0.5;
     draw_icon(
         &mut painter,
-        ChromeIcon::Search,
+        UiIcon::Search,
         f64::from(card.x) + 16.0,
         icon_cy,
         13.0,
@@ -156,7 +156,7 @@ fn paint_find_buttons(
     painter: &mut VectorPainter,
     card: PixelRect,
     icon_cy: f64,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
 ) {
     if card.width <= 120 {
         return;
@@ -166,7 +166,7 @@ fn paint_find_buttons(
     let prev_cx = next_cx - 20.0;
     draw_icon(
         painter,
-        ChromeIcon::ChevronRight,
+        UiIcon::ChevronRight,
         next_cx,
         icon_cy,
         12.0,
@@ -175,7 +175,7 @@ fn paint_find_buttons(
     );
     draw_icon(
         painter,
-        ChromeIcon::Back,
+        UiIcon::Back,
         prev_cx,
         icon_cy,
         11.0,
@@ -184,7 +184,7 @@ fn paint_find_buttons(
     );
     draw_icon(
         painter,
-        ChromeIcon::Close,
+        UiIcon::Close,
         close_cx,
         icon_cy,
         12.0,

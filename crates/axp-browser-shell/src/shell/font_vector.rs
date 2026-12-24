@@ -11,13 +11,19 @@ use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::BezPath;
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
-use crate::chrome_font::{GLYPH_ADVANCE, GLYPH_W, glyph_5x7};
+use crate::shell::font_bitmap::{GLYPH_ADVANCE, GLYPH_W, glyph_5x7};
 
 /// Embedded variable Orlo Sans (`opsz`, `wght`) TrueType font for UI chrome.
-static ORLO_SANS_VAR: &[u8] = include_bytes!("../assets/fonts/orlo/OrloSans[opsz,wght].ttf");
+static ORLO_SANS_VAR: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/fonts/orlo/OrloSans[opsz,wght].ttf"
+));
 
 /// Embedded variable Orlo Mono (`wght`) TrueType font for code/tabular chrome.
-static ORLO_MONO_VAR: &[u8] = include_bytes!("../assets/fonts/orlo/OrloMono[wght].ttf");
+static ORLO_MONO_VAR: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/fonts/orlo/OrloMono[wght].ttf"
+));
 
 /// Cached parsed [`FontRef`] for `OrloSans[opsz,wght].ttf`.
 static EMBEDDED_SANS_FONT: LazyLock<Option<FontRef<'static>>> =
@@ -37,7 +43,7 @@ const MAX_CHROME_GLYPHS: usize = 512;
 
 /// Font family and weight preset backed by embedded variable Orlo v1.400 fonts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ChromeFont {
+pub enum UiFont {
     /// Orlo Sans Regular (weight 400).
     Regular,
     /// Orlo Sans Medium (weight 500).
@@ -52,7 +58,7 @@ pub enum ChromeFont {
     MonoMedium,
 }
 
-impl ChromeFont {
+impl UiFont {
     /// Returns `true` when this preset selects the monospace face.
     fn is_mono(self) -> bool {
         matches!(self, Self::Mono | Self::MonoMedium)
@@ -107,20 +113,15 @@ fn sanitize_scale(scale: f32) -> f32 {
     }
 }
 
-/// Measure the rendered advance width of `text` using the given [`ChromeFont`] and pixel size.
-pub(crate) fn measure_text_styled(font_px: f32, font: ChromeFont, text: &str) -> u32 {
+/// Measure the rendered advance width of `text` using the given [`UiFont`] and pixel size.
+pub(crate) fn measure_text_styled(font_px: f32, font: UiFont, text: &str) -> u32 {
     measure_text_internal(font_px, font, text).ceil().max(0.0) as u32
 }
 
 /// Compute the top strip `y` coordinate for `draw_text_styled` so the font's optical
 /// cap-height box `[baseline - cap_height, baseline]` is vertically centered inside
 /// `[rect_y, rect_y + rect_h]`.
-pub(crate) fn vertical_center_text_y(
-    rect_y: u32,
-    rect_h: u32,
-    font_px: f32,
-    style: ChromeFont,
-) -> u32 {
+pub(crate) fn vertical_center_text_y(rect_y: u32, rect_h: u32, font_px: f32, style: UiFont) -> u32 {
     let px = sanitize_font_px(font_px);
     let (ascent, cap_height) = style.font_ref().map_or((px * 0.80, px * 0.71), |font| {
         let size = Size::new(px);
@@ -146,10 +147,10 @@ pub(crate) fn vertical_center_text_y(
 /// the same `OrloSans` Regular metrics and fallback advance as rasterization.
 pub(crate) fn measure_text_width(text: &str, scale: f32) -> f32 {
     let scale_f = sanitize_scale(scale);
-    measure_text_internal(11.0 * scale_f, ChromeFont::Regular, text)
+    measure_text_internal(11.0 * scale_f, UiFont::Regular, text)
 }
 
-fn measure_text_internal(font_px: f32, style: ChromeFont, text: &str) -> f32 {
+fn measure_text_internal(font_px: f32, style: UiFont, text: &str) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
@@ -182,7 +183,7 @@ fn measure_text_internal(font_px: f32, style: ChromeFont, text: &str) -> f32 {
     width as f32
 }
 
-/// Rasterize `text` with the specified [`ChromeFont`] and pixel size into an RGBA8 buffer
+/// Rasterize `text` with the specified [`UiFont`] and pixel size into an RGBA8 buffer
 /// starting at `(x, y)`, clipped to `max_width`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_text_styled(
@@ -193,7 +194,7 @@ pub(crate) fn draw_text_styled(
     y: u32,
     max_width: u32,
     font_px: f32,
-    font: ChromeFont,
+    font: UiFont,
     color: [u8; 4],
     text: &str,
 ) {
@@ -221,13 +222,13 @@ pub(crate) fn draw_text_vector_rgba_scaled(
     color: [u8; 4],
     text: &str,
 ) -> bool {
-    let Some(font) = ChromeFont::Regular.font_ref() else {
+    let Some(font) = UiFont::Regular.font_ref() else {
         return false;
     };
     let font_px = 11.0 * sanitize_scale(scale);
     draw_text_with_font_rgba(
         &font,
-        ChromeFont::Regular,
+        UiFont::Regular,
         buf,
         canvas_w,
         canvas_h,
@@ -243,7 +244,7 @@ pub(crate) fn draw_text_vector_rgba_scaled(
 #[allow(clippy::too_many_arguments)]
 fn draw_text_with_font_rgba(
     font: &FontRef<'_>,
-    style: ChromeFont,
+    style: UiFont,
     buf: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,
@@ -611,7 +612,7 @@ mod tests {
             4,
             190,
             18.0,
-            ChromeFont::Regular,
+            UiFont::Regular,
             [255, 255, 255, 255],
             "Hello",
         );
@@ -623,7 +624,7 @@ mod tests {
             4,
             190,
             18.0,
-            ChromeFont::Bold,
+            UiFont::Bold,
             [255, 255, 255, 255],
             "Hello",
         );
@@ -635,17 +636,17 @@ mod tests {
             4,
             190,
             14.0,
-            ChromeFont::Mono,
+            UiFont::Mono,
             [255, 255, 255, 255],
             "<div>",
         );
         assert!(count_lit_pixels(&regular) > 0);
         assert!(count_lit_pixels(&bold) > count_lit_pixels(&regular));
         assert!(count_lit_pixels(&mono) > 0);
-        assert!(measure_text_styled(18.0, ChromeFont::Bold, "Hello") > 0);
+        assert!(measure_text_styled(18.0, UiFont::Bold, "Hello") > 0);
         assert!(
-            measure_text_styled(14.0, ChromeFont::Mono, "iiii")
-                == measure_text_styled(14.0, ChromeFont::Mono, "MMMM")
+            measure_text_styled(14.0, UiFont::Mono, "iiii")
+                == measure_text_styled(14.0, UiFont::Mono, "MMMM")
         );
     }
 

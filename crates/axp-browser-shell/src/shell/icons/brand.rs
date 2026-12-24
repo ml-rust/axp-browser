@@ -4,7 +4,7 @@ use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Point};
 use vello_cpu::peniko::{Fill, Gradient};
 
-use crate::chrome_vector::VectorPainter;
+use crate::shell::vector::VectorPainter;
 
 const LOGO_VIEWBOX_MIN_X: f64 = 52.5;
 const LOGO_VIEWBOX_MIN_Y: f64 = 31.0;

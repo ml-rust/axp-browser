@@ -1,9 +1,9 @@
 //! Right-click context menu state, hit-testing, action dispatch, and vector rendering.
 
-use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
-use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::model::{ShellState, ThemeMode};
+use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::layout::PixelRect;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::tokens::{POPOVER_RADIUS_PX, tokens_for_theme};
 
 const MENU_WIDTH_PX: u32 = 220;

@@ -10,8 +10,6 @@ use axp_browser_proto::{
     CrashKind, CrashReport, HostEvent, ShellControlCommand, sanitize_report_url,
 };
 
-use crate::chrome::{ChromeHitTarget, PixelRect};
-use crate::chrome_permissions::{PendingPermissionPrompt, monotonic_now_ms};
 use crate::daily_data::DownloadEntry;
 use crate::file_dialog::{
     FileDialogMode, FileDialogRequest, OsFileDialogBackend, spawn_file_dialog,
@@ -21,6 +19,8 @@ use crate::internal_pages::{
     hit_test_internal_page,
 };
 use crate::model::ShellState;
+use crate::shell::layout::{PixelRect, ShellHitTarget};
+use crate::shell::permissions::{PendingPermissionPrompt, monotonic_now_ms};
 use crate::sideband_bridge::ShellUserEvent;
 
 const MAX_DOWNLOAD_ENTRIES: usize = 500;
@@ -230,14 +230,14 @@ pub(crate) fn mouse_button_code(button: MouseButton) -> u8 {
 }
 
 /// Whether a left-click on `hit` should dismiss an open profile switcher popover.
-pub(crate) fn is_profile_dismiss_hit(hit: &ChromeHitTarget) -> bool {
+pub(crate) fn is_profile_dismiss_hit(hit: &ShellHitTarget) -> bool {
     matches!(
         hit,
-        ChromeHitTarget::ContentPane { .. }
-            | ChromeHitTarget::Omnibox
-            | ChromeHitTarget::Tab(_)
-            | ChromeHitTarget::ChromeBackground
-            | ChromeHitTarget::TakeoverBanner
+        ShellHitTarget::ContentPane { .. }
+            | ShellHitTarget::Omnibox
+            | ShellHitTarget::Tab(_)
+            | ShellHitTarget::ChromeBackground
+            | ShellHitTarget::TakeoverBanner
     )
 }
 
@@ -261,17 +261,17 @@ pub(crate) fn take_overlay_bar_click(
         .active_tab()
         .is_some_and(|t| state.permissions.active_for_tab(t.tab_id).is_some());
     if let Some(cmd) =
-        crate::chrome_permissions::take_permission_bar_click(state, width, top_y, cx, cy)
+        crate::shell::permissions::take_permission_bar_click(state, width, top_y, cx, cy)
     {
         return OverlayClickOutcome::Handled(Some(cmd));
     }
-    if has_perm && crate::chrome_permissions::permission_infobar_rect(width, top_y).contains(cx, cy)
+    if has_perm && crate::shell::permissions::permission_infobar_rect(width, top_y).contains(cx, cy)
     {
         return OverlayClickOutcome::Handled(None);
     }
     let banner_y = if has_perm { top_y + 42.0 } else { top_y };
     if let Some(maybe_cmd) =
-        crate::chrome_permissions::take_status_banner_click(state, width, banner_y, cx, cy)
+        crate::shell::permissions::take_status_banner_click(state, width, banner_y, cx, cy)
     {
         return OverlayClickOutcome::Handled(maybe_cmd);
     }

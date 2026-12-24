@@ -135,7 +135,7 @@ pub(crate) fn draw_text_rgba_scaled(
     } else {
         1.0
     };
-    if crate::chrome_font_vector::draw_text_vector_rgba_scaled(
+    if crate::shell::font_vector::draw_text_vector_rgba_scaled(
         buf, canvas_w, canvas_h, start_x, start_y, max_width, scale_f, color, text,
     ) {
         return;

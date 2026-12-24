@@ -3,8 +3,8 @@
 use crate::model::{PaneRect, ShellState};
 
 pub use axp_browser_ui::{
-    ChromeHitTarget, ChromeLayout, LayoutInput, PixelRect, ProfileRowInput, TabLayoutItem,
-    hit_test_chrome,
+    ChromeHitTarget as ShellHitTarget, ChromeLayout as ShellLayout, LayoutInput, PixelRect,
+    ProfileRowInput, TabLayoutItem, hit_test_chrome as hit_test_shell,
 };
 
 /// Build a window-independent [`LayoutInput`] snapshot from [`ShellState`].
@@ -60,7 +60,7 @@ pub fn layout_input_from_shell(state: &ShellState) -> LayoutInput {
 
 /// Compute non-overlapping chrome and pane rectangles for the given shell state and window size.
 #[must_use]
-pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> ChromeLayout {
+pub fn compute_shell_layout(state: &ShellState, width: u32, height: u32) -> ShellLayout {
     let input = layout_input_from_shell(state);
     let mut layout = axp_browser_ui::compute_chrome_layout(&input, width, height);
     let pane_bounds = if let Some(dock) = layout.devtools_dock {
@@ -117,9 +117,9 @@ fn layout_split_panes(tree: &crate::model::SplitNode, content: PixelRect) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chrome_paint::render_browser_frame;
     use crate::error::ShellError;
     use crate::model::{SidebarMode, SplitAxis, SplitNode};
+    use crate::shell::paint::render_browser_frame;
 
     fn rects_overlap(a: PixelRect, b: PixelRect) -> bool {
         let a_r = a.x.saturating_add(a.width);
@@ -136,7 +136,7 @@ mod tests {
 
     fn assert_sidebar_mode_layout(state: &mut ShellState, mode: SidebarMode) {
         state.sidebar_mode = mode;
-        let layout = compute_chrome_layout(state, 1024, 700);
+        let layout = compute_shell_layout(state, 1024, 700);
         assert!(!rects_overlap(layout.accent_rail, layout.omnibox));
         assert!(!rects_overlap(layout.accent_rail, layout.content));
         assert!(!rects_overlap(layout.omnibox, layout.content));
@@ -228,42 +228,42 @@ mod tests {
             }
         }
 
-        let layout = compute_chrome_layout(&state, 1000, 600);
+        let layout = compute_shell_layout(&state, 1000, 600);
         let (tab_id, tab_rect) = layout.tab_rects[0];
         assert_eq!(
-            hit_test_chrome(&layout, tab_rect.x as f32 + 2.0, tab_rect.y as f32 + 2.0),
-            ChromeHitTarget::Tab(tab_id)
+            hit_test_shell(&layout, tab_rect.x as f32 + 2.0, tab_rect.y as f32 + 2.0),
+            ShellHitTarget::Tab(tab_id)
         );
         assert_eq!(
-            hit_test_chrome(
+            hit_test_shell(
                 &layout,
                 layout.omnibox.x as f32 + 10.0,
                 layout.omnibox.y as f32 + 10.0
             ),
-            ChromeHitTarget::Omnibox
+            ShellHitTarget::Omnibox
         );
         let banner = layout.takeover_banner.expect("banner");
         assert_eq!(
-            hit_test_chrome(&layout, banner.x as f32 + 5.0, banner.y as f32 + 5.0),
-            ChromeHitTarget::TakeoverBanner
+            hit_test_shell(&layout, banner.x as f32 + 5.0, banner.y as f32 + 5.0),
+            ShellHitTarget::TakeoverBanner
         );
 
         let (pane_id, pane_rect) = layout.panes[1];
         assert_eq!(
-            hit_test_chrome(
+            hit_test_shell(
                 &layout,
                 pane_rect.x as f32 + 15.0,
                 pane_rect.y as f32 + 25.0
             ),
-            ChromeHitTarget::ContentPane {
+            ShellHitTarget::ContentPane {
                 tab_id: pane_id,
                 local_x: 15.0,
                 local_y: 25.0,
             }
         );
         assert_eq!(
-            hit_test_chrome(&layout, -5.0, 10.0),
-            ChromeHitTarget::ChromeBackground
+            hit_test_shell(&layout, -5.0, 10.0),
+            ShellHitTarget::ChromeBackground
         );
     }
 

@@ -3,28 +3,34 @@
 use axp_browser_present::validate_canvas_budget;
 
 use crate::ai_drawer::draw_ai_drawer;
-use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout};
-use crate::chrome_font_vector::{
-    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
-};
-use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_overlays::{OverlayPaintCtx, draw_overlays};
-use crate::chrome_overlays_extra::draw_profile_switcher_popover;
-use crate::chrome_sidebar::{draw_sidebar_chrome_labels, paint_sidebar_chrome_vector};
-use crate::chrome_toolbar::{draw_omnibox_labels, paint_omnibox_vector, paint_split_handle_vector};
-use crate::chrome_vector::{
-    VectorPainter, blit_web_pane, clamp_scale_factor, clip_rounded_corners_rgba, fill_rect,
-    scale_f64, scale_rect, scale_u32,
-};
 use crate::error::ShellError;
 use crate::interaction::UiInteractionState;
 use crate::internal_pages::{is_internal_url, render_internal_page};
-use crate::model::{ShellState, SidebarMode, TabItem, ThemeMode};
-use crate::tokens::{CANVAS_RADIUS_PX, ICON_STROKE_PX, RADIUS_CONTROL_PX, tokens_for_theme};
+use crate::model::{ShellState, ThemeMode};
+use crate::shell::font_vector::{
+    UiFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
+use crate::shell::icons::{UiIcon, draw_icon};
+use crate::shell::layout::{PixelRect, ShellLayout, compute_shell_layout};
+use crate::shell::overlays::{OverlayPaintCtx, draw_overlays};
+use crate::shell::overlays_extra::draw_profile_switcher_popover;
+use crate::shell::sidebar::{draw_sidebar_chrome_labels, paint_sidebar_chrome_vector};
+use crate::shell::tabs::{draw_tab_labels, paint_chrome_containers, paint_tabs_vector};
+use crate::shell::toolbar::{draw_omnibox_labels, paint_omnibox_vector, paint_split_handle_vector};
+use crate::shell::vector::{
+    VectorPainter, blit_web_pane, clamp_scale_factor, clip_rounded_corners_rgba, fill_rect,
+    scale_f64, scale_rect, scale_u32,
+};
+use crate::tokens::{CANVAS_RADIUS_PX, ICON_STROKE_PX, tokens_for_theme};
 
 const SPLIT_CARD_RADIUS_PX: f32 = 12.0;
 
-fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, font: ChromeFont, s: f32) -> u32 {
+pub(crate) fn centered_text_top_y(
+    rect: PixelRect,
+    font_px_logical: f32,
+    font: UiFont,
+    s: f32,
+) -> u32 {
     vertical_center_text_y(
         scale_u32(rect.y, s),
         scale_u32(rect.height, s),
@@ -34,7 +40,7 @@ fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, font: ChromeFont, 
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ChromePalette {
+pub(crate) struct ShellPalette {
     pub(crate) bg: [u8; 4],
     pub(crate) panel: [u8; 4],
     pub(crate) sidebar_bg: [u8; 4],
@@ -62,7 +68,7 @@ pub(crate) struct ChromePalette {
     pub(crate) overlay_border: [u8; 4],
 }
 
-fn resolve_palette(theme: ThemeMode) -> ChromePalette {
+fn resolve_palette(theme: ThemeMode) -> ShellPalette {
     let t = tokens_for_theme(theme);
     let (tls_warn, banner_bg, banner_text, press_bg) = match theme {
         ThemeMode::Light => (
@@ -78,7 +84,7 @@ fn resolve_palette(theme: ThemeMode) -> ChromePalette {
             [0x1f, 0x28, 0x30, 0xff],
         ),
     };
-    ChromePalette {
+    ShellPalette {
         bg: t.shell,
         panel: t.panel,
         sidebar_bg: t.shell,
@@ -113,7 +119,7 @@ pub fn render_browser_frame(
     width: u32,
     height: u32,
     web_pane: Option<(u32, u32, &[u8])>,
-) -> Result<(ChromeLayout, Vec<u8>), ShellError> {
+) -> Result<(ShellLayout, Vec<u8>), ShellError> {
     let interaction = UiInteractionState::settled_for(state);
     render_browser_frame_with_interaction(state, &interaction, width, height, web_pane)
 }
@@ -125,12 +131,12 @@ pub fn render_browser_frame_with_interaction(
     width: u32,
     height: u32,
     web_pane: Option<(u32, u32, &[u8])>,
-) -> Result<(ChromeLayout, Vec<u8>), ShellError> {
+) -> Result<(ShellLayout, Vec<u8>), ShellError> {
     render_browser_frame_scaled(state, interaction, width, height, 1.0, web_pane)
 }
 
 /// Render browser chrome and optional web pane into a physical `(phys_width, phys_height)` RGBA8
-/// buffer while returning [`ChromeLayout`] in logical CSS pixels.
+/// buffer while returning [`ShellLayout`] in logical CSS pixels.
 ///
 /// Invalid or non-positive `scale_factor` values default to `1.0`; finite positive values are
 /// clamped to `0.5..=4.0`.
@@ -141,7 +147,7 @@ pub fn render_browser_frame_scaled(
     phys_height: u32,
     scale_factor: f32,
     web_pane: Option<(u32, u32, &[u8])>,
-) -> Result<(ChromeLayout, Vec<u8>), ShellError> {
+) -> Result<(ShellLayout, Vec<u8>), ShellError> {
     let s = clamp_scale_factor(scale_factor);
     let byte_len_u64 = validate_canvas_budget(phys_width, phys_height)
         .map_err(|err| ShellError::Present(err.to_string()))?;
@@ -154,7 +160,7 @@ pub fn render_browser_frame_scaled(
     let palette = resolve_palette(state.theme_mode);
     let accent = tokens_for_theme(state.theme_mode).focus_ring;
 
-    let layout = compute_chrome_layout(state, logical_w, logical_h);
+    let layout = compute_shell_layout(state, logical_w, logical_h);
     let mut buf = vec![0u8; byte_len];
     let full = PixelRect {
         x: 0,
@@ -307,7 +313,7 @@ fn paint_content_and_overlays(
         ctx.accent,
         s,
     );
-    crate::chrome_permissions::draw_permission_and_status_bars(
+    crate::shell::permissions::draw_permission_and_status_bars(
         buf,
         phys_w,
         phys_h,
@@ -378,7 +384,7 @@ fn paint_split_content_panes(
     frame_vec.render_into_rgba(buf, phys_w, phys_h);
 }
 
-fn popover_anchor_for_menu(active_id: &str, layout: &ChromeLayout) -> (PixelRect, bool, bool) {
+fn popover_anchor_for_menu(active_id: &str, layout: &ShellLayout) -> (PixelRect, bool, bool) {
     let non_empty = |r: PixelRect| r.width > 0 && r.height > 0;
     let right_toolbar_btn = if non_empty(layout.omnibox) {
         PixelRect {
@@ -492,10 +498,9 @@ fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
 fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, PixelRect) {
     let px = 13.5 * s;
     let take_text_w =
-        (measure_text_styled(px, ChromeFont::SemiBold, "Take over") as f32 / s).ceil() as u32;
-    let pause_w = (measure_text_styled(px, ChromeFont::SemiBold, "Pause") as f32 / s).ceil() as u32;
-    let act_w =
-        (measure_text_styled(px, ChromeFont::SemiBold, "Activity") as f32 / s).ceil() as u32;
+        (measure_text_styled(px, UiFont::SemiBold, "Take over") as f32 / s).ceil() as u32;
+    let pause_w = (measure_text_styled(px, UiFont::SemiBold, "Pause") as f32 / s).ceil() as u32;
+    let act_w = (measure_text_styled(px, UiFont::SemiBold, "Activity") as f32 / s).ceil() as u32;
     let take_w = take_text_w.saturating_add(34);
     let take_h = 28u32.min(bar.height.saturating_sub(6)).max(20);
     let take_y = bar.y.saturating_add(bar.height.saturating_sub(take_h) / 2);
@@ -526,7 +531,7 @@ fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, Pixel
 fn paint_takeover_banner_vector(
     painter: &mut VectorPainter,
     banner: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     s: f32,
 ) {
@@ -541,7 +546,7 @@ fn paint_takeover_banner_vector(
     let cy = f64::from(bar_phys.y) + f64::from(bar_phys.height) * 0.5;
     draw_icon(
         painter,
-        ChromeIcon::Activity,
+        UiIcon::Activity,
         scale_f64(f64::from(bar.x.saturating_add(18)), s),
         cy,
         scale_f64(16.0, s),
@@ -562,7 +567,7 @@ fn draw_pill_label(
     cw: u32,
     ch: u32,
     rect: PixelRect,
-    font: ChromeFont,
+    font: UiFont,
     color: [u8; 4],
     label: &str,
     s: f32,
@@ -591,7 +596,7 @@ fn draw_takeover_banner_labels(
     cw: u32,
     ch: u32,
     banner: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     s: f32,
 ) {
@@ -613,10 +618,10 @@ fn draw_takeover_banner_labels(
         cw,
         ch,
         scale_u32(bar.x.saturating_add(34), s),
-        centered_text_top_y(bar, 13.5, ChromeFont::SemiBold, s),
+        centered_text_top_y(bar, 13.5, UiFont::SemiBold, s),
         scale_u32(max_w, s),
         13.5 * s,
-        ChromeFont::SemiBold,
+        UiFont::SemiBold,
         accent,
         "Local assistant · Active",
     );
@@ -626,7 +631,7 @@ fn draw_takeover_banner_labels(
             cw,
             ch,
             take_rect,
-            ChromeFont::SemiBold,
+            UiFont::SemiBold,
             palette.on_accent,
             "Take over",
             s,
@@ -636,7 +641,7 @@ fn draw_takeover_banner_labels(
             cw,
             ch,
             pause_rect,
-            ChromeFont::SemiBold,
+            UiFont::SemiBold,
             accent,
             "Pause",
             s,
@@ -646,7 +651,7 @@ fn draw_takeover_banner_labels(
             cw,
             ch,
             act_rect,
-            ChromeFont::SemiBold,
+            UiFont::SemiBold,
             accent,
             "Activity",
             s,
@@ -683,189 +688,6 @@ fn paint_modal_and_toast(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &Overlay
             ctx.palette,
         );
     }
-}
-
-fn paint_chrome_containers(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    layout: &ChromeLayout,
-    palette: &ChromePalette,
-    s: f32,
-) {
-    if let Some(container_rect) = layout.sidebar.or(layout.top_tab_strip) {
-        let cr_phys = scale_rect(container_rect, s);
-        if layout.sidebar.is_some() {
-            let mut sb_vec = VectorPainter::new(cw, ch);
-            sb_vec.fill_linear_gradient_rect(cr_phys, 0.0, palette.sidebar_top, palette.sidebar_bg);
-            sb_vec.render_into_rgba(buf, cw, ch);
-            let line_w = scale_u32(1, s).max(1);
-            let right_line = PixelRect {
-                x: cr_phys
-                    .x
-                    .saturating_add(cr_phys.width.saturating_sub(line_w)),
-                y: cr_phys.y,
-                width: line_w,
-                height: cr_phys.height,
-            };
-            fill_rect(buf, cw, ch, right_line, palette.divider);
-        } else {
-            fill_rect(buf, cw, ch, cr_phys, palette.sidebar_bg);
-        }
-    }
-    if layout.omnibox.width > 0 && layout.omnibox.height > 0 {
-        let bar_phys = scale_rect(layout.omnibox, s);
-        fill_rect(buf, cw, ch, bar_phys, palette.omnibox_bg);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_tabs_vector(
-    painter: &mut VectorPainter,
-    state: &ShellState,
-    layout: &ChromeLayout,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-    interaction: &UiInteractionState,
-    s: f32,
-) {
-    let Some(ws) = state.active_workspace() else {
-        return;
-    };
-    let active_id = ws.active_tab_id;
-    let compact = state.sidebar_mode == SidebarMode::VerticalCompact;
-    let tab_r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
-    let stroke_w = f64::from(ICON_STROKE_PX);
-
-    for (idx, (tab_id, rect)) in layout.tab_rects.iter().enumerate() {
-        let Some(tab) = ws.tabs.iter().find(|t| t.tab_id == *tab_id) else {
-            continue;
-        };
-        let is_active = active_id == Some(*tab_id);
-        let target = ChromeHitTarget::Tab(*tab_id);
-        let pr = scale_rect(*rect, s);
-
-        if is_active {
-            painter.fill_rounded_rect(pr, tab_r, palette.tint);
-        } else if interaction.is_pressed(&target) {
-            painter.fill_rounded_rect(pr, tab_r, palette.press_bg);
-        } else if interaction.is_hovered(&target) {
-            painter.fill_rounded_rect(pr, tab_r, palette.hover_bg);
-        } else if layout.top_tab_strip.is_some() {
-            painter.fill_rounded_rect(pr, tab_r, palette.tab_active_bg);
-        }
-
-        let cy = f64::from(pr.y) + f64::from(pr.height) * 0.5;
-        let icon = if tab.is_pinned {
-            ChromeIcon::Pin
-        } else if idx % 2 == 1 {
-            ChromeIcon::FileText
-        } else {
-            ChromeIcon::Mountain
-        };
-        let icon_color = if is_active {
-            accent
-        } else if tab.agent_active {
-            palette.banner_bg
-        } else if idx % 2 == 1 {
-            palette.tls_warn
-        } else {
-            palette.info
-        };
-        let icon_cx = if compact {
-            f64::from(pr.x) + f64::from(pr.width) * 0.5
-        } else {
-            scale_f64(f64::from(rect.x.saturating_add(17)), s)
-        };
-        draw_icon(
-            painter,
-            icon,
-            icon_cx,
-            cy,
-            scale_f64(16.0, s),
-            stroke_w,
-            icon_color,
-        );
-
-        if !compact && rect.width >= 76 && interaction.is_hovered(&target) {
-            let close_cx = scale_f64(
-                f64::from(rect.x.saturating_add(rect.width).saturating_sub(14)),
-                s,
-            );
-            draw_icon(
-                painter,
-                ChromeIcon::Close,
-                close_cx,
-                cy,
-                scale_f64(12.0, s),
-                stroke_w,
-                palette.text_muted,
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_tab_labels(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    state: &ShellState,
-    layout: &ChromeLayout,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-    s: f32,
-) {
-    let Some(ws) = state.active_workspace() else {
-        return;
-    };
-    let active_id = ws.active_tab_id;
-    let compact = state.sidebar_mode == SidebarMode::VerticalCompact;
-    if compact {
-        return;
-    }
-    for (tab_id, rect) in &layout.tab_rects {
-        let Some(tab) = ws.tabs.iter().find(|t| t.tab_id == *tab_id) else {
-            continue;
-        };
-        let is_active = active_id == Some(*tab_id);
-        draw_single_tab_label(buf, cw, ch, *rect, tab, is_active, palette, accent, s);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_single_tab_label(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    rect: PixelRect,
-    tab: &TabItem,
-    is_active: bool,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-    s: f32,
-) {
-    let text_x = rect.x.saturating_add(34);
-    let right_pad = if rect.width >= 76 { 24 } else { 8 };
-    let max_w = rect
-        .x
-        .saturating_add(rect.width)
-        .saturating_sub(text_x)
-        .saturating_sub(right_pad);
-    let color = if is_active { accent } else { palette.text };
-    let font = ChromeFont::Regular;
-    draw_text_styled(
-        buf,
-        cw,
-        ch,
-        scale_u32(text_x, s),
-        centered_text_top_y(rect, 13.0, font, s),
-        scale_u32(max_w, s),
-        13.0 * s,
-        font,
-        color,
-        &tab.title,
-    );
 }
 
 #[cfg(test)]

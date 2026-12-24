@@ -7,8 +7,8 @@
 use accesskit::{NodeId, TreeUpdate};
 use axp_browser_ui::{build_accesskit_tree, build_chrome_control_tree, node_id_from_opaque};
 
-use crate::chrome::{compute_chrome_layout, layout_input_from_shell};
 use crate::model::ShellState;
+use crate::shell::layout::{compute_shell_layout, layout_input_from_shell};
 
 const DEFAULT_WINDOW_ID: u64 = 1;
 const DEFAULT_WIDTH: u32 = 1280;
@@ -42,14 +42,14 @@ pub fn build_chrome_a11y_tree_with_size(
     height: u32,
 ) -> TreeUpdate {
     let input = layout_input_from_shell(state);
-    let layout = compute_chrome_layout(state, width, height);
+    let layout = compute_shell_layout(state, width, height);
     let registry = build_chrome_control_tree(&layout, &input);
     build_accesskit_tree(&registry, window_title)
 }
 
 /// Build an [`accesskit::TreeUpdate`] describing the window chrome using default dimensions.
 #[must_use]
-pub fn build_chrome_a11y_tree(state: &ShellState, window_title: &str) -> TreeUpdate {
+pub fn build_shell_a11y_tree(state: &ShellState, window_title: &str) -> TreeUpdate {
     build_chrome_a11y_tree_with_size(state, window_title, DEFAULT_WIDTH, DEFAULT_HEIGHT)
 }
 
@@ -68,7 +68,7 @@ mod tests {
         if let Some(ws) = state.active_workspace_mut() {
             ws.tabs[0].agent_active = true;
         }
-        let update = build_chrome_a11y_tree(&state, "AXP Browser");
+        let update = build_shell_a11y_tree(&state, "AXP Browser");
         let roles: Vec<(NodeId, Role)> =
             update.nodes.iter().map(|(id, n)| (*id, n.role())).collect();
 
@@ -83,7 +83,7 @@ mod tests {
     #[test]
     fn omits_agent_banner_when_idle() {
         let state = ShellState::new("default", Some("https://example.com"));
-        let update = build_chrome_a11y_tree(&state, "AXP Browser");
+        let update = build_shell_a11y_tree(&state, "AXP Browser");
         assert!(!update.nodes.iter().any(|(_, n)| n.role() == Role::Status));
     }
 

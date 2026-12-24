@@ -7,8 +7,8 @@ use rendr::{
     LayerContent, LayerId, LayerTree, RectF, SurfaceBuffer,
 };
 
-use crate::chrome::{ChromeLayout, PixelRect};
 use crate::error::ShellError;
+use crate::shell::layout::{PixelRect, ShellLayout};
 use crate::tokens::ThemeTokens;
 
 /// Layer identifier reserved for the window background chrome surface.
@@ -35,7 +35,7 @@ pub struct RendrShellCompositor {
 
 impl RendrShellCompositor {
     /// Create a retained compositor sized to `layout` using the supplied chrome `tokens`.
-    pub fn new(layout: &ChromeLayout, tokens: &ThemeTokens) -> Result<Self, ShellError> {
+    pub fn new(layout: &ShellLayout, tokens: &ThemeTokens) -> Result<Self, ShellError> {
         let width = layout.window_w.clamp(1, MAX_SURFACE_DIM);
         let height = layout.window_h.clamp(1, MAX_SURFACE_DIM);
         let mut tree = LayerTree::new();
@@ -102,7 +102,7 @@ impl RendrShellCompositor {
     /// Checks `(meta_hash, web_pane_generation)` before hashing any web-pane pixel bytes.
     pub fn sync_frame_with_generation(
         &mut self,
-        layout: &ChromeLayout,
+        layout: &ShellLayout,
         tokens: &ThemeTokens,
         web_pane: Option<(u32, u32, &[u8])>,
         web_pane_generation: u64,
@@ -128,7 +128,7 @@ impl RendrShellCompositor {
     /// Skips layer mutations and redraws when the scene is static (`dirty_tiles == 0`).
     pub fn sync_frame(
         &mut self,
-        layout: &ChromeLayout,
+        layout: &ShellLayout,
         tokens: &ThemeTokens,
         web_pane: Option<(u32, u32, &[u8])>,
     ) -> Result<CompositeStats, ShellError> {
@@ -149,7 +149,7 @@ impl RendrShellCompositor {
 
     fn apply_scene_and_composite(
         &mut self,
-        layout: &ChromeLayout,
+        layout: &ShellLayout,
         tokens: &ThemeTokens,
         web_pane: Option<(u32, u32, &[u8])>,
     ) -> Result<CompositeStats, ShellError> {
@@ -272,7 +272,7 @@ impl RendrShellCompositor {
 }
 
 fn compute_scene_meta_hash(
-    layout: &ChromeLayout,
+    layout: &ShellLayout,
     tokens: &ThemeTokens,
     web_pane: Option<(u32, u32, &[u8])>,
 ) -> u64 {
@@ -309,7 +309,7 @@ fn compute_scene_meta_hash(
 }
 
 fn compute_scene_hash(
-    layout: &ChromeLayout,
+    layout: &ShellLayout,
     tokens: &ThemeTokens,
     web_pane: Option<(u32, u32, &[u8])>,
 ) -> u64 {

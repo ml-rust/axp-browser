@@ -1,12 +1,12 @@
 //! Profile switcher popover painter extracted from `chrome_overlays`.
 
-use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect};
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
-use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_overlays::{OverlayPaintCtx, SEARCH_INPUT_RADIUS};
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::model::{ProfileMeta, ShellState};
+use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::icons::{UiIcon, draw_icon};
+use crate::shell::layout::{PixelRect, ShellHitTarget, ShellLayout};
+use crate::shell::overlays::{OverlayPaintCtx, SEARCH_INPUT_RADIUS};
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::tokens::{MAX_VISIBLE_PROFILE_ROWS, POPOVER_RADIUS_PX, PROFILE_CARD_RADIUS_PX};
 
 const PROFILE_SEARCH_H: u32 = 34;
@@ -43,7 +43,7 @@ pub(crate) fn draw_profile_switcher_popover(
     painter.stroke_rounded_rect(search, SEARCH_INPUT_RADIUS, 1.0, palette.input_border);
     draw_icon(
         &mut painter,
-        ChromeIcon::Search,
+        UiIcon::Search,
         f64::from(search.x.saturating_add(14)),
         f64::from(search.y) + f64::from(search.height) * 0.5,
         13.0,
@@ -57,7 +57,7 @@ pub(crate) fn draw_profile_switcher_popover(
         };
         let is_active = state.active_profile_id == meta.id;
         let is_hovered =
-            interaction.is_hovered(&ChromeHitTarget::ProfileSwitcherItem(profile_id.clone()));
+            interaction.is_hovered(&ShellHitTarget::ProfileSwitcherItem(profile_id.clone()));
         paint_profile_row_vector(
             &mut painter,
             *rect,
@@ -95,7 +95,7 @@ fn paint_profile_row_vector(
     meta: &ProfileMeta,
     is_active: bool,
     is_hovered: bool,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let row_r = f64::from(PROFILE_CARD_RADIUS_PX) - 4.0;
@@ -134,7 +134,7 @@ fn paint_profile_row_vector(
     if is_active {
         draw_icon(
             painter,
-            ChromeIcon::Check,
+            UiIcon::Check,
             f64::from(rect.x.saturating_add(rect.width).saturating_sub(18)),
             f64::from(rect.y) + f64::from(rect.height) * 0.5,
             13.0,
@@ -160,7 +160,7 @@ fn draw_profile_search_text(
     ch: u32,
     state: &ShellState,
     search: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     s: f32,
 ) {
     let search_text = if state.profile_switcher.query.is_empty() {
@@ -195,7 +195,7 @@ fn draw_profile_row_text(
     ch: u32,
     rect: PixelRect,
     meta: &ProfileMeta,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     s: f32,
 ) {
     let badge = profile_badge_rect(rect);
@@ -242,9 +242,9 @@ fn draw_profile_footer(
     ch: u32,
     state: &ShellState,
     popover: PixelRect,
-    layout: &ChromeLayout,
+    layout: &ShellLayout,
     total: usize,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     s: f32,
 ) {
     if total <= MAX_VISIBLE_PROFILE_ROWS || layout.profile_switcher_rows.is_empty() {

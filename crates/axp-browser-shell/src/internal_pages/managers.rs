@@ -6,11 +6,11 @@ use axp_browser_proto::{
     HISTORY_URL, PASSWORDS_URL, REPORT_SITE_URL,
 };
 
-use crate::chrome::PixelRect;
-use crate::chrome_font::GLYPH_H;
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
 use crate::model::ShellState;
+use crate::shell::font_bitmap::GLYPH_H;
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::VectorPainter;
 
 use super::actions::InternalHitTarget;
 use super::widgets::PageScene;
@@ -27,7 +27,7 @@ pub(super) fn build_manager_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) -> bool {
     match url {
@@ -56,7 +56,7 @@ pub(super) fn build_bookmarks_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let (x, mut y, w) = page_header(
@@ -112,7 +112,7 @@ pub(super) fn build_history_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let (x, mut y, w) = page_header(
@@ -164,7 +164,7 @@ pub(super) fn build_downloads_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let (x, mut y, w) = page_header(
@@ -254,7 +254,7 @@ fn draw_download_action_btn(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     label: &str,
     target: InternalHitTarget,
 ) {
@@ -280,7 +280,7 @@ fn draw_download_row_actions(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     row_rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     entry: &crate::daily_data::DownloadEntry,
 ) {
     let mut actions: Vec<(&str, InternalHitTarget)> = Vec::new();
@@ -361,7 +361,7 @@ fn draw_download_progress_bar(
     row_rect: PixelRect,
     received: u64,
     total: Option<u64>,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let bar_h = 4u32;
@@ -402,7 +402,7 @@ pub(super) fn build_passwords_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let (x, mut y, w) = page_header(
@@ -454,7 +454,7 @@ pub(super) fn build_extensions_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let (x, mut y, w) = page_header(
@@ -506,7 +506,7 @@ fn draw_extension_row(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     row_rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     idx: usize,
     entry: &ExtensionEntry,
@@ -583,7 +583,7 @@ pub(super) fn page_header(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     title: &str,
     subtitle: &str,
@@ -619,7 +619,7 @@ pub(super) fn draw_empty_card(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     title: &str,
     detail: &str,
 ) {
@@ -649,7 +649,7 @@ fn draw_list_row(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     title: &str,
     subtitle: &str,
@@ -686,13 +686,13 @@ fn draw_list_row(
 mod tests {
     use axp_browser_proto::{DOWNLOADS_URL, DownloadState, ShellControlCommand};
 
-    use crate::chrome::PixelRect;
     use crate::daily_data::DownloadEntry;
     use crate::internal_pages::actions::{
         InternalHitTarget, control_command_for_internal_target, hit_test_internal_page,
     };
     use crate::internal_pages::widgets::{PageScene, dummy_palette};
     use crate::model::ShellState;
+    use crate::shell::layout::PixelRect;
 
     use super::build_downloads_scene;
 

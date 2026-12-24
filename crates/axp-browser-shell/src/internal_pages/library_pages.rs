@@ -1,118 +1,27 @@
 //! Virtualized library and management page scenes for `browsr://` manager routes.
 
-use axp_browser_proto::DownloadState;
-
-use crate::chrome::PixelRect;
-use crate::chrome_font_vector::{ChromeFont, measure_text_styled, vertical_center_text_y};
-use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
 use crate::model::ShellState;
+use crate::shell::font_vector::{UiFont, measure_text_styled, vertical_center_text_y};
+use crate::shell::icons::{UiIcon, draw_icon};
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::VectorPainter;
 
-use super::settings_pages::{StyledLabel, draw_rail_brand_header, emit_text, emit_text_centered};
+pub use super::library_data::{
+    LIBRARY_ROUTES, LibraryRow, VirtualSlice, build_library_rows, compute_virtual_slice,
+};
+use super::library_data::{filter_placeholder, library_route_icon, route_title};
+use super::manager_ui::{
+    BP_COMPACT, BP_MEDIUM, CARD_RADIUS, FILTER_MARGIN_Y, HEADER_TOP_Y, LIBRARY_MAX_W,
+    NAV_COMPACT_H, NAV_ICON_SIZE, NAV_ICON_STROKE, NAV_MEDIUM_W, NAV_WIDE_W, PILL_RADIUS, ROW_H,
+    ROW_PAD_X, SMALL_RADIUS, SWITCH_H, SWITCH_W, StyledLabel, draw_rail_brand_header, emit_text,
+    emit_text_centered, paint_filter_bar,
+};
 use super::widgets::PageScene;
 
-const NAV_WIDE_PX: u32 = 230;
-const NAV_MEDIUM_PX: u32 = 188;
-const NAV_STRIP_H_PX: u32 = 44;
-const LIBRARY_MAX_W_PX: u32 = 850;
-const BP_MEDIUM_PX: u32 = 1050;
-const BP_STACK_PX: u32 = 840;
 const BP_COMPACT_PX: u32 = 700;
-const HEADER_TOP_PX: u32 = 44;
-const FILTER_H_PX: u32 = 42;
-const FILTER_GAP_Y: u32 = 22;
-const FILTER_TO_CARD_GAP: u32 = 24;
-const ROW_HEIGHT_PX: u32 = 60;
-const ROW_PAD_X: u32 = 22;
 const NAV_ITEM_H_PX: u32 = 38;
-const CARD_RADIUS: f64 = 15.0;
-const FILTER_RADIUS: f64 = 10.0;
-const SMALL_RADIUS: f64 = 10.0;
 const KBD_RADIUS: f64 = 6.0;
-const PILL_RADIUS: f64 = 999.0;
-const SWITCH_W: u32 = 36;
-const SWITCH_H: u32 = 21;
-const NAV_ICON_SIZE: f64 = 18.0;
-const NAV_ICON_STROKE: f64 = 1.8;
-
-fn library_route_icon(route_id: &str) -> ChromeIcon {
-    match route_id {
-        "profiles" => ChromeIcon::Users,
-        "spaces" => ChromeIcon::Layers,
-        "routes" => ChromeIcon::ExternalLink,
-        "bookmarks" => ChromeIcon::Star,
-        "history" => ChromeIcon::Clock,
-        "downloads" => ChromeIcon::Download,
-        "reading" => ChromeIcon::BookOpen,
-        "extensions" => ChromeIcon::Puzzle,
-        "passwords" => ChromeIcon::Key,
-        "addresses" => ChromeIcon::CreditCard,
-        "sessions" => ChromeIcon::Folder,
-        "groups" => ChromeIcon::Layers,
-        "tasks" => ChromeIcon::Activity,
-        "shortcuts" => ChromeIcon::Keyboard,
-        "about" => ChromeIcon::Info,
-        _ => ChromeIcon::Folder,
-    }
-}
-
-fn filter_placeholder(route_id: &str) -> &'static str {
-    match route_id {
-        "bookmarks" => "Search bookmarks",
-        "history" => "Search history",
-        "downloads" => "Search downloads",
-        "extensions" => "Search extensions",
-        "passwords" => "Search passwords",
-        "shortcuts" => "Search shortcuts",
-        _ => "Filter this list",
-    }
-}
-
-/// All 15 library and management routes defined by the browser prototype.
-pub const LIBRARY_ROUTES: &[(&str, &str)] = &[
-    ("profiles", "Profiles"),
-    ("spaces", "Spaces"),
-    ("routes", "External link rules"),
-    ("bookmarks", "Bookmarks"),
-    ("history", "History"),
-    ("downloads", "Downloads"),
-    ("reading", "Reading list"),
-    ("extensions", "Extensions"),
-    ("passwords", "Passwords"),
-    ("addresses", "Autofill"),
-    ("sessions", "Saved sessions"),
-    ("groups", "Tab groups"),
-    ("tasks", "Browser task manager"),
-    ("shortcuts", "Keyboard shortcuts"),
-    ("about", "About & updates"),
-];
-
-/// A single row displayed inside a virtualized library or management view.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LibraryRow {
-    /// Stable identifier for this row within its route.
-    pub key: String,
-    /// Primary display title.
-    pub title: String,
-    /// Secondary metadata or destination label.
-    pub subtitle: String,
-    /// Target route or action identifier associated with the row.
-    pub target_route: String,
-}
-
-/// Visible index window for a virtualized vertical list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtualSlice {
-    /// Inclusive index of the first visible row.
-    pub start: usize,
-    /// Exclusive index past the last visible row.
-    pub end: usize,
-    /// Total number of rows in the backing dataset.
-    pub total: usize,
-    /// Vertical pixel offset into the first visible row at the top of the viewport.
-    pub first_row_y_offset: u32,
-}
 
 /// Responsive layout geometry for a `.manager` library screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -121,98 +30,6 @@ struct ManagerLayout {
     nav_horizontal: bool,
     content_rect: PixelRect,
     padding: u32,
-}
-
-/// Compute the visible slice for a virtualized list without any hard row cap.
-///
-/// Safely handles `total == 0`, `row_h == 0`, `viewport_h == 0`, and `scroll_y` past the end.
-#[must_use]
-pub fn compute_virtual_slice(
-    total: usize,
-    viewport_h: u32,
-    row_h: u32,
-    scroll_y: u32,
-) -> VirtualSlice {
-    if total == 0 || row_h == 0 || viewport_h == 0 {
-        return VirtualSlice {
-            start: 0,
-            end: 0,
-            total,
-            first_row_y_offset: 0,
-        };
-    }
-    let start = (scroll_y / row_h) as usize;
-    if start >= total {
-        return VirtualSlice {
-            start: total,
-            end: total,
-            total,
-            first_row_y_offset: 0,
-        };
-    }
-    let first_row_y_offset = scroll_y % row_h;
-    let span = u64::from(viewport_h).saturating_add(u64::from(first_row_y_offset));
-    let visible = span.div_ceil(u64::from(row_h)) as usize;
-    let end = start.saturating_add(visible).min(total);
-    VirtualSlice {
-        start,
-        end,
-        total,
-        first_row_y_offset,
-    }
-}
-
-/// Build live and prototype-backed rows for a library `route_id`, filtered case-insensitively.
-#[must_use]
-pub fn build_library_rows(route_id: &str, state: &ShellState, filter: &str) -> Vec<LibraryRow> {
-    let mut rows = match route_id {
-        "profiles" => profile_rows(state),
-        "spaces" => space_rows(state),
-        "routes" => external_route_rows(),
-        "bookmarks" => bookmark_rows(state),
-        "history" => history_rows(state),
-        "downloads" => download_rows(state),
-        "reading" => reading_rows(),
-        "extensions" => extension_rows(state),
-        "passwords" => password_rows(state),
-        "addresses" => address_rows(),
-        "sessions" => session_rows(state),
-        "groups" => group_rows(state),
-        "tasks" => task_rows(state),
-        "shortcuts" => shortcut_rows(),
-        "about" => about_rows(state),
-        _ => Vec::new(),
-    };
-
-    let needle = filter.trim().to_ascii_lowercase();
-    if !needle.is_empty() {
-        rows.retain(|row| {
-            row.title.to_ascii_lowercase().contains(&needle)
-                || row.subtitle.to_ascii_lowercase().contains(&needle)
-                || row.key.to_ascii_lowercase().contains(&needle)
-        });
-    }
-    rows
-}
-
-/// Build a responsive, virtualized [`PageScene`] for a library route.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub(super) fn build_library_page_scene(
-    route_id: &str,
-    state: &ShellState,
-    filter: &str,
-    scroll_y: u32,
-    rect: PixelRect,
-    palette: &ChromePalette,
-    painter: Option<&mut VectorPainter>,
-    accent: [u8; 4],
-) -> PageScene {
-    build_library_page_styled(
-        route_id, state, filter, scroll_y, rect, palette, painter, accent,
-    )
-    .0
 }
 
 /// Build a responsive, virtualized [`PageScene`] and styled Orlo text ops for a library route.
@@ -224,7 +41,7 @@ pub(super) fn build_library_page_styled(
     filter: &str,
     scroll_y: u32,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     mut painter: Option<&mut VectorPainter>,
     accent: [u8; 4],
 ) -> (PageScene, Vec<StyledLabel>) {
@@ -248,7 +65,7 @@ pub(super) fn build_library_page_styled(
     let pad = layout.padding;
     let inner_x = layout.content_rect.x;
     let inner_w = layout.content_rect.width;
-    let header_y = layout.content_rect.y.saturating_add(HEADER_TOP_PX);
+    let header_y = layout.content_rect.y.saturating_add(HEADER_TOP_Y);
     let header_h = 36u32;
 
     emit_text(
@@ -258,51 +75,23 @@ pub(super) fn build_library_page_styled(
         header_y,
         inner_w,
         30.0,
-        ChromeFont::Bold,
+        UiFont::Bold,
         palette.text,
         title,
     );
 
-    let mut y = header_y.saturating_add(header_h.saturating_add(FILTER_GAP_Y));
-    let filter_box = PixelRect {
-        x: inner_x,
-        y,
-        width: inner_w,
-        height: FILTER_H_PX,
-    };
-    if let Some(p) = painter.as_deref_mut() {
-        p.fill_rounded_rect(filter_box, FILTER_RADIUS, palette.bg);
-        p.stroke_rounded_rect(filter_box, FILTER_RADIUS, 1.0, palette.divider);
-        draw_icon(
-            p,
-            ChromeIcon::Search,
-            f64::from(inner_x.saturating_add(19)),
-            f64::from(y) + f64::from(FILTER_H_PX) * 0.5,
-            16.0,
-            1.8,
-            palette.text_muted,
-        );
-    }
-    let trimmed = filter.trim();
-    let (filter_text, filter_color) = if trimmed.is_empty() {
-        (filter_placeholder(route_id), palette.text_muted)
-    } else {
-        (trimmed, palette.text)
-    };
-    let filter_text_x = inner_x.saturating_add(38);
-    let filter_text_y = vertical_center_text_y(y, FILTER_H_PX, 14.0, ChromeFont::Regular);
-    emit_text(
+    let mut y = header_y.saturating_add(header_h.saturating_add(FILTER_MARGIN_Y));
+    y = paint_filter_bar(
+        painter.as_deref_mut(),
         &mut scene,
         &mut styled,
-        filter_text_x,
-        filter_text_y,
-        inner_w.saturating_sub(50),
-        14.0,
-        ChromeFont::Regular,
-        filter_color,
-        filter_text,
+        inner_x,
+        y,
+        inner_w,
+        filter,
+        filter_placeholder(route_id),
+        palette,
     );
-    y = y.saturating_add(FILTER_H_PX.saturating_add(FILTER_TO_CARD_GAP));
 
     let bottom = layout
         .content_rect
@@ -332,7 +121,7 @@ fn paint_content_backdrop(
     painter: Option<&mut VectorPainter>,
     rect: PixelRect,
     layout: ManagerLayout,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
 ) {
     let Some(p) = painter else {
         return;
@@ -382,15 +171,15 @@ fn paint_content_backdrop(
 }
 
 fn compute_manager_layout(rect: PixelRect) -> ManagerLayout {
-    if rect.width <= BP_STACK_PX {
-        let nav_h = NAV_STRIP_H_PX.min(rect.height);
+    if rect.width <= BP_COMPACT {
+        let nav_h = NAV_COMPACT_H.min(rect.height);
         let padding: u32 = if rect.width <= BP_COMPACT_PX { 14 } else { 20 };
         let content_y = rect.y.saturating_add(nav_h);
         let content_h = rect.height.saturating_sub(nav_h);
         let width = rect
             .width
             .saturating_sub(padding.saturating_mul(2))
-            .min(LIBRARY_MAX_W_PX);
+            .min(LIBRARY_MAX_W);
         let x = rect.x.saturating_add(rect.width.saturating_sub(width) / 2);
         return ManagerLayout {
             nav_rect: PixelRect {
@@ -410,16 +199,16 @@ fn compute_manager_layout(rect: PixelRect) -> ManagerLayout {
         };
     }
 
-    let (nav_w, padding) = if rect.width <= BP_MEDIUM_PX {
-        (NAV_MEDIUM_PX, 20)
+    let (nav_w, padding) = if rect.width <= BP_MEDIUM {
+        (NAV_MEDIUM_W, 20)
     } else {
         let fluid = ((rect.width as f32) * 0.04).round() as u32;
-        (NAV_WIDE_PX, fluid.clamp(18, 58))
+        (NAV_WIDE_W, fluid.clamp(18, 58))
     };
     let clamped_nav_w = nav_w.min(rect.width);
     let rem_x = rect.x.saturating_add(clamped_nav_w);
     let rem_w = rect.width.saturating_sub(clamped_nav_w);
-    let lib_w = rem_w.saturating_sub(64).min(LIBRARY_MAX_W_PX);
+    let lib_w = rem_w.saturating_sub(64).min(LIBRARY_MAX_W);
     let lib_x = rem_x.saturating_add(rem_w.saturating_sub(lib_w) / 2);
 
     ManagerLayout {
@@ -447,7 +236,7 @@ fn draw_nav_labels(
     styled: &mut Vec<StyledLabel>,
     layout: ManagerLayout,
     active_id: &str,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     if layout.nav_horizontal {
@@ -457,13 +246,13 @@ fn draw_nav_labels(
             layout.nav_rect.y,
             layout.nav_rect.height,
             12.5,
-            ChromeFont::Regular,
+            UiFont::Regular,
         );
         for (id, label) in LIBRARY_ROUTES {
             if x >= right {
                 break;
             }
-            let tw = measure_text_styled(12.5, ChromeFont::Regular, label);
+            let tw = measure_text_styled(12.5, UiFont::Regular, label);
             let item_w = tw.saturating_add(20).min(right.saturating_sub(x));
             let active = *id == active_id;
             if active && let Some(p) = painter.as_deref_mut() {
@@ -483,7 +272,7 @@ fn draw_nav_labels(
                 y,
                 item_w.saturating_sub(14),
                 12.5,
-                ChromeFont::Regular,
+                UiFont::Regular,
                 color,
                 *label,
             );
@@ -532,7 +321,7 @@ fn draw_nav_labels(
             );
         }
         let text_x = pill.x.saturating_add(38);
-        let text_y = vertical_center_text_y(pill.y, pill.height, 13.5, ChromeFont::Regular);
+        let text_y = vertical_center_text_y(pill.y, pill.height, 13.5, UiFont::Regular);
         let text_w = item_w.saturating_sub(46);
         emit_text(
             scene,
@@ -541,7 +330,7 @@ fn draw_nav_labels(
             text_y,
             text_w,
             13.5,
-            ChromeFont::Regular,
+            UiFont::Regular,
             color,
             *label,
         );
@@ -561,7 +350,7 @@ fn draw_virtual_rows(
     w: u32,
     list_h: u32,
     scroll_y: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     if rows.is_empty() {
@@ -575,7 +364,7 @@ fn draw_virtual_rows(
             p.fill_rounded_rect(card, CARD_RADIUS, palette.panel);
             p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
         }
-        let ty = vertical_center_text_y(y, 60, 13.5, ChromeFont::Regular);
+        let ty = vertical_center_text_y(y, 60, 13.5, UiFont::Regular);
         emit_text(
             scene,
             styled,
@@ -583,19 +372,19 @@ fn draw_virtual_rows(
             ty,
             w.saturating_sub(ROW_PAD_X * 2),
             13.5,
-            ChromeFont::Regular,
+            UiFont::Regular,
             palette.text_muted,
             "No matching items",
         );
         return;
     }
 
-    let slice = compute_virtual_slice(rows.len(), list_h, ROW_HEIGHT_PX, scroll_y);
+    let slice = compute_virtual_slice(rows.len(), list_h, ROW_H, scroll_y);
     let visible = &rows[slice.start..slice.end];
     if visible.is_empty() {
         return;
     }
-    let card_h = (visible.len() as u32).saturating_mul(ROW_HEIGHT_PX);
+    let card_h = (visible.len() as u32).saturating_mul(ROW_H);
     let card = PixelRect {
         x,
         y,
@@ -609,13 +398,13 @@ fn draw_virtual_rows(
     let last_idx = visible.len().saturating_sub(1);
     for (offset_idx, row) in visible.iter().enumerate() {
         let raw_y = (offset_idx as u32)
-            .saturating_mul(ROW_HEIGHT_PX)
+            .saturating_mul(ROW_H)
             .saturating_sub(slice.first_row_y_offset);
         let row_rect = PixelRect {
             x,
             y: y.saturating_add(raw_y),
             width: w,
-            height: ROW_HEIGHT_PX,
+            height: ROW_H,
         };
         if route_id == "shortcuts" {
             draw_shortcut_row(
@@ -643,7 +432,7 @@ fn draw_virtual_rows(
         {
             let div = PixelRect {
                 x,
-                y: row_rect.y.saturating_add(ROW_HEIGHT_PX).saturating_sub(1),
+                y: row_rect.y.saturating_add(ROW_H).saturating_sub(1),
                 width: w,
                 height: 1,
             };
@@ -658,12 +447,12 @@ fn draw_shortcut_row(
     styled: &mut Vec<StyledLabel>,
     card: PixelRect,
     row: &LibraryRow,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
 ) {
     if let Some(p) = painter.as_deref_mut() {
         draw_icon(
             p,
-            ChromeIcon::Keyboard,
+            UiIcon::Keyboard,
             f64::from(card.x.saturating_add(ROW_PAD_X + 9)),
             f64::from(card.y) + f64::from(card.height) * 0.5,
             18.0,
@@ -677,7 +466,7 @@ fn draw_shortcut_row(
         .y
         .saturating_add(card.height.saturating_sub(chip_h) / 2);
     for token in row.subtitle.split_whitespace().rev() {
-        let chip_w = measure_text_styled(12.0, ChromeFont::MonoMedium, token).saturating_add(16);
+        let chip_w = measure_text_styled(12.0, UiFont::MonoMedium, token).saturating_add(16);
         if rx < card.x.saturating_add(chip_w.saturating_add(160)) {
             break;
         }
@@ -704,14 +493,14 @@ fn draw_shortcut_row(
             styled,
             chip,
             12.0,
-            ChromeFont::MonoMedium,
+            UiFont::MonoMedium,
             palette.text,
             token,
         );
         rx = rx.saturating_sub(6);
     }
     let title_x = card.x.saturating_add(ROW_PAD_X + 30);
-    let title_y = vertical_center_text_y(card.y, card.height, 14.0, ChromeFont::Regular);
+    let title_y = vertical_center_text_y(card.y, card.height, 14.0, UiFont::Regular);
     let title_w = rx.saturating_sub(title_x.saturating_add(12));
     emit_text(
         scene,
@@ -720,7 +509,7 @@ fn draw_shortcut_row(
         title_y,
         title_w,
         14.0,
-        ChromeFont::Regular,
+        UiFont::Regular,
         palette.text,
         &row.title,
     );
@@ -733,7 +522,7 @@ fn draw_row_trailing_control(
     route_id: &str,
     card: PixelRect,
     row: &LibraryRow,
-    style: (&ChromePalette, [u8; 4]),
+    style: (&ShellPalette, [u8; 4]),
 ) -> u32 {
     let (palette, accent) = style;
     let right_edge = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
@@ -778,7 +567,7 @@ fn draw_download_badge(
     styled: &mut Vec<StyledLabel>,
     card: PixelRect,
     row: &LibraryRow,
-    style: (&ChromePalette, [u8; 4]),
+    style: (&ShellPalette, [u8; 4]),
 ) -> u32 {
     let (palette, accent) = style;
     let text_x = card.x.saturating_add(ROW_PAD_X + 30);
@@ -790,7 +579,7 @@ fn draw_download_badge(
     } else {
         (palette.tint, accent)
     };
-    let bw = measure_text_styled(11.5, ChromeFont::SemiBold, badge_label).saturating_add(18);
+    let bw = measure_text_styled(11.5, UiFont::SemiBold, badge_label).saturating_add(18);
     let by = card.y.saturating_add(card.height.saturating_sub(22) / 2);
     let badge = PixelRect {
         x: right_edge.saturating_sub(bw),
@@ -822,7 +611,7 @@ fn draw_download_badge(
         styled,
         badge,
         11.5,
-        ChromeFont::SemiBold,
+        UiFont::SemiBold,
         fg,
         badge_label,
     );
@@ -837,7 +626,7 @@ fn draw_standard_row(
     route_id: &str,
     card: PixelRect,
     row: &LibraryRow,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let icon_cx = f64::from(card.x.saturating_add(ROW_PAD_X + 9));
@@ -877,7 +666,7 @@ fn draw_standard_row(
         title_y,
         text_w,
         14.0,
-        ChromeFont::Regular,
+        UiFont::Regular,
         palette.text,
         &row.title,
     );
@@ -888,370 +677,10 @@ fn draw_standard_row(
         sub_y,
         text_w,
         12.5,
-        ChromeFont::Regular,
+        UiFont::Regular,
         palette.text_muted,
         &row.subtitle,
     );
-}
-
-fn route_title(route_id: &str) -> &'static str {
-    LIBRARY_ROUTES
-        .iter()
-        .find_map(|(id, title)| (*id == route_id).then_some(*title))
-        .unwrap_or("Library")
-}
-
-fn make_row(
-    key: impl Into<String>,
-    title: impl Into<String>,
-    subtitle: impl Into<String>,
-    target: &str,
-) -> LibraryRow {
-    LibraryRow {
-        key: key.into(),
-        title: title.into(),
-        subtitle: subtitle.into(),
-        target_route: target.to_owned(),
-    }
-}
-
-fn profile_rows(state: &ShellState) -> Vec<LibraryRow> {
-    let mut rows: Vec<LibraryRow> = state
-        .profiles
-        .iter()
-        .enumerate()
-        .map(|(idx, profile)| {
-            let subtitle = if profile.meta.id == state.active_profile_id {
-                format!("Current \u{00b7} {} spaces", profile.workspaces.len())
-            } else {
-                format!("{} spaces", profile.workspaces.len())
-            };
-            let target = if profile.meta.id == state.active_profile_id {
-                "edit-profile".to_owned()
-            } else {
-                format!("profile{idx}")
-            };
-            LibraryRow {
-                key: format!("profile:{}", profile.meta.id),
-                title: profile.meta.display_name.clone(),
-                subtitle,
-                target_route: target,
-            }
-        })
-        .collect();
-    rows.push(make_row(
-        "profile:create",
-        "Create profile",
-        "Add an isolated profile with separate spaces",
-        "create-profile",
-    ));
-    rows
-}
-
-fn space_rows(state: &ShellState) -> Vec<LibraryRow> {
-    let Some(profile) = state
-        .profiles
-        .iter()
-        .find(|p| p.meta.id == state.active_profile_id)
-    else {
-        return Vec::new();
-    };
-    let mut rows: Vec<LibraryRow> = profile
-        .workspaces
-        .iter()
-        .enumerate()
-        .map(|(idx, ws)| {
-            let target = if ws.id == profile.active_workspace_id {
-                "edit-space".to_owned()
-            } else {
-                format!("space{idx}")
-            };
-            LibraryRow {
-                key: format!("space:{}", ws.id),
-                title: ws.name.clone(),
-                subtitle: format!("{} tabs", ws.tabs.len()),
-                target_route: target,
-            }
-        })
-        .collect();
-    rows.push(make_row(
-        "space:create",
-        "New space",
-        "Create a workspace inside the active profile",
-        "create-space",
-    ));
-    rows
-}
-
-fn external_route_rows() -> Vec<LibraryRow> {
-    vec![
-        make_row("route:calendar", "calendar.example", "Work", "edit-rule"),
-        make_row("route:photos", "photos.example", "Studio", "edit-rule"),
-        make_row("route:default", "Other links", "Always ask", "routing"),
-        make_row(
-            "route:new",
-            "New rule",
-            "Route matching links to a profile",
-            "add-rule",
-        ),
-    ]
-}
-
-fn bookmark_rows(state: &ShellState) -> Vec<LibraryRow> {
-    state
-        .bookmarks
-        .iter()
-        .enumerate()
-        .map(|(idx, entry)| {
-            let subtitle = match &entry.folder {
-                Some(folder) if !folder.is_empty() => format!("{folder} \u{00b7} {}", entry.url),
-                _ => entry.url.clone(),
-            };
-            LibraryRow {
-                key: format!("bookmark:{idx}"),
-                title: entry.title.clone(),
-                subtitle,
-                target_route: entry.url.clone(),
-            }
-        })
-        .collect()
-}
-
-fn history_rows(state: &ShellState) -> Vec<LibraryRow> {
-    state
-        .history
-        .iter()
-        .enumerate()
-        .map(|(idx, entry)| LibraryRow {
-            key: format!("history:{idx}"),
-            title: entry.title.clone(),
-            subtitle: entry.url.clone(),
-            target_route: entry.url.clone(),
-        })
-        .collect()
-}
-
-fn download_rows(state: &ShellState) -> Vec<LibraryRow> {
-    state
-        .downloads
-        .iter()
-        .map(|entry| {
-            let progress = match entry.total_bytes {
-                Some(total) if total > 0 => format!(
-                    "{} \u{00b7} {} of {}",
-                    entry.status,
-                    format_bytes(entry.bytes_received),
-                    format_bytes(total)
-                ),
-                _ => format!(
-                    "{} \u{00b7} {}",
-                    entry.status,
-                    format_bytes(entry.bytes_received)
-                ),
-            };
-            let target = match entry.state {
-                DownloadState::InProgress | DownloadState::Queued | DownloadState::Paused => {
-                    "download-progress"
-                }
-                DownloadState::Failed { .. } | DownloadState::Canceled => "download-error",
-                DownloadState::Completed => "file-info",
-            };
-            make_row(
-                format!("download:{}", entry.id),
-                entry.filename.clone(),
-                progress,
-                target,
-            )
-        })
-        .collect()
-}
-
-fn reading_rows() -> Vec<LibraryRow> {
-    vec![
-        make_row("reading:alpine", "Alpine sunrise", "6 min left", "article"),
-        make_row("reading:notes", "Route notes", "3 min left", "notes"),
-        make_row("reading:camera", "Camera settings", "Read", "article"),
-    ]
-}
-
-fn extension_rows(state: &ShellState) -> Vec<LibraryRow> {
-    state
-        .extensions
-        .iter()
-        .map(|ext| {
-            let status = if ext.enabled { "Enabled" } else { "Disabled" };
-            make_row(
-                format!("ext:{}", ext.id),
-                ext.name.clone(),
-                format!("v{} \u{00b7} {status}", ext.version),
-                "extension-detail",
-            )
-        })
-        .collect()
-}
-
-fn password_rows(state: &ShellState) -> Vec<LibraryRow> {
-    state
-        .saved_logins
-        .iter()
-        .enumerate()
-        .map(|(idx, login)| {
-            make_row(
-                format!("login:{idx}"),
-                login.origin.clone(),
-                login.username.clone(),
-                "unlock",
-            )
-        })
-        .collect()
-}
-
-fn address_rows() -> Vec<LibraryRow> {
-    vec![
-        make_row("addr:home", "Alex Tan", "Kuala Lumpur", "address"),
-        make_row("addr:studio", "Studio", "Penang", "address"),
-        make_row(
-            "addr:new",
-            "New address",
-            "Add an autofill profile",
-            "new-address",
-        ),
-    ]
-}
-
-fn session_rows(state: &ShellState) -> Vec<LibraryRow> {
-    let tab_count: usize = state
-        .profiles
-        .iter()
-        .flat_map(|p| p.workspaces.iter())
-        .map(|ws| ws.tabs.len())
-        .sum();
-    let profile_name = state
-        .profiles
-        .iter()
-        .find(|p| p.meta.id == state.active_profile_id)
-        .map_or("Default", |p| p.meta.display_name.as_str());
-    vec![
-        make_row(
-            "session:current",
-            "Current session",
-            format!("{tab_count} tabs \u{00b7} {profile_name}"),
-            "restore",
-        ),
-        make_row(
-            "session:save",
-            "Save current session",
-            "Snapshot open tabs for later restore",
-            "save-session",
-        ),
-    ]
-}
-
-fn group_rows(state: &ShellState) -> Vec<LibraryRow> {
-    let mut rows: Vec<LibraryRow> = state
-        .profiles
-        .iter()
-        .flat_map(|p| p.workspaces.iter())
-        .map(|ws| {
-            make_row(
-                format!("group:{}", ws.id),
-                ws.name.clone(),
-                format!("{} tabs", ws.tabs.len()),
-                "overview",
-            )
-        })
-        .collect();
-    rows.push(make_row(
-        "group:create",
-        "Group open tabs",
-        "Organize open tabs into a workspace group",
-        "create-group",
-    ));
-    rows
-}
-
-fn task_rows(state: &ShellState) -> Vec<LibraryRow> {
-    let mut rows = vec![make_row(
-        "task:browser",
-        "Browser",
-        "Shell process \u{00b7} Active",
-        "process",
-    )];
-    for profile in &state.profiles {
-        for ws in &profile.workspaces {
-            for tab in &ws.tabs {
-                let title = if tab.title.is_empty() {
-                    tab.url.as_str()
-                } else {
-                    tab.title.as_str()
-                };
-                rows.push(make_row(
-                    format!("task:tab:{}", tab.tab_id),
-                    title,
-                    format!("{} \u{00b7} {}", ws.name, tab.url),
-                    "process",
-                ));
-            }
-        }
-    }
-    rows
-}
-
-fn shortcut_rows() -> Vec<LibraryRow> {
-    vec![
-        make_row("key:new-tab", "New tab", "Ctrl T", "edit-key"),
-        make_row("key:copy-url", "Copy page URL", "Ctrl Shift C", "edit-key"),
-        make_row("key:pin", "Toggle pin", "Ctrl D", "edit-key"),
-        make_row("key:sidebar", "Toggle sidebar", "Ctrl Shift S", "edit-key"),
-        make_row(
-            "key:profile",
-            "Switch profile",
-            "Alt 1\u{2013}9",
-            "edit-key",
-        ),
-        make_row("key:palette", "Command palette", "Ctrl K", "edit-key"),
-    ]
-}
-
-fn about_rows(state: &ShellState) -> Vec<LibraryRow> {
-    let update_subtitle = match &state.update_ready {
-        Some((version, channel)) => format!("Update ready: {version} ({channel})"),
-        None => "Preview build".to_owned(),
-    };
-    vec![
-        make_row("about:version", "browsr", update_subtitle, "version"),
-        make_row(
-            "about:update",
-            "Check for updates",
-            "Verify latest release",
-            "update",
-        ),
-        make_row(
-            "about:licenses",
-            "Open-source licences",
-            "Third-party notices",
-            "licenses",
-        ),
-        make_row(
-            "about:notes",
-            "Release notes",
-            "What changed in this build",
-            "version",
-        ),
-    ]
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 #[cfg(test)]
@@ -1267,6 +696,23 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_library_page_scene(
+        route_id: &str,
+        state: &ShellState,
+        filter: &str,
+        scroll_y: u32,
+        rect: PixelRect,
+        palette: &ShellPalette,
+        painter: Option<&mut VectorPainter>,
+        accent: [u8; 4],
+    ) -> PageScene {
+        build_library_page_styled(
+            route_id, state, filter, scroll_y, rect, palette, painter, accent,
+        )
+        .0
     }
 
     #[test]
@@ -1314,7 +760,7 @@ mod tests {
         let rows = build_library_rows("bookmarks", &state, "");
         assert_eq!(rows.len(), 75);
 
-        let mid = compute_virtual_slice(rows.len(), 300, ROW_HEIGHT_PX, 3020);
+        let mid = compute_virtual_slice(rows.len(), 300, ROW_H, 3020);
         assert_eq!(mid.start, 50);
         assert_eq!(mid.first_row_y_offset, 20);
         assert_eq!(mid.end, 56);
@@ -1363,17 +809,17 @@ mod tests {
         let wide = compute_manager_layout(rect(1280, 720));
         assert!(!wide.nav_horizontal);
         assert_eq!(wide.nav_rect.width, 230);
-        assert!(wide.content_rect.width <= LIBRARY_MAX_W_PX);
+        assert!(wide.content_rect.width <= LIBRARY_MAX_W);
 
         let medium = compute_manager_layout(rect(1024, 720));
         assert!(!medium.nav_horizontal);
         assert_eq!(medium.nav_rect.width, 188);
-        assert!(medium.content_rect.width <= LIBRARY_MAX_W_PX);
+        assert!(medium.content_rect.width <= LIBRARY_MAX_W);
 
         let stacked = compute_manager_layout(rect(800, 720));
         assert!(stacked.nav_horizontal);
         assert_eq!(stacked.nav_rect.width, 800);
-        assert_eq!(stacked.nav_rect.height, NAV_STRIP_H_PX);
+        assert_eq!(stacked.nav_rect.height, NAV_COMPACT_H);
     }
 
     #[test]

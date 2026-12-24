@@ -9,24 +9,12 @@ mod app_events;
 mod app_input;
 mod app_windows;
 mod bookmarks;
-mod chrome;
-mod chrome_find_bar;
-mod chrome_font;
-mod chrome_font_vector;
-mod chrome_glyph_atlas;
-mod chrome_icons;
-mod chrome_overlays;
-mod chrome_overlays_extra;
-mod chrome_paint;
-mod chrome_permissions;
-mod chrome_sidebar;
-mod chrome_toolbar;
-mod chrome_vector;
 mod context_menu;
 mod control;
 mod daily_data;
 mod devtools;
 mod devtools_suite;
+mod dialog_paint;
 mod dialog_specs;
 mod dialogs;
 mod error;
@@ -48,6 +36,7 @@ mod rendr_bridge;
 mod route_nav;
 mod screenshots;
 mod session_journal;
+mod shell;
 mod sideband_bridge;
 mod svg_wgpu;
 mod text_input;
@@ -55,7 +44,7 @@ mod tokens;
 mod webgl2_wgpu;
 mod window_manager;
 
-pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
+pub use a11y::{build_shell_a11y_tree, pane_node_id, tab_node_id};
 pub use agent_sessions::{
     AGENT_ROUTES, ActionReceipt, AgentDenyReason, AgentLifecycle, AgentRouteSpec,
     AgentSessionController, AttachResult, ScopedGrant, agent_route_spec,
@@ -65,21 +54,6 @@ pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
 pub use bookmarks::{
     BookmarkEntry, BookmarkImportFormat, BookmarkImportReport, BookmarkImporter, MAX_IMPORT_BYTES,
     MAX_IMPORT_ENTRIES,
-};
-pub use chrome::{
-    ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout, hit_test_chrome,
-};
-pub use chrome_glyph_atlas::{
-    CachedGlyph, GlyphAtlas, GlyphKey, MAX_GLYPH_ATLAS_ENTRIES, OrloFontRole, TextRenderAudit,
-    apply_horizontal_fade_mask,
-};
-pub use chrome_icons::ChromeIcon;
-pub use chrome_paint::{
-    render_browser_frame, render_browser_frame_scaled, render_browser_frame_with_interaction,
-};
-pub use chrome_permissions::{
-    MAX_PENDING_PERMISSIONS_PER_TAB, PERMISSION_ALLOW_GUARD_MS, PendingPermissionPrompt,
-    PermissionQueue, StoredPermissionRow, monotonic_now_ms,
 };
 pub use context_menu::{
     ContextMenuAction, ContextMenuState, draw_context_menu, draw_context_menu_scaled,
@@ -151,6 +125,13 @@ pub use screenshots::{
     render_shot_scaled, showcase_shots, verify_dual_theme_pair,
 };
 pub use session_journal::{JournalSnapshot, JournalTab, JournalWorkspace, SessionJournal};
+pub use shell::{
+    CachedGlyph, GlyphAtlas, GlyphKey, MAX_GLYPH_ATLAS_ENTRIES, MAX_PENDING_PERMISSIONS_PER_TAB,
+    OrloFontRole, PERMISSION_ALLOW_GUARD_MS, PendingPermissionPrompt, PermissionQueue, PixelRect,
+    ShellHitTarget, ShellLayout, StoredPermissionRow, TextRenderAudit, UiIcon,
+    apply_horizontal_fade_mask, compute_shell_layout, hit_test_shell, monotonic_now_ms,
+    render_browser_frame, render_browser_frame_scaled, render_browser_frame_with_interaction,
+};
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 pub use svg_wgpu::{
     MAX_SVG_DIM, MAX_SVG_VERTICES, SVG_VERTEX_STRIDE, SVG_WGSL, SvgVertex, SvgWgpuPipeline,

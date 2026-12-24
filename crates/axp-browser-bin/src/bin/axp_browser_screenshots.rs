@@ -372,7 +372,7 @@ fn render_theme_shot(
     font_bytes: &[u8],
 ) -> Result<(RenderedShot, Option<String>), String> {
     let (state, _interaction) = (shot.builder)(theme);
-    let layout = compute_chrome_layout(&state, cli.width, cli.height);
+    let layout = compute_shell_layout(&state, cli.width, cli.height);
     let color_scheme = match theme {
         ThemeMode::Light => ColorScheme::Light,
         ThemeMode::Dark | ThemeMode::System => ColorScheme::Dark,
@@ -393,7 +393,7 @@ fn scale_px(v: u32, scale: f32) -> u32 {
 
 fn render_fixture(
     fixture: FixtureKind,
-    layout: &ChromeLayout,
+    layout: &ShellLayout,
     scale: f32,
     color_scheme: ColorScheme,
     font_bytes: &[u8],

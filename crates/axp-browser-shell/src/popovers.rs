@@ -1,12 +1,12 @@
 //! Popover menu positioning, declarative `map.js` specs, nested stack state, and painting.
 
-use crate::chrome::PixelRect;
-use crate::chrome_font_vector::{
-    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+use crate::shell::font_vector::{
+    UiFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
 };
-use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
+use crate::shell::icons::{UiIcon, draw_icon};
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::tokens::{
     DARK_TOKENS, ICON_STROKE_PX, LIGHT_TOKENS, RADIUS_CONTROL_PX, RADIUS_PANEL_PX,
 };
@@ -49,14 +49,14 @@ fn menu_header_height(spec: &MenuSpec) -> u32 {
     }
 }
 
-fn is_dark_palette(palette: &ChromePalette) -> bool {
+fn is_dark_palette(palette: &ShellPalette) -> bool {
     let luma = 0.2126 * f32::from(palette.bg[0])
         + 0.7152 * f32::from(palette.bg[1])
         + 0.0722 * f32::from(palette.bg[2]);
     luma < 128.0
 }
 
-fn accent_for_palette(palette: &ChromePalette) -> [u8; 4] {
+fn accent_for_palette(palette: &ShellPalette) -> [u8; 4] {
     if is_dark_palette(palette) {
         DARK_TOKENS.focus_ring
     } else {
@@ -152,7 +152,7 @@ pub enum MenuRowKind {
     /// Interactive command row with optional shortcut hint and submenu chevron.
     Action {
         /// Leading icon from the Browsr `24x24` icon set.
-        icon: ChromeIcon,
+        icon: UiIcon,
         /// Display label text.
         label: &'static str,
         /// Action or submenu target identifier matching `map.js`.
@@ -339,7 +339,7 @@ pub(crate) fn paint_popover_menu(
     scale: f32,
     spec: &MenuSpec,
     selected_idx: usize,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
 ) {
     if rect.width == 0 || rect.height == 0 || phys_w == 0 || phys_h == 0 {
         return;
@@ -420,7 +420,7 @@ pub(crate) fn paint_popover_menu(
                 if submenu {
                     draw_icon(
                         &mut painter,
-                        ChromeIcon::ChevronRight,
+                        UiIcon::ChevronRight,
                         f64::from(row_rect.x.saturating_add(row_rect.width).saturating_sub(14)),
                         cy,
                         MENU_CHEVRON_SIZE,
@@ -455,7 +455,7 @@ fn draw_popover_labels(
     s: f32,
     spec: &MenuSpec,
     _selected_idx: usize,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     _accent: [u8; 4],
 ) {
     let inner_x = rect.x.saturating_add(MENU_PAD_PX);
@@ -468,13 +468,20 @@ fn draw_popover_labels(
             scale_u32(cursor_y, s),
             scale_u32(header_h, s),
             MENU_HEADER_FONT_PX * s,
-            ChromeFont::Bold,
+            UiFont::Bold,
         );
         let header_max_w = rect.width.saturating_sub(MENU_HEADER_PAD_X_PX * 2);
         draw_text_styled(
-            buf, phys_w, phys_h, scale_u32(header_x, s), header_y,
-            scale_u32(header_max_w, s), MENU_HEADER_FONT_PX * s,
-            ChromeFont::Bold, palette.text, spec.title,
+            buf,
+            phys_w,
+            phys_h,
+            scale_u32(header_x, s),
+            header_y,
+            scale_u32(header_max_w, s),
+            MENU_HEADER_FONT_PX * s,
+            UiFont::Bold,
+            palette.text,
+            spec.title,
         );
         cursor_y = cursor_y.saturating_add(header_h);
     }
@@ -501,10 +508,10 @@ fn draw_popover_labels(
                     row_y_phys,
                     row_h_phys,
                     MENU_FONT_PX * s,
-                    ChromeFont::Regular,
+                    UiFont::Regular,
                 );
                 let sc_w_opt =
-                    shortcut.map(|sc| measure_text_styled(SHORTCUT_FONT_PX, ChromeFont::Mono, sc));
+                    shortcut.map(|sc| measure_text_styled(SHORTCUT_FONT_PX, UiFont::Mono, sc));
                 let shortcut_reserve = sc_w_opt.map_or(0, |w| w.saturating_add(16));
                 let trail_reserve =
                     if submenu { MENU_TRAIL_PAD_X } else { 12 }.saturating_add(shortcut_reserve);
@@ -520,7 +527,7 @@ fn draw_popover_labels(
                     label_y,
                     scale_u32(label_max_w, s),
                     MENU_FONT_PX * s,
-                    ChromeFont::Regular,
+                    UiFont::Regular,
                     text_color,
                     label,
                 );
@@ -534,7 +541,7 @@ fn draw_popover_labels(
                         row_y_phys,
                         row_h_phys,
                         SHORTCUT_FONT_PX * s,
-                        ChromeFont::Mono,
+                        UiFont::Mono,
                     );
                     draw_text_styled(
                         buf,
@@ -544,7 +551,7 @@ fn draw_popover_labels(
                         sc_y,
                         scale_u32(sc_w.saturating_add(4), s),
                         SHORTCUT_FONT_PX * s,
-                        ChromeFont::Mono,
+                        UiFont::Mono,
                         palette.text_muted,
                         sc,
                     );
@@ -706,7 +713,7 @@ mod tests {
         };
         let bg = [0xf7, 0xf9, 0xfa, 0xff];
         let fg = [0x14, 0x1a, 0x20, 0xff];
-        let palette = ChromePalette {
+        let palette = ShellPalette {
             bg,
             sidebar_bg: bg,
             sidebar_top: bg,

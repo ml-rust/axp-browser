@@ -1,8 +1,8 @@
 //! Data types describing showcase screenshot scenes, metrics, and rendered outputs.
 
-use crate::chrome::ChromeLayout;
 use crate::interaction::UiInteractionState;
 use crate::model::{ShellState, ThemeMode};
+use crate::shell::layout::ShellLayout;
 
 /// Content fixture rendered into the active web viewport by the screenshot generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,5 +65,5 @@ pub struct RenderedShot {
     /// Measured layout, luminance, and redaction invariants.
     pub metrics: ShotMetrics,
     /// Computed chrome and pane layout geometry for this frame.
-    pub layout: ChromeLayout,
+    pub layout: ShellLayout,
 }

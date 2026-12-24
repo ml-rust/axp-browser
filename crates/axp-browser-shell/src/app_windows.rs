@@ -9,16 +9,16 @@ use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::chrome::ChromeLayout;
-use crate::chrome_icons::build_browsr_window_icon;
-use crate::chrome_paint::render_browser_frame_scaled;
-use crate::chrome_vector::{blit_web_pane, clamp_scale_factor, scale_rect, scale_u32};
 use crate::control::ControlEndpoint;
 use crate::error::ShellError;
 use crate::gpu::GpuCompositor;
 use crate::interaction::UiInteractionState;
 use crate::model::ShellState;
 use crate::rendr_bridge::RendrShellCompositor;
+use crate::shell::icons::build_browsr_window_icon;
+use crate::shell::layout::ShellLayout;
+use crate::shell::paint::render_browser_frame_scaled;
+use crate::shell::vector::{blit_web_pane, clamp_scale_factor, scale_rect, scale_u32};
 use crate::sideband_bridge::SidebandEndpoint;
 use crate::tokens::{resolve_theme_mode, tokens_for_theme};
 use crate::window_manager::{ShellWindowId, WindowManager};
@@ -99,7 +99,7 @@ pub(super) fn close_secondary_window(
 /// Compute the clamped physical [`DamageRect`] covering `layout.content` within `(phys_w, phys_h)`.
 #[must_use]
 pub(super) fn content_damage_rect(
-    layout: &ChromeLayout,
+    layout: &ShellLayout,
     phys_w: u32,
     phys_h: u32,
     scale: f32,
@@ -123,7 +123,7 @@ pub(super) struct FrameCompositeIo<'a> {
     pub(super) system_dark: bool,
     pub(super) latest_web_frame: Option<&'a (u32, u32, Vec<u8>)>,
     pub(super) cached_chrome: &'a mut Option<(u32, u32, Vec<u8>)>,
-    pub(super) last_layout: &'a mut Option<ChromeLayout>,
+    pub(super) last_layout: &'a mut Option<ShellLayout>,
     pub(super) rendr_compositor: &'a mut Option<RendrShellCompositor>,
     pub(super) compositor: Option<&'a mut GpuCompositor>,
     pub(super) web_pane_generation: u64,
@@ -137,7 +137,7 @@ fn rasterize_or_blit_frame(
     scale: f32,
     web_pane: Option<(u32, u32, &[u8])>,
     effective_theme: crate::model::ThemeMode,
-) -> Result<(ChromeLayout, Vec<u8>), ShellError> {
+) -> Result<(ShellLayout, Vec<u8>), ShellError> {
     if io.web_pane_only
         && let Some(layout) = io.last_layout.clone()
         && let Some((cw, ch, cached)) = io.cached_chrome.as_ref()

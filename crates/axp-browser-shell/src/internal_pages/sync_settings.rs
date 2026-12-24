@@ -2,10 +2,10 @@
 
 use axp_browser_proto::{SETTINGS_URL, SettingsCategory};
 
-use crate::chrome::PixelRect;
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
 use crate::model::ShellState;
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::VectorPainter;
 
 use super::actions::InternalHitTarget;
 use super::widgets::{PageScene, build_toggle_row, paint_option_card};
@@ -155,7 +155,7 @@ pub(super) fn build_sync_panel(
     x: u32,
     mut y: u32,
     w: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let sync = &state.sync_ui;
@@ -251,7 +251,7 @@ fn build_sync_backend_cards(
     x: u32,
     mut y: u32,
     w: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) -> u32 {
     scene.text(x, y, w, 1, palette.text_muted, "SYNC BACKEND");
@@ -305,7 +305,7 @@ pub(super) fn build_downloads_panel(
     x: u32,
     mut y: u32,
     w: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let dir_label = state

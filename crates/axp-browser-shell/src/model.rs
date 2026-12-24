@@ -12,8 +12,6 @@ use axp_browser_proto::{
 use crate::{
     ai_drawer::AiDrawerState,
     bookmarks::BookmarkEntry,
-    chrome::PixelRect,
-    chrome_permissions::{PermissionQueue, StoredPermissionRow},
     context_menu::ContextMenuState,
     daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry},
     devtools::DevToolsState,
@@ -21,6 +19,8 @@ use crate::{
     internal_pages::SyncSettingsUiState,
     palette::CommandPalette,
     route_nav::{RouteNavState, Scope},
+    shell::layout::PixelRect,
+    shell::permissions::{PermissionQueue, StoredPermissionRow},
     tokens::{ProfileSwitcherState, derive_initials, derive_tint_rgb},
 };
 

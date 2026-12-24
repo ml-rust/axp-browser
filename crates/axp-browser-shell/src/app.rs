@@ -31,7 +31,6 @@ use crate::app_windows::{
     close_secondary_window, composite_and_upload_frame, create_secondary_window,
     resolved_control_endpoint, resolved_sideband_endpoint,
 };
-use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::control::ControlSender;
 use crate::error::ShellError;
 use crate::file_dialog::{
@@ -43,6 +42,7 @@ use crate::internal_pages::is_internal_url;
 use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, handle_omnibox_key};
 use crate::rendr_bridge::RendrShellCompositor;
+use crate::shell::layout::{ShellHitTarget, ShellLayout, hit_test_shell};
 use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
 use crate::window_manager::{ShellWindowId, WindowManager};
 
@@ -67,7 +67,7 @@ pub struct ShellApp {
     cached_chrome: Option<(u32, u32, Vec<u8>)>,
     web_pane_generation: u64,
     last_uploaded_generation: Option<u64>,
-    last_layout: Option<ChromeLayout>,
+    last_layout: Option<ShellLayout>,
     chrome_dirty: bool,
     last_upload_skipped: bool,
     interaction: UiInteractionState,
@@ -257,10 +257,10 @@ impl ShellApp {
         self.state.context_menu.viewport = Some((w, h));
     }
 
-    fn hit_test_pointer(&self, phys_x: f64, phys_y: f64) -> Option<ChromeHitTarget> {
+    fn hit_test_pointer(&self, phys_x: f64, phys_y: f64) -> Option<ShellHitTarget> {
         let layout = self.last_layout.as_ref()?;
         let (cx, cy) = self.transform.physical_to_css(phys_x as f32, phys_y as f32);
-        Some(hit_test_chrome(layout, cx, cy))
+        Some(hit_test_shell(layout, cx, cy))
     }
 
     fn handle_key_event(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
@@ -406,7 +406,7 @@ impl ShellApp {
                 return;
             }
         }
-        if let ChromeHitTarget::ContentPane {
+        if let ShellHitTarget::ContentPane {
             local_x, local_y, ..
         } = hit
         {
@@ -418,7 +418,7 @@ impl ShellApp {
         }
     }
 
-    fn dispatch_chrome_left_click(&mut self, hit: ChromeHitTarget) {
+    fn dispatch_chrome_left_click(&mut self, hit: ShellHitTarget) {
         match apply_chrome_left_click(&mut self.state, hit) {
             ChromeClickOutcome::None => {}
             ChromeClickOutcome::Redraw => self.request_redraw_with_chrome(),
@@ -688,7 +688,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 if self.interaction.update_hover(hit.as_ref()) {
                     self.request_redraw_with_chrome();
                 }
-                if let Some(ChromeHitTarget::ContentPane {
+                if let Some(ShellHitTarget::ContentPane {
                     local_x, local_y, ..
                 }) = hit
                 {

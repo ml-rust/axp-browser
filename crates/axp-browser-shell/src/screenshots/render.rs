@@ -5,12 +5,12 @@ use axp_browser_present::{
 };
 use axp_browser_ui::{UiSensitiveReason, build_chrome_control_tree};
 
-use crate::chrome::{ChromeLayout, PixelRect, layout_input_from_shell};
-use crate::chrome_paint::render_browser_frame_scaled;
-use crate::chrome_vector::{clamp_scale_factor, scale_rect, scale_u32};
 use crate::error::ShellError;
 use crate::model::ThemeMode;
 use crate::screenshots::spec::{FixtureKind, RenderedShot, ShotMetrics, ShowcaseShot};
+use crate::shell::layout::{PixelRect, ShellLayout, layout_input_from_shell};
+use crate::shell::paint::render_browser_frame_scaled;
+use crate::shell::vector::{clamp_scale_factor, scale_rect, scale_u32};
 use crate::tokens::{tokens_for_theme, wcag_contrast_ratio};
 
 const MAX_TOP_BAR_PX: u32 = 96;
@@ -171,7 +171,7 @@ pub fn verify_dual_theme_pair(
 
 fn check_layout_budget(
     shot: &ShowcaseShot,
-    layout: &ChromeLayout,
+    layout: &ShellLayout,
     top_bar_px: u32,
     viewport_area_ratio: f64,
 ) -> Result<(), ShellError> {
@@ -293,7 +293,7 @@ fn verify_redacted_pixels(
 fn check_web_pane_fidelity(
     slug: &str,
     min_fidelity: f64,
-    layout: &ChromeLayout,
+    layout: &ShellLayout,
     content: PixelRect,
     frame_w: u32,
     scale: f32,

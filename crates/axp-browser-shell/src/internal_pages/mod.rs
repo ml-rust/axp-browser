@@ -2,10 +2,12 @@
 
 mod actions;
 mod diagnostics_pages;
+mod legacy_settings;
+mod library_data;
 mod library_pages;
+mod manager_ui;
 mod managers;
 mod onboarding;
-mod privacy_panel;
 mod render;
 mod settings_pages;
 mod settings_specs;

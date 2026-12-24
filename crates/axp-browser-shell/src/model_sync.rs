@@ -7,7 +7,6 @@ use axp_browser_proto::{
 };
 
 use crate::ai_drawer::AiDrawerState;
-use crate::chrome_permissions::PermissionQueue;
 use crate::context_menu::ContextMenuState;
 use crate::devtools::DevToolsState;
 use crate::internal_pages::SyncSettingsUiState;
@@ -17,6 +16,7 @@ use crate::model::{
 };
 use crate::palette::CommandPalette;
 use crate::route_nav::RouteNavState;
+use crate::shell::permissions::PermissionQueue;
 use crate::tokens::{ProfileSwitcherState, derive_initials, derive_tint_rgb};
 
 impl ShellState {

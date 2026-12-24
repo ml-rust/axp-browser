@@ -5,7 +5,7 @@ use vello_cpu::kurbo::{Affine, BezPath, Cap, Circle, Join, Rect, RoundedRect, Sh
 use vello_cpu::peniko::{Fill, Gradient, ImageAlphaType};
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
-use crate::chrome::PixelRect;
+use crate::shell::layout::PixelRect;
 
 /// Clamp a HiDPI display scale factor into `0.5..=4.0`, defaulting invalid values to `1.0`.
 #[must_use]

@@ -2,16 +2,16 @@
 
 use axp_browser_proto::{ShieldMode, ThemePreference};
 
-use crate::chrome::PixelRect;
-use crate::chrome_font_vector::ChromeFont;
-use crate::chrome_icons::draw_browsr_logo;
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
 use crate::model::{ShellState, ThemeMode};
+use crate::shell::font_vector::UiFont;
+use crate::shell::icons::draw_browsr_logo;
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::VectorPainter;
 use crate::tokens::RADIUS_CONTROL_PX;
 
 use super::actions::InternalHitTarget;
-use super::settings_pages::{StyledLabel, emit_text, emit_text_centered};
+use super::manager_ui::{StyledLabel, emit_text, emit_text_centered};
 use super::widgets::PageScene;
 
 const CARD_MAX_W_PX: u32 = 480;
@@ -236,7 +236,7 @@ struct CardLayout {
     cta: PixelRect,
 }
 
-fn is_dark_palette(palette: &ChromePalette) -> bool {
+fn is_dark_palette(palette: &ShellPalette) -> bool {
     let luma = 0.2126 * f32::from(palette.bg[0])
         + 0.7152 * f32::from(palette.bg[1])
         + 0.0722 * f32::from(palette.bg[2]);
@@ -299,7 +299,7 @@ fn compute_card_layout(rect: PixelRect, cta_label: &str, has_detail: bool) -> Ca
         .saturating_add(BODY_H_PX)
         .saturating_add(detail_extra)
         .saturating_add(FOOTER_TOP_GAP_PX);
-    let text_w = crate::chrome_font_vector::measure_text_width(cta_label, 1.0).ceil() as u32;
+    let text_w = crate::shell::font_vector::measure_text_width(cta_label, 1.0).ceil() as u32;
     let cta_w = CTA_MIN_W_PX
         .max(text_w.saturating_add(36))
         .min(inner_w.max(1));
@@ -358,7 +358,7 @@ fn step_detail_summary(step_id: &str, ob: &OnboardingState) -> Option<String> {
     }
 }
 
-fn frosted_panel_color(palette: &ChromePalette) -> [u8; 4] {
+fn frosted_panel_color(palette: &ShellPalette) -> [u8; 4] {
     [
         palette.omnibox_bg[0],
         palette.omnibox_bg[1],
@@ -391,7 +391,7 @@ pub(super) fn paint_onboarding_card(
     route_id: &str,
     ob: &OnboardingState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let fallback_id = ONBOARDING_ROUTES
@@ -443,7 +443,7 @@ pub(super) fn build_onboarding_scene_styled(
     route_id: &str,
     ob: &OnboardingState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) -> (PageScene, Vec<StyledLabel>) {
     let fallback_id = ONBOARDING_ROUTES
@@ -471,7 +471,7 @@ pub(super) fn build_onboarding_scene_styled(
         wordmark_y,
         layout.inner_w.saturating_sub(42),
         22.0,
-        ChromeFont::Bold,
+        UiFont::Bold,
         accent,
         "browsr",
     );
@@ -483,7 +483,7 @@ pub(super) fn build_onboarding_scene_styled(
         layout.title_y,
         layout.inner_w,
         34.0,
-        ChromeFont::Bold,
+        UiFont::Bold,
         palette.text,
         spec.title,
     );
@@ -495,7 +495,7 @@ pub(super) fn build_onboarding_scene_styled(
         layout.body_y,
         layout.inner_w,
         14.0,
-        ChromeFont::Regular,
+        UiFont::Regular,
         palette.text_muted,
         spec.body,
     );
@@ -508,7 +508,7 @@ pub(super) fn build_onboarding_scene_styled(
             layout.detail_y,
             layout.inner_w,
             13.0,
-            ChromeFont::Regular,
+            UiFont::Regular,
             palette.text,
             detail,
         );
@@ -520,7 +520,7 @@ pub(super) fn build_onboarding_scene_styled(
             &mut styled,
             layout.skip,
             13.5,
-            ChromeFont::Regular,
+            UiFont::Regular,
             palette.text_muted,
             SKIP_LABEL,
         );
@@ -531,7 +531,7 @@ pub(super) fn build_onboarding_scene_styled(
         &mut styled,
         layout.cta,
         14.0,
-        ChromeFont::SemiBold,
+        UiFont::SemiBold,
         palette.on_accent,
         spec.cta_label,
     );
@@ -544,7 +544,7 @@ pub(super) fn build_onboarding_scene(
     route_id: &str,
     ob: &OnboardingState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
 ) -> PageScene {
     build_onboarding_scene_styled(route_id, ob, rect, palette, palette.text).0
 }

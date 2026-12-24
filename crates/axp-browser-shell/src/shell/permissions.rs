@@ -5,11 +5,11 @@ use std::time::Instant;
 
 use axp_browser_proto::{PermissionDecision, PermissionKind, ShellControlCommand};
 
-use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::model::ShellState;
+use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
 
 const PERMISSION_BAR_H: u32 = 36;
 const PERMISSION_BTN_H: u32 = 24;
@@ -233,7 +233,7 @@ pub(crate) fn paint_permission_infobar(
     state: &ShellState,
     width: u32,
     top_y: f32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     now_ms: u64,
 ) {
@@ -283,7 +283,7 @@ pub(crate) fn paint_permission_infobar_labels(
     logical_w: u32,
     state: &ShellState,
     top_y: f32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     now_ms: u64,
     s: f32,
 ) {
@@ -479,7 +479,7 @@ pub(crate) fn paint_status_banners(
     state: &ShellState,
     width: u32,
     top_y: f32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let (update, autoplay) = status_banner_rects(state, width, top_y);
@@ -500,7 +500,7 @@ pub(crate) fn paint_status_banner_labels(
     height: u32,
     state: &ShellState,
     top_y: f32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     s: f32,
 ) {
     let mut y = if top_y.is_finite() && top_y >= 0.0 {
@@ -548,7 +548,7 @@ pub(crate) fn draw_permission_and_status_bars(
     height: u32,
     state: &ShellState,
     top_y: f32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     scale: f32,
 ) {

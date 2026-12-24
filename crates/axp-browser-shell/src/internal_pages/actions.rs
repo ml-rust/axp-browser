@@ -9,8 +9,8 @@ use axp_browser_proto::{
     WELCOME_URL, save_settings,
 };
 
-use crate::chrome::PixelRect;
 use crate::model::{ShellState, SidebarMode, ThemeMode};
+use crate::shell::layout::PixelRect;
 use crate::tokens::derive_tint_rgb;
 
 use crate::exceptions::exception_spec;

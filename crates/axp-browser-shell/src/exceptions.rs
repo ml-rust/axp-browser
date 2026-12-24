@@ -2,13 +2,13 @@
 
 use std::collections::VecDeque;
 
-use crate::chrome::PixelRect;
-use crate::chrome_font_vector::{
-    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+use crate::shell::font_vector::{
+    UiFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
 };
-use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
+use crate::shell::icons::{UiIcon, draw_icon};
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::tokens::{
     DARK_TOKENS, ICON_STROKE_PX, LIGHT_TOKENS, RADIUS_CONTROL_PX, RADIUS_PANEL_PX,
 };
@@ -60,7 +60,7 @@ pub struct ExceptionSpec {
     /// Target route activated when the recovery CTA is invoked.
     pub target_route: &'static str,
     /// Chrome vector icon representing the exception state.
-    pub icon: ChromeIcon,
+    pub icon: UiIcon,
 }
 
 const EXCEPTION_SPECS: &[ExceptionSpec] = &[
@@ -70,7 +70,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Check your Wi-Fi or cable, then try again.",
         cta_label: "Retry",
         target_route: "reload",
-        icon: ChromeIcon::WifiOff,
+        icon: UiIcon::WifiOff,
     },
     ExceptionSpec {
         id: "dns",
@@ -78,7 +78,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Check the spelling of lake.example. The DNS server returned no address.",
         cta_label: "Edit address",
         target_route: "editurl",
-        icon: ChromeIcon::Globe,
+        icon: UiIcon::Globe,
     },
     ExceptionSpec {
         id: "timeout",
@@ -86,7 +86,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "lake.example did not respond within 30 seconds.",
         cta_label: "Retry",
         target_route: "reload",
-        icon: ChromeIcon::Reload,
+        icon: UiIcon::Reload,
     },
     ExceptionSpec {
         id: "invalid",
@@ -94,7 +94,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "The certificate expired yesterday. No data was sent.",
         cta_label: "View details",
         target_route: "cert-warning",
-        icon: ChromeIcon::ShieldOutline,
+        icon: UiIcon::ShieldOutline,
     },
     ExceptionSpec {
         id: "blocked",
@@ -102,7 +102,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "This site matches a blocked rule in Personal.",
         cta_label: "Review privacy rules",
         target_route: "privacy",
-        icon: ChromeIcon::Shield,
+        icon: UiIcon::Shield,
     },
     ExceptionSpec {
         id: "crash",
@@ -110,7 +110,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Your other tabs are still open.",
         cta_label: "Reload tab",
         target_route: "reload",
-        icon: ChromeIcon::Reload,
+        icon: UiIcon::Reload,
     },
     ExceptionSpec {
         id: "recovery",
@@ -118,7 +118,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "The previous session ended unexpectedly.",
         cta_label: "Review tabs",
         target_route: "restore",
-        icon: ChromeIcon::LayoutGrid,
+        icon: UiIcon::LayoutGrid,
     },
     ExceptionSpec {
         id: "oom",
@@ -126,7 +126,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Close unused pages or check which tabs are using memory.",
         cta_label: "View processes",
         target_route: "tasks",
-        icon: ChromeIcon::Activity,
+        icon: UiIcon::Activity,
     },
     ExceptionSpec {
         id: "extension-error",
@@ -134,7 +134,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Tracker guard failed to start. Review access or disable it.",
         cta_label: "Manage extensions",
         target_route: "extensions",
-        icon: ChromeIcon::Puzzle,
+        icon: UiIcon::Puzzle,
     },
     ExceptionSpec {
         id: "download-error",
@@ -142,7 +142,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Survey.zip · The connection closed at 6.1 MB.",
         cta_label: "Retry download",
         target_route: "download-progress",
-        icon: ChromeIcon::Download,
+        icon: UiIcon::Download,
     },
     ExceptionSpec {
         id: "empty",
@@ -150,7 +150,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Pages you bookmark will appear in this profile.",
         cta_label: "Open a new tab",
         target_route: "home",
-        icon: ChromeIcon::Star,
+        icon: UiIcon::Star,
     },
     ExceptionSpec {
         id: "skeleton",
@@ -158,7 +158,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Fetching the session index.",
         cta_label: "Cancel",
         target_route: "home",
-        icon: ChromeIcon::SlidersHorizontal,
+        icon: UiIcon::SlidersHorizontal,
     },
     ExceptionSpec {
         id: "agent-error",
@@ -166,7 +166,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Session AX-084 stopped responding. Actions are paused. Check access before reconnecting.",
         cta_label: "Review connection",
         target_route: "connect",
-        icon: ChromeIcon::Activity,
+        icon: UiIcon::Activity,
     },
 ];
 
@@ -275,7 +275,7 @@ impl ToastQueue {
     }
 }
 
-fn accent_for_palette(palette: &ChromePalette) -> [u8; 4] {
+fn accent_for_palette(palette: &ShellPalette) -> [u8; 4] {
     if palette.bg[0] < 128 {
         DARK_TOKENS.focus_ring
     } else {
@@ -292,14 +292,14 @@ fn toast_rect(viewport: PixelRect, toast: &ToastItem) -> Option<PixelRect> {
         return None;
     }
 
-    let msg_w = measure_text_styled(TOAST_FONT_PX, ChromeFont::Medium, &toast.message);
+    let msg_w = measure_text_styled(TOAST_FONT_PX, UiFont::Medium, &toast.message);
     let action_w = toast
         .action_label
         .as_deref()
         .map(|label| {
             TOAST_ACTION_GAP.saturating_add(measure_text_styled(
                 TOAST_FONT_PX,
-                ChromeFont::SemiBold,
+                UiFont::SemiBold,
                 label,
             ))
         })
@@ -341,7 +341,7 @@ fn draw_toast_styled(
     phys_h: u32,
     args: ToastTextArgs,
     font_px: f32,
-    font: ChromeFont,
+    font: UiFont,
     text: &str,
 ) {
     if args.max_w == 0 || text.is_empty() {
@@ -369,7 +369,7 @@ pub(crate) fn paint_toast(
     viewport: PixelRect,
     scale: f32,
     toast: &ToastItem,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
 ) {
     if phys_w == 0 || phys_h == 0 || buf.is_empty() {
         return;
@@ -392,7 +392,7 @@ pub(crate) fn paint_toast(
     let icon_cy = f64::from(card.y) + f64::from(card.height) * 0.5;
     draw_icon(
         &mut painter,
-        ChromeIcon::Check,
+        UiIcon::Check,
         icon_cx,
         icon_cy,
         TOAST_ICON_SIZE,
@@ -417,14 +417,14 @@ pub(crate) fn paint_toast(
         .action_label
         .as_deref()
         .map(|label| {
-            let aw = measure_text_styled(TOAST_FONT_PX, ChromeFont::SemiBold, label)
+            let aw = measure_text_styled(TOAST_FONT_PX, UiFont::SemiBold, label)
                 .min(right_edge.saturating_sub(msg_x));
             let ax = right_edge.saturating_sub(aw);
             let ay = vertical_center_text_y(
                 card_y_phys,
                 card_h_phys,
                 TOAST_FONT_PX * s,
-                ChromeFont::SemiBold,
+                UiFont::SemiBold,
             );
             draw_text_styled(
                 buf,
@@ -434,7 +434,7 @@ pub(crate) fn paint_toast(
                 ay,
                 scale_u32(aw.saturating_add(4), s),
                 TOAST_FONT_PX * s,
-                ChromeFont::SemiBold,
+                UiFont::SemiBold,
                 accent,
                 label,
             );
@@ -446,12 +446,8 @@ pub(crate) fn paint_toast(
         .saturating_sub(msg_x)
         .saturating_sub(action_reserve);
     if msg_max_w > 0 && !toast.message.is_empty() {
-        let msg_y = vertical_center_text_y(
-            card_y_phys,
-            card_h_phys,
-            TOAST_FONT_PX * s,
-            ChromeFont::Regular,
-        );
+        let msg_y =
+            vertical_center_text_y(card_y_phys, card_h_phys, TOAST_FONT_PX * s, UiFont::Regular);
         draw_text_styled(
             buf,
             phys_w,
@@ -460,7 +456,7 @@ pub(crate) fn paint_toast(
             msg_y,
             scale_u32(msg_max_w, s),
             TOAST_FONT_PX * s,
-            ChromeFont::Regular,
+            UiFont::Regular,
             palette.text,
             &toast.message,
         );
@@ -488,7 +484,7 @@ struct ExceptionStackLayout {
     secondary_btn: PixelRect,
 }
 
-fn semantic_exception_color(id: &str, palette: &ChromePalette, accent: [u8; 4]) -> [u8; 4] {
+fn semantic_exception_color(id: &str, palette: &ShellPalette, accent: [u8; 4]) -> [u8; 4] {
     let luma = 0.2126 * f32::from(palette.bg[0])
         + 0.7152 * f32::from(palette.bg[1])
         + 0.0722 * f32::from(palette.bg[2]);
@@ -535,10 +531,10 @@ fn compute_exception_layout(
     let title_y = badge.y.saturating_add(EXC_BADGE_SIZE).saturating_add(20);
     let body_y = title_y.saturating_add(34).saturating_add(10);
     let btn_y = body_y.saturating_add(24).saturating_add(26);
-    let primary_w = measure_text_styled(EXC_BTN_FONT_PX, ChromeFont::SemiBold, cta_label)
+    let primary_w = measure_text_styled(EXC_BTN_FONT_PX, UiFont::SemiBold, cta_label)
         .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
         .clamp(96, inner_w);
-    let secondary_w = measure_text_styled(EXC_BTN_FONT_PX, ChromeFont::Regular, secondary_label)
+    let secondary_w = measure_text_styled(EXC_BTN_FONT_PX, UiFont::Regular, secondary_label)
         .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
         .clamp(96, inner_w);
     let primary_btn = PixelRect {
@@ -577,7 +573,7 @@ pub(crate) fn paint_exception_page(
     viewport: PixelRect,
     scale: f32,
     spec: ExceptionSpec,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     if phys_w == 0 || phys_h == 0 || buf.is_empty() {
@@ -597,7 +593,7 @@ pub(crate) fn paint_exception_page(
     if spec.id == "offline" {
         draw_icon(
             &mut painter,
-            ChromeIcon::WifiOff,
+            UiIcon::WifiOff,
             icon_cx,
             icon_cy,
             f64::from(EXC_BADGE_SIZE),
@@ -634,7 +630,7 @@ pub(crate) fn paint_exception_page(
             color: palette.text,
         },
         EXC_TITLE_FONT_PX,
-        ChromeFont::Bold,
+        UiFont::Bold,
         spec.title,
     );
     draw_toast_styled(
@@ -649,7 +645,7 @@ pub(crate) fn paint_exception_page(
             color: palette.text_muted,
         },
         EXC_BODY_FONT_PX,
-        ChromeFont::Regular,
+        UiFont::Regular,
         spec.body,
     );
 
@@ -660,7 +656,7 @@ pub(crate) fn paint_exception_page(
         layout.primary_btn,
         s,
         palette.on_accent,
-        ChromeFont::SemiBold,
+        UiFont::SemiBold,
         spec.cta_label,
     );
     draw_centered_button_label(
@@ -670,7 +666,7 @@ pub(crate) fn paint_exception_page(
         layout.secondary_btn,
         s,
         palette.text,
-        ChromeFont::Regular,
+        UiFont::Regular,
         secondary_label,
     );
 }
@@ -683,7 +679,7 @@ fn draw_centered_button_label(
     rect: PixelRect,
     scale: f32,
     color: [u8; 4],
-    font: ChromeFont,
+    font: UiFont,
     label: &str,
 ) {
     let text_w = measure_text_styled(EXC_BTN_FONT_PX * scale, font, label);
@@ -715,8 +711,8 @@ mod tests {
     use super::*;
     use crate::tokens::DARK_TOKENS;
 
-    fn test_dark_palette() -> ChromePalette {
-        ChromePalette {
+    fn test_dark_palette() -> ShellPalette {
+        ShellPalette {
             bg: DARK_TOKENS.shell,
             sidebar_bg: DARK_TOKENS.shell,
             sidebar_top: DARK_TOKENS.shell,
