@@ -30,6 +30,23 @@ pub const CRASHED_SITE_ERROR_HTML: &str = "<!doctype html><body>Site process cra
 /// renderer-local main frame IDs.
 const FIRST_OOPIF_FRAME_ID: u64 = 1_000_000;
 
+fn filter_cross_site_referrer(referrer: &str, target_url: &str) -> String {
+    let Ok(ref_url) = url::Url::parse(referrer) else {
+        return String::new();
+    };
+    if !matches!(ref_url.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let is_downgrade = ref_url.scheme() == "https"
+        && url::Url::parse(target_url)
+            .ok()
+            .is_some_and(|t| t.scheme() == "http");
+    if is_downgrade {
+        return String::new();
+    }
+    format!("{}/", ref_url.origin().ascii_serialization())
+}
+
 /// Routing decision for a child `<iframe>` document relative to its parent document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OopifRouteDecision {
@@ -520,6 +537,7 @@ impl OopifProcessPoolBridge {
         let Some((adapter, pid)) = adapter_opt else {
             return Err(HostError::TransportClosed);
         };
+        let filtered_referrer = filter_cross_site_referrer(referrer, final_url);
         match adapter
             .open_url_with_html_direct(
                 tab_id,
@@ -528,7 +546,7 @@ impl OopifProcessPoolBridge {
                 parent_frame_id,
                 parent_length,
                 viewport_size,
-                referrer,
+                &filtered_referrer,
                 final_url,
                 html,
             )

@@ -463,6 +463,15 @@ pub(crate) fn element_get_content_document(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
+    let is_remote = with_bridge(vm, |st| {
+        st.frame_tree
+            .frame_id_for_parent_slot(h.doc_id, h.slot)
+            .and_then(|fid| st.frame_tree.node(fid))
+            .is_some_and(|n| n.remote_process || !st.frame_tree.is_local_frame(n.frame_id))
+    })?;
+    if is_remote {
+        return Ok(js_null());
+    }
     let doc_id = resolve_child_doc_id(vm, h.doc_id, h.slot);
     let same_origin = with_bridge(vm, |st| {
         st.frame_tree
