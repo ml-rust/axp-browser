@@ -14,8 +14,7 @@ use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit
 use crate::chrome_font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_5x7};
 
 /// Embedded OrloSans Regular TrueType font used for desktop chrome labels.
-static ORLO_SANS_REGULAR: &[u8] =
-    include_bytes!("../../axp-browser-engine-core/assets/fonts/orlo/OrloSans-Regular.ttf");
+static ORLO_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/orlo/OrloSans-Regular.ttf");
 
 /// Cached parsed [`FontRef`] for `OrloSans-Regular.ttf`.
 static EMBEDDED_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();

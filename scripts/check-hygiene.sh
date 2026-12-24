@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 python3 - <<'PY'
+import hashlib
 import pathlib
 import re
 import sys
@@ -716,6 +717,52 @@ if PROVIDER_DIR.is_dir():
                         f"{rel}:{lineno}: direct `{token}` access is forbidden in provider "
                         f"files (delegate through `BrowserCommandService`)"
                     )
+
+# (e) Orlo font asset SHA-256 parity between engine-core and shell
+ORLO_CORE_DIR = CRATES_DIR / "axp-browser-engine-core" / "assets" / "fonts" / "orlo"
+ORLO_SHELL_DIR = CRATES_DIR / "axp-browser-shell" / "assets" / "fonts" / "orlo"
+if not ORLO_CORE_DIR.is_dir():
+    errors.append(f"{ORLO_CORE_DIR.relative_to(ROOT)}: missing Orlo font asset directory")
+elif not ORLO_SHELL_DIR.is_dir():
+    errors.append(f"{ORLO_SHELL_DIR.relative_to(ROOT)}: missing Orlo font asset directory")
+else:
+    core_files = {
+        p.relative_to(ORLO_CORE_DIR): p
+        for p in sorted(ORLO_CORE_DIR.rglob("*"))
+        if p.is_file()
+    }
+    shell_files = {
+        p.relative_to(ORLO_SHELL_DIR): p
+        for p in sorted(ORLO_SHELL_DIR.rglob("*"))
+        if p.is_file()
+    }
+    if set(core_files) != set(shell_files):
+        missing_in_shell = sorted(str(p) for p in set(core_files) - set(shell_files))
+        missing_in_core = sorted(str(p) for p in set(shell_files) - set(core_files))
+        errors.append(
+            f"Orlo font asset file lists differ "
+            f"(missing in shell: {missing_in_shell}, missing in core: {missing_in_core})"
+        )
+    for rel_font in sorted(set(core_files) & set(shell_files)):
+        core_sha = hashlib.sha256(core_files[rel_font].read_bytes()).hexdigest()
+        shell_sha = hashlib.sha256(shell_files[rel_font].read_bytes()).hexdigest()
+        if core_sha != shell_sha:
+            errors.append(
+                f"Orlo font asset SHA-256 mismatch for `{rel_font}`: "
+                f"core={core_sha} shell={shell_sha}"
+            )
+
+# (f) Ban cross-crate `include_bytes!("../../` under crates/*/src/**/*.rs
+for rs_file in sorted(CRATES_DIR.glob("*/src/**/*.rs")):
+    rel = rs_file.relative_to(ROOT)
+    raw_lines = rs_file.read_text(encoding="utf-8").splitlines()
+    for lineno, line in enumerate(raw_lines, start=1):
+        if line.strip().startswith("//"):
+            continue
+        if 'include_bytes!("../../' in line:
+            errors.append(
+                f"{rel}:{lineno}: cross-crate `include_bytes!(\"../../` is forbidden"
+            )
 
 # 3. Public-doc hygiene
 PUBLIC_DOCS = [
