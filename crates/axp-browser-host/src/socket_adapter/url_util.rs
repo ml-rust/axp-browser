@@ -286,3 +286,153 @@ pub(crate) fn prepare_subresource_request_headers(
     }
     req_headers
 }
+
+pub(crate) const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
+
+pub(crate) struct FetchedSubresource {
+    pub(crate) request_id: Option<u64>,
+    pub(crate) kind: axp_browser_ipc::WireSubresourceKind,
+    pub(crate) raw_url: String,
+    pub(crate) status: u16,
+    pub(crate) content_type: Option<String>,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) cache_headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) method: Option<String>,
+    pub(crate) body_hash: Option<String>,
+    pub(crate) credentials: Option<axp_browser_ipc::WireCredentialsMode>,
+    pub(crate) timed_out: bool,
+}
+
+pub(crate) fn failed_fetch_subresource(
+    request_id: Option<u64>,
+    raw_url: String,
+    method: String,
+    body_hash: Option<String>,
+    credentials: axp_browser_ipc::WireCredentialsMode,
+    timed_out: bool,
+) -> FetchedSubresource {
+    FetchedSubresource {
+        request_id,
+        kind: axp_browser_ipc::WireSubresourceKind::Fetch,
+        raw_url,
+        status: 0,
+        content_type: None,
+        headers: Vec::new(),
+        cache_headers: Vec::new(),
+        body: Vec::new(),
+        method: Some(method),
+        body_hash,
+        credentials: Some(credentials),
+        timed_out,
+    }
+}
+
+pub(crate) fn failed_script_subresource(raw_url: String, status: u16) -> FetchedSubresource {
+    FetchedSubresource {
+        request_id: None,
+        kind: axp_browser_ipc::WireSubresourceKind::Script,
+        raw_url,
+        status,
+        content_type: None,
+        headers: Vec::new(),
+        cache_headers: Vec::new(),
+        body: Vec::new(),
+        method: None,
+        body_hash: None,
+        credentials: None,
+        timed_out: false,
+    }
+}
+
+pub(crate) fn fail_subresource_outcome(
+    kind: axp_browser_ipc::WireSubresourceKind,
+    request_id: Option<u64>,
+    raw_url: &str,
+    method_str: &str,
+    body_hash: Option<&String>,
+    credentials: axp_browser_ipc::WireCredentialsMode,
+    timed_out: bool,
+) -> Option<FetchedSubresource> {
+    match kind {
+        axp_browser_ipc::WireSubresourceKind::Fetch => Some(failed_fetch_subresource(
+            request_id,
+            raw_url.to_owned(),
+            method_str.to_owned(),
+            body_hash.cloned(),
+            credentials,
+            timed_out,
+        )),
+        axp_browser_ipc::WireSubresourceKind::Script => {
+            Some(failed_script_subresource(raw_url.to_owned(), 0))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn host_key_for_url(base_url: &str, raw_url: &str) -> String {
+    resolve_subresource_url(base_url, raw_url)
+        .and_then(|u| parse_origin(&u))
+        .map(|o| format_origin(&o))
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+pub(crate) fn is_forbidden_fetch_header(lower_name: &str) -> bool {
+    matches!(lower_name, "set-cookie" | "set-cookie2")
+}
+
+pub(crate) fn build_subresource_headers(
+    item: &FetchedSubresource,
+    frame_id: u64,
+) -> Vec<(String, String)> {
+    use axp_browser_ipc::{WireCredentialsMode, WireSubresourceKind};
+    let kind_str = match item.kind {
+        WireSubresourceKind::Image => "image",
+        WireSubresourceKind::Stylesheet => "stylesheet",
+        WireSubresourceKind::Script => "script",
+        WireSubresourceKind::Fetch => "fetch",
+        WireSubresourceKind::Document => "document",
+    };
+    let mut headers = vec![
+        ("x-axp-url".to_owned(), item.raw_url.clone()),
+        ("x-axp-kind".to_owned(), kind_str.to_owned()),
+        ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+    ];
+    if let Some(req_id) = item.request_id {
+        headers.push(("x-axp-request-id".to_owned(), req_id.to_string()));
+    }
+    if item.kind == WireSubresourceKind::Fetch {
+        headers.push((
+            "x-axp-method".to_owned(),
+            item.method.clone().unwrap_or_else(|| "GET".to_owned()),
+        ));
+        let mode = item.credentials.unwrap_or(WireCredentialsMode::SameOrigin);
+        headers.push((
+            "x-axp-credentials".to_owned(),
+            mode.as_header_str().to_owned(),
+        ));
+    } else if let Some(method) = &item.method {
+        headers.push(("x-axp-method".to_owned(), method.clone()));
+    }
+    if let Some(hash) = &item.body_hash {
+        headers.push(("x-axp-body-hash".to_owned(), hash.clone()));
+    }
+    if item.timed_out {
+        headers.push(("x-axp-timeout".to_owned(), "1".to_owned()));
+    }
+    for (k, v) in &item.cache_headers {
+        headers.push((format!("x-axp-cache-{k}"), v.clone()));
+    }
+    if let Some(ct) = &item.content_type {
+        headers.push(("content-type".to_owned(), ct.clone()));
+    } else if item.kind == WireSubresourceKind::Image {
+        headers.push(("content-type".to_owned(), "image/png".to_owned()));
+    }
+    for (name, value) in item.headers.iter().take(MAX_FETCH_RESPONSE_HEADERS) {
+        let lower = name.to_ascii_lowercase();
+        if !is_forbidden_fetch_header(&lower) && lower != "content-type" {
+            headers.push((lower, value.clone()));
+        }
+    }
+    headers
+}

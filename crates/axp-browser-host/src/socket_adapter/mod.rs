@@ -13,3 +13,4 @@ pub use adapter::{SocketPairAdapter, serve_renderer_loop};
 pub use bench::{
     ClickSelectorOutcome, MAX_SUBRESOURCE_ROUNDS, QuerySelectorTextOutcome, TickFrameOutcome,
 };
+pub(crate) use net_bridge::host_key_for_url;

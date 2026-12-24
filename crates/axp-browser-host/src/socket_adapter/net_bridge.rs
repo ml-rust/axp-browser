@@ -14,24 +14,25 @@ use http::Method;
 use crate::adapter::ActionResult;
 use crate::error::HostError;
 pub(crate) use crate::socket_adapter::url_util::{
-    OriginTuple, format_origin, parse_origin, resolve_subresource_url, should_fetch_url,
+    FetchedSubresource, OriginTuple, build_subresource_headers, failed_fetch_subresource,
+    failed_script_subresource, format_origin, host_key_for_url, parse_origin,
+    resolve_subresource_url, should_fetch_url,
 };
 use crate::socket_adapter::url_util::{
-    extract_raw_cache_headers, is_data_url, is_passthrough_challenge_response,
-    prepare_subresource_request_headers, response_content_type,
+    MAX_FETCH_RESPONSE_HEADERS, extract_raw_cache_headers, fail_subresource_outcome, is_data_url,
+    is_passthrough_challenge_response, prepare_subresource_request_headers, response_content_type,
 };
 
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_SUBRESOURCE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_BENCH_SUBRESOURCE_BYTES: usize = 12 * 1024 * 1024;
-const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
-const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
+/// Maximum concurrent HTTP/1.1 subresource requests per origin/host per tab.
+pub(crate) const MAX_CONCURRENT_PER_HOST: usize = 6;
+/// Maximum concurrent subresource requests per tab across all hosts.
+pub(crate) const MAX_CONCURRENT_PER_TAB: usize = 64;
 const MIN_FETCH_TIMEOUT_MS: u32 = 1;
 const MAX_FETCH_TIMEOUT_MS: u32 = 30_000;
-const IFRAME_SUBRESOURCE_TIMEOUT_MS: u32 = 120;
-const DEFAULT_SUBRESOURCE_TIMEOUT_MS: u32 = 2_500;
-const MAX_PAGE_SUBRESOURCE_BUDGET_MS: u64 = 4_000;
 const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
     "content-language",
@@ -47,21 +48,6 @@ pub(crate) struct FetchedDocument {
     pub(crate) html: String,
     pub(crate) status: u16,
     pub(crate) final_url: String,
-}
-
-pub(crate) struct FetchedSubresource {
-    pub(crate) request_id: Option<u64>,
-    pub(crate) kind: WireSubresourceKind,
-    pub(crate) raw_url: String,
-    pub(crate) status: u16,
-    pub(crate) content_type: Option<String>,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) cache_headers: Vec<(String, String)>,
-    pub(crate) body: Vec<u8>,
-    pub(crate) method: Option<String>,
-    pub(crate) body_hash: Option<String>,
-    pub(crate) credentials: Option<WireCredentialsMode>,
-    pub(crate) timed_out: bool,
 }
 
 fn active_profile(client: &NetworkClient, fallback: &str) -> String {
@@ -379,51 +365,6 @@ fn normalized_fetch_method(raw: Option<&str>) -> String {
         .map_or_else(|| "GET".to_owned(), str::to_ascii_uppercase)
 }
 
-pub(crate) fn failed_fetch_subresource(
-    request_id: Option<u64>,
-    raw_url: String,
-    method: String,
-    body_hash: Option<String>,
-    credentials: WireCredentialsMode,
-    timed_out: bool,
-) -> FetchedSubresource {
-    FetchedSubresource {
-        request_id,
-        kind: WireSubresourceKind::Fetch,
-        raw_url,
-        status: 0,
-        content_type: None,
-        headers: Vec::new(),
-        cache_headers: Vec::new(),
-        body: Vec::new(),
-        method: Some(method),
-        body_hash,
-        credentials: Some(credentials),
-        timed_out,
-    }
-}
-
-fn record_failed_fetch(
-    ordered: &mut [Option<FetchedSubresource>],
-    idx: usize,
-    hint: &WireSubresourceHint,
-) {
-    if hint.kind == WireSubresourceKind::Fetch
-        && let Some(slot) = ordered.get_mut(idx)
-    {
-        let method = normalized_fetch_method(hint.method.as_deref());
-        let hash = fetch_body_hash(hint.kind, hint.body.as_deref());
-        *slot = Some(failed_fetch_subresource(
-            hint.request_id,
-            hint.raw_url.clone(),
-            method,
-            hash,
-            hint.credentials,
-            false,
-        ));
-    }
-}
-
 type RawSubresourceResponse = (u16, Option<String>, Vec<(String, String)>, Vec<u8>);
 
 async fn send_subresource_request(
@@ -505,13 +446,7 @@ async fn run_cors_preflight(
 }
 
 fn resolve_subresource_timeout(hint: &WireSubresourceHint) -> Option<u32> {
-    match hint.kind {
-        WireSubresourceKind::Fetch => hint.timeout_ms,
-        WireSubresourceKind::Document => {
-            Some(hint.timeout_ms.unwrap_or(IFRAME_SUBRESOURCE_TIMEOUT_MS))
-        }
-        _ => Some(hint.timeout_ms.unwrap_or(DEFAULT_SUBRESOURCE_TIMEOUT_MS)),
-    }
+    hint.timeout_ms
 }
 
 async fn fetch_single_subresource(
@@ -520,15 +455,23 @@ async fn fetch_single_subresource(
     resolved: String,
     max_body_bytes: usize,
 ) -> Option<FetchedSubresource> {
-    let is_fetch = hint.kind == WireSubresourceKind::Fetch;
+    let (kind, request_id, credentials) = (hint.kind, hint.request_id, hint.credentials);
+    let (is_fetch, is_script) = (
+        kind == WireSubresourceKind::Fetch,
+        kind == WireSubresourceKind::Script,
+    );
     let method_str = normalized_fetch_method(hint.method.as_deref());
-    let body_hash = fetch_body_hash(hint.kind, hint.body.as_deref());
-    let (request_id, credentials) = (hint.request_id, hint.credentials);
-    let fail = |timed_out| {
-        is_fetch.then(|| {
-            let (raw, m, bh) = (hint.raw_url.clone(), method_str.clone(), body_hash.clone());
-            failed_fetch_subresource(request_id, raw, m, bh, credentials, timed_out)
-        })
+    let body_hash = fetch_body_hash(kind, hint.body.as_deref());
+    let fail = |to| {
+        fail_subresource_outcome(
+            kind,
+            request_id,
+            &hint.raw_url,
+            &method_str,
+            body_hash.as_ref(),
+            credentials,
+            to,
+        )
     };
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
         return fail(false);
@@ -591,30 +534,62 @@ async fn fetch_single_subresource(
         return fail(false);
     }
     if !is_fetch && !(200..300).contains(&status) {
-        return None;
+        return is_script.then(|| failed_script_subresource(hint.raw_url, status));
     }
-    Some(FetchedSubresource {
+    Some(finish_fetched_subresource(
         request_id,
-        kind: hint.kind,
-        raw_url: hint.raw_url,
+        kind,
+        hint.raw_url,
         status,
         content_type,
-        headers: if is_fetch {
-            sanitize_fetch_response_headers(&headers, is_cross_origin, include_credentials)
-        } else {
-            Vec::new()
-        },
-        cache_headers: if is_fetch {
-            extract_raw_cache_headers(&headers)
-        } else {
-            Vec::new()
-        },
+        headers,
+        body,
+        method_str,
+        body_hash,
+        credentials,
+        is_cross_origin,
+        include_credentials,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_fetched_subresource(
+    request_id: Option<u64>,
+    kind: WireSubresourceKind,
+    raw_url: String,
+    status: u16,
+    content_type: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    method_str: String,
+    body_hash: Option<String>,
+    credentials: WireCredentialsMode,
+    is_cross_origin: bool,
+    include_credentials: bool,
+) -> FetchedSubresource {
+    let is_fetch = kind == WireSubresourceKind::Fetch;
+    let (resp_headers, cache_headers) = if is_fetch {
+        (
+            sanitize_fetch_response_headers(&headers, is_cross_origin, include_credentials),
+            extract_raw_cache_headers(&headers),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    FetchedSubresource {
+        request_id,
+        kind,
+        raw_url,
+        status,
+        content_type,
+        headers: resp_headers,
+        cache_headers,
         body,
         method: is_fetch.then_some(method_str),
         body_hash,
         credentials: is_fetch.then_some(credentials),
         timed_out: false,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -641,17 +616,23 @@ pub(crate) async fn fetch_page_subresources(
     .await
 }
 
-pub(crate) async fn fetch_page_subresources_with_limit(
+pub(crate) async fn fetch_single_hint(
     client: &NetworkClient,
     base_url: &str,
     committed_origins: &std::collections::HashSet<String>,
-    hints: Vec<WireSubresourceHint>,
+    hint: WireSubresourceHint,
     fetch_https: bool,
     profile_id: &str,
     max_body_bytes: usize,
-) -> (Vec<FetchedSubresource>, u64) {
-    if hints.is_empty() {
-        return (Vec::new(), 0);
+) -> Option<FetchedSubresource> {
+    if is_data_url(&hint.raw_url) {
+        return failed_non_fetchable_hint(&hint);
+    }
+    let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
+        return failed_non_fetchable_hint(&hint);
+    };
+    if !should_fetch_url(&resolved, fetch_https) {
+        return failed_non_fetchable_hint(&hint);
     }
     let page_origin = parse_origin(base_url).as_ref().map(format_origin);
     let mut allowed_origins = committed_origins.clone();
@@ -665,129 +646,151 @@ pub(crate) async fn fetch_page_subresources_with_limit(
         page_origin,
         committed_origins: allowed_origins,
     };
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBRESOURCES));
+    fetch_single_subresource(ctx, hint, resolved, max_body_bytes).await
+}
+
+fn failed_non_fetchable_hint(hint: &WireSubresourceHint) -> Option<FetchedSubresource> {
+    match hint.kind {
+        WireSubresourceKind::Fetch => Some(failed_fetch_subresource(
+            hint.request_id,
+            hint.raw_url.clone(),
+            normalized_fetch_method(hint.method.as_deref()),
+            fetch_body_hash(hint.kind, hint.body.as_deref()),
+            hint.credentials,
+            false,
+        )),
+        WireSubresourceKind::Script => Some(failed_script_subresource(hint.raw_url.clone(), 0)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_page_subresources_streaming(
+    client: &NetworkClient,
+    base_url: &str,
+    committed_origins: &std::collections::HashSet<String>,
+    hints: Vec<WireSubresourceHint>,
+    fetch_https: bool,
+    profile_id: &str,
+    max_body_bytes: usize,
+    tx: tokio::sync::mpsc::UnboundedSender<(usize, FetchedSubresource)>,
+) -> u64 {
+    if hints.is_empty() {
+        return 0;
+    }
+    let page_origin = parse_origin(base_url).as_ref().map(format_origin);
+    let mut allowed_origins = committed_origins.clone();
+    if let Some(ref po) = page_origin {
+        allowed_origins.insert(po.clone());
+    }
+    let ctx = FetchCtx {
+        client: client.clone(),
+        profile: active_profile(client, profile_id),
+        cookie_origin: page_origin.clone().unwrap_or_else(|| "default".to_owned()),
+        page_origin,
+        committed_origins: allowed_origins,
+    };
+    let tab_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_TAB));
+    let mut host_sems: std::collections::HashMap<String, Arc<tokio::sync::Semaphore>> =
+        std::collections::HashMap::new();
     let mut join_set = tokio::task::JoinSet::new();
-    let mut ordered: Vec<Option<FetchedSubresource>> = (0..hints.len()).map(|_| None).collect();
     let mut failures = 0u64;
-    let mut max_explicit_fetch_timeout_ms = 0u64;
 
     for (idx, hint) in hints.into_iter().enumerate() {
         if is_data_url(&hint.raw_url) {
-            if hint.kind == WireSubresourceKind::Fetch {
+            if let Some(failed) = failed_non_fetchable_hint(&hint) {
                 failures = failures.saturating_add(1);
-                record_failed_fetch(&mut ordered, idx, &hint);
+                let _ = tx.send((idx, failed));
             }
             continue;
         }
         let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
             failures = failures.saturating_add(1);
-            record_failed_fetch(&mut ordered, idx, &hint);
+            if let Some(failed) = failed_non_fetchable_hint(&hint) {
+                let _ = tx.send((idx, failed));
+            }
             continue;
         };
         if !should_fetch_url(&resolved, fetch_https) {
-            if hint.kind == WireSubresourceKind::Fetch {
+            if let Some(failed) = failed_non_fetchable_hint(&hint) {
                 failures = failures.saturating_add(1);
-                record_failed_fetch(&mut ordered, idx, &hint);
+                let _ = tx.send((idx, failed));
             }
             continue;
         }
-        if hint.kind == WireSubresourceKind::Fetch
-            && let Some(ms) = hint.timeout_ms
-        {
-            let clamped = u64::from(ms.clamp(MIN_FETCH_TIMEOUT_MS, MAX_FETCH_TIMEOUT_MS));
-            max_explicit_fetch_timeout_ms = max_explicit_fetch_timeout_ms.max(clamped);
-        }
-        record_failed_fetch(&mut ordered, idx, &hint);
-        let permit_sem = Arc::clone(&semaphore);
+        let host_key = parse_origin(&resolved)
+            .map(|o| format_origin(&o))
+            .unwrap_or_else(|| "default".to_owned());
+        let host_sem = Arc::clone(
+            host_sems
+                .entry(host_key)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_HOST))),
+        );
+        let tab_sem_c = Arc::clone(&tab_sem);
         let ctx_clone = ctx.clone();
+        let tx_clone = tx.clone();
         join_set.spawn(async move {
-            let Ok(_permit) = permit_sem.acquire_owned().await else {
-                return (idx, None);
+            let Ok(_tab_permit) = tab_sem_c.acquire_owned().await else {
+                return false;
             };
-            (
-                idx,
-                fetch_single_subresource(ctx_clone, hint, resolved, max_body_bytes).await,
-            )
+            let Ok(_host_permit) = host_sem.acquire_owned().await else {
+                return false;
+            };
+            match fetch_single_subresource(ctx_clone, hint, resolved, max_body_bytes).await {
+                Some(item) => {
+                    let ok = if item.kind == WireSubresourceKind::Fetch {
+                        item.status != 0
+                    } else {
+                        (200..300).contains(&item.status)
+                    };
+                    let _ = tx_clone.send((idx, item));
+                    ok
+                }
+                None => false,
+            }
         });
     }
 
-    let budget_ms = MAX_PAGE_SUBRESOURCE_BUDGET_MS.max(max_explicit_fetch_timeout_ms);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
-    loop {
-        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-            Ok(Some(Ok((idx, Some(item))))) => {
-                if item.status == 0 {
-                    failures = failures.saturating_add(1);
-                }
-                if let Some(slot) = ordered.get_mut(idx) {
-                    *slot = Some(item);
-                }
-            }
-            Ok(Some(Ok((_, None)) | Err(_))) => failures = failures.saturating_add(1),
-            Ok(None) => break,
-            Err(_) => {
-                failures = failures.saturating_add(join_set.len() as u64);
-                join_set.abort_all();
-                break;
-            }
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(true) => {}
+            Ok(false) | Err(_) => failures = failures.saturating_add(1),
         }
     }
-    (ordered.into_iter().flatten().collect(), failures)
+    failures
 }
 
-pub(crate) fn build_subresource_headers(
-    item: &FetchedSubresource,
-    frame_id: u64,
-) -> Vec<(String, String)> {
-    let kind_str = match item.kind {
-        WireSubresourceKind::Image => "image",
-        WireSubresourceKind::Stylesheet => "stylesheet",
-        WireSubresourceKind::Script => "script",
-        WireSubresourceKind::Fetch => "fetch",
-        WireSubresourceKind::Document => "document",
-    };
-    let mut headers = vec![
-        ("x-axp-url".to_owned(), item.raw_url.clone()),
-        ("x-axp-kind".to_owned(), kind_str.to_owned()),
-        ("x-axp-frame-id".to_owned(), frame_id.to_string()),
-    ];
-    if let Some(req_id) = item.request_id {
-        headers.push(("x-axp-request-id".to_owned(), req_id.to_string()));
+#[cfg(test)]
+pub(crate) async fn fetch_page_subresources_with_limit(
+    client: &NetworkClient,
+    base_url: &str,
+    committed_origins: &std::collections::HashSet<String>,
+    hints: Vec<WireSubresourceHint>,
+    fetch_https: bool,
+    profile_id: &str,
+    max_body_bytes: usize,
+) -> (Vec<FetchedSubresource>, u64) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let failures = fetch_page_subresources_streaming(
+        client,
+        base_url,
+        committed_origins,
+        hints,
+        fetch_https,
+        profile_id,
+        max_body_bytes,
+        tx,
+    )
+    .await;
+    let mut indexed = Vec::new();
+    while let Ok(pair) = rx.try_recv() {
+        indexed.push(pair);
     }
-    if item.kind == WireSubresourceKind::Fetch {
-        headers.push((
-            "x-axp-method".to_owned(),
-            item.method.clone().unwrap_or_else(|| "GET".to_owned()),
-        ));
-        let mode = item.credentials.unwrap_or(WireCredentialsMode::SameOrigin);
-        headers.push((
-            "x-axp-credentials".to_owned(),
-            mode.as_header_str().to_owned(),
-        ));
-    } else if let Some(method) = &item.method {
-        headers.push(("x-axp-method".to_owned(), method.clone()));
-    }
-    if let Some(hash) = &item.body_hash {
-        headers.push(("x-axp-body-hash".to_owned(), hash.clone()));
-    }
-    if item.timed_out {
-        headers.push(("x-axp-timeout".to_owned(), "1".to_owned()));
-    }
-    for (k, v) in &item.cache_headers {
-        headers.push((format!("x-axp-cache-{k}"), v.clone()));
-    }
-    if let Some(ct) = &item.content_type {
-        headers.push(("content-type".to_owned(), ct.clone()));
-    } else if item.kind == WireSubresourceKind::Image {
-        headers.push(("content-type".to_owned(), "image/png".to_owned()));
-    }
-    for (name, value) in item.headers.iter().take(MAX_FETCH_RESPONSE_HEADERS) {
-        let lower = name.to_ascii_lowercase();
-        if !is_forbidden_fetch_header(&lower) && lower != "content-type" {
-            headers.push((lower, value.clone()));
-        }
-    }
-    headers
+    indexed.sort_by_key(|(idx, _)| *idx);
+    (
+        indexed.into_iter().map(|(_, item)| item).collect(),
+        failures,
+    )
 }
 
 #[cfg(test)]
@@ -1061,7 +1064,7 @@ mod tests {
 
         let client = build_loopback_network_client().expect("loopback client");
         let base_url = format!("http://{addr}/index.html");
-        let hints: Vec<WireSubresourceHint> = (0..6)
+        let hints: Vec<WireSubresourceHint> = (0..8)
             .map(|i| WireSubresourceHint::get(WireSubresourceKind::Image, format!("/s{i}")))
             .collect();
 
@@ -1070,7 +1073,7 @@ mod tests {
         server.abort();
 
         assert_eq!(failures, 0);
-        assert_eq!(fetched.len(), 6);
+        assert_eq!(fetched.len(), 8);
         for (i, item) in fetched.iter().enumerate() {
             assert_eq!(item.raw_url, format!("/s{i}"));
             assert_eq!(item.body, format!("body-{i}").into_bytes());
@@ -1078,8 +1081,8 @@ mod tests {
         let peak = max_active.load(Ordering::SeqCst);
         assert!(peak >= 2, "expected parallel fetches, observed peak={peak}");
         assert!(
-            peak <= 4,
-            "expected concurrency cap of 4, observed peak={peak}"
+            peak <= 6,
+            "expected per-host concurrency cap of 6, observed peak={peak}"
         );
     }
 
@@ -1131,8 +1134,13 @@ mod tests {
         let (fetched, failures) =
             fetch_page_subresources(&client, &base_url, hints, false, "default").await;
 
-        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched.len(), 3);
         assert_eq!(fetched[0].raw_url, "/ok");
+        assert_eq!(fetched[0].status, 200);
+        assert_eq!(fetched[1].raw_url, "/boom");
+        assert_eq!(fetched[1].status, 500);
+        assert_eq!(fetched[2].raw_url, "javascript:void(0)");
+        assert_eq!(fetched[2].status, 0);
         assert_eq!(failures, 3);
 
         let data_only = vec![

@@ -715,6 +715,8 @@ pub enum RendererToHost {
         navigate_url: Option<String>,
         /// `true` when the script navigation came from `location.replace(...)`.
         navigate_replace: bool,
+        /// Unique request IDs of in-flight fetches or XHRs aborted during this tick.
+        cancelled_fetch_ids: Vec<u64>,
     },
     /// Result of `ClickSelector`.
     ClickSelectorResult {
@@ -779,19 +781,16 @@ impl WireResponse {
     pub fn encode_checked(&self) -> Result<Vec<u8>, IpcError> {
         encode_checked_response(self)
     }
-
     /// Run `bytecheck` verification and decode a response enforcing frame, node, and depth limits.
     pub fn decode_checked(bytes: &[u8]) -> Result<Self, IpcError> {
         decode_checked_response(bytes)
     }
 }
-
 impl WireProjectionPatch {
     /// Encode this patch with `rkyv` while enforcing frame, node, and depth limits.
     pub fn encode_checked(&self) -> Result<Vec<u8>, IpcError> {
         encode_checked_patch(self)
     }
-
     /// Run `bytecheck` verification and decode a patch enforcing frame, node, and depth limits.
     pub fn decode_checked(bytes: &[u8]) -> Result<Self, IpcError> {
         decode_checked_patch(bytes)

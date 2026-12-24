@@ -250,6 +250,9 @@ async fn step_tick(
         .tick_frame(*frame_id, TICK_ADVANCE_MS)
         .await
         .map_err(|err| err.to_string())?;
+    if !tick.cancelled_fetch_ids.is_empty() {
+        adapter.cancel_fetches_sync(*frame_id, &tick.cancelled_fetch_ids);
+    }
     st.ticks = st.ticks.saturating_add(1);
     st.pending_timers = tick.pending_timers;
     st.pending_raf = tick.pending_raf;
@@ -320,7 +323,11 @@ async fn drive_bench_session(
             return Ok(st.report(&current_url, "timeout", None));
         }
         step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
-        tokio::task::yield_now().await;
+        if adapter.in_flight_fetch_count(frame_id) > 0 {
+            tokio::time::sleep(Duration::from_millis(TICK_ADVANCE_MS)).await;
+        } else {
+            tokio::task::yield_now().await;
+        }
     }
 }
 

@@ -1,8 +1,9 @@
 //! Host-side benchmark-mode RPC helpers and multi-round subresource draining
 //! for [`SocketPairAdapter`].
 
-use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axp_browser_ipc::{
     HostToRenderer, MAX_BENCH_SUBRESOURCE_HINTS, MAX_SUBRESOURCE_HINTS, RendererToHost,
@@ -11,11 +12,43 @@ use axp_browser_ipc::{
 
 use super::adapter::SocketPairAdapter;
 use super::net_bridge::{
-    FetchedSubresource, MAX_BENCH_SUBRESOURCE_BYTES, MAX_SUBRESOURCE_BYTES,
-    build_subresource_headers, failed_fetch_subresource, fetch_page_subresources_with_limit,
+    FetchedSubresource, MAX_BENCH_SUBRESOURCE_BYTES, MAX_CONCURRENT_PER_HOST,
+    MAX_CONCURRENT_PER_TAB, MAX_SUBRESOURCE_BYTES, build_subresource_headers,
+    failed_fetch_subresource, fetch_page_subresources_streaming, fetch_single_hint,
+    host_key_for_url,
 };
 use super::wire_codec::unexpected_or_error;
 use crate::error::HostError;
+
+/// Per-frame/tab concurrency limiter enforcing 6 concurrent requests per host and 64 per tab.
+#[derive(Clone)]
+pub(super) struct FrameFetchLimiter {
+    tab_sem: Arc<tokio::sync::Semaphore>,
+    host_sems: HashMap<String, Arc<tokio::sync::Semaphore>>,
+}
+
+impl Default for FrameFetchLimiter {
+    fn default() -> Self {
+        Self {
+            tab_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_TAB)),
+            host_sems: HashMap::new(),
+        }
+    }
+}
+
+impl FrameFetchLimiter {
+    fn permits_for_host(
+        &mut self,
+        host_key: &str,
+    ) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+        let host_sem = Arc::clone(
+            self.host_sems
+                .entry(host_key.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_HOST))),
+        );
+        (Arc::clone(&self.tab_sem), host_sem)
+    }
+}
 
 /// Maximum multi-round subresource fetch iterations per [`SocketPairAdapter::drain_subresources`] call.
 pub const MAX_SUBRESOURCE_ROUNDS: usize = 32;
@@ -41,6 +74,8 @@ pub struct TickFrameOutcome {
     pub navigate_url: Option<String>,
     /// `true` when the script navigation came from `location.replace(...)`.
     pub navigate_replace: bool,
+    /// Unique request IDs of in-flight fetches or XHRs aborted during this tick.
+    pub cancelled_fetch_ids: Vec<u64>,
 }
 
 /// Result returned by [`SocketPairAdapter::click_selector`].
@@ -139,6 +174,7 @@ impl SocketPairAdapter {
                 last_script_error,
                 navigate_url,
                 navigate_replace,
+                cancelled_fetch_ids,
             } => Ok(TickFrameOutcome {
                 frame_id,
                 pending_subresources,
@@ -149,6 +185,7 @@ impl SocketPairAdapter {
                 last_script_error,
                 navigate_url,
                 navigate_replace,
+                cancelled_fetch_ids,
             }),
             other => Err(unexpected_or_error(other, "TickFrameResult")),
         }
@@ -277,7 +314,174 @@ impl SocketPairAdapter {
             last_script_error: out.last_script_error,
             navigate_url: out.navigate_url,
             navigate_replace: out.navigate_replace,
+            cancelled_fetch_ids: out.cancelled_fetch_ids,
         })
+    }
+
+    /// Abort specific in-flight host network tasks for `frame_id`.
+    pub fn cancel_fetches_sync(&self, frame_id: u64, request_ids: &[u64]) {
+        if request_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.in_flight_fetches.lock() {
+            for &req_id in request_ids {
+                if let Some(handle) = map.remove(&(frame_id, req_id)) {
+                    handle.abort();
+                }
+            }
+        }
+    }
+
+    /// Abort all in-flight host network tasks for `frame_id` (on navigation or tab close).
+    pub fn cancel_all_fetches_sync(&self, frame_id: u64) {
+        if let Ok(mut map) = self.in_flight_fetches.lock() {
+            let keys: Vec<(u64, u64)> = map
+                .keys()
+                .copied()
+                .filter(|(fid, _)| *fid == frame_id)
+                .collect();
+            for key in keys {
+                if let Some(handle) = map.remove(&key) {
+                    handle.abort();
+                }
+            }
+        }
+        if let Ok(mut limiters) = self.frame_fetch_limiters.lock() {
+            limiters.remove(&frame_id);
+        }
+    }
+
+    /// Return the number of background `Fetch` tasks currently in flight for `frame_id`.
+    #[must_use]
+    pub fn in_flight_fetch_count(&self, frame_id: u64) -> usize {
+        self.in_flight_fetches
+            .lock()
+            .map(|m| m.keys().filter(|(fid, _)| *fid == frame_id).count())
+            .unwrap_or(0)
+    }
+
+    pub(super) async fn frame_committed_origins(
+        &self,
+        frame_id: u64,
+    ) -> std::collections::HashSet<String> {
+        self.state
+            .lock()
+            .await
+            .frames
+            .get(&frame_id)
+            .map(|m| m.committed_origins.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn record_committed_frame_origin(&self, frame_id: u64, url: &str) {
+        let Some(origin) = super::net_bridge::parse_origin(url)
+            .as_ref()
+            .map(super::net_bridge::format_origin)
+        else {
+            return;
+        };
+        if let Some(meta) = self.state.lock().await.frames.get_mut(&frame_id) {
+            meta.committed_origins.insert(origin);
+        }
+    }
+
+    /// Spawn each `Fetch` hint as an independent, cancellable background task enforcing
+    /// per-tab (64) and per-host (6) concurrency and streaming each response immediately.
+    /// Returns a `Notify` signalled once all hints in this batch finish.
+    pub async fn spawn_background_fetches(
+        &self,
+        frame_id: u64,
+        hints: Vec<WireSubresourceHint>,
+    ) -> Arc<tokio::sync::Notify> {
+        let done_notify = Arc::new(tokio::sync::Notify::new());
+        if hints.is_empty() {
+            done_notify.notify_waiters();
+            return done_notify;
+        }
+        let base_url = self.frame_url(frame_id).await.unwrap_or_default();
+        let Ok(client) = self.net_client.clone() else {
+            self.push_failed_fetch_hints(frame_id, &hints).await;
+            done_notify.notify_waiters();
+            return done_notify;
+        };
+        let committed_origins = Arc::new(self.frame_committed_origins(frame_id).await);
+        let max_bytes = self.max_subresource_bytes();
+        let remaining = Arc::new(AtomicUsize::new(hints.len()));
+        for hint in hints {
+            let host_key = host_key_for_url(&base_url, &hint.raw_url);
+            let (tab_sem, host_sem) = self
+                .frame_fetch_limiters
+                .lock()
+                .map(|mut map| map.entry(frame_id).or_default().permits_for_host(&host_key))
+                .unwrap_or_else(|_| {
+                    (
+                        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_TAB)),
+                        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_HOST)),
+                    )
+                });
+            let adapter = self.clone();
+            let client_c = client.clone();
+            let base_c = base_url.clone();
+            let origins_c = Arc::clone(&committed_origins);
+            let rem_c = Arc::clone(&remaining);
+            let notify_c = Arc::clone(&done_notify);
+            let req_key = hint.request_id.unwrap_or_else(|| {
+                self.next_stream_id.fetch_add(1, Ordering::Relaxed) | (1u64 << 63)
+            });
+            let handle = tokio::spawn(async move {
+                let _tab_permit = tab_sem.acquire_owned().await;
+                let _host_permit = host_sem.acquire_owned().await;
+                let item = fetch_single_hint(
+                    &client_c,
+                    &base_c,
+                    &origins_c,
+                    hint,
+                    adapter.fetch_https,
+                    &adapter.profile_id,
+                    max_bytes,
+                )
+                .await;
+                if let Some(fetched) = item {
+                    if fetched.status == 0 {
+                        adapter.subresource_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = adapter
+                        .push_fetched_subresource(frame_id, &base_c, &fetched)
+                        .await;
+                }
+                if let Ok(mut map) = adapter.in_flight_fetches.lock() {
+                    map.remove(&(frame_id, req_key));
+                }
+                if rem_c.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    notify_c.notify_waiters();
+                }
+            });
+            if let Ok(mut map) = self.in_flight_fetches.lock() {
+                map.insert((frame_id, req_key), handle.abort_handle());
+            }
+        }
+        done_notify
+    }
+
+    pub(super) async fn finish_nav_subresources(
+        &self,
+        frame_id: u64,
+        subresources: Vec<WireSubresourceHint>,
+    ) {
+        let (fetches, non_fetches): (Vec<_>, Vec<_>) = subresources
+            .into_iter()
+            .partition(|h| h.kind == WireSubresourceKind::Fetch);
+        if !non_fetches.is_empty() {
+            let _ = self
+                .fetch_and_push_subresources_batch(frame_id, non_fetches)
+                .await;
+        }
+        if !fetches.is_empty() {
+            let done_notify = self.spawn_background_fetches(frame_id, fetches).await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(50), done_notify.notified())
+                    .await;
+        }
     }
 
     async fn push_fetched_subresource(
@@ -350,7 +554,8 @@ impl SocketPairAdapter {
         }
     }
 
-    /// Fetch and push a single batch of subresources for `frame_id` without ticking the event loop.
+    /// Fetch and push a single batch of subresources for `frame_id` without ticking the event loop,
+    /// streaming each completed subresource to the renderer immediately as it finishes.
     pub async fn fetch_and_push_subresources_batch(
         &self,
         frame_id: u64,
@@ -360,32 +565,41 @@ impl SocketPairAdapter {
             return Ok(0);
         }
         let base_url = self.frame_url(frame_id).await.unwrap_or_default();
-        let Ok(client) = &self.net_client else {
+        let Ok(client) = self.net_client.clone() else {
             self.push_failed_fetch_hints(frame_id, &hints).await;
             return Ok(0);
         };
         let max_bytes = self.max_subresource_bytes();
         let committed_origins = self.frame_committed_origins(frame_id).await;
-        let (fetched, fetch_failures) = fetch_page_subresources_with_limit(
-            client,
-            &base_url,
-            &committed_origins,
-            hints,
-            self.fetch_https,
-            &self.profile_id,
-            max_bytes,
-        )
-        .await;
-        self.subresource_errors
-            .fetch_add(fetch_failures, Ordering::Relaxed);
+        let fetch_https = self.fetch_https;
+        let profile_id = self.profile_id.clone();
+        let base_for_task = base_url.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fetch_task = tokio::spawn(async move {
+            fetch_page_subresources_streaming(
+                &client,
+                &base_for_task,
+                &committed_origins,
+                hints,
+                fetch_https,
+                &profile_id,
+                max_bytes,
+                tx,
+            )
+            .await
+        });
         let mut total_pushed = 0u64;
-        for item in fetched {
+        while let Some((_, item)) = rx.recv().await {
             if self
                 .push_fetched_subresource(frame_id, &base_url, &item)
                 .await
             {
                 total_pushed = total_pushed.saturating_add(1);
             }
+        }
+        if let Ok(fetch_failures) = fetch_task.await {
+            self.subresource_errors
+                .fetch_add(fetch_failures, Ordering::Relaxed);
         }
         Ok(total_pushed)
     }
@@ -421,14 +635,16 @@ impl SocketPairAdapter {
                     remaining.push(hint);
                     continue;
                 }
-                let is_doc_or_fetch = matches!(
+                let is_uncached_kind = matches!(
                     hint.kind,
-                    WireSubresourceKind::Document | WireSubresourceKind::Fetch
+                    WireSubresourceKind::Document
+                        | WireSubresourceKind::Fetch
+                        | WireSubresourceKind::Script
                 );
                 let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
                 let resolved = super::net_bridge::resolve_subresource_url(&base_url, &hint.raw_url)
                     .unwrap_or_else(|| hint.raw_url.clone());
-                if is_doc_or_fetch || seen.insert((method, resolved)) {
+                if is_uncached_kind || seen.insert((method, resolved)) {
                     batch.push(hint);
                 }
             }
@@ -436,35 +652,27 @@ impl SocketPairAdapter {
             if batch.is_empty() {
                 break;
             }
-            let Ok(client) = &self.net_client else {
-                self.push_failed_fetch_hints(frame_id, &batch).await;
-                self.push_failed_fetch_hints(frame_id, &queue).await;
-                queue.clear();
-                break;
-            };
-            let max_bytes = self.max_subresource_bytes();
-            let committed_origins = self.frame_committed_origins(frame_id).await;
-            let (fetched, fetch_failures) = fetch_page_subresources_with_limit(
-                client,
-                &base_url,
-                &committed_origins,
-                batch,
-                self.fetch_https,
-                &self.profile_id,
-                max_bytes,
-            )
-            .await;
-            self.subresource_errors
-                .fetch_add(fetch_failures, Ordering::Relaxed);
-            for item in fetched {
-                if self
-                    .push_fetched_subresource(frame_id, &base_url, &item)
-                    .await
-                {
-                    total_pushed = total_pushed.saturating_add(1);
-                }
+            let (fetches, non_fetches): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .partition(|h| h.kind == WireSubresourceKind::Fetch);
+            if !non_fetches.is_empty() {
+                let pushed = self
+                    .fetch_and_push_subresources_batch(frame_id, non_fetches)
+                    .await?;
+                total_pushed = total_pushed.saturating_add(pushed);
+            }
+            if !fetches.is_empty() {
+                let done_notify = self.spawn_background_fetches(frame_id, fetches).await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    done_notify.notified(),
+                )
+                .await;
             }
             let tick = self.tick_frame(frame_id, 0).await?;
+            if !tick.cancelled_fetch_ids.is_empty() {
+                self.cancel_fetches_sync(frame_id, &tick.cancelled_fetch_ids);
+            }
             if let Some(url) = tick.navigate_url {
                 pending_nav = Some((url, tick.navigate_replace));
                 break;

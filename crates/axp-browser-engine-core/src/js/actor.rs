@@ -66,6 +66,7 @@ pub(super) enum RealmCommand {
         import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
+        drain_timers: bool,
     },
     EvalModuleGraph {
         state: TurnState,
@@ -398,6 +399,7 @@ impl JsRealmActor {
             import_map,
             raf_mode,
             farbling_seed,
+            drain_timers: false,
         });
         let result = match reply.error {
             Some(err) => Err(err),
@@ -430,6 +432,7 @@ impl JsRealmActor {
             import_map,
             raf_mode,
             farbling_seed,
+            drain_timers: true,
         });
         let result = match reply.error {
             Some(err) => Err(err),

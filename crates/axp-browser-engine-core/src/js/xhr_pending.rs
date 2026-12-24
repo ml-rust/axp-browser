@@ -82,13 +82,23 @@ pub(crate) fn enqueue_pending_xhr(
     Ok(false)
 }
 
-/// Cancel any pending `XMLHttpRequest` entries associated with `xhr_handle`.
+/// Cancel any pending `XMLHttpRequest` entries associated with `xhr_handle` and queue
+/// host-side network cancellation for their `request_id`s.
 pub(crate) fn cancel_pending_xhr(vm: &mut Vm, xhr_handle: Handle) {
+    let mut cancelled = Vec::new();
     if let Some(root) = get_vm_data::<PendingXhrRoot>(vm).copied()
         && let Some(store) = vm.host_data_mut::<PendingXhrRequests>(root.0)
     {
-        store.entries.retain(|e| e.xhr_handle != xhr_handle);
+        store.entries.retain(|e| {
+            if e.xhr_handle == xhr_handle {
+                cancelled.push(e.request_id);
+                false
+            } else {
+                true
+            }
+        });
     }
+    crate::js::fetch_api::record_cancelled_fetches(vm, &cancelled);
 }
 
 /// Settle any pending `XMLHttpRequest` instances whose unique `request_id` response has arrived.

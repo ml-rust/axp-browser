@@ -180,6 +180,8 @@ pub struct JsRunOutcome {
     pub pending_fetches: Vec<JsPendingFetch>,
     /// Unique `request_id`s settled during this turn whose cached responses should be dropped.
     pub settled_fetch_ids: Vec<u64>,
+    /// Unique `request_id`s aborted during this turn whose host network tasks must be cancelled.
+    pub cancelled_fetch_ids: Vec<u64>,
     /// Resolved ES module URLs requested at runtime (e.g. dynamic `import()`) absent from cache.
     pub missing_module_urls: Vec<String>,
     /// Whether a dispatched DOM event called `preventDefault()`.

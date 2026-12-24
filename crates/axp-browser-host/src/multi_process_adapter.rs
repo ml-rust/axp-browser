@@ -609,6 +609,19 @@ impl EngineAdapter for MultiProcessEngine {
         .await
     }
 
+    async fn cancel_fetches(&self, frame_id: u64, request_ids: &[u64]) {
+        if let Ok((_, route, renderer)) = self.route_for_frame(frame_id).await {
+            EngineAdapter::cancel_fetches(renderer.as_ref(), route.child_frame_id, request_ids)
+                .await;
+        }
+    }
+
+    async fn cancel_all_fetches(&self, frame_id: u64) {
+        if let Ok((_, route, renderer)) = self.route_for_frame(frame_id).await {
+            EngineAdapter::cancel_all_fetches(renderer.as_ref(), route.child_frame_id).await;
+        }
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let (targets, idle_renderers) = {
             let mut state = self.state.lock().await;

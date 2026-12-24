@@ -376,7 +376,9 @@ impl CoreRenderer {
             import_map: Arc::new(prep.manifest.import_map),
             lifecycle_dispatched: !prep.manifest.has_external,
             seen_subresource_urls: prep.seen_subresource_urls,
+            completed_script_slots: std::collections::HashSet::new(),
             pending_tick_subresources: prep.overflow_subresources,
+            pending_cancelled_fetch_ids: Vec::new(),
             child_frames: HashMap::new(),
             pending_iframes: HashMap::new(),
             initial_html: prep.initial_html,
@@ -545,7 +547,7 @@ impl CoreRenderer {
                 (pf.cache_mode, pf.headers.clone(), req_origin),
             );
         }
-        let seen_subresource_urls = seed_seen_subresources(url, &all_subresources);
+        let seen_subresource_urls = seed_seen_subresources(url, &built.dom, &all_subresources);
         let pending_fetch_urls = collect_pending_fetch_keys(&all_subresources);
         let subresources = drain_subresource_hints(&mut all_subresources, max_hints);
         let overflow_subresources = all_subresources;

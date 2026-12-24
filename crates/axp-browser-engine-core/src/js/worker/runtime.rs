@@ -488,6 +488,7 @@ fn worker_self_fetch(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
         headers,
         body,
         aborted,
+        signal_id: _,
         credentials,
         timeout_ms,
         cache_mode,

@@ -401,6 +401,7 @@ impl CoreRenderer {
             next_due_ms
         };
         let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
+        let cancelled_fetch_ids = std::mem::take(&mut frame.pending_cancelled_fetch_ids);
         let mutation_seq = frame.mutation_seq;
         let last_script_error = frame.last_script_error.clone();
         let default_origin = normalized_origin(&frame.url);
@@ -427,6 +428,7 @@ impl CoreRenderer {
             last_script_error,
             navigate_url,
             navigate_replace,
+            cancelled_fetch_ids,
         })
     }
 
@@ -786,9 +788,7 @@ struct QueryTextCacheEntry {
     found: bool,
     text: Option<String>,
 }
-thread_local! {
-    static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> = RefCell::new(HashMap::new());
-}
+thread_local! { static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> = RefCell::new(HashMap::new()); }
 fn finish_turn_outcome(
     frame: &mut FrameState,
     outcome: &crate::js::JsRunOutcome,

@@ -126,18 +126,38 @@ impl TabClockEntry {
     }
 }
 
-/// Deadline-driven, zero-polling event-loop scheduler for all open tabs.
-/// Maximum concurrent in-flight subresource fetch tasks in the live loop.
-const MAX_IN_FLIGHT_LIVE_FETCHES: usize = 16;
+const MAX_CONCURRENT_FETCHES_PER_TAB: usize = 64;
+const MAX_CONCURRENT_FETCHES_PER_HOST: usize = 6;
+
+struct TabFetchConcurrency {
+    tab_sem: Arc<tokio::sync::Semaphore>,
+    host_sems: HashMap<String, Arc<tokio::sync::Semaphore>>,
+}
+
+impl TabFetchConcurrency {
+    fn new() -> Self {
+        Self {
+            tab_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES_PER_TAB)),
+            host_sems: HashMap::new(),
+        }
+    }
+
+    fn permits_for_host(
+        &mut self,
+        host_key: &str,
+    ) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+        let h = Arc::clone(
+            self.host_sems
+                .entry(host_key.to_owned())
+                .or_insert_with(|| {
+                    Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES_PER_HOST))
+                }),
+        );
+        (Arc::clone(&self.tab_sem), h)
+    }
+}
 
 /// Shared, headless live-page scheduler driving timers, animation frames, and subresources.
-///
-/// - Tracks one monotonic real-time clock per tab with sub-millisecond remainder preservation.
-/// - Enforces the 16 ms `requestAnimationFrame` cadence (1 s for background tabs) on every turn,
-///   including turns triggered by input or network delivery.
-/// - Dispatches each `fetch()` independently in its own task while preserving order for scripts,
-///   and runs all navigations asynchronously with per-tab superseding cancellation.
-/// - Retries failed ticks after 1 s up to 5 consecutive failures.
 pub struct LiveTabScheduler<A: EngineAdapter + 'static> {
     state: Arc<BrowserServerState<A>>,
     window_id: Option<u64>,
@@ -145,7 +165,9 @@ pub struct LiveTabScheduler<A: EngineAdapter + 'static> {
     tabs: HashMap<u64, TabClockEntry>,
     in_flight_navs: HashMap<u64, (u64, watch::Sender<bool>)>,
     next_nav_req_id: u64,
-    fetch_sem: Arc<tokio::sync::Semaphore>,
+    tab_fetch_limits: HashMap<u64, TabFetchConcurrency>,
+    in_flight_fetches: HashMap<u64, HashMap<u64, tokio::task::AbortHandle>>,
+    next_synth_fetch_key: u64,
     bg_tx: mpsc::UnboundedSender<LiveBgEvent>,
     bg_rx: mpsc::UnboundedReceiver<LiveBgEvent>,
 }
@@ -163,7 +185,9 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             tabs: HashMap::new(),
             in_flight_navs: HashMap::new(),
             next_nav_req_id: 0,
-            fetch_sem: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_LIVE_FETCHES)),
+            tab_fetch_limits: HashMap::new(),
+            in_flight_fetches: HashMap::new(),
+            next_synth_fetch_key: 1u64 << 63,
             bg_tx,
             bg_rx,
         }
@@ -182,7 +206,10 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                     if entry.frame_id == tab.frame_id
                         && entry.document_epoch == tab.document_epoch => {}
                 Some(entry) => {
+                    let old_fid = entry.frame_id;
                     entry.reset_for_new_document(tab.frame_id, tab.document_epoch, now);
+                    self.abort_tab_fetches(tab.tab_id);
+                    self.state.adapter().cancel_all_fetches(old_fid).await;
                 }
                 None => {
                     self.tabs.insert(
@@ -192,15 +219,16 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                 }
             }
         }
-        let closed: Vec<u64> = self
+        let closed: Vec<(u64, u64)> = self
             .tabs
-            .keys()
-            .copied()
-            .filter(|id| !live_ids.contains(id))
+            .iter()
+            .filter_map(|(&id, e)| (!live_ids.contains(&id)).then_some((id, e.frame_id)))
             .collect();
-        for id in closed {
+        for (id, fid) in closed {
             self.tabs.remove(&id);
             self.cancel_tab_navigation(id);
+            self.abort_tab_fetches(id);
+            self.state.adapter().cancel_all_fetches(fid).await;
         }
         self.refresh_active_tab(now);
     }
@@ -413,11 +441,19 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             false
         };
 
+        if !tick.cancelled_fetch_ids.is_empty() {
+            self.abort_tab_fetch_ids(tab_id, &tick.cancelled_fetch_ids);
+            self.state
+                .adapter()
+                .cancel_fetches(tab.root_frame_id, &tick.cancelled_fetch_ids)
+                .await;
+        }
         if !tick.pending_subresources.is_empty() {
             self.spawn_subresources(
                 tab_id,
                 tab.root_frame_id,
                 tab.document_epoch,
+                &tab.url,
                 tick.pending_subresources,
             );
         }
@@ -440,11 +476,31 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         })
     }
 
+    fn abort_tab_fetch_ids(&mut self, tab_id: u64, request_ids: &[u64]) {
+        if let Some(map) = self.in_flight_fetches.get_mut(&tab_id) {
+            for &id in request_ids {
+                if let Some(handle) = map.remove(&id) {
+                    handle.abort();
+                }
+            }
+        }
+    }
+
+    fn abort_tab_fetches(&mut self, tab_id: u64) {
+        if let Some(map) = self.in_flight_fetches.remove(&tab_id) {
+            for handle in map.into_values() {
+                handle.abort();
+            }
+        }
+        self.tab_fetch_limits.remove(&tab_id);
+    }
+
     fn spawn_subresources(
-        &self,
+        &mut self,
         tab_id: u64,
         frame_id: u64,
         document_epoch: u64,
+        base_url: &str,
         hints: Vec<WireSubresourceHint>,
     ) {
         let mut ordered = Vec::new();
@@ -457,25 +513,53 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             }
         }
         if !ordered.is_empty() {
-            self.spawn_subresource_batch(tab_id, frame_id, document_epoch, ordered);
+            let host_key = crate::socket_adapter::host_key_for_url(base_url, &ordered[0].raw_url);
+            self.spawn_subresource_batch(
+                tab_id,
+                frame_id,
+                document_epoch,
+                &host_key,
+                None,
+                ordered,
+            );
         }
         for fetch_hint in fetches {
-            self.spawn_subresource_batch(tab_id, frame_id, document_epoch, vec![fetch_hint]);
+            let host_key = crate::socket_adapter::host_key_for_url(base_url, &fetch_hint.raw_url);
+            let req_id = fetch_hint.request_id;
+            self.spawn_subresource_batch(
+                tab_id,
+                frame_id,
+                document_epoch,
+                &host_key,
+                req_id,
+                vec![fetch_hint],
+            );
         }
     }
 
     fn spawn_subresource_batch(
-        &self,
+        &mut self,
         tab_id: u64,
         frame_id: u64,
         document_epoch: u64,
+        host_key: &str,
+        request_id: Option<u64>,
         batch: Vec<WireSubresourceHint>,
     ) {
+        let (tab_sem, host_sem) = self
+            .tab_fetch_limits
+            .entry(tab_id)
+            .or_insert_with(TabFetchConcurrency::new)
+            .permits_for_host(host_key);
+        let key = request_id.unwrap_or_else(|| {
+            self.next_synth_fetch_key = self.next_synth_fetch_key.wrapping_add(1);
+            self.next_synth_fetch_key
+        });
         let state = Arc::clone(&self.state);
-        let sem = Arc::clone(&self.fetch_sem);
         let tx = self.bg_tx.clone();
-        tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await;
+        let handle = tokio::spawn(async move {
+            let _tab_permit = tab_sem.acquire_owned().await;
+            let _host_permit = host_sem.acquire_owned().await;
             if let Err(err) = state
                 .adapter()
                 .fetch_and_push_subresources(frame_id, batch)
@@ -491,6 +575,10 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                 document_epoch,
             });
         });
+        self.in_flight_fetches
+            .entry(tab_id)
+            .or_default()
+            .insert(key, handle.abort_handle());
     }
 
     fn register_nav_cancel(&mut self, tab_id: u64, req_id: u64, cancel_tx: watch::Sender<bool>) {
@@ -633,25 +721,22 @@ fn compute_next_due_at(
     tick: &FrameTickResult,
     is_foreground: bool,
 ) -> Option<Instant> {
-    let raf_interval = Duration::from_millis(if is_foreground {
+    let min_ms = if is_foreground {
         FOREGROUND_RAF_INTERVAL_MS
     } else {
         BACKGROUND_TAB_INTERVAL_MS
-    });
-    let raf_deadline = if tick.pending_raf > 0 {
-        Some(last_raf_at.unwrap_or(turn_started) + raf_interval)
-    } else {
-        None
     };
-    let timer_deadline = tick.next_due_ms.map(|delay_ms| {
-        let clamped_ms = if is_foreground {
-            delay_ms
+    let raf = (tick.pending_raf > 0)
+        .then(|| last_raf_at.unwrap_or(turn_started) + Duration::from_millis(min_ms));
+    let timer = tick.next_due_ms.map(|ms| {
+        let clamped = if is_foreground {
+            ms
         } else {
-            delay_ms.max(BACKGROUND_TAB_INTERVAL_MS)
+            ms.max(BACKGROUND_TAB_INTERVAL_MS)
         };
-        turn_started + Duration::from_millis(clamped_ms)
+        turn_started + Duration::from_millis(clamped)
     });
-    match (raf_deadline, timer_deadline) {
+    match (raf, timer) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }

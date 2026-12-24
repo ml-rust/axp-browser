@@ -3284,4 +3284,121 @@ setTimeout(function(){
         }
         srv.abort();
     }
+
+    async fn spawn_part_b_test_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind part b server");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let raw_path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = raw_path.split('?').next().unwrap_or("/");
+                    if path == "/reset" {
+                        drop(s);
+                        return;
+                    }
+                    let (status, ct, body) = match path {
+                        "/slow" => {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            ("200 OK", "text/plain", "slow".to_owned())
+                        }
+                        "/slow_long" => {
+                            tokio::time::sleep(Duration::from_millis(2_000)).await;
+                            ("200 OK", "text/plain", "slow".to_owned())
+                        }
+                        "/slow_iframe.html" => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            (
+                                "200 OK",
+                                "text/html",
+                                "<!doctype html><script>parent.postMessage('iframe-ok','*');</script>"
+                                    .to_owned(),
+                            )
+                        }
+                        "/a.js" => (
+                            "200 OK",
+                            "text/javascript",
+                            "window.aran=(window.aran||0)+1;".to_owned(),
+                        ),
+                        "/bad.js" => ("404 Not Found", "text/plain", "nf".to_owned()),
+                        "/ok" => ("200 OK", "text/plain", "ok".to_owned()),
+                        "/b_slow12.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><script>(async()=>{var a=[];for(var i=0;i<12;i++)a.push(fetch('/slow?'+i).then(r=>r.status));var rs=await Promise.all(a);var p=document.createElement('div');p.id='done';p.textContent=rs.filter(s=>s===200).length+' ok of 12';document.body.appendChild(p);})();</script></body>"#
+                                .to_owned(),
+                        ),
+                        "/b_iframe.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><script>window.onmessage=e=>{var p=document.createElement('div');p.id='done';p.textContent=e.data;document.body.appendChild(p);};var f=document.createElement('iframe');f.src='/slow_iframe.html';document.body.appendChild(f);</script></body>"#
+                                .to_owned(),
+                        ),
+                        "/b_abort.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><script>var out=[];function done(){var p=document.createElement('div');p.id='done';p.textContent=out.join(' ; ');document.body.appendChild(p);}(async()=>{var c=new AbortController();setTimeout(()=>c.abort(),80);var t=Date.now();try{await fetch('/slow_long?a',{signal:c.signal});out.push('abort=OK');}catch(e){out.push('abort=ERR '+e.name);}out.push('early='+(Date.now()-t<1200));var x=new XMLHttpRequest();x.open('GET','/slow_long?x');x.timeout=120;await new Promise(r=>{x.ontimeout=()=>{out.push('xhr timeout');r();};x.onload=x.onerror=e=>{out.push('xhr '+e.type);r();};x.send();});var y=new XMLHttpRequest();y.open('GET','/slow_long?y');await new Promise(r=>{y.onabort=()=>{out.push('xhr abort');r();};y.onload=y.onerror=e=>{out.push('xhr '+e.type);r();};y.send();setTimeout(()=>y.abort(),80);});var z=new XMLHttpRequest();z.open('GET','/reset');await new Promise(r=>{z.onload=z.onerror=z.ontimeout=e=>{out.push('xhr reset '+e.type+z.status);r();};z.send();});done();})();</script></body>"#
+                                .to_owned(),
+                        ),
+                        "/b_script.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><script>var out=[];function done(){if(done.d)return;done.d=1;var p=document.createElement('div');p.id='done';p.textContent=out.join(' ; ');document.body.appendChild(p);}setTimeout(()=>{out.push('TIMEOUT');done();},5000);function sc(u,f){var s=document.createElement('script');s.onload=()=>{out.push(u+' load '+window.aran);f();};s.onerror=()=>{out.push(u+' error');f();};s.src=u;document.body.appendChild(s);}sc('/a.js',()=>sc('/bad.js',()=>sc('/a.js',()=>sc('http://127.0.0.1:9/x.js',done))));</script></body>"#
+                                .to_owned(),
+                        ),
+                        _ => ("404 Not Found", "text/plain", "nf".to_owned()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (port, srv)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn part_b_concurrency_iframe_abort_and_script_events_bench_url_and_live_loop() {
+        let (port, srv) = spawn_part_b_test_server().await;
+        let base = format!("http://127.0.0.1:{port}");
+        let cases = [
+            ("/b_slow12.html", "12 ok of 12"),
+            ("/b_iframe.html", "iframe-ok"),
+            (
+                "/b_abort.html",
+                "abort=ERR AbortError ; early=true ; xhr timeout ; xhr abort ; xhr reset error0",
+            ),
+            (
+                "/b_script.html",
+                "/a.js load 1 ; /bad.js error ; /a.js load 2 ; http://127.0.0.1:9/x.js error",
+            ),
+        ];
+        for (path, expected) in cases {
+            let url = format!("{base}{path}");
+            for mode in ["bench-url", "live-loop"] {
+                let out = if mode == "bench-url" {
+                    Box::pin(run_bench_url_until_done(url.clone())).await
+                } else {
+                    Box::pin(run_live_loop_until_done(&url)).await
+                };
+                assert_eq!(out, expected, "{mode} {path}");
+            }
+        }
+        srv.abort();
+    }
 }

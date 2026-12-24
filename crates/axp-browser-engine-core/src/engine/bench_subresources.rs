@@ -335,7 +335,10 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
                 &resolved,
                 &mut newly_found,
             );
-        } else if frame.seen_subresource_urls.insert(resolved) {
+        } else if frame
+            .seen_subresource_urls
+            .insert(format!("script:{slot_index}:{generation}:{resolved}"))
+        {
             newly_found.push(WireSubresourceHint::get(
                 WireSubresourceKind::Script,
                 src_owned,
@@ -579,6 +582,9 @@ pub(super) fn find_matching_dynamic_script_slots(
         .filter_map(|slot| {
             if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
                 || !frame.dom.is_connected(slot.slot_index)
+                || frame
+                    .completed_script_slots
+                    .contains(&(slot.slot_index, slot.generation))
             {
                 return None;
             }
@@ -589,6 +595,73 @@ pub(super) fn find_matching_dynamic_script_slots(
                 .then_some((slot.slot_index, slot.generation))
         })
         .collect()
+}
+
+pub(super) type PendingFetchMetaMap =
+    std::collections::HashMap<u64, (crate::js::FetchCacheMode, Vec<(String, String)>, String)>;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_dynamic_script_event_on_frame(
+    frame: &mut FrameState,
+    raw_url: &str,
+    event_type: &str,
+    limits: crate::js::JsLimits,
+    fetch_cache: &std::sync::Arc<crate::js::FetchCacheMap>,
+    local_storage: &mut std::collections::HashMap<String, String>,
+    origin: &str,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) {
+    let script_slots = find_matching_dynamic_script_slots(frame, raw_url);
+    if script_slots.is_empty() || frame.js_actor.is_none() {
+        return;
+    }
+    for &pair in &script_slots {
+        frame.completed_script_slots.insert(pair);
+    }
+    let frame_url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    for (slot_idx, slot_gen) in script_slots {
+        let turn_state = take_turn_state(frame, local_storage);
+        let (returned, dispatch_res) = match frame.js_actor.as_mut() {
+            Some(actor) => actor.dispatch_dom_event(
+                turn_state,
+                slot_idx,
+                slot_gen,
+                event_type.to_owned(),
+                false,
+                false,
+                None,
+                limits,
+                Some(frame_url.clone()),
+                std::sync::Arc::clone(fetch_cache),
+                raf_mode,
+                farbling_seed,
+            ),
+            None => (turn_state, Ok(crate::js::JsRunOutcome::default())),
+        };
+        restore_turn_state(frame, local_storage, returned);
+        match dispatch_res {
+            Ok(outcome) => {
+                super::frame_state::apply_turn_side_effects(frame, &outcome);
+                super::frame_state::append_pending_fetch_hints(
+                    &mut frame.pending_tick_subresources,
+                    &outcome.pending_fetches,
+                );
+                for pf in &outcome.pending_fetches {
+                    let req_origin = pf
+                        .request_origin
+                        .clone()
+                        .unwrap_or_else(|| origin.to_owned());
+                    pending_fetch_meta.insert(
+                        pf.request_id,
+                        (pf.cache_mode, pf.headers.clone(), req_origin),
+                    );
+                }
+            }
+            Err(error) => frame.last_script_error = Some(error.to_string()),
+        }
+    }
 }
 
 fn has_document_hint(

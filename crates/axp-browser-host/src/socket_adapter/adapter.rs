@@ -55,18 +55,18 @@ impl Drop for PendingGuard {
 }
 
 #[derive(Debug, Clone)]
-struct FrameMeta {
-    tab_id: u64,
-    origin_id: u64,
-    document_epoch: u64,
-    url: String,
-    origin: Option<OriginTuple>,
-    committed_origins: std::collections::HashSet<String>,
+pub(super) struct FrameMeta {
+    pub(super) tab_id: u64,
+    pub(super) origin_id: u64,
+    pub(super) document_epoch: u64,
+    pub(super) url: String,
+    pub(super) origin: Option<OriginTuple>,
+    pub(super) committed_origins: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct AdapterState {
-    frames: HashMap<u64, FrameMeta>,
+    pub(super) frames: HashMap<u64, FrameMeta>,
     validity: NodeValidityTable,
     pub(super) cache: ObservationCache,
 }
@@ -74,13 +74,14 @@ pub(super) struct AdapterState {
 pub(super) const LOCAL_STORAGE_KEY: &str = "__axp_local_storage_v1";
 
 /// Host-side `EngineAdapter` backed by a connected `FramedTransport` `socketpair`.
+#[derive(Clone)]
 pub struct SocketPairAdapter {
-    next_request_id: AtomicU64,
-    pub(super) next_stream_id: AtomicU64,
-    pub(super) subresource_errors: AtomicU64,
-    pub(super) storage_errors: AtomicU64,
-    last_http_status: AtomicU16,
-    pub(super) bench_mode: AtomicBool,
+    next_request_id: Arc<AtomicU64>,
+    pub(super) next_stream_id: Arc<AtomicU64>,
+    pub(super) subresource_errors: Arc<AtomicU64>,
+    pub(super) storage_errors: Arc<AtomicU64>,
+    last_http_status: Arc<AtomicU16>,
+    pub(super) bench_mode: Arc<AtomicBool>,
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
     pub(super) state: Arc<Mutex<AdapterState>>,
@@ -88,6 +89,10 @@ pub struct SocketPairAdapter {
     pub(super) fetch_https: bool,
     pub(super) profile_id: String,
     pub(super) web_storage: Option<Arc<PartitionedStorage>>,
+    pub(super) in_flight_fetches:
+        Arc<std::sync::Mutex<HashMap<(u64, u64), tokio::task::AbortHandle>>>,
+    pub(super) frame_fetch_limiters:
+        Arc<std::sync::Mutex<HashMap<u64, super::bench::FrameFetchLimiter>>>,
 }
 
 impl SocketPairAdapter {
@@ -171,12 +176,12 @@ impl SocketPairAdapter {
             run_mux_reader(reader, pending_bg).await;
         });
         Self {
-            next_request_id: AtomicU64::new(1),
-            next_stream_id: AtomicU64::new(1),
-            subresource_errors: AtomicU64::new(0),
-            storage_errors: AtomicU64::new(0),
-            last_http_status: AtomicU16::new(0),
-            bench_mode: AtomicBool::new(false),
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            next_stream_id: Arc::new(AtomicU64::new(1)),
+            subresource_errors: Arc::new(AtomicU64::new(0)),
+            storage_errors: Arc::new(AtomicU64::new(0)),
+            last_http_status: Arc::new(AtomicU16::new(0)),
+            bench_mode: Arc::new(AtomicBool::new(false)),
             writer: Arc::new(Mutex::new(writer)),
             pending,
             state: Arc::new(Mutex::new(AdapterState::default())),
@@ -184,6 +189,8 @@ impl SocketPairAdapter {
             fetch_https,
             profile_id: "default".to_owned(),
             web_storage: None,
+            in_flight_fetches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            frame_fetch_limiters: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -320,31 +327,6 @@ impl SocketPairAdapter {
             .map(|m| m.url.clone())
     }
 
-    pub(super) async fn frame_committed_origins(
-        &self,
-        frame_id: u64,
-    ) -> std::collections::HashSet<String> {
-        self.state
-            .lock()
-            .await
-            .frames
-            .get(&frame_id)
-            .map(|m| m.committed_origins.clone())
-            .unwrap_or_default()
-    }
-
-    pub(super) async fn record_committed_frame_origin(&self, frame_id: u64, url: &str) {
-        let Some(origin) = parse_origin(url)
-            .as_ref()
-            .map(super::net_bridge::format_origin)
-        else {
-            return;
-        };
-        if let Some(meta) = self.state.lock().await.frames.get_mut(&frame_id) {
-            meta.committed_origins.insert(origin);
-        }
-    }
-
     pub(super) async fn push_subresource_with_headers(
         &self,
         stream_id: u64,
@@ -461,12 +443,14 @@ impl SocketPairAdapter {
             .filter_map(|(&fid, meta)| (meta.tab_id == tab_id).then_some(fid))
             .collect();
         for fid in removed {
+            self.cancel_all_fetches_sync(fid);
             state.frames.remove(&fid);
             state.validity.remove_frame(fid);
         }
     }
 
     async fn record_frame_nav(&self, nav: &NavigatedState) {
+        self.cancel_all_fetches_sync(nav.frame_id);
         let origin = parse_origin(&nav.url);
         let mut committed_origins = std::collections::HashSet::new();
         if let Some(ref o) = origin {
@@ -532,8 +516,7 @@ impl SocketPairAdapter {
             return Ok(nav);
         }
         subresources.truncate(self.max_subresource_hints());
-        let _ = self
-            .fetch_and_push_subresources_batch(nav.frame_id, subresources)
+        self.finish_nav_subresources(nav.frame_id, subresources)
             .await;
         Ok(nav)
     }
@@ -792,6 +775,12 @@ impl EngineAdapter for SocketPairAdapter {
     ) -> Result<(u64, Option<(String, bool)>), HostError> {
         self.drain_subresources_or_nav(frame_id, initial_hints)
             .await
+    }
+    async fn cancel_fetches(&self, frame_id: u64, request_ids: &[u64]) {
+        self.cancel_fetches_sync(frame_id, request_ids);
+    }
+    async fn cancel_all_fetches(&self, frame_id: u64) {
+        self.cancel_all_fetches_sync(frame_id);
     }
 }
 

@@ -503,6 +503,11 @@ fn abort_signal_static_timeout(
     Ok(JsValue::from_handle(sig))
 }
 
+/// Return the internal `AbortSignal` identifier for `signal`, if `signal` is an `AbortSignal`.
+pub(crate) fn read_abort_signal_id(vm: &Vm, signal: JsValue) -> Option<u64> {
+    get_this_data::<AbortHandle>(vm, signal).map(|h| h.id)
+}
+
 fn read_abort_id(vm: &Vm, this: JsValue) -> EcmaResult<u64> {
     get_this_data::<AbortHandle>(vm, this)
         .map(|h| h.id)
@@ -535,7 +540,9 @@ fn controller_abort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         cbs
     };
     let mark = save_gc_roots(vm);
+    push_gc_root(vm, reason);
     push_gc_roots(vm, &callbacks);
+    let _ = crate::js::fetch_api::abort_pending_fetches_for_signal(vm, id, reason);
     let res = (|| -> EcmaResult<()> {
         let signal_val = match this.as_handle() {
             Some(ctrl) => {

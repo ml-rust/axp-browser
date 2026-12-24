@@ -71,7 +71,9 @@ pub(super) struct FrameState {
     pub(super) import_map: Arc<ImportMap>,
     pub(super) lifecycle_dispatched: bool,
     pub(super) seen_subresource_urls: HashSet<String>,
+    pub(super) completed_script_slots: HashSet<(u32, u32)>,
     pub(super) pending_tick_subresources: Vec<WireSubresourceHint>,
+    pub(super) pending_cancelled_fetch_ids: Vec<u64>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) pending_iframes: HashMap<u32, PendingIframeLoad>,
     pub(super) initial_html: Option<String>,
@@ -97,6 +99,8 @@ impl FrameState {
         self.video_frames.clear();
         self.canvas_frames.clear();
         self.pending_navigation = None;
+        self.completed_script_slots.clear();
+        self.pending_cancelled_fetch_ids.clear();
     }
 
     pub(super) fn interaction_state(&self) -> InteractionState {
@@ -324,12 +328,25 @@ pub(super) fn discover_subresource_hints(
 
 pub(super) fn seed_seen_subresources(
     base_url: &str,
+    dom: &SlabDom,
     hints: &[WireSubresourceHint],
 ) -> HashSet<String> {
-    hints
+    let mut seen: HashSet<String> = hints
         .iter()
         .map(|h| resolve_url_against_base(base_url, &h.raw_url))
-        .collect()
+        .collect();
+    for slot in dom.iter_slots() {
+        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+            && let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty())
+        {
+            let resolved = resolve_url_against_base(base_url, src);
+            seen.insert(format!(
+                "script:{}:{}:{resolved}",
+                slot.slot_index, slot.generation
+            ));
+        }
+    }
+    seen
 }
 
 pub(super) fn append_pending_fetch_hints(
@@ -728,6 +745,14 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
         (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
     }
     apply_nav_outcome(frame, outcome);
+    for &id in &outcome.cancelled_fetch_ids {
+        if !frame.pending_cancelled_fetch_ids.contains(&id) {
+            frame.pending_cancelled_fetch_ids.push(id);
+        }
+        frame
+            .pending_tick_subresources
+            .retain(|h| h.request_id != Some(id));
+    }
     let canvas_changed =
         !outcome.canvas_frames.is_empty() && frame.canvas_frames != outcome.canvas_frames;
     if canvas_changed {

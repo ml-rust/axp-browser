@@ -255,6 +255,7 @@ fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, H
             last_script_error: None,
             navigate_url: None,
             navigate_replace: false,
+            cancelled_fetch_ids: Vec::new(),
         }),
         HostToRenderer::ClickSelector { .. } => Ok(RendererToHost::ClickSelectorResult {
             clicked: false,

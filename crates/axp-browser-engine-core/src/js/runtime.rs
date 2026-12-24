@@ -386,6 +386,7 @@ fn extract_script_outcome(
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),
                 settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
+                cancelled_fetch_ids: std::mem::take(&mut guard.cancelled_fetch_ids),
                 missing_module_urls,
                 default_prevented: false,
                 canvas_frames,

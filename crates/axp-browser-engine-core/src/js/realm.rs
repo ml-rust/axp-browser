@@ -349,7 +349,7 @@ impl FrameJsRealm {
         let turn_res = dispatch_event_with_key(handle, event_type, bubbles, cancelable, key, vm)
             .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
             .and_then(|prevented| {
-                drain_queues(shared, vm, effective_raf_mode, None, &watchdog)?;
+                drain_queues(shared, vm, effective_raf_mode, Some(0), &watchdog)?;
                 Ok(prevented)
             });
 
@@ -383,8 +383,23 @@ impl FrameJsRealm {
         script: &str,
         limits: JsLimits,
         base_url: Option<&str>,
+        storage: Option<StoragePair<'_>>,
+        fetch_cache: &FetchCacheMap,
+    ) -> (JsRunOutcome, Result<String, CoreEngineError>) {
+        self.eval_script_with_value_opts(dom, script, limits, base_url, storage, fetch_cache, true)
+    }
+
+    /// Evaluate `script` against `dom`, optionally skipping timer/rAF draining (for external `<script>`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_script_with_value_opts(
+        &mut self,
+        dom: &mut SlabDom,
+        script: &str,
+        limits: JsLimits,
+        base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
         fetch_cache: &FetchCacheMap,
+        drain_timers_and_raf: bool,
     ) -> (JsRunOutcome, Result<String, CoreEngineError>) {
         let watchdog = WatchdogTimer::new(limits);
         if let Err(err) = watchdog.check() {
@@ -416,13 +431,17 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
-        let turn_res = run_turn_with_watchdog(
-            shared,
-            realm.vm_mut(),
-            script,
-            effective_raf_mode,
-            &watchdog,
-        );
+        let turn_res = if drain_timers_and_raf {
+            run_turn_with_watchdog(
+                shared,
+                realm.vm_mut(),
+                script,
+                effective_raf_mode,
+                &watchdog,
+            )
+        } else {
+            run_turn_no_timers(shared, realm.vm_mut(), script, &watchdog)
+        };
         let outcome =
             match self.take_turn_outcome(dom, &mut storage, usize::from(turn_res.is_ok()), false) {
                 Ok(outcome) => outcome,
@@ -646,6 +665,7 @@ impl FrameJsRealm {
             submitted_forms: std::mem::take(&mut guard.submitted_forms),
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
             settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
+            cancelled_fetch_ids: std::mem::take(&mut guard.cancelled_fetch_ids),
             missing_module_urls,
             default_prevented,
             canvas_frames,
@@ -714,5 +734,23 @@ fn run_turn_with_watchdog(
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     let rendered = vm.format_value(value);
     drain_queues(state, vm, raf_mode, None, watchdog)?;
+    Ok(rendered)
+}
+
+fn run_turn_no_timers(
+    state: &Rc<RefCell<DomBridgeState>>,
+    vm: &mut Vm,
+    script: &str,
+    watchdog: &WatchdogTimer,
+) -> Result<String, CoreEngineError> {
+    watchdog.check()?;
+    let value = vm
+        .eval_source(script.strip_prefix('\u{FEFF}').unwrap_or(script))
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let rendered = vm.format_value(value);
+    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
+    watchdog.check()?;
+    drain_mutation_observers(vm, Some(watchdog))?;
+    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
     Ok(rendered)
 }

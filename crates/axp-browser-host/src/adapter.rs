@@ -123,6 +123,8 @@ pub struct FrameTickResult {
     pub navigate_url: Option<String>,
     /// `true` when the script navigation came from `location.replace(...)`.
     pub navigate_replace: bool,
+    /// Unique request IDs of in-flight fetches or XHRs aborted during this tick.
+    pub cancelled_fetch_ids: Vec<u64>,
 }
 
 /// Captured RGBA8 frame pixels returned by `EngineAdapter::capture`.
@@ -301,6 +303,20 @@ pub trait EngineAdapter: Send + Sync {
         _initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
     ) -> impl Future<Output = Result<(u64, Option<(String, bool)>), HostError>> + Send {
         async move { Ok((0, None)) }
+    }
+
+    /// Abort specific in-flight host network tasks for `frame_id`.
+    fn cancel_fetches(
+        &self,
+        _frame_id: u64,
+        _request_ids: &[u64],
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Abort all in-flight host network tasks for `frame_id` (on navigation or tab close).
+    fn cancel_all_fetches(&self, _frame_id: u64) -> impl Future<Output = ()> + Send {
+        async {}
     }
 }
 

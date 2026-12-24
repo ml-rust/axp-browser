@@ -26,6 +26,7 @@ struct PendingFetchEntry {
     request_id: u64,
     method: String,
     doc_id: Option<u32>,
+    signal_id: Option<u64>,
     resolve: JsValue,
     reject: JsValue,
 }
@@ -68,11 +69,73 @@ fn ensure_pending_fetches(vm: &mut Vm) -> EcmaResult<Handle> {
 
 /// Drop any pending `fetch()` promises belonging to torn-down child iframe `doc_id`.
 pub(crate) fn cancel_doc_fetches(vm: &mut Vm, doc_id: u32) {
+    let mut cancelled = Vec::new();
     if let Some(root) = get_vm_data::<PendingFetchRoot>(vm).copied()
         && let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root.0)
     {
-        store.entries.retain(|e| e.doc_id != Some(doc_id));
+        store.entries.retain(|e| {
+            if e.doc_id == Some(doc_id) {
+                cancelled.push(e.request_id);
+                false
+            } else {
+                true
+            }
+        });
     }
+    record_cancelled_fetches(vm, &cancelled);
+}
+
+/// Immediately reject any pending `fetch()` promises bound to `signal_id` and queue
+/// host-side network cancellation for their `request_id`s.
+pub(crate) fn abort_pending_fetches_for_signal(
+    vm: &mut Vm,
+    signal_id: u64,
+    reason: JsValue,
+) -> EcmaResult<()> {
+    let Some(root) = get_vm_data::<PendingFetchRoot>(vm).copied() else {
+        return Ok(());
+    };
+    let mut aborted = Vec::new();
+    if let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root.0) {
+        let mut kept = Vec::with_capacity(store.entries.len());
+        for entry in std::mem::take(&mut store.entries) {
+            if entry.signal_id == Some(signal_id) {
+                aborted.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        store.entries = kept;
+    }
+    if aborted.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<u64> = aborted.iter().map(|e| e.request_id).collect();
+    record_cancelled_fetches(vm, &ids);
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, reason);
+    for entry in &aborted {
+        push_gc_root(vm, entry.reject);
+    }
+    for entry in aborted {
+        let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
+    }
+    restore_gc_roots(vm, mark);
+    Ok(())
+}
+
+pub(crate) fn record_cancelled_fetches(vm: &Vm, ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let _ = with_bridge(vm, |state| {
+        for &id in ids {
+            state.pending_fetches.retain(|pf| pf.request_id != id);
+            if !state.cancelled_fetch_ids.contains(&id) {
+                state.cancelled_fetch_ids.push(id);
+            }
+        }
+    });
 }
 
 pub(crate) struct ParsedFetchInit {
@@ -80,6 +143,7 @@ pub(crate) struct ParsedFetchInit {
     pub(crate) headers: HeaderList,
     pub(crate) body: Option<Vec<u8>>,
     pub(crate) aborted: bool,
+    pub(crate) signal_id: Option<u64>,
     pub(crate) credentials: WireCredentialsMode,
     pub(crate) timeout_ms: Option<u32>,
     pub(crate) cache_mode: FetchCacheMode,
@@ -110,6 +174,7 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         headers: request_headers,
         body: body_bytes,
         aborted,
+        signal_id,
         credentials,
         timeout_ms,
         cache_mode,
@@ -172,7 +237,7 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
             make_resolved_promise(vm, JsValue::from_handle(obj))
         }
         Err(0) => reject_type_error("fetch only-if-cached miss", vm),
-        Err(request_id) => record_pending_fetch_promise(vm, request_id, method),
+        Err(request_id) => record_pending_fetch_promise(vm, request_id, method, signal_id),
     }
 }
 
@@ -226,6 +291,7 @@ fn record_pending_fetch_promise(
     vm: &mut Vm,
     request_id: u64,
     method: String,
+    signal_id: Option<u64>,
 ) -> EcmaResult<JsValue> {
     let root = ensure_pending_fetches(vm)?;
     if let Some(store) = vm.host_data::<PendingFetchPromises>(root)
@@ -240,6 +306,7 @@ fn record_pending_fetch_promise(
             request_id,
             method,
             doc_id,
+            signal_id,
             resolve,
             reject,
         });
@@ -351,13 +418,14 @@ pub(crate) fn parse_fetch_init(
             headers: Vec::new(),
             body: None,
             aborted: false,
+            signal_id: None,
             credentials: WireCredentialsMode::SameOrigin,
             timeout_ms: None,
             cache_mode: FetchCacheMode::Default,
         }));
     }
 
-    let (aborted, timeout_ms) = parse_fetch_signal_merged(vm, init_obj, req_obj)?;
+    let (aborted, timeout_ms, signal_id) = parse_fetch_signal_merged(vm, init_obj, req_obj)?;
 
     let credentials = match opt_str_from_init_or_req(vm, init_obj, req_obj, "credentials")? {
         None => WireCredentialsMode::SameOrigin,
@@ -402,13 +470,14 @@ pub(crate) fn parse_fetch_init(
         headers,
         body,
         aborted,
+        signal_id,
         credentials,
         timeout_ms,
         cache_mode,
     }))
 }
 
-fn parse_signal_handle(vm: &mut Vm, sig: Handle) -> EcmaResult<(bool, Option<u32>)> {
+fn parse_signal_handle(vm: &mut Vm, sig: Handle) -> EcmaResult<(bool, Option<u32>, Option<u64>)> {
     let aborted_val = get_prop(vm, sig, "aborted")?;
     let aborted = vm.is_truthy(aborted_val);
     let raw_timeout = get_prop(vm, sig, "__axp_timeout_ms")?;
@@ -418,20 +487,21 @@ fn parse_signal_handle(vm: &mut Vm, sig: Handle) -> EcmaResult<(bool, Option<u32
         let ms = vm.to_number(raw_timeout);
         (ms.is_finite() && ms > 0.0).then_some(ms.clamp(1.0, 30_000.0) as u32)
     };
-    Ok((aborted, timeout_ms))
+    let signal_id = crate::js::web_std::read_abort_signal_id(vm, JsValue::from_handle(sig));
+    Ok((aborted, timeout_ms, signal_id))
 }
 
 fn parse_fetch_signal_merged(
     vm: &mut Vm,
     init_obj: Option<Handle>,
     req_obj: Option<Handle>,
-) -> EcmaResult<(bool, Option<u32>)> {
+) -> EcmaResult<(bool, Option<u32>, Option<u64>)> {
     if let Some(init) = init_obj {
         let sig_val = get_prop(vm, init, "signal")?;
         if !sig_val.is_undefined() {
             return match sig_val.as_handle() {
                 Some(sig) => parse_signal_handle(vm, sig),
-                None => Ok((false, None)),
+                None => Ok((false, None, None)),
             };
         }
     }
@@ -440,7 +510,7 @@ fn parse_fetch_signal_merged(
     {
         return parse_signal_handle(vm, sig);
     }
-    Ok((false, None))
+    Ok((false, None, None))
 }
 
 fn parse_fetch_headers_merged(
