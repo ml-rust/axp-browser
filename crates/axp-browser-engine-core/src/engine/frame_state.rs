@@ -16,6 +16,7 @@ use super::subresource_ingest::resolve_url_against_base;
 use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
+use crate::js::location::is_same_origin_document_url;
 use crate::js::{
     ChildFrameDoc, FarblingSeed, ImportMap, IsolatedWorldOutcome, JsFetchResponse, JsLimits,
     JsPendingFetch, JsRealmActor, JsRunOutcome, ModuleFetchResponse, RafMode, TurnState,
@@ -609,14 +610,13 @@ pub(super) fn replay_document_scripts(
         };
     frame.js_actor = next_actor;
     if let Some((x, y)) = outcome.scroll_to {
-        frame.viewport.scroll_x = x.max(0.0);
-        frame.viewport.scroll_y = y.max(0.0);
+        (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
     }
+    apply_same_origin_url(&mut frame.url, outcome.last_url.as_deref());
     frame.last_script_error = err.map(|e| e.to_string());
     frame.canvas_frames = outcome.canvas_frames;
     frame.dom = dom;
-    frame.styles_dirty = true;
-    frame.layout_dirty = true;
+    (frame.styles_dirty, frame.layout_dirty) = (true, true);
     frame.ensure_layout_fresh();
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);
     frame.cursor = frame.cursor.saturating_add(1);
@@ -755,38 +755,42 @@ fn elapsed_us(start: std::time::Instant) -> u32 {
     u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX)
 }
 const MAX_CONSOLE_LOGS: usize = 256;
+fn apply_same_origin_url(frame_url: &mut String, last_url: Option<&str>) {
+    if let Some(url) = last_url
+        && !url.is_empty()
+        && is_same_origin_document_url(frame_url, url)
+    {
+        *frame_url = url.to_owned();
+    }
+}
+fn extend_capped<T: Clone>(dst: &mut Vec<T>, src: &[T], cap: usize) {
+    dst.extend(src.iter().cloned());
+    if let Some(over) = dst.len().checked_sub(cap) {
+        dst.drain(..over);
+    }
+}
 pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOutcome) {
-    if !outcome.dialogs.is_empty() {
-        frame
-            .pending_dialogs
-            .extend(outcome.dialogs.iter().cloned());
-        if frame.pending_dialogs.len() > crate::js::focus_forms::MAX_DIALOG_EVENTS {
-            let excess = frame.pending_dialogs.len() - crate::js::focus_forms::MAX_DIALOG_EVENTS;
-            frame.pending_dialogs.drain(..excess);
-        }
-    }
-    if !outcome.console_logs.is_empty() {
-        frame
-            .console_logs
-            .extend(outcome.console_logs.iter().cloned());
-        if frame.console_logs.len() > MAX_CONSOLE_LOGS {
-            let excess = frame.console_logs.len() - MAX_CONSOLE_LOGS;
-            frame.console_logs.drain(..excess);
-        }
-    }
+    extend_capped(
+        &mut frame.pending_dialogs,
+        &outcome.dialogs,
+        crate::js::focus_forms::MAX_DIALOG_EVENTS,
+    );
+    extend_capped(
+        &mut frame.console_logs,
+        &outcome.console_logs,
+        MAX_CONSOLE_LOGS,
+    );
     if let Some((x, y)) = outcome.scroll_to {
-        frame.viewport.scroll_x = x.max(0.0);
-        frame.viewport.scroll_y = y.max(0.0);
+        (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
     }
+    apply_same_origin_url(&mut frame.url, outcome.last_url.as_deref());
     let canvas_changed =
         !outcome.canvas_frames.is_empty() && frame.canvas_frames != outcome.canvas_frames;
-    if !outcome.canvas_frames.is_empty() {
-        frame.canvas_frames = outcome.canvas_frames.clone();
+    if canvas_changed {
+        frame.canvas_frames.clone_from(&outcome.canvas_frames);
     }
-    if outcome.dom_mutated {
-        frame.styles_dirty = true;
-        frame.layout_dirty = true;
-    } else if outcome.scroll_to.is_some() {
+    if outcome.dom_mutated || outcome.scroll_to.is_some() {
+        frame.styles_dirty |= outcome.dom_mutated;
         frame.layout_dirty = true;
     }
     if outcome.dom_mutated || outcome.scroll_to.is_some() || canvas_changed {

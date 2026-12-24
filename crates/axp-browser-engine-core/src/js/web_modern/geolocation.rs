@@ -190,18 +190,14 @@ fn current_geo_context(vm: &Vm) -> (Option<String>, bool) {
             .active_doc
             .and_then(|doc_id| state.child_frames.get(&doc_id))
             .map(|c| c.url.clone());
-        let active_url = child_url
-            .clone()
-            .or_else(|| state.last_url.clone())
-            .or_else(|| state.base_url.clone());
+        let active_url = child_url.clone().or_else(|| state.base_url.clone());
         let cross_origin = child_url.is_some_and(|child_raw| {
             let child_origin = Url::parse(&child_raw)
                 .ok()
                 .map(|u| u.origin().ascii_serialization());
             let top_origin = state
-                .last_url
+                .base_url
                 .as_deref()
-                .or(state.base_url.as_deref())
                 .and_then(|u| Url::parse(u).ok())
                 .map(|u| u.origin().ascii_serialization());
             match (child_origin, top_origin) {

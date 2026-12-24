@@ -160,8 +160,10 @@ pub struct JsRunOutcome {
     pub console_logs: Vec<String>,
     /// Target scroll position recorded via `window.scrollTo(x, y)`.
     pub scroll_to: Option<(f32, f32)>,
-    /// Most recent URL recorded via `history.pushState` or `history.replaceState`.
+    /// Most recent same-document URL update via `history.pushState`, `replaceState`, `back`/`forward`, or hash change.
     pub last_url: Option<String>,
+    /// Navigation URL requested by script via `location.href`, `assign()`, `replace()`, or `location.search`.
+    pub pending_navigation_url: Option<String>,
     /// Ordered history URLs recorded via `history.pushState` / `history.replaceState`.
     pub history_entries: Vec<String>,
     /// Form ids (or `slot:<n>`) submitted via `form.submit()`.

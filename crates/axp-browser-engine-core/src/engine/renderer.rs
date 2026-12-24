@@ -2593,4 +2593,95 @@ mod tests {
         assert_eq!(text_of("omit"), "guest");
         assert_eq!(text_of("inc"), "alice");
     }
+
+    #[test]
+    fn cross_origin_location_href_cannot_read_or_write_other_site_local_storage() {
+        let mut renderer = CoreRenderer::new();
+        // Seed localStorage for site B.
+        let _ = renderer
+            .open_url(
+                1,
+                "https://site-b.example/vault",
+                Some("<!doctype html><html><body><p>vault</p></body></html>"),
+                vec![("secret".to_owned(), "site-b-secret".to_owned())],
+            )
+            .expect("open site B with seeded localStorage");
+
+        // Open site A which sets location.href to site B and then tries to read/write B's localStorage in a timer turn.
+        let site_a_html = r#"<!doctype html><html><body>
+            <div id="out">pending</div>
+            <script>
+                location.href = 'https://site-b.example/vault';
+                setTimeout(function() {
+                    var stolen = localStorage.getItem('secret');
+                    localStorage.setItem('secret', 'pwned-by-a');
+                    document.getElementById('out').textContent =
+                        location.origin + '|' + location.href + '|' + String(stolen);
+                }, 10);
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id: frame_a,
+            url: initial_url,
+            ..
+        } = renderer
+            .open_url(
+                2,
+                "https://site-a.example/attack",
+                Some(site_a_html),
+                vec![],
+            )
+            .expect("open site A")
+        else {
+            panic!("expected Navigated for site A");
+        };
+        assert_eq!(initial_url, "https://site-a.example/attack");
+
+        // Advance timers so the setTimeout callback executes on a later turn.
+        let _ = renderer
+            .tick_frame(frame_a, 50)
+            .expect("tick site A timer turn");
+
+        assert_eq!(
+            renderer.frames.get(&frame_a).map(|f| f.url.as_str()),
+            Some("https://site-a.example/attack"),
+            "frame.url must remain on site A before navigation commits"
+        );
+        let dom_a = renderer.dom(frame_a).expect("dom A");
+        let out_slot = dom_a
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out")
+            .slot_index;
+        assert_eq!(
+            dom_a.text_content(out_slot),
+            "https://site-a.example|https://site-a.example/attack|null"
+        );
+
+        // Verify site B's localStorage was never modified by site A.
+        let site_b_check = r#"<!doctype html><html><body>
+            <div id="val"></div>
+            <script>document.getElementById('val').textContent = String(localStorage.getItem('secret'));</script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id: frame_b2, ..
+        } = renderer
+            .open_url(
+                3,
+                "https://site-b.example/check",
+                Some(site_b_check),
+                vec![],
+            )
+            .expect("open site B check")
+        else {
+            panic!("expected Navigated for site B check");
+        };
+        let dom_b2 = renderer.dom(frame_b2).expect("dom B2");
+        let val_slot = dom_b2
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("val"))
+            .expect("#val")
+            .slot_index;
+        assert_eq!(dom_b2.text_content(val_slot), "site-b-secret");
+    }
 }

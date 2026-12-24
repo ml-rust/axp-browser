@@ -45,6 +45,10 @@ pub struct FrameJsRealm {
     raf_mode: RafMode,
     /// Deterministic `(profile_id, eTLD+1)` noise seed ready for canvas/audio/font farbling consumers.
     farbling_seed: Option<FarblingSeed>,
+    /// Committed document URL at realm creation, used to enforce same-origin updates.
+    origin_url: Option<String>,
+    /// URL updated by same-document `history.pushState` / `replaceState` / hash changes within this epoch.
+    pushed_url: Option<String>,
 }
 
 impl fmt::Debug for FrameJsRealm {
@@ -81,6 +85,8 @@ impl FrameJsRealm {
             pending_child_frames: None,
             raf_mode: RafMode::default(),
             farbling_seed: None,
+            origin_url: None,
+            pushed_url: None,
         }
     }
 
@@ -136,6 +142,8 @@ impl FrameJsRealm {
         self.module_sources = Arc::new(HashMap::new());
         self.import_map = Arc::new(ImportMap::new());
         self.pending_child_frames = None;
+        self.origin_url = None;
+        self.pushed_url = None;
         self.document_epoch = new_epoch;
     }
 
@@ -480,6 +488,7 @@ impl FrameJsRealm {
             restore_from_bridge(&shared, dom, storage);
             return Err(CoreEngineError::Script(js_err.to_string()));
         }
+        self.origin_url = base_url.map(str::to_owned);
         self.realm = Some(realm);
         self.bridge_state = Some(shared);
         self.module_loader = Some(loader);
@@ -504,7 +513,10 @@ impl FrameJsRealm {
         })?;
         guard.dom = std::mem::take(dom);
         guard.limits = limits;
-        guard.base_url = base_url.map(str::to_owned);
+        guard.base_url = self
+            .pushed_url
+            .clone()
+            .or_else(|| base_url.map(str::to_owned));
         guard.fetch_cache = fetch_cache.clone();
         guard.dom_mutated = false;
         guard.console_logs.clear();
@@ -586,6 +598,10 @@ impl FrameJsRealm {
             .as_mut()
             .map(|r| crate::js::focus_forms::drain_vm_dialogs(r.vm_mut()))
             .unwrap_or_default();
+        let pending_navigation_url = self
+            .realm
+            .as_mut()
+            .and_then(|r| crate::js::location::take_pending_navigation_url(r.vm_mut()));
         let missing_module_urls = self
             .module_loader
             .as_ref()
@@ -606,12 +622,21 @@ impl FrameJsRealm {
             **local = std::mem::take(&mut guard.local_storage);
             **session = std::mem::take(&mut guard.session_storage);
         }
+        let last_url = guard.last_url.take().filter(|url| {
+            self.origin_url
+                .as_deref()
+                .is_none_or(|orig| crate::js::location::is_same_origin_document_url(orig, url))
+        });
+        if let Some(ref url) = last_url {
+            self.pushed_url = Some(url.clone());
+        }
         Ok(JsRunOutcome {
             scripts_executed,
             dom_mutated: guard.dom_mutated,
             console_logs: std::mem::take(&mut guard.console_logs),
             scroll_to: guard.scroll_to.take(),
-            last_url: guard.last_url.take(),
+            last_url,
+            pending_navigation_url,
             history_entries: std::mem::take(&mut guard.history_entries),
             submitted_forms: std::mem::take(&mut guard.submitted_forms),
             pending_fetches: std::mem::take(&mut guard.pending_fetches),

@@ -84,11 +84,7 @@ fn storage_get_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn current_document_url(state: &DomBridgeState) -> String {
-    state
-        .last_url
-        .clone()
-        .or_else(|| state.base_url.clone())
-        .unwrap_or_default()
+    state.base_url.clone().unwrap_or_default()
 }
 
 fn dispatch_storage_event(

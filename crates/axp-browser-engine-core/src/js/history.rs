@@ -9,6 +9,7 @@ use crate::js::ecmar_rt::{
     dom_exception, get_prop, get_vm_data_mut, js_null, js_num, js_str, js_undef, range_error,
     set_prop, set_vm_data, type_error,
 };
+use crate::js::location::update_document_url;
 
 const MAX_HISTORY_URL_BYTES: usize = 2_048;
 
@@ -63,11 +64,7 @@ pub(crate) fn install_history_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult
 
 fn ensure_seeded(vm: &mut Vm) -> EcmaResult<()> {
     let initial_url = with_bridge(vm, |state| {
-        state
-            .last_url
-            .clone()
-            .or_else(|| state.base_url.clone())
-            .unwrap_or_else(|| "/".to_owned())
+        state.base_url.clone().unwrap_or_else(|| "/".to_owned())
     })?;
     let store = get_vm_data_mut::<HistoryStore>(vm)
         .ok_or_else(|| type_error("history store not initialized"))?;
@@ -206,23 +203,17 @@ fn resolve_same_origin_url(raw_url: &str, base_url: Option<&str>) -> EcmaResult<
 fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaResult<JsValue> {
     ensure_seeded(vm)?;
     let state_json = serialize_state_arg(vm, arg(args, 0))?;
-    let (base_url, current_url, max_entries) = with_bridge(vm, |state| {
-        (
-            state.base_url.clone(),
-            state.last_url.clone(),
-            state.limits.max_history_entries,
-        )
+    let (base_url, max_entries) = with_bridge(vm, |state| {
+        (state.base_url.clone(), state.limits.max_history_entries)
     })?;
-    let fallback_url = current_url
-        .or_else(|| base_url.clone())
-        .unwrap_or_else(|| "/".to_owned());
+    let fallback_url = base_url.unwrap_or_else(|| "/".to_owned());
     let url_arg = arg(args, 2);
     let resolved = if !url_arg.is_nullish() {
         let raw_url = arg_str(vm, args, 2);
         if raw_url.is_empty() {
             fallback_url
         } else {
-            resolve_same_origin_url(&raw_url, base_url.as_deref())?
+            resolve_same_origin_url(&raw_url, Some(fallback_url.as_str()))?
         }
     } else {
         fallback_url
@@ -269,8 +260,13 @@ fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaRes
         } else if state.history_entries.len() < state.limits.max_history_entries {
             state.history_entries.push(resolved.clone());
         }
-        state.last_url = Some(resolved);
     })?;
+    if !update_document_url(vm, resolved)? {
+        return Err(dom_exception(
+            "SecurityError",
+            "cross-origin history URL rejected",
+        ));
+    }
     Ok(js_undef())
 }
 
@@ -294,9 +290,7 @@ fn navigate_history_delta(vm: &mut Vm, delta: isize) -> EcmaResult<JsValue> {
     let Some(entry) = target else {
         return Ok(js_undef());
     };
-    with_bridge(vm, |state| {
-        state.last_url = Some(entry.url.clone());
-    })?;
+    let _ = update_document_url(vm, entry.url.clone())?;
     let state_val = parse_state_json(vm, &entry.state_json)?;
     let event_obj = alloc_object(vm)?;
     let ev_type = js_str(vm, "popstate")?;

@@ -9,7 +9,7 @@ use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_vm_data, js_str, js_undef, set_prop, set_vm_data,
+    get_vm_data, get_vm_data_mut, js_str, js_undef, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
@@ -74,12 +74,102 @@ pub(crate) fn install_location_api(vm: &mut Vm, window_obj: Handle) -> EcmaResul
     Ok(())
 }
 
+#[derive(Default)]
+struct PendingNavigationUrl(Option<String>);
+
+/// Drain any script-requested navigation URL recorded in `vm` during the current turn.
+pub(crate) fn take_pending_navigation_url(vm: &mut Vm) -> Option<String> {
+    get_vm_data_mut::<PendingNavigationUrl>(vm).and_then(|p| p.0.take())
+}
+
+fn record_pending_navigation(vm: &mut Vm, url: String) {
+    if let Some(slot) = get_vm_data_mut::<PendingNavigationUrl>(vm) {
+        slot.0 = Some(url);
+    } else {
+        set_vm_data(vm, PendingNavigationUrl(Some(url)));
+    }
+}
+
+/// Return whether `next` stays on the same origin as `current` for a same-document URL update.
+pub(crate) fn is_same_origin_document_url(current: &str, next: &str) -> bool {
+    if current.is_empty() {
+        return Url::parse(next).is_err() && !next.starts_with("//") && !next.contains("://");
+    }
+    match (Url::parse(current), Url::parse(next)) {
+        (Ok(cur), Ok(nxt)) => {
+            if cur.origin().is_tuple() {
+                cur.origin() == nxt.origin()
+            } else {
+                cur.scheme() == nxt.scheme()
+                    && cur.host_str() == nxt.host_str()
+                    && cur.port_or_known_default() == nxt.port_or_known_default()
+                    && cur.path() == nxt.path()
+                    && cur.query() == nxt.query()
+            }
+        }
+        (Err(_), Err(_)) => !next.starts_with("//") && !next.contains("://"),
+        _ => false,
+    }
+}
+
+fn is_hash_only_change(current: &str, next: &str) -> bool {
+    if !is_same_origin_document_url(current, next) {
+        return false;
+    }
+    match (Url::parse(current), Url::parse(next)) {
+        (Ok(cur), Ok(nxt)) => {
+            cur.scheme() == nxt.scheme()
+                && cur.username() == nxt.username()
+                && cur.password() == nxt.password()
+                && cur.host_str() == nxt.host_str()
+                && cur.port_or_known_default() == nxt.port_or_known_default()
+                && cur.path() == nxt.path()
+                && cur.query() == nxt.query()
+        }
+        (Err(_), Err(_)) => current.split('#').next() == next.split('#').next(),
+        _ => false,
+    }
+}
+
+/// Apply a same-document URL update (`pushState`, `replaceState`, same-document `back`/`forward`,
+/// or hash-only change) if and only if `next` preserves the current document's origin.
+pub(crate) fn update_document_url(vm: &mut Vm, next: String) -> EcmaResult<bool> {
+    with_bridge(vm, |state| {
+        let current = if let Some(doc_id) = state.active_doc {
+            state
+                .child_frames
+                .get(&doc_id)
+                .map(|c| c.url.clone())
+                .or_else(|| state.base_url.clone())
+        } else {
+            state.base_url.clone()
+        };
+        if let Some(ref cur) = current
+            && !is_same_origin_document_url(cur, &next)
+        {
+            return false;
+        }
+        if current.is_none() && !is_same_origin_document_url("", &next) {
+            return false;
+        }
+        if let Some(doc_id) = state.active_doc {
+            if let Some(child) = state.child_frames.get_mut(&doc_id) {
+                child.url = next.clone();
+            }
+            state.base_url = Some(next);
+        } else {
+            state.base_url = Some(next.clone());
+            state.last_url = Some(next);
+        }
+        true
+    })
+}
+
 fn current_url_string(vm: &Vm) -> EcmaResult<String> {
     with_bridge(vm, |state| {
         state
-            .last_url
+            .base_url
             .clone()
-            .or_else(|| state.base_url.clone())
             .unwrap_or_else(|| "about:blank".to_owned())
     })
 }
@@ -132,9 +222,11 @@ fn location_set_href(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     let raw = arg_str(vm, args, 0);
     let current = current_url_string(vm)?;
     let next = compute_next_href(&current, raw);
-    with_bridge(vm, |state| {
-        state.last_url = Some(next);
-    })?;
+    if is_hash_only_change(&current, &next) {
+        let _ = update_document_url(vm, next)?;
+    } else {
+        record_pending_navigation(vm, next);
+    }
     Ok(js_undef())
 }
 
@@ -154,9 +246,7 @@ fn location_set_search(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     let raw = arg_str(vm, args, 0);
     let current = current_url_string(vm)?;
     let next = compute_next_search(&current, &raw);
-    with_bridge(vm, |state| {
-        state.last_url = Some(next);
-    })?;
+    record_pending_navigation(vm, next);
     Ok(js_undef())
 }
 
@@ -164,9 +254,7 @@ fn location_set_hash(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
     let raw = arg_str(vm, args, 0);
     let current = current_url_string(vm)?;
     let next = compute_next_hash(&current, &raw);
-    with_bridge(vm, |state| {
-        state.last_url = Some(next);
-    })?;
+    let _ = update_document_url(vm, next)?;
     Ok(js_undef())
 }
 
@@ -504,4 +592,164 @@ fn location_get_origin(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRe
     let origin = Url::parse(&current)
         .map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization());
     js_str(vm, &origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FrameJsRealm, JsLimits};
+
+    #[test]
+    fn history_push_and_replace_state_update_location_across_turns() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let base = Some("http://127.0.0.1:8080/push.html");
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    history.pushState({ a: 1 }, '', '?pushed=1#sec1');
+                    setTimeout(function() {
+                        var first = location.pathname + '|' + location.search + '|' + location.hash + '|' + history.state.a;
+                        history.replaceState({ a: 2 }, '', '/next/page?x=9#top');
+                        var second = location.pathname + '|' + location.search + '|' + location.hash + '|' + history.state.a;
+                        document.getElementById('out').textContent = first + ' ; ' + second;
+                    }, 10);
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval pushState script");
+        let (_, err) = realm.tick_frame(&mut dom, 20, JsLimits::default(), base, None, &cache);
+        assert!(err.is_none(), "tick error: {err:?}");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "/push.html|?pushed=1|#sec1|1 ; /next/page|?x=9|#top|2"
+        );
+    }
+
+    #[test]
+    fn location_href_assign_replace_and_search_keep_origin_while_hash_and_push_state_update() {
+        let cases = [
+            (
+                "href",
+                "location.href = 'https://site-b.example/steal';",
+                "https://site-b.example/steal",
+            ),
+            (
+                "assign",
+                "location.assign('https://site-b.example/assign');",
+                "https://site-b.example/assign",
+            ),
+            (
+                "replace",
+                "location.replace('https://site-b.example/replace');",
+                "https://site-b.example/replace",
+            ),
+            (
+                "search",
+                "location.search = '?q=1';",
+                "https://site-a.example/page?q=1",
+            ),
+        ];
+        for (label, stmt, expected_nav) in cases {
+            let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+            let mut realm = FrameJsRealm::new(1);
+            let cache = HashMap::new();
+            let base = Some("https://site-a.example/page");
+            let script = format!(
+                r#"
+                    {stmt}
+                    var sameTurn = location.origin + '|' + location.href;
+                    setTimeout(function() {{
+                        document.getElementById('out').textContent =
+                            sameTurn + ' ; ' + location.origin + '|' + location.href;
+                    }}, 10);
+                "#
+            );
+            let outcome = realm
+                .eval_script(&mut dom, &script, JsLimits::default(), base, None, &cache)
+                .expect("eval navigation script");
+            assert_eq!(
+                outcome.last_url, None,
+                "{label} must not update document last_url"
+            );
+            assert_eq!(
+                outcome.pending_navigation_url.as_deref(),
+                Some(expected_nav),
+                "{label} must record pending_navigation_url"
+            );
+            let (tick_outcome, err) =
+                realm.tick_frame(&mut dom, 20, JsLimits::default(), base, None, &cache);
+            assert!(err.is_none(), "{label} tick error: {err:?}");
+            assert_eq!(tick_outcome.outcome.last_url, None);
+            let out_slot = dom
+                .iter_slots()
+                .find(|s| s.attr("id") == Some("out"))
+                .expect("#out");
+            assert_eq!(
+                dom.text_content(out_slot.slot_index),
+                "https://site-a.example|https://site-a.example/page ; https://site-a.example|https://site-a.example/page",
+                "{label} must not change location.origin or location.href"
+            );
+        }
+    }
+
+    #[test]
+    fn location_hash_and_push_state_update_location_across_turns() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(2);
+        let cache = HashMap::new();
+        let base = Some("https://site-a.example/page");
+        let outcome = realm
+            .eval_script(
+                &mut dom,
+                "location.hash = '#sec1';",
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval hash update");
+        assert_eq!(
+            outcome.last_url.as_deref(),
+            Some("https://site-a.example/page#sec1")
+        );
+        assert_eq!(outcome.pending_navigation_url, None);
+        let outcome2 = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    var afterHash = location.href;
+                    history.pushState({ k: 1 }, '', '/pushed?ok=1#sec2');
+                    document.getElementById('out').textContent = afterHash + ' ; ' + location.href;
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval pushState turn");
+        assert_eq!(
+            outcome2.last_url.as_deref(),
+            Some("https://site-a.example/pushed?ok=1#sec2")
+        );
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "https://site-a.example/page#sec1 ; https://site-a.example/pushed?ok=1#sec2"
+        );
+    }
 }

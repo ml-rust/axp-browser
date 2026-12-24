@@ -311,9 +311,8 @@ fn media_play(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     let handle = require_live_handle(vm, this)?;
     let (muted, src) = read_media_state(&handle, vm, |st| (st.muted, st.current_src.clone()))?;
     let origin = with_bridge(vm, |s| {
-        s.last_url
+        s.base_url
             .as_deref()
-            .or(s.base_url.as_deref())
             .and_then(|u| url::Url::parse(u).ok())
             .map(|u| u.origin().ascii_serialization())
             .unwrap_or_default()
