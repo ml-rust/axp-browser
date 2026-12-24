@@ -126,6 +126,8 @@ pub async fn bench_url_async(opts: BenchUrlOptions) -> Result<BenchUrlReport, St
 
     let result = drive_bench_session(&adapter, &opts, started, deadline).await;
     let _ = adapter.close(BENCH_TAB_ID).await;
+    // The renderer exits once the host side of its transport closes.
+    drop(adapter);
     shutdown_renderer(&mut renderer_task).await;
     result
 }

@@ -560,6 +560,8 @@ async fn capture_redacted_rgba_with_rects(
     }
     .await;
 
+    // The renderer exits once the host side of its transport closes.
+    drop(adapter);
     shutdown_renderer(&mut renderer_task).await;
     capture_res
 }
@@ -589,6 +591,8 @@ async fn open_and_close_url(url: &str, allow_loopback: bool) -> Result<(), Strin
     }
     .await;
 
+    // The renderer exits once the host side of its transport closes.
+    drop(adapter);
     shutdown_renderer(&mut renderer_task).await;
     nav_res
 }
