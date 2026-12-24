@@ -1328,8 +1328,8 @@ fn registry_matches_browser_capabilities_1_to_1() -> TestResult {
         "OPERATION_REGISTRY and BROWSER_CAPABILITIES must match 1:1"
     );
 
-    let ledger_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.agents/plan/axp-native-repair/operation-ledger.json");
+    let ledger_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assess/operation-ledger.json");
     let ledger_text = std::fs::read_to_string(&ledger_path)?;
     let ledger: Value = serde_json::from_str(&ledger_text)?;
     let operations = ledger["operations"]

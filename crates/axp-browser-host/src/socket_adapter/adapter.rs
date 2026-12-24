@@ -373,7 +373,7 @@ impl SocketPairAdapter {
     }
 
     async fn fetch_html_for_url(&self, url: &str) -> Result<(String, Option<String>), HostError> {
-        if !should_fetch_url(url, self.fetch_https) {
+        if !url.eq_ignore_ascii_case("about:blank") && !should_fetch_url(url, self.fetch_https) {
             self.last_http_status.store(0, Ordering::Relaxed);
             return Ok((url.to_owned(), None));
         }

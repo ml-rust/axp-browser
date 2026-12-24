@@ -30,11 +30,29 @@ pub(crate) async fn handle_control<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
     let action = require_str(params, "action")?;
+    let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
         .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_CONTROL)
         .map_err(map_host_err)?;
+
+    if dry_run {
+        return match action {
+            "watch" | "request_control" | "pause" | "resume" | "detach" => {
+                InProcessOutput::json(&json!({
+                    "dry_run": true,
+                    "tab_id": tab_id,
+                    "action": action,
+                    "owner": tab.arbiter.owner(),
+                    "control_generation": tab.arbiter.control_generation(),
+                }))
+            }
+            other => Err(invalid_params(format!(
+                "unsupported control action `{other}`; expected watch, request_control, pause, resume, or detach"
+            ))),
+        };
+    }
 
     match action {
         "watch" => {

@@ -1,0 +1,1552 @@
+{
+  "schema_version": "1.0",
+  "baseline_commit": "ca9588fa42ae824366e0d973b78ee687713674eb",
+  "operations": [
+    {
+      "operation_id": "browser.open",
+      "status": "axp_wired",
+      "user_purpose": "Open a new browsing context/tab at a target URL inside a profile.",
+      "gui_entry_points": [
+        "shell.toolbar.new_tab",
+        "shortcut.Ctrl+T"
+      ],
+      "axp_entry_points": [
+        "browser.open"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter::open_url_in_profile",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/open_close.rs:18",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService::create_tab)",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.open"
+      ],
+      "required_observer": "state://browser/tabs + EngineAdapter::watermark",
+      "expected_domain_effect": "Allocates renderer browsing context, navigates to URL, commits TabRecord.",
+      "required_negative_cases": [
+        "invalid_url",
+        "invalid_profile",
+        "dry_run_no_side_effect",
+        "ssrf_blocked"
+      ],
+      "persistence_recovery": "Tab state persisted to axp-browser-store redb tabs table.",
+      "positive_test_id": "w01_lifecycle::w01_full_headless_attach_detach_codriving_isolation_lifecycle",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/w01_lifecycle/mod.rs",
+      "remaining_gap": "Shell GUI invocation parity pending graphical runner.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.observe",
+      "status": "axp_wired",
+      "user_purpose": "Observe semantic accessibility/DOM snapshot of a live tab.",
+      "gui_entry_points": [],
+      "axp_entry_points": [
+        "browser.observe"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter::snapshot",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/handlers.rs:47",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.observe"
+      ],
+      "required_observer": "state://browser/tabs/{id}/summary + state://browser/tabs/{id}/rev",
+      "expected_domain_effect": "Read-only observation of live tab semantic tree with revision token.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "stale_cursor",
+        "closed_tab"
+      ],
+      "persistence_recovery": "Read-only; snapshot cached per tab revision in observe_cache.",
+      "positive_test_id": "all::unix_socket_axp_v1_observe_find_act_and_wait",
+      "negative_test_id": "fault_injection::fi02_catches_nav_without_document_change",
+      "evidence_location": "crates/axp-browser-host/tests/all.rs",
+      "remaining_gap": "Needs parity verification against graphical/offscreen frame observers.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.find",
+      "status": "axp_wired",
+      "user_purpose": "Find matching interactive or semantic elements in a live tab.",
+      "gui_entry_points": [
+        "shell.find_bar",
+        "shortcut.Ctrl+F"
+      ],
+      "axp_entry_points": [
+        "browser.find"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter::find",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/handlers.rs:299",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.find"
+      ],
+      "required_observer": "state://browser/tabs/{id}/rev",
+      "expected_domain_effect": "Read-only element lookup returning stable node refs for current revision.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "empty_query",
+        "stale_revision"
+      ],
+      "persistence_recovery": "Read-only; no persistent state.",
+      "positive_test_id": "all::unix_socket_axp_v1_observe_find_act_and_wait",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/all.rs",
+      "remaining_gap": "Must converge with shell find bar via shared command layer.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.query",
+      "status": "axp_wired",
+      "user_purpose": "Execute structured query over semantic/DOM nodes in a live tab.",
+      "gui_entry_points": [],
+      "axp_entry_points": [
+        "browser.query"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter::query",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/query.rs:29",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.query"
+      ],
+      "required_observer": "state://browser/tabs/{id}/rev",
+      "expected_domain_effect": "Read-only structured query returning matched node projections.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "invalid_selector",
+        "result_cap_exceeded"
+      ],
+      "persistence_recovery": "Read-only; no persistent state.",
+      "positive_test_id": null,
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/src/server/provider/query.rs:29",
+      "remaining_gap": "Needs cross-mode parity verification across headless and graphical modes.",
+      "axp_wired": true,
+      "headless_verified": false,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.act",
+      "status": "axp_wired",
+      "user_purpose": "Perform a semantic action (click, fill, type, press, select, scroll) on a live tab element.",
+      "gui_entry_points": [
+        "shell.web_viewport.input"
+      ],
+      "axp_entry_points": [
+        "browser.act"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter::act",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/handlers.rs:342",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.act"
+      ],
+      "required_observer": "state://browser/tabs/{id}/rev + state://browser/tabs/{id}/summary",
+      "expected_domain_effect": "Dispatches action to renderer, advances tab revision, updates DOM state.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "stale_revision",
+        "dry_run_no_side_effect",
+        "human_control_held"
+      ],
+      "persistence_recovery": "Idempotency key replay tracked in mutation_safety; state lives in renderer.",
+      "positive_test_id": "all::unix_socket_axp_v1_observe_find_act_and_wait",
+      "negative_test_id": "fault_injection::fi12_catches_stale_handle_reuse_after_navigation",
+      "evidence_location": "crates/axp-browser-host/tests/all.rs",
+      "remaining_gap": "Needs shared BrowserCommandService routing for collaborative parity.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.batch",
+      "status": "axp_wired",
+      "user_purpose": "Execute an ordered batch of allowlisted browser capabilities with shared safety checks.",
+      "gui_entry_points": [],
+      "axp_entry_points": [
+        "browser.batch"
+      ],
+      "authoritative_subsystem": "BrowserServerState -> dispatch_browser_capability allowlist",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/batch.rs:19",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.batch"
+      ],
+      "required_observer": "state://browser/tabs + per-step revision watermark",
+      "expected_domain_effect": "Runs each batch step through authoritative dispatch and stops on failure.",
+      "required_negative_cases": [
+        "exceeds_max_batch_steps",
+        "quarantined_capability_rejected",
+        "permission_denied",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Per-step mutations follow each underlying capability's persistence contract.",
+      "positive_test_id": null,
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/src/server/provider/batch.rs:19",
+      "remaining_gap": "Must verify quarantined daily capabilities are rejected with -32001 inside batch.",
+      "axp_wired": true,
+      "headless_verified": false,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.wait",
+      "status": "axp_wired",
+      "user_purpose": "Wait for a semantic condition, navigation, or revision advance on a live tab.",
+      "gui_entry_points": [],
+      "axp_entry_points": [
+        "browser.wait"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter::wait",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/handlers.rs:598",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.wait"
+      ],
+      "required_observer": "state://browser/tabs/{id}/rev",
+      "expected_domain_effect": "Read-only bounded wait resolving when condition holds or timeout elapses.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "timeout_elapsed",
+        "cancelled"
+      ],
+      "persistence_recovery": "Read-only; no persistent state.",
+      "positive_test_id": "all::unix_socket_axp_v1_observe_find_act_and_wait",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/all.rs",
+      "remaining_gap": "Needs live cancellation and timeout scenario coverage.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.close",
+      "status": "axp_wired",
+      "user_purpose": "Close an open browser tab and record single-use undo token.",
+      "gui_entry_points": [
+        "shell.tab.close",
+        "shortcut.Ctrl+W"
+      ],
+      "axp_entry_points": [
+        "browser.close"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter::close_tab + axp-browser-store undo",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/open_close.rs:111",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService::close_tab)",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.close"
+      ],
+      "required_observer": "state://browser/tabs + monotonic host revision",
+      "expected_domain_effect": "Tears down renderer browsing context, removes TabRecord, saves undo entry.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "stale_revision",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Persisted undo record in axp-browser-store redb undo table.",
+      "positive_test_id": "w01_lifecycle::w01_full_headless_attach_detach_codriving_isolation_lifecycle",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/w01_lifecycle/mod.rs",
+      "remaining_gap": null,
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.control",
+      "status": "axp_wired",
+      "user_purpose": "Query or manage collaborative human/agent control lease state.",
+      "gui_entry_points": [
+        "shell.control_indicator"
+      ],
+      "axp_entry_points": [
+        "browser.control"
+      ],
+      "authoritative_subsystem": "BrowserServerState::control_arbiter (ControlArbiter)",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/control_transfer.rs:27",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.control"
+      ],
+      "required_observer": "state://host/presence",
+      "expected_domain_effect": "Reads or updates live control owner lease and presence state.",
+      "required_negative_cases": [
+        "lease_conflict",
+        "invalid_owner",
+        "stale_revision"
+      ],
+      "persistence_recovery": "In-memory ControlArbiter lease synced with host presence URI.",
+      "positive_test_id": "wave7_domains::control_handover_and_resume_transition_arbiter",
+      "negative_test_id": "fault_injection::fi11_catches_missing_human_control_enforcement",
+      "evidence_location": "crates/axp-browser-host/tests/wave7_domains/mod.rs",
+      "remaining_gap": "Needs graphical collaborative handoff verification.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.transfer",
+      "status": "axp_wired",
+      "user_purpose": "Transfer control of a tab or session between agent and human operator.",
+      "gui_entry_points": [
+        "shell.control.take_over",
+        "shell.control.hand_back"
+      ],
+      "axp_entry_points": [
+        "browser.transfer"
+      ],
+      "authoritative_subsystem": "BrowserServerState::control_arbiter (ControlArbiter)",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/control_transfer.rs:355",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.transfer"
+      ],
+      "required_observer": "state://host/presence + state://browser/session",
+      "expected_domain_effect": "Atomically transfers ControlOwner lease and increments host revision.",
+      "required_negative_cases": [
+        "stale_revision",
+        "dry_run_no_side_effect",
+        "invalid_target_owner"
+      ],
+      "persistence_recovery": "Lease state updated atomically on ControlArbiter.",
+      "positive_test_id": null,
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/src/server/provider/control_transfer.rs:355",
+      "remaining_gap": "Needs end-to-end GUI indicator parity check.",
+      "axp_wired": true,
+      "headless_verified": false,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.capture",
+      "status": "axp_wired",
+      "user_purpose": "Capture a frame or region as an ArtifactRef stored in ArtifactStore.",
+      "gui_entry_points": [
+        "shell.screenshot"
+      ],
+      "axp_entry_points": [
+        "browser.capture"
+      ],
+      "authoritative_subsystem": "BrowserServerState -> EngineAdapter::capture + ArtifactStore",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/capture.rs:37",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.capture"
+      ],
+      "required_observer": "state://browser/tabs/{id}/rev + ArtifactStore artifact metadata",
+      "expected_domain_effect": "Renders/captures PNG artifact to ArtifactStore and returns ArtifactRef (no inline base64).",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "invalid_region",
+        "artifact_write_failure"
+      ],
+      "persistence_recovery": "Persisted on disk via ArtifactStore::on_disk when state_dir is configured.",
+      "positive_test_id": "capture_acceptance::capture_viewport_chrome_window_targets_return_valid_png_artifacts",
+      "negative_test_id": "capture_acceptance::capture_rejects_invalid_target",
+      "evidence_location": "crates/axp-browser-host/tests/capture_acceptance/mod.rs",
+      "remaining_gap": "Core viewport/chrome/window targets and mask-before-crop covered; remaining compositor targets tracked separately.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.navigate",
+      "status": "axp_wired",
+      "user_purpose": "Navigate an existing tab to a new URL, back, forward, or reload.",
+      "gui_entry_points": [
+        "shell.address_bar",
+        "shell.toolbar.back",
+        "shell.toolbar.forward",
+        "shell.toolbar.reload"
+      ],
+      "axp_entry_points": [
+        "browser.navigate"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter::navigate",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/nav_tabs.rs:131",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService::{navigate,go_back,go_forward,reload})",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.navigate"
+      ],
+      "required_observer": "state://browser/tabs/{id}/summary + state://browser/tabs/{id}/rev",
+      "expected_domain_effect": "Navigates live renderer browsing context and commits updated URL/revision.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "invalid_url",
+        "stale_revision",
+        "ssrf_blocked",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Committed URL updated in TabRecord and store when durable.",
+      "positive_test_id": "w01_lifecycle::w01_full_headless_attach_detach_codriving_isolation_lifecycle",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/w01_lifecycle/mod.rs",
+      "remaining_gap": null,
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.tabs",
+      "status": "axp_wired",
+      "user_purpose": "List, switch, or create tabs on the authoritative tab registry.",
+      "gui_entry_points": [
+        "shell.tab_strip"
+      ],
+      "axp_entry_points": [
+        "browser.tabs"
+      ],
+      "authoritative_subsystem": "BrowserServerState::tabs -> EngineAdapter",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/nav_tabs.rs:385",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService::{create_tab,close_tab,activate_tab,list_tabs,duplicate_tab,reopen_closed_tab,set_tab_pinned,set_tab_muted})",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.tabs"
+      ],
+      "required_observer": "state://browser/tabs + monotonic host revision",
+      "expected_domain_effect": "Reads or mutates live TabRecord collection backed by EngineAdapter.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "stale_revision",
+        "invalid_action",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Committed tab set persisted to axp-browser-store tabs table.",
+      "positive_test_id": "priority1_domains::tabs_duplicate_reopen_pin_and_mute_operate_live_tabs",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/priority1_domains/mod.rs",
+      "remaining_gap": "Core list/new/switch/close plus duplicate/reopen/pin/unpin/mute/unmute wired; remaining daily_wave2b/tabs.rs ops quarantined.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.cookies",
+      "status": "axp_wired",
+      "user_purpose": "Read or manage cookies scoped to the browser network cookie jar.",
+      "gui_entry_points": [
+        "shell.settings.privacy.cookies"
+      ],
+      "axp_entry_points": [
+        "browser.cookies"
+      ],
+      "authoritative_subsystem": "axp-browser-net CookieJar via BrowserServerState",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/cookies.rs:18",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.cookies"
+      ],
+      "required_observer": "state://browser/session + live cookie jar query",
+      "expected_domain_effect": "Reads/modifies real cookie jar entries for the active profile.",
+      "required_negative_cases": [
+        "invalid_domain",
+        "cookie_write_restricted",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Cookie jar persisted per profile when durable state_dir is enabled.",
+      "positive_test_id": null,
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/src/server/provider/cookies.rs:18",
+      "remaining_gap": "Needs restricted policy gate verification for cookie writes.",
+      "axp_wired": true,
+      "headless_verified": false,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.undo",
+      "status": "axp_wired",
+      "user_purpose": "Restore a recently closed tab using a single-use CSPRNG undo token.",
+      "gui_entry_points": [
+        "shortcut.Ctrl+Shift+T"
+      ],
+      "axp_entry_points": [
+        "browser.undo"
+      ],
+      "authoritative_subsystem": "axp-browser-store undo table + BrowserServerState::tabs",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/undo.rs:16",
+      "shared_command_location": null,
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.undo"
+      ],
+      "required_observer": "state://browser/tabs + monotonic host revision",
+      "expected_domain_effect": "Consumes single-use undo token atomically and reopens closed tab.",
+      "required_negative_cases": [
+        "invalid_token",
+        "already_consumed_token",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Atomic single-use undo record stored in axp-browser-store redb.",
+      "positive_test_id": null,
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/src/server/provider/undo.rs:16",
+      "remaining_gap": "Needs live renderer reopen parity verification.",
+      "axp_wired": true,
+      "headless_verified": false,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.ui.chrome_controls_list",
+      "status": "axp_wired",
+      "user_purpose": "List interactive browser chrome controls from HostUiState.",
+      "gui_entry_points": [
+        "shell.chrome",
+        "axp-browser-ui::ControlRegistry"
+      ],
+      "axp_entry_points": [
+        "browser.ui.chrome_controls_list"
+      ],
+      "authoritative_subsystem": "BrowserServerState::commands() -> HostUiState synced with live tabs & measured viewport",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/ui.rs:40",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService)",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.ui.chrome_controls_list"
+      ],
+      "required_observer": "state://browser/ui + live BrowserServerState::tabs",
+      "expected_domain_effect": "Invokes real shared UiCommand on live browser authority and updates chrome state.",
+      "required_negative_cases": [
+        "unknown_control_id",
+        "invalid_surface_filter",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Transient UI state derived from authoritative BrowserServerState.",
+      "positive_test_id": "w01_lifecycle::w01_full_headless_attach_detach_codriving_isolation_lifecycle",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/w01_lifecycle/mod.rs",
+      "remaining_gap": null,
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.ui.chrome_control_invoke",
+      "status": "axp_wired",
+      "user_purpose": "Invoke a browser chrome control by opaque control_id.",
+      "gui_entry_points": [
+        "shell.chrome",
+        "axp-browser-ui::ControlRegistry"
+      ],
+      "axp_entry_points": [
+        "browser.ui.chrome_control_invoke"
+      ],
+      "authoritative_subsystem": "BrowserServerState::commands() -> HostUiState synced with live tabs & measured viewport",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/ui.rs:73",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService)",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.ui.chrome_control_invoke"
+      ],
+      "required_observer": "state://browser/ui + live BrowserServerState::tabs",
+      "expected_domain_effect": "Invokes real shared UiCommand on live browser authority and updates chrome state.",
+      "required_negative_cases": [
+        "unknown_control_id",
+        "invalid_surface_filter",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Transient UI state derived from authoritative BrowserServerState.",
+      "positive_test_id": "w01_lifecycle::w01_full_headless_attach_detach_codriving_isolation_lifecycle",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/w01_lifecycle/mod.rs",
+      "remaining_gap": null,
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.ui.shortcut_invoke",
+      "status": "axp_wired",
+      "user_purpose": "Invoke a keyboard shortcut command on the browser UI.",
+      "gui_entry_points": [
+        "shell.chrome",
+        "axp-browser-ui::ControlRegistry"
+      ],
+      "axp_entry_points": [
+        "browser.ui.shortcut_invoke"
+      ],
+      "authoritative_subsystem": "BrowserServerState::commands() -> HostUiState synced with live tabs & measured viewport",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/ui.rs:119",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService)",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.ui.shortcut_invoke"
+      ],
+      "required_observer": "state://browser/ui + live BrowserServerState::tabs",
+      "expected_domain_effect": "Invokes real shared UiCommand on live browser authority and updates chrome state.",
+      "required_negative_cases": [
+        "unknown_control_id",
+        "invalid_surface_filter",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Transient UI state derived from authoritative BrowserServerState.",
+      "positive_test_id": "w01_lifecycle::w01_full_headless_attach_detach_codriving_isolation_lifecycle",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/w01_lifecycle/mod.rs",
+      "remaining_gap": null,
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.ui.menu_list",
+      "status": "axp_wired",
+      "user_purpose": "List browser menu entries and hierarchy from HostUiState.",
+      "gui_entry_points": [
+        "shell.chrome",
+        "axp-browser-ui::ControlRegistry"
+      ],
+      "axp_entry_points": [
+        "browser.ui.menu_list"
+      ],
+      "authoritative_subsystem": "BrowserServerState::commands() -> HostUiState synced with live tabs & measured viewport",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/ui.rs:157",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService)",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.ui.menu_list"
+      ],
+      "required_observer": "state://browser/ui + live BrowserServerState::tabs",
+      "expected_domain_effect": "Invokes real shared UiCommand on live browser authority and updates chrome state.",
+      "required_negative_cases": [
+        "unknown_control_id",
+        "invalid_surface_filter",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Transient UI state derived from authoritative BrowserServerState.",
+      "positive_test_id": "w01_lifecycle::w01_full_headless_attach_detach_codriving_isolation_lifecycle",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/w01_lifecycle/mod.rs",
+      "remaining_gap": null,
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.ui.menu_invoke",
+      "status": "axp_wired",
+      "user_purpose": "Invoke a browser menu item command.",
+      "gui_entry_points": [
+        "shell.chrome",
+        "axp-browser-ui::ControlRegistry"
+      ],
+      "axp_entry_points": [
+        "browser.ui.menu_invoke"
+      ],
+      "authoritative_subsystem": "BrowserServerState::commands() -> HostUiState synced with live tabs & measured viewport",
+      "current_handler_location": "crates/axp-browser-host/src/server/provider/ui.rs:183",
+      "shared_command_location": "crates/axp-browser-host/src/commands/ (BrowserCommandService)",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.ui.menu_invoke"
+      ],
+      "required_observer": "state://browser/ui + live BrowserServerState::tabs",
+      "expected_domain_effect": "Invokes real shared UiCommand on live browser authority and updates chrome state.",
+      "required_negative_cases": [
+        "unknown_control_id",
+        "invalid_surface_filter",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Transient UI state derived from authoritative BrowserServerState.",
+      "positive_test_id": "w01_lifecycle::w01_full_headless_attach_detach_codriving_isolation_lifecycle",
+      "negative_test_id": "w01_lifecycle::w01_negative_cases_leave_no_ghost_state",
+      "evidence_location": "crates/axp-browser-host/tests/w01_lifecycle/mod.rs",
+      "remaining_gap": null,
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.windows",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative windows capability (list/create/focus/resize/close).",
+      "gui_entry_points": [
+        "shell.windows"
+      ],
+      "axp_entry_points": [
+        "browser.windows"
+      ],
+      "authoritative_subsystem": "BrowserServerState::windows via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/windows.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/windows.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.windows"
+      ],
+      "required_observer": "state://browser/windows + state://browser/ui",
+      "expected_domain_effect": "Creates, focuses, resizes (syncing UI viewport), and closes windows along with their live tabs.",
+      "required_negative_cases": [
+        "invalid_dimensions",
+        "unknown_window_id",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "In-memory host window registry synced with live tab lifecycle.",
+      "positive_test_id": "priority1_domains::windows_create_focus_resize_and_close_closes_live_tabs",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/priority1_domains/mod.rs",
+      "remaining_gap": "Core list/create/focus/resize/close wired; minimize/maximize/fullscreen window ops remain planned.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.bookmarks",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative bookmarks capability (list/add/remove).",
+      "gui_entry_points": [
+        "shell.bookmarks"
+      ],
+      "axp_entry_points": [
+        "browser.bookmarks"
+      ],
+      "authoritative_subsystem": "BrowserStore bookmarks table via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/bookmarks_history.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/bookmarks_history.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.bookmarks"
+      ],
+      "required_observer": "state://browser/bookmarks",
+      "expected_domain_effect": "Lists, adds, and removes validated bookmarks in BrowserStore.",
+      "required_negative_cases": [
+        "invalid_url_scheme",
+        "dry_run_no_side_effect",
+        "stale_revision"
+      ],
+      "persistence_recovery": "Persisted in BrowserStore redb bookmarks table.",
+      "positive_test_id": "priority1_domains::bookmarks_and_automatic_navigation_history_work_and_clear",
+      "negative_test_id": "fault_injection::fi15_catches_lost_persistence_across_reopen",
+      "evidence_location": "crates/axp-browser-host/tests/priority1_domains/mod.rs",
+      "remaining_gap": "Core list/add/remove wired; extended folder/import/export ops remain planned.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.history",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative history capability (list/clear).",
+      "gui_entry_points": [
+        "shell.history"
+      ],
+      "axp_entry_points": [
+        "browser.history"
+      ],
+      "authoritative_subsystem": "BrowserStore history table populated automatically on navigation",
+      "current_handler_location": "crates/axp-browser-host/src/commands/bookmarks_history.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/bookmarks_history.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.history"
+      ],
+      "required_observer": "state://browser/history",
+      "expected_domain_effect": "Lists and clears real navigation history recorded automatically by tab navigation.",
+      "required_negative_cases": [
+        "dry_run_no_side_effect",
+        "stale_revision"
+      ],
+      "persistence_recovery": "Persisted in BrowserStore redb history table.",
+      "positive_test_id": "priority1_domains::bookmarks_and_automatic_navigation_history_work_and_clear",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/priority1_domains/mod.rs",
+      "remaining_gap": "Core list/clear and automatic visit recording wired; delete-range/export ops remain planned.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.downloads",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative downloads capability (start/list/get/cancel).",
+      "gui_entry_points": [
+        "shell.downloads"
+      ],
+      "axp_entry_points": [
+        "browser.downloads"
+      ],
+      "authoritative_subsystem": "axp-browser-host DownloadManager via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/downloads.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/downloads.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.downloads"
+      ],
+      "required_observer": "state://browser/downloads",
+      "expected_domain_effect": "Streams real HTTP downloads to disk with SHA-256 verification and cancel support.",
+      "required_negative_cases": [
+        "dry_run_no_side_effect",
+        "ssrf_blocked",
+        "invalid_url_scheme"
+      ],
+      "persistence_recovery": "Tracked in DownloadStore and written to configured transfer_root/downloads.",
+      "positive_test_id": "priority1_domains::downloads_transfer_real_http_bytes_and_verify_sha256",
+      "negative_test_id": "fault_injection::fi09_catches_download_record_without_file_bytes",
+      "evidence_location": "crates/axp-browser-host/tests/priority1_domains/mod.rs",
+      "remaining_gap": "Core start/list/get/cancel wired; extended pause/resume/retry ops remain planned.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.permissions",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative site permissions capability (list/get/set/revoke).",
+      "gui_entry_points": [
+        "shell.permissions"
+      ],
+      "axp_entry_points": [
+        "browser.permissions"
+      ],
+      "authoritative_subsystem": "axp-browser-host SitePermissionBroker via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/permissions.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/permissions.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.permissions"
+      ],
+      "required_observer": "state://browser/permissions",
+      "expected_domain_effect": "Lists, gets, sets (human-only Allow grants), and revokes per-origin site permissions.",
+      "required_negative_cases": [
+        "agent_self_approval_denied",
+        "invalid_origin",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Persisted in SitePermissionBroker.",
+      "positive_test_id": "priority1_domains::permissions_block_agent_self_approval_and_allow_human_grant",
+      "negative_test_id": "priority1_domains::permissions_block_agent_self_approval_and_allow_human_grant",
+      "evidence_location": "crates/axp-browser-host/tests/priority1_domains/mod.rs",
+      "remaining_gap": "Core list/get/set/revoke and human_only grant boundary wired.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.profiles",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative profiles capability (list/create).",
+      "gui_entry_points": [
+        "shell.profiles"
+      ],
+      "axp_entry_points": [
+        "browser.profiles"
+      ],
+      "authoritative_subsystem": "axp-browser-host ProfileRegistry via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/profiles.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/profiles.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.profiles"
+      ],
+      "required_observer": "state://browser/profiles",
+      "expected_domain_effect": "Lists and creates isolated profile containers in ProfileRegistry.",
+      "required_negative_cases": [
+        "invalid_profile_id",
+        "missing_registry_control_disabled",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Persisted in ProfileRegistry data directory.",
+      "positive_test_id": "priority1_domains::profiles_create_and_list_use_real_registry",
+      "negative_test_id": "fault_injection::fi13_catches_cross_profile_observation_leak",
+      "evidence_location": "crates/axp-browser-host/tests/priority1_domains/mod.rs",
+      "remaining_gap": "Core list/create wired; profile rename/delete ops remain planned.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.settings",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative settings capability (get/set/reset).",
+      "gui_entry_points": [
+        "shell.settings"
+      ],
+      "axp_entry_points": [
+        "browser.settings"
+      ],
+      "authoritative_subsystem": "BrowserServerState settings synced live to HostUiState and BrowserStore",
+      "current_handler_location": "crates/axp-browser-host/src/commands/settings.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/settings.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.settings"
+      ],
+      "required_observer": "state://browser/settings + state://browser/ui",
+      "expected_domain_effect": "Validates, persists, and live-applies browser settings (e.g. theme_dark -> UI state).",
+      "required_negative_cases": [
+        "invalid_zoom_range",
+        "unknown_setting_key",
+        "dry_run_no_side_effect"
+      ],
+      "persistence_recovery": "Persisted in BrowserStore redb settings table.",
+      "positive_test_id": "priority1_domains::settings_apply_live_to_ui_and_reject_invalid_values",
+      "negative_test_id": "fault_injection::fi10_catches_settings_record_without_applied_behavior",
+      "evidence_location": "crates/axp-browser-host/tests/priority1_domains/mod.rs",
+      "remaining_gap": "Core get/set/reset wired with live UI sync.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.frames",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative frames listing capability (list).",
+      "gui_entry_points": [
+        "shell.frames"
+      ],
+      "axp_entry_points": [
+        "browser.frames"
+      ],
+      "authoritative_subsystem": "BrowserServerState::frame_tree via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/advanced.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/advanced.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.frames"
+      ],
+      "required_observer": "state://browser/frames",
+      "expected_domain_effect": "Lists live frames with tab_id, frame_id, and document_epoch matching BrowserServerState::frame_tree.",
+      "required_negative_cases": [
+        "permission_denied"
+      ],
+      "persistence_recovery": "Derived live from authoritative BrowserServerState::frame_tree.",
+      "positive_test_id": "advanced_domains::frames_list_and_state_uri_reflect_real_frame_tree",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/advanced_domains/mod.rs",
+      "remaining_gap": "List wired; cross-frame scripting and extended OOPIF inspection ops remain planned.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.devtools",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative devtools observation capability (snapshot/console/network/perf).",
+      "gui_entry_points": [
+        "shell.devtools"
+      ],
+      "axp_entry_points": [
+        "browser.devtools"
+      ],
+      "authoritative_subsystem": "EngineAdapter::query_devtools via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/advanced.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/advanced.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.devtools"
+      ],
+      "required_observer": "EngineAdapter::query_devtools (state://browser/devtools remains quarantined)",
+      "expected_domain_effect": "Returns real DevToolsSnapshot (console, network, perf, DOM summary) from the live engine adapter.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "debugger_pause_missing"
+      ],
+      "persistence_recovery": "Ephemeral read-only observation from live renderer state.",
+      "positive_test_id": "advanced_domains::devtools_query_delegates_to_real_engine_adapter",
+      "negative_test_id": "advanced_domains::unimplemented_debugger_pause_and_social_remain_rejected",
+      "evidence_location": "crates/axp-browser-host/tests/advanced_domains/mod.rs",
+      "remaining_gap": "Observation (snapshot/console/network/perf) wired; debugger_pause and social remain honestly missing.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.diagnostics",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative diagnostics capability (processes/summary).",
+      "gui_entry_points": [
+        "shell.diagnostics"
+      ],
+      "axp_entry_points": [
+        "browser.diagnostics"
+      ],
+      "authoritative_subsystem": "BrowserServerState::process_pool + live tabs via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/advanced.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/advanced.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.diagnostics"
+      ],
+      "required_observer": "state://browser/diagnostics",
+      "expected_domain_effect": "Reports real live tab count, frame count, process pool stats, and sandbox enforcement status without fabricated PIDs.",
+      "required_negative_cases": [
+        "permission_denied"
+      ],
+      "persistence_recovery": "Derived live from authoritative BrowserServerState.",
+      "positive_test_id": "advanced_domains::diagnostics_reports_real_live_counts_and_sandbox_status",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/advanced_domains/mod.rs",
+      "remaining_gap": "Processes/summary wired; crash report export and extended telemetry ops remain planned.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.extensions",
+      "status": "axp_wired",
+      "user_purpose": "Domain-grouped ledger entry covering authoritative extensions listing capability (list).",
+      "gui_entry_points": [
+        "shell.extensions"
+      ],
+      "axp_entry_points": [
+        "browser.extensions"
+      ],
+      "authoritative_subsystem": "HostSubsystems extensions registry via BrowserCommandService",
+      "current_handler_location": "crates/axp-browser-host/src/commands/advanced.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/advanced.rs",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.extensions"
+      ],
+      "required_observer": "state://browser/extensions",
+      "expected_domain_effect": "Lists real extensions from HostSubsystems without mock daily_store tables.",
+      "required_negative_cases": [
+        "permission_denied"
+      ],
+      "persistence_recovery": "Read directly from authoritative HostSubsystems state.",
+      "positive_test_id": "advanced_domains::extensions_list_and_state_uri_read_real_subsystems",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/advanced_domains/mod.rs",
+      "remaining_gap": "List wired; MV3 install/uninstall/runtime ops remain planned.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.tab_groups",
+      "status": "axp_wired",
+      "user_purpose": "List, create, update, or delete persisted tab groups bound to live tabs.",
+      "gui_entry_points": [
+        "shell.tab_bar.group"
+      ],
+      "axp_entry_points": [
+        "browser.tab_groups"
+      ],
+      "authoritative_subsystem": "BrowserServerState::store + live tab registry",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.tab_groups"
+      ],
+      "required_observer": "state://browser/tab_groups",
+      "expected_domain_effect": "Mutates persisted tab groups validated against live tab ids.",
+      "required_negative_cases": [
+        "unknown_tab_id",
+        "unknown_group_id"
+      ],
+      "persistence_recovery": "Persisted in axp-browser-store redb tab_groups table.",
+      "positive_test_id": "wave7_domains::tab_groups_validate_live_tabs_and_update_state_uri",
+      "negative_test_id": "wave7_domains::tab_groups_validate_live_tabs_and_update_state_uri",
+      "evidence_location": "crates/axp-browser-host/tests/wave7_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.workspaces",
+      "status": "axp_wired",
+      "user_purpose": "List, create, switch, or delete persisted workspaces bound to live tabs.",
+      "gui_entry_points": [
+        "shell.workspaces"
+      ],
+      "axp_entry_points": [
+        "browser.workspaces"
+      ],
+      "authoritative_subsystem": "BrowserServerState::store + live tab registry",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.workspaces"
+      ],
+      "required_observer": "state://browser/workspaces",
+      "expected_domain_effect": "Creates, lists, switches, and deletes workspaces bound to live tabs.",
+      "required_negative_cases": [
+        "unknown_workspace_id",
+        "unknown_tab_id"
+      ],
+      "persistence_recovery": "Persisted in axp-browser-store redb workspaces table.",
+      "positive_test_id": "wave7_domains::workspaces_create_list_switch_update_state_uri",
+      "negative_test_id": "wave7_domains::workspaces_create_list_switch_update_state_uri",
+      "evidence_location": "crates/axp-browser-host/tests/wave7_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.privacy",
+      "status": "axp_wired",
+      "user_purpose": "Inspect cookie metadata, clear browsing data, or strip tracking URL params.",
+      "gui_entry_points": [
+        "shell.settings.privacy"
+      ],
+      "axp_entry_points": [
+        "browser.privacy"
+      ],
+      "authoritative_subsystem": "Network cookie jar + tracking parameter stripper",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.privacy"
+      ],
+      "required_observer": "state://browser/cookies + state://browser/history",
+      "expected_domain_effect": "Reads metadata, clears browsing data, or strips tracking parameters from URLs.",
+      "required_negative_cases": [
+        "invalid_url",
+        "permission_denied"
+      ],
+      "persistence_recovery": "Backed by live cookie jar and persisted history store.",
+      "positive_test_id": "wave7_domains::privacy_operates_on_real_cookie_jar_and_tracking_stripper",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/wave7_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.credentials",
+      "status": "axp_wired",
+      "user_purpose": "List credential metadata, save, or delete entries in the credential vault.",
+      "gui_entry_points": [
+        "shell.settings.passwords"
+      ],
+      "axp_entry_points": [
+        "browser.credentials"
+      ],
+      "authoritative_subsystem": "Credential vault subsystem",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.credentials"
+      ],
+      "required_observer": "state://browser/session",
+      "expected_domain_effect": "Manages credential vault entries without leaking plaintext passwords.",
+      "required_negative_cases": [
+        "password_never_leaked",
+        "permission_denied"
+      ],
+      "persistence_recovery": "Backed by credential vault subsystem.",
+      "positive_test_id": "wave7_domains::credentials_use_real_vault_and_never_leak_passwords",
+      "negative_test_id": "wave7_domains::credentials_use_real_vault_and_never_leak_passwords",
+      "evidence_location": "crates/axp-browser-host/tests/wave7_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.lifecycle",
+      "status": "axp_wired",
+      "user_purpose": "Inspect host version, process id, sandbox status, and live counts.",
+      "gui_entry_points": [
+        "shell.about"
+      ],
+      "axp_entry_points": [
+        "browser.lifecycle"
+      ],
+      "authoritative_subsystem": "Host runtime lifecycle & presence telemetry",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.lifecycle"
+      ],
+      "required_observer": "state://browser/diagnostics + state://host/presence",
+      "expected_domain_effect": "Read-only report of live host version, PID, sandbox state, and counts.",
+      "required_negative_cases": [],
+      "persistence_recovery": "Read-only runtime state.",
+      "positive_test_id": "wave7_domains::lifecycle_returns_live_version_pid_and_counts",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/wave7_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.prompts",
+      "status": "axp_wired",
+      "user_purpose": "List, allow, deny, or dismiss in-flight human permission prompts.",
+      "gui_entry_points": [
+        "shell.permission_prompt"
+      ],
+      "axp_entry_points": [
+        "browser.prompts"
+      ],
+      "authoritative_subsystem": "PermissionBroker pending prompt queue",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "human_only:browser.prompts"
+      ],
+      "required_observer": "state://browser/permissions",
+      "expected_domain_effect": "Coordinates pending permission requests and blocks agent self-allow.",
+      "required_negative_cases": [
+        "agent_self_allow_blocked"
+      ],
+      "persistence_recovery": "In-flight broker queue synced with permission policy.",
+      "positive_test_id": "wave8_domains::prompts_coordinate_real_pending_requests_and_block_agent_allow",
+      "negative_test_id": "wave8_domains::prompts_coordinate_real_pending_requests_and_block_agent_allow",
+      "evidence_location": "crates/axp-browser-host/tests/wave8_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.sync",
+      "status": "axp_wired",
+      "user_purpose": "Inspect status, push, or pull encrypted CRDT sync deltas.",
+      "gui_entry_points": [
+        "shell.settings.sync"
+      ],
+      "axp_entry_points": [
+        "browser.sync"
+      ],
+      "authoritative_subsystem": "CRDT sync engine",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.sync"
+      ],
+      "required_observer": "state://browser/sync",
+      "expected_domain_effect": "Reports sync status and exchanges encrypted CRDT deltas.",
+      "required_negative_cases": [
+        "permission_denied"
+      ],
+      "persistence_recovery": "Backed by sync engine state.",
+      "positive_test_id": "wave8_domains::sync_uses_real_sync_engine_and_exposes_state_uri",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/wave8_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.ai",
+      "status": "axp_wired",
+      "user_purpose": "Inspect AI router mode or summarize untrusted text under policy.",
+      "gui_entry_points": [
+        "shell.ai_assistant"
+      ],
+      "axp_entry_points": [
+        "browser.ai"
+      ],
+      "authoritative_subsystem": "AI router policy subsystem",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.ai"
+      ],
+      "required_observer": "state://browser/diagnostics",
+      "expected_domain_effect": "Reports AI router mode and rejects summarize when disabled instead of fabricating.",
+      "required_negative_cases": [
+        "disabled_rejects_summarize"
+      ],
+      "persistence_recovery": "Read-only policy-gated router.",
+      "positive_test_id": "wave8_domains::ai_summarize_rejects_when_disabled_instead_of_fabricating",
+      "negative_test_id": "wave8_domains::ai_summarize_rejects_when_disabled_instead_of_fabricating",
+      "evidence_location": "crates/axp-browser-host/tests/wave8_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending.",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false
+    },
+    {
+      "operation_id": "browser.recovery",
+      "status": "axp_wired",
+      "axp_wired": true,
+      "headless_verified": true,
+      "graphical_verified": false,
+      "parity_verified": false,
+      "user_purpose": "List or clear crash reports and inspect durable action receipts.",
+      "gui_entry_points": [
+        "shell.settings.recovery"
+      ],
+      "axp_entry_points": [
+        "browser.recovery"
+      ],
+      "authoritative_subsystem": "Crash reports & durable receipt log",
+      "current_handler_location": "crates/axp-browser-host/src/commands/registry.rs",
+      "shared_command_location": "crates/axp-browser-host/src/commands/",
+      "shadow_implementation": null,
+      "supported_modes": [
+        "headless",
+        "graphical",
+        "offscreen"
+      ],
+      "required_permissions": [
+        "tool:browser.recovery"
+      ],
+      "required_observer": "state://browser/recovery",
+      "expected_domain_effect": "Lists/clears crash reports and reads durable action receipts.",
+      "required_negative_cases": [
+        "permission_denied"
+      ],
+      "persistence_recovery": "Backed by crash report and receipt stores.",
+      "positive_test_id": "wave8_domains::recovery_reads_real_crashes_receipts_and_state_uri",
+      "negative_test_id": null,
+      "evidence_location": "crates/axp-browser-host/tests/wave8_domains/mod.rs",
+      "remaining_gap": "Graphical runner verification and GUI/AXP parity pending."
+    }
+  ]
+}

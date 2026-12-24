@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{
-    BrowserServerOptions, BrowserStore, ReceiptLedger, SocketPairAdapter,
-    build_browser_app_state_and_state_with_options, serve_browser_unix_with_shutdown,
-    validate_profile_id,
+    BrowserServerOptions, BrowserStore, ProfileContext, ProfileKind, ProfileRegistry,
+    ReceiptLedger, SocketPairAdapter, build_browser_app_state_and_state_with_options,
+    serve_browser_unix_with_shutdown, validate_profile_id,
 };
 use axp_browser_ipc::FramedTransport;
-use axp_browser_net::CookieJar;
+use axp_browser_net::{CookieJar, PartitionedStorage, TransferBroker, TransferLimits};
 
 use crate::profile_storage::{ProfileStorageLayout, prepare_profile_storage};
 
@@ -230,20 +230,59 @@ fn open_profile_storage(
     Ok((Some(layout), options))
 }
 
-fn open_cookie_jar(
+fn open_profile_registry_and_jar(
+    data_dir: Option<&Path>,
     layout: Option<&ProfileStorageLayout>,
     profile: &str,
-) -> Result<Option<Arc<std::sync::Mutex<CookieJar>>>, String> {
-    let Some(layout) = layout else {
-        return Ok(None);
+    receipts: Option<&Arc<ReceiptLedger>>,
+) -> Result<
+    (
+        Arc<ProfileRegistry>,
+        Option<Arc<std::sync::Mutex<CookieJar>>>,
+    ),
+    String,
+> {
+    let (Some(dir), Some(profile_layout)) = (data_dir, layout) else {
+        let registry = ProfileRegistry::in_memory(profile).map_err(|err| err.to_string())?;
+        return Ok((Arc::new(registry), None));
     };
-    let jar = CookieJar::open_persistent(&layout.cookies_path, profile).map_err(|err| {
+    let jar = CookieJar::open_persistent(&profile_layout.cookies_path, profile).map_err(|err| {
         format!(
             "failed to open persistent cookie store at {}: {err}",
-            layout.cookies_path.display()
+            profile_layout.cookies_path.display()
         )
     })?;
-    Ok(Some(Arc::new(std::sync::Mutex::new(jar))))
+    let web_storage = PartitionedStorage::open(&profile_layout.webstorage_path).map_err(|err| {
+        format!(
+            "failed to open persistent web storage at {}: {err}",
+            profile_layout.webstorage_path.display()
+        )
+    })?;
+    let receipts = receipts
+        .cloned()
+        .ok_or_else(|| "missing persistent receipt ledger".to_owned())?;
+    let transfer_broker = TransferBroker::new(
+        profile_layout.transfers_dir.clone(),
+        TransferLimits::default(),
+    )
+    .map_err(|err| format!("failed to open transfer broker: {err}"))?;
+    let jar = Arc::new(std::sync::Mutex::new(jar));
+    let upload_root = profile_layout.transfers_dir.join("uploads");
+    let ctx = Arc::new(ProfileContext::from_parts(
+        profile.to_owned(),
+        ProfileKind::Persistent,
+        Arc::clone(&jar),
+        Some(Arc::new(web_storage)),
+        receipts,
+        Arc::new(tokio::sync::Mutex::new(transfer_broker)),
+        upload_root,
+        Some(profile_layout.profile_dir.clone()),
+    ));
+    let registry = Arc::new(ProfileRegistry::with_default_context(
+        Some(dir.to_path_buf()),
+        ctx,
+    ));
+    Ok((registry, Some(jar)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -297,6 +336,44 @@ async fn serve_until_ctrl_c(
     }
 }
 
+async fn connect_in_process_adapter(
+    host_tx: FramedTransport,
+    cookie_jar: Option<Arc<std::sync::Mutex<CookieJar>>>,
+    allow_loopback: bool,
+    proxy: Option<&str>,
+    browser_headers: bool,
+) -> Result<SocketPairAdapter, String> {
+    let res = match cookie_jar {
+        Some(jar) => {
+            SocketPairAdapter::connect_with_cookie_jar_and_options(
+                host_tx,
+                SERVE_BUILD_ID,
+                allow_loopback,
+                jar,
+                proxy,
+                browser_headers,
+            )
+            .await
+        }
+        None if proxy.is_some() || browser_headers => {
+            SocketPairAdapter::connect_with_cookie_jar_and_options(
+                host_tx,
+                SERVE_BUILD_ID,
+                allow_loopback,
+                Arc::new(std::sync::Mutex::new(CookieJar::new())),
+                proxy,
+                browser_headers,
+            )
+            .await
+        }
+        None if allow_loopback => {
+            SocketPairAdapter::connect_loopback(host_tx, SERVE_BUILD_ID).await
+        }
+        None => SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await,
+    };
+    res.map_err(|err| err.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_in_process(
     socket_path: PathBuf,
@@ -310,14 +387,20 @@ async fn serve_in_process(
     mcp_edge: bool,
     mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
-    let (layout, server_options) = open_profile_storage(
+    let (layout, mut server_options) = open_profile_storage(
         data_dir.as_deref(),
         &profile,
         enforce_agent_grants,
         mcp_edge,
         mcp_bootstrap_token,
     )?;
-    let cookie_jar = open_cookie_jar(layout.as_ref(), &profile)?;
+    let (registry, cookie_jar) = open_profile_registry_and_jar(
+        data_dir.as_deref(),
+        layout.as_ref(),
+        &profile,
+        server_options.receipts.as_ref(),
+    )?;
+    server_options.profile_registry = Some(registry);
     let _offscreen = init_headless_presentation()?;
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
@@ -325,40 +408,20 @@ async fn serve_in_process(
         let _ = renderer.serve_loop(renderer_tx, SERVE_BUILD_ID).await;
     });
 
-    let adapter_res = match cookie_jar {
-        Some(jar) => {
-            SocketPairAdapter::connect_with_cookie_jar_and_options(
-                host_tx,
-                SERVE_BUILD_ID,
-                allow_loopback,
-                jar,
-                proxy.as_deref(),
-                browser_headers,
-            )
-            .await
-        }
-        None if proxy.is_some() || browser_headers => {
-            SocketPairAdapter::connect_with_cookie_jar_and_options(
-                host_tx,
-                SERVE_BUILD_ID,
-                allow_loopback,
-                Arc::new(std::sync::Mutex::new(CookieJar::new())),
-                proxy.as_deref(),
-                browser_headers,
-            )
-            .await
-        }
-        None if allow_loopback => {
-            SocketPairAdapter::connect_loopback(host_tx, SERVE_BUILD_ID).await
-        }
-        None => SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await,
-    };
-    let adapter = match adapter_res {
+    let adapter = match connect_in_process_adapter(
+        host_tx,
+        cookie_jar,
+        allow_loopback,
+        proxy.as_deref(),
+        browser_headers,
+    )
+    .await
+    {
         Ok(adapter) => adapter,
         Err(err) => {
             renderer_task.abort();
             let _ = renderer_task.await;
-            return Err(err.to_string());
+            return Err(err);
         }
     };
     let (app_state, server_state) =
@@ -441,10 +504,7 @@ async fn serve_multiprocess(
     mcp_edge: bool,
     mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
-    use axp_browser_host::{
-        ChildRendererConfig, MultiProcessEngine, ProfileContext, ProfileKind, ProfileRegistry,
-    };
-    use axp_browser_net::{PartitionedStorage, TransferBroker, TransferLimits};
+    use axp_browser_host::{ChildRendererConfig, MultiProcessEngine};
 
     let binary = std::env::current_exe()
         .map_err(|err| format!("failed to resolve current executable: {err}"))?;
@@ -465,50 +525,12 @@ async fn serve_multiprocess(
         mcp_edge,
         mcp_bootstrap_token,
     )?;
-    let registry = match (data_dir.as_deref(), layout.as_ref()) {
-        (Some(dir), Some(profile_layout)) => {
-            let jar = CookieJar::open_persistent(&profile_layout.cookies_path, &profile).map_err(
-                |err| {
-                    format!(
-                        "failed to open persistent cookie store at {}: {err}",
-                        profile_layout.cookies_path.display()
-                    )
-                },
-            )?;
-            let web_storage =
-                PartitionedStorage::open(&profile_layout.webstorage_path).map_err(|err| {
-                    format!(
-                        "failed to open persistent web storage at {}: {err}",
-                        profile_layout.webstorage_path.display()
-                    )
-                })?;
-            let receipts = server_options
-                .receipts
-                .clone()
-                .ok_or_else(|| "missing persistent receipt ledger".to_owned())?;
-            let transfer_broker = TransferBroker::new(
-                profile_layout.transfers_dir.clone(),
-                TransferLimits::default(),
-            )
-            .map_err(|err| format!("failed to open transfer broker: {err}"))?;
-            let upload_root = profile_layout.transfers_dir.join("uploads");
-            let ctx = Arc::new(ProfileContext::from_parts(
-                profile.clone(),
-                ProfileKind::Persistent,
-                Arc::new(std::sync::Mutex::new(jar)),
-                Some(Arc::new(web_storage)),
-                receipts,
-                Arc::new(tokio::sync::Mutex::new(transfer_broker)),
-                upload_root,
-                Some(profile_layout.profile_dir.clone()),
-            ));
-            Arc::new(ProfileRegistry::with_default_context(
-                Some(dir.to_path_buf()),
-                ctx,
-            ))
-        }
-        _ => Arc::new(ProfileRegistry::in_memory(&profile).map_err(|err| err.to_string())?),
-    };
+    let (registry, _jar) = open_profile_registry_and_jar(
+        data_dir.as_deref(),
+        layout.as_ref(),
+        &profile,
+        server_options.receipts.as_ref(),
+    )?;
     server_options.profile_registry = Some(Arc::clone(&registry));
     server_options.sandbox_report = probe_multiprocess_sandbox(sandbox, allow_degraded_sandbox);
     let engine = Arc::new(MultiProcessEngine::with_profile_registry(config, registry));

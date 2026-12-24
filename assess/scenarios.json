@@ -2,15 +2,46 @@
   "schema_version": "1.0",
   "suite_id": "axp-browser-platinum-v1",
   "grants": [
+    "tool:browser.open",
+    "tool:browser.observe",
+    "tool:browser.find",
+    "tool:browser.query",
+    "tool:browser.act",
+    "tool:browser.batch",
+    "tool:browser.wait",
+    "tool:browser.capture",
+    "tool:browser.transfer",
+    "tool:browser.control",
+    "tool:browser.close",
+    "tool:browser.navigate",
     "tool:browser.tabs",
-    "tool:browser.settings",
-    "tool:browser.bookmarks",
-    "tool:browser.windows",
-    "tool:browser.diagnostics",
+    "tool:browser.cookies",
+    "tool:browser.undo",
     "tool:browser.ui.chrome_controls_list",
+    "tool:browser.ui.chrome_control_invoke",
+    "tool:browser.ui.shortcut_invoke",
     "tool:browser.ui.menu_list",
+    "tool:browser.ui.menu_invoke",
+    "tool:browser.windows",
+    "tool:browser.bookmarks",
+    "tool:browser.history",
+    "tool:browser.downloads",
+    "tool:browser.permissions",
+    "tool:browser.profiles",
+    "tool:browser.settings",
+    "tool:browser.frames",
+    "tool:browser.devtools",
+    "tool:browser.diagnostics",
+    "tool:browser.extensions",
+    "tool:browser.tab_groups",
+    "tool:browser.workspaces",
+    "tool:browser.privacy",
+    "tool:browser.credentials",
     "tool:browser.lifecycle",
-    "tool:browser.permissions"
+    "tool:browser.prompts",
+    "tool:browser.sync",
+    "tool:browser.ai",
+    "tool:browser.recovery"
   ],
   "steps": [
     {
@@ -462,6 +493,680 @@
       "predicates": [
         {
           "uri": "state://browser/permissions",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "extensions-list-read-only",
+      "capability": "browser.extensions",
+      "operation": "list",
+      "variant": "read_only",
+      "params": {
+        "action": "list"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/extensions"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/extensions",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "ai-status-read-only",
+      "capability": "browser.ai",
+      "operation": "status",
+      "variant": "read_only",
+      "params": {
+        "action": "status"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/session"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/session",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "open-blank-dry-run",
+      "capability": "browser.open",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "url": "about:blank",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/tabs",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "open-blank-normal",
+      "capability": "browser.open",
+      "variant": "normal",
+      "params": {
+        "url": "about:blank"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "pointer": "/active_tab_id",
+          "op": "equals",
+          "expected": 1
+        },
+        {
+          "uri": "state://browser/tabs",
+          "op": "revision_gt"
+        },
+        {
+          "uri": "state://browser/tabs",
+          "op": "changed_from_before"
+        },
+        {
+          "uri": "state://browser/settings",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "observe-tab1-read-only",
+      "capability": "browser.observe",
+      "variant": "read_only",
+      "params": {
+        "tab_id": 1,
+        "consistency": "cached"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "find-tab1-read-only",
+      "capability": "browser.find",
+      "variant": "read_only",
+      "params": {
+        "tab_id": 1,
+        "query": ""
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "query-tab1-read-only",
+      "capability": "browser.query",
+      "variant": "read_only",
+      "params": {
+        "tab": 1
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "wait-tab1-read-only",
+      "capability": "browser.wait",
+      "variant": "read_only",
+      "params": {
+        "tab_id": 1,
+        "min_mutation_seq": 0
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "capture-tab1-read-only",
+      "capability": "browser.capture",
+      "variant": "read_only",
+      "params": {
+        "tab_id": 1
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "frames-list-read-only",
+      "capability": "browser.frames",
+      "operation": "list",
+      "variant": "read_only",
+      "params": {
+        "action": "list",
+        "tab_id": 1
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/frames"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/frames",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "devtools-snapshot-read-only",
+      "capability": "browser.devtools",
+      "operation": "snapshot",
+      "variant": "read_only",
+      "params": {
+        "action": "snapshot",
+        "tab_id": 1
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "navigate-tab1-dry-run",
+      "capability": "browser.navigate",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "tab_id": 1,
+        "url": "about:blank",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/tabs",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "close-tab1-dry-run",
+      "capability": "browser.close",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "tab_id": 1,
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/tabs",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "transfer-stage-dry-run",
+      "capability": "browser.transfer",
+      "operation": "stage_and_commit",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "stage_and_commit",
+        "transfer_id": "dry-run-xfer-1",
+        "filename": "probe.txt",
+        "data": "dry-run",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/downloads"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/downloads",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/downloads",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "cookies-set-dry-run",
+      "capability": "browser.cookies",
+      "operation": "set",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "set",
+        "url": "https://example.org/",
+        "name": "probe_cookie",
+        "value": "dry-run",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/cookies"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/cookies",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/cookies",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "ui-shortcut-invoke-dry-run",
+      "capability": "browser.ui.shortcut_invoke",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "shortcut": "Ctrl+Shift+D",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/ui"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/ui",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/ui",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "ui-menu-invoke-dry-run",
+      "capability": "browser.ui.menu_invoke",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "menu_id": "view.toggle_theme",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/ui"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/ui",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/ui",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "history-clear-dry-run",
+      "capability": "browser.history",
+      "operation": "clear",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "clear",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/history"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/history",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/history",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "downloads-start-dry-run",
+      "capability": "browser.downloads",
+      "operation": "start",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "start",
+        "url": "https://example.invalid/probe.bin",
+        "filename": "probe.bin",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/downloads"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/downloads",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/downloads",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "profiles-create-dry-run",
+      "capability": "browser.profiles",
+      "operation": "create",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "create",
+        "profile_id": "probe-dry-run",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/profiles"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/profiles",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/profiles",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "tab-groups-create-dry-run",
+      "capability": "browser.tab_groups",
+      "operation": "create",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "create",
+        "title": "Dry Run Group",
+        "color": "blue",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tab_groups"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/tab_groups",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tab_groups",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "workspaces-create-dry-run",
+      "capability": "browser.workspaces",
+      "operation": "create",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "create",
+        "name": "Dry Run Workspace",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/workspaces"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/workspaces",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/workspaces",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "privacy-clear-dry-run",
+      "capability": "browser.privacy",
+      "operation": "clear_browsing_data",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "clear_browsing_data",
+        "clear_cookies": true,
+        "clear_history": true,
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/cookies"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/cookies",
+        "state://browser/history",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/cookies",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "credentials-save-dry-run",
+      "capability": "browser.credentials",
+      "operation": "save_credential",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "save_credential",
+        "origin": "https://example.org",
+        "id": "cred-dry-run",
+        "username": "probe-user",
+        "password": "dry-run-password",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/session"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/session",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/session",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "prompts-deny-dry-run",
+      "capability": "browser.prompts",
+      "operation": "deny",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "deny",
+        "request_id": "dry-run-prompt-1",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/permissions"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/permissions",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/permissions",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "recovery-clear-crashes-dry-run",
+      "capability": "browser.recovery",
+      "operation": "clear_crashes",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "action": "clear_crashes",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/recovery"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/recovery",
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/recovery",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "control-takeover-dry-run",
+      "capability": "browser.control",
+      "operation": "request_control",
+      "variant": "dry_run",
+      "dry_run": true,
+      "params": {
+        "tab_id": 1,
+        "action": "request_control",
+        "dry_run": true
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://host/presence"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://host/presence",
           "op": "unchanged_from_before"
         }
       ]
