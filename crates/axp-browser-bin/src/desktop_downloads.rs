@@ -56,9 +56,21 @@ pub(crate) fn load_desktop_profile_and_settings(
 }
 
 /// Construct a [`DesktopDownloads`] handle sharing the host's authoritative [`DownloadManager`].
+#[cfg(test)]
 pub(crate) fn create_host_backed_downloads(
     manager: Arc<Mutex<DownloadManager>>,
     allow_loopback: bool,
+) -> Result<DesktopDownloads, String> {
+    let (event_tx, event_rx) = mpsc::channel(64);
+    create_host_backed_downloads_with_events(manager, allow_loopback, event_tx, event_rx)
+}
+
+/// Construct a [`DesktopDownloads`] handle using a caller-supplied [`HostEvent`] channel pair.
+pub(crate) fn create_host_backed_downloads_with_events(
+    manager: Arc<Mutex<DownloadManager>>,
+    allow_loopback: bool,
+    event_tx: mpsc::Sender<HostEvent>,
+    event_rx: mpsc::Receiver<HostEvent>,
 ) -> Result<DesktopDownloads, String> {
     let net_config = NetworkClientConfig {
         ip_policy: if allow_loopback {
@@ -72,7 +84,6 @@ pub(crate) fn create_host_backed_downloads(
         NetworkClient::new(net_config)
             .map_err(|err| format!("download network client init failed: {err}"))?,
     );
-    let (event_tx, event_rx) = mpsc::channel(64);
     Ok(DesktopDownloads {
         manager,
         client,
@@ -338,6 +349,79 @@ pub(crate) async fn check_http_download_intercept(
     url: &str,
 ) -> Option<u64> {
     check_http_download_intercept_probe(&downloads.probe_handle(), url).await
+}
+
+pub(crate) fn open_desktop_cookie_and_storage(
+    profile_dir: Option<&Path>,
+    profile_id: &str,
+) -> (
+    Arc<std::sync::Mutex<axp_browser_net::CookieJar>>,
+    Option<Arc<axp_browser_net::PartitionedStorage>>,
+) {
+    let Some(dir) = profile_dir else {
+        return (
+            Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
+            None,
+        );
+    };
+    let cookies_path = dir.join("cookies.redb");
+    let jar = match axp_browser_net::CookieJar::open_persistent(&cookies_path, profile_id) {
+        Ok(jar) => jar,
+        Err(err) => {
+            eprintln!(
+                "axp-browser desktop: failed to open persistent cookie jar at {}: {err}; falling back to in-memory",
+                cookies_path.display()
+            );
+            axp_browser_net::CookieJar::new()
+        }
+    };
+    let storage_path = dir.join("webstorage.redb");
+    let storage = match axp_browser_net::PartitionedStorage::open(&storage_path) {
+        Ok(storage) => Some(Arc::new(storage)),
+        Err(err) => {
+            eprintln!(
+                "axp-browser desktop: failed to open persistent web storage at {}: {err}; web storage disabled",
+                storage_path.display()
+            );
+            None
+        }
+    };
+    (Arc::new(std::sync::Mutex::new(jar)), storage)
+}
+
+pub(crate) fn open_desktop_durable_store(
+    profile_dir: Option<&Path>,
+) -> Option<Arc<axp_browser_host::BrowserStore>> {
+    profile_dir.and_then(|dir| {
+        let session_store_path = dir.join("session.redb");
+        match axp_browser_host::BrowserStore::open(&session_store_path) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(err) => {
+                eprintln!(
+                    "axp-browser desktop: failed to open durable session store at {}: {err}; falling back to in-memory",
+                    session_store_path.display()
+                );
+                None
+            }
+        }
+    })
+}
+
+pub(crate) fn build_desktop_options(
+    profile_dir: Option<&Path>,
+    profile_id: &str,
+    allow_loopback: bool,
+    event_tx: &mpsc::Sender<HostEvent>,
+) -> axp_browser_host::BrowserServerOptions {
+    axp_browser_host::BrowserServerOptions {
+        durable_store: open_desktop_durable_store(profile_dir),
+        artifact_dir: profile_dir.map(|dir| dir.join("artifacts")),
+        state_dir: profile_dir.map(|dir| dir.join("axp-state")),
+        default_profile_id: profile_id.to_owned(),
+        allow_loopback_downloads: allow_loopback,
+        download_event_tx: Some(event_tx.clone()),
+        ..axp_browser_host::BrowserServerOptions::default()
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,19 @@ use crate::permissions::SitePermissionBroker;
 use crate::server::state::{BrowserServerState, TabRecord};
 use crate::server::tab_snapshot::TabSnapshot;
 
+/// Generate a fresh random [`axp_browser_proto::SessionKey`], zeroizing the temporary buffer.
+pub(super) fn generate_session_key() -> Result<axp_browser_proto::SessionKey, HostError> {
+    use zeroize::Zeroize;
+    let mut key_bytes = [0u8; 32];
+    if let Err(err) = getrandom::fill(&mut key_bytes) {
+        key_bytes.zeroize();
+        return Err(HostError::Entropy(err.to_string()));
+    }
+    let session_key = axp_browser_proto::SessionKey::from_bytes(key_bytes);
+    key_bytes.zeroize();
+    Ok(session_key)
+}
+
 /// Hydrated tab collections loaded from a durable [`BrowserStore`] on startup.
 pub(super) struct HydratedTabs {
     pub(super) tabs: HashMap<u64, TabRecord>,

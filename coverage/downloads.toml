@@ -1,18 +1,17 @@
 module = "downloads"
-expose = [
-  "browser.downloads.list",
-  "browser.downloads.pause",
-  "browser.downloads.resume",
-  "browser.downloads.cancel",
-  "browser.downloads.retry",
-  "browser.downloads.locate",
-  "browser.downloads.inspect",
-  "browser.downloads.remove_entry",
-  "browser.downloads.clear_completed",
-  "browser.downloads.discard_dangerous",
-]
+expose = []
 
 [restricted]
+"browser.downloads.list" = "Listing downloads reveals downloaded file names, origins, and local paths."
+"browser.downloads.pause" = "Pausing a download mutates an active transfer managed by the download broker."
+"browser.downloads.resume" = "Resuming a download continues writing remote bytes to local disk."
+"browser.downloads.cancel" = "Cancelling a download aborts an active file transfer."
+"browser.downloads.retry" = "Retrying a download re-initiates writing remote bytes to local disk."
+"browser.downloads.locate" = "Locating a download exposes local filesystem paths."
+"browser.downloads.inspect" = "Inspecting a download reveals transfer metadata, URLs, and local paths."
+"browser.downloads.remove_entry" = "Removing a download entry modifies the user's download history."
+"browser.downloads.clear_completed" = "Clearing completed downloads removes download audit entries."
+"browser.downloads.discard_dangerous" = "Managing flagged downloads interacts with the restricted download broker."
 "browser.downloads.start" = "Starting a download writes untrusted remote bytes to local disk."
 "browser.downloads.file_picker_open" = "Opening a virtual or native file picker grants a page read access to chosen local files."
 "browser.downloads.directory_picker_open" = "Opening a directory picker exposes local folder contents and structure to a page."

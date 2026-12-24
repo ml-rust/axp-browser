@@ -169,7 +169,13 @@ fn draw_command_palette(
     let mut painter = VectorPainter::new(cw, ch);
     painter.set_scale(s);
     painter.draw_shadow_stack(card, panel_r, 1.0);
-    painter.fill_rounded_rect(card, panel_r, palette.overlay_bg);
+    let opaque_bg = [
+        palette.overlay_bg[0],
+        palette.overlay_bg[1],
+        palette.overlay_bg[2],
+        255,
+    ];
+    painter.fill_rounded_rect(card, panel_r, opaque_bg);
     painter.stroke_rounded_rect(card, panel_r, 1.25, accent);
     draw_icon(
         &mut painter,
@@ -285,25 +291,42 @@ fn draw_command_palette_labels(
         } else {
             palette.text
         };
+        let max_detail_w = (card.width / 2).saturating_sub(24);
+        let detail_w = if !entry.detail.is_empty() && card.width >= 260 {
+            let raw_w = (entry.detail.chars().count() as u32)
+                .saturating_mul(crate::shell::font_bitmap::GLYPH_ADVANCE);
+            raw_w.min(max_detail_w)
+        } else {
+            0
+        };
+        let label_x = card.x.saturating_add(18);
+        let label_max_w = card
+            .width
+            .saturating_sub(36)
+            .saturating_sub(if detail_w > 0 { detail_w + 14 } else { 0 });
         draw_text_rgba_scaled(
             buf,
             cw,
             ch,
-            scale_u32(card.x.saturating_add(18), s),
+            scale_u32(label_x, s),
             scale_u32(text_y, s),
-            scale_u32(card.width.saturating_sub(160), s),
+            scale_u32(label_max_w, s),
             s,
             row_color,
             &entry.label,
         );
-        if !entry.detail.is_empty() && card.width >= 260 {
+        if detail_w > 0 {
+            let detail_x = card
+                .x
+                .saturating_add(card.width)
+                .saturating_sub(detail_w.saturating_add(18));
             draw_text_rgba_scaled(
                 buf,
                 cw,
                 ch,
-                scale_u32(card.x.saturating_add(card.width).saturating_sub(136), s),
+                scale_u32(detail_x, s),
                 scale_u32(text_y, s),
-                scale_u32(118, s),
+                scale_u32(detail_w, s),
                 s,
                 palette.text_muted,
                 &entry.detail,
@@ -392,16 +415,27 @@ fn draw_devtools_header_tabs(
         .x
         .saturating_add(header.width)
         .saturating_sub(if show_right { 96 } else { 8 });
-    let mut tx = header.x.saturating_add(74);
+    let start_x = header.x.saturating_add(74);
     let ty = header
         .y
         .saturating_add(header.height.saturating_sub(13) / 2);
     let s = canvas.s;
+
+    let total_w: u32 = tab_rects
+        .iter()
+        .map(|(tab, _)| measure_logical(12.5, UiFont::Medium, devtools_tab_title(*tab), s) + 18)
+        .sum();
+    let overflows = start_x.saturating_add(total_w) > tabs_right;
+    let pill_reserve = if overflows { 44u32 } else { 0u32 };
+    let draw_limit = tabs_right.saturating_sub(pill_reserve);
+
+    let mut tx = start_x;
+    let mut drawn = 0usize;
     for (tab, _) in tab_rects {
         let label = devtools_tab_title(*tab);
         let tw = measure_logical(12.5, UiFont::Medium, label, s);
         let slot_w = tw.saturating_add(18);
-        if tx.saturating_add(slot_w) > tabs_right {
+        if tx.saturating_add(slot_w) > draw_limit {
             break;
         }
         let is_active = *tab == active_tab;
@@ -432,7 +466,58 @@ fn draw_devtools_header_tabs(
             fill_rect(canvas.buf, canvas.cw, canvas.ch, scale_rect(bar, s), accent);
         }
         tx = tx.saturating_add(slot_w);
+        drawn += 1;
     }
+
+    let hidden = tab_rects.len().saturating_sub(drawn);
+    if hidden > 0 {
+        draw_devtools_overflow_pill(canvas, header, start_x, tabs_right, hidden, palette, accent);
+    }
+}
+
+fn draw_devtools_overflow_pill(
+    canvas: &mut CanvasCtx<'_>,
+    header: PixelRect,
+    start_x: u32,
+    tabs_right: u32,
+    hidden: usize,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+) {
+    let s = canvas.s;
+    let ov_lbl = format!("+{hidden} »");
+    let ov_tw = measure_logical(11.0, UiFont::Medium, &ov_lbl, s);
+    let pill_w = ov_tw.saturating_add(12);
+    let pill_h = 20u32.min(header.height.saturating_sub(6));
+    if tabs_right <= start_x.saturating_add(pill_w) {
+        return;
+    }
+    let pill = PixelRect {
+        x: tabs_right.saturating_sub(pill_w),
+        y: header
+            .y
+            .saturating_add(header.height.saturating_sub(pill_h) / 2),
+        width: pill_w,
+        height: pill_h,
+    };
+    let mut vp = VectorPainter::new(canvas.cw, canvas.ch);
+    vp.set_scale(s);
+    vp.fill_rounded_rect(pill, f64::from(pill_h) * 0.5, palette.tint);
+    vp.stroke_rounded_rect(pill, f64::from(pill_h) * 0.5, 1.0, palette.border_hairline);
+    vp.render_into_rgba(canvas.buf, canvas.cw, canvas.ch);
+    let ov_ty = pill.y.saturating_add(pill.height.saturating_sub(11) / 2);
+    draw_text_styled(
+        canvas.buf,
+        canvas.cw,
+        canvas.ch,
+        scale_u32(pill.x.saturating_add(6), s),
+        scale_u32(ov_ty, s),
+        scale_u32(ov_tw.saturating_add(2), s),
+        11.0 * s,
+        UiFont::Medium,
+        accent,
+        &ov_lbl,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

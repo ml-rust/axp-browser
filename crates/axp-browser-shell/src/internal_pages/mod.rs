@@ -1,9 +1,9 @@
 //! Interactive `browsr://` pages rendered with `vello_cpu`.
 
 mod actions;
+mod agent_pages;
 mod diagnostics_pages;
 mod home_page;
-mod legacy_settings;
 mod library_data;
 mod library_pages;
 mod manager_ui;
@@ -14,7 +14,6 @@ mod settings_pages;
 mod settings_specs;
 mod sync_settings;
 mod sync_settings_paint;
-mod welcome;
 mod widgets;
 
 pub use actions::{

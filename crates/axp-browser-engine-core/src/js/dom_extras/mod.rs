@@ -8,6 +8,7 @@ mod computed_style;
 mod element;
 mod inline_script;
 mod media_query;
+mod node_editable;
 mod node_ops;
 mod style;
 mod traversal;

@@ -398,6 +398,7 @@ mod tests {
         );
         // Inset mint-tinted agent banner differs from outer chrome shell.
         assert_ne!(banner_mid, crate::tokens::DARK_TOKENS.shell);
+        // Web pane outside the command palette card remains untinted.
         assert_eq!(
             sample_pixel(&rgba, 640, layout.content.x + 20, layout.content.y + 20),
             [200, 40, 220, 255]

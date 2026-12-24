@@ -401,8 +401,8 @@ mod tests {
     }
 
     #[test]
-    fn all_54_dialog_ids_resolve() {
-        assert_eq!(DIALOG_IDS.len(), 54);
+    fn all_60_dialog_ids_resolve() {
+        assert_eq!(DIALOG_IDS.len(), 60);
         for &id in DIALOG_IDS {
             let spec = dialog_spec(id);
             assert!(spec.is_some(), "missing spec for dialog id: {id}");

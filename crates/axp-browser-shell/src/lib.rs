@@ -14,6 +14,7 @@ mod control;
 mod daily_data;
 mod devtools;
 mod devtools_suite;
+mod dialog_fields;
 mod dialog_paint;
 mod dialog_specs;
 mod dialogs;

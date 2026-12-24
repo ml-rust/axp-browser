@@ -428,25 +428,6 @@
       ]
     },
     {
-      "id": "lifecycle-status-read-only",
-      "capability": "browser.lifecycle",
-      "operation": "inspect_version",
-      "variant": "read_only",
-      "params": {
-        "action": "inspect_version"
-      },
-      "expect_status": "exited",
-      "observe_state_uris": [
-        "state://browser/session"
-      ],
-      "predicates": [
-        {
-          "uri": "state://browser/session",
-          "op": "unchanged_from_before"
-        }
-      ]
-    },
-    {
       "id": "tabs-new-normal",
       "capability": "browser.tabs",
       "operation": "new",

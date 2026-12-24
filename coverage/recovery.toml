@@ -1,0 +1,8 @@
+module = "recovery"
+expose = []
+
+[restricted]
+"browser.recovery.list_crashes" = "Crash reports may contain sensitive URLs, stack details, and diagnostic state."
+"browser.recovery.inspect_receipts" = "Durable action receipts expose prior mutating operation metadata and outcomes."
+"browser.recovery.record_crash" = "Recording crash entries mutates persistent diagnostic state."
+"browser.recovery.clear_crashes" = "Clearing crash reports permanently deletes diagnostic recovery records."

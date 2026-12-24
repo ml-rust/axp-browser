@@ -2,14 +2,7 @@
 
 use axp_browser_proto::{SETTINGS_URL, SettingsCategory};
 
-use crate::model::ShellState;
-use crate::shell::paint::ShellPalette;
-use crate::shell::vector::VectorPainter;
-
-use super::actions::InternalHitTarget;
 pub(super) use super::sync_settings_paint::build_sync_panel;
-use super::sync_settings_paint::rect;
-use super::widgets::{PageScene, build_toggle_row, paint_option_card};
 
 /// Deep-link URL targeting the encrypted sync settings panel.
 pub const SYNC_SETTINGS_URL: &str = "browsr://settings#sync";
@@ -145,67 +138,4 @@ impl Default for SyncSettingsUiState {
             sync_now_count: 0,
         }
     }
-}
-
-/// Build the vector scene for `SettingsCategory::Downloads`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_downloads_panel(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ShellPalette,
-    accent: [u8; 4],
-) {
-    let dir_label = state
-        .settings
-        .download_dir
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Default system Downloads folder");
-    let card = rect(x, y, w, 62);
-    paint_option_card(painter.as_deref_mut(), card, false, palette, accent);
-    let btn_w = 88u32;
-    let btn_h = 30u32;
-    let btn = rect(
-        card.x + card.width.saturating_sub(btn_w + 12),
-        card.y + (card.height - btn_h) / 2,
-        btn_w,
-        btn_h,
-    );
-    if let Some(p) = painter.as_deref_mut() {
-        p.fill_rounded_rect(btn, 6.0, accent);
-    }
-    scene.text(
-        card.x + 14,
-        card.y + 12,
-        card.width.saturating_sub(btn_w + 34),
-        1,
-        palette.text_muted,
-        "DOWNLOAD LOCATION",
-    );
-    scene.text(
-        card.x + 14,
-        card.y + 32,
-        card.width.saturating_sub(btn_w + 34),
-        1,
-        palette.text,
-        dir_label,
-    );
-    scene.text_centered(btn, 1, palette.on_accent, "Change\u{2026}");
-    scene.hit(btn, InternalHitTarget::ChangeDownloadDir);
-
-    y = card.y.saturating_add(card.height + 12);
-    build_toggle_row(
-        painter,
-        scene,
-        rect(x, y, w, 44),
-        "Ask where to save each file before downloading",
-        state.settings.ask_download_location,
-        InternalHitTarget::ToggleAskDownloadLocation,
-        palette,
-        accent,
-    );
 }

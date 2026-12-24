@@ -42,18 +42,20 @@ const PROFILE_ROWS: &[MenuRowKind] = &[
 ];
 
 const SPACE_ROWS: &[MenuRowKind] = &[
-    act(UiIcon::Mountain, "Travel", "space0", None),
-    act(UiIcon::Camera, "Photos", "space1", None),
-    act(UiIcon::BookOpen, "Reading", "space2", None),
+    act(UiIcon::Home, "Main", "space0", None),
+    act(UiIcon::Mountain, "Travel", "space1", None),
+    act(UiIcon::Camera, "Photos", "space2", None),
+    act(UiIcon::BookOpen, "Reading", "space3", None),
     SEP,
     act(UiIcon::NewTab, "New space", "create-space", None),
     act(UiIcon::Settings, "Manage spaces", "spaces", None),
 ];
 
 const MOVE_ROWS: &[MenuRowKind] = &[
-    act(UiIcon::Mountain, "Travel", "move0", None),
-    act(UiIcon::Camera, "Photos", "move1", None),
-    act(UiIcon::BookOpen, "Reading", "move2", None),
+    act(UiIcon::Home, "Main", "move0", None),
+    act(UiIcon::Mountain, "Travel", "move1", None),
+    act(UiIcon::Camera, "Photos", "move2", None),
+    act(UiIcon::BookOpen, "Reading", "move3", None),
     act(UiIcon::NewTab, "New space", "create-space", None),
 ];
 

@@ -586,9 +586,9 @@ fn draw_download_badge(
             let bar_w = badge.x.saturating_sub(text_x.saturating_add(16));
             let bar = PixelRect {
                 x: text_x,
-                y: card.y.saturating_add(46),
+                y: card.y.saturating_add(card.height.saturating_sub(11)),
                 width: bar_w,
-                height: 3,
+                height: 4,
             };
             p.fill_rounded_rect(bar, PILL_RADIUS, palette.divider);
             let fill = PixelRect {
@@ -647,7 +647,7 @@ fn draw_standard_row(
     let text_w = card.width.saturating_sub(right_pad);
     let is_active_download = route_id == "downloads" && row.target_route == "download-progress";
     let (title_y, sub_y) = if is_active_download {
-        (card.y.saturating_add(10), card.y.saturating_add(28))
+        (card.y.saturating_add(8), card.y.saturating_add(26))
     } else {
         (card.y.saturating_add(12), card.y.saturating_add(32))
     };

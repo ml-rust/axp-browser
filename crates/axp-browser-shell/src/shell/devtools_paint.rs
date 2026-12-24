@@ -322,6 +322,45 @@ pub(crate) fn draw_dom_tree_pane(
     }
 }
 
+fn dom_ancestor_chain(
+    nodes: &[axp_browser_proto::DevToolsDomNode],
+) -> Vec<&axp_browser_proto::DevToolsDomNode> {
+    let Some(selected_idx) = nodes.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    let selected = &nodes[selected_idx];
+    let mut chain = vec![selected];
+    let mut current_depth = selected.depth;
+    for node in nodes[..selected_idx].iter().rev() {
+        if node.depth < current_depth {
+            chain.push(node);
+            current_depth = node.depth;
+            if current_depth == 0 {
+                break;
+            }
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+fn format_dom_crumb(node: &axp_browser_proto::DevToolsDomNode) -> String {
+    let preview = node.text_preview.trim();
+    if let Some(cls) = preview
+        .strip_prefix("class=\"")
+        .and_then(|r| r.strip_suffix('"'))
+    {
+        format!("{}.{cls}", node.tag)
+    } else if let Some(id) = preview
+        .strip_prefix("id=\"")
+        .and_then(|r| r.strip_suffix('"'))
+    {
+        format!("{}#{id}", node.tag)
+    } else {
+        node.tag.clone()
+    }
+}
+
 fn draw_devtools_breadcrumbs(
     canvas: &mut CanvasCtx<'_>,
     bounds: (u32, u32, u32),
@@ -334,16 +373,13 @@ fn draw_devtools_breadcrumbs(
     let br_st = SpanStyle::mono(11.5, syn.bracket);
     let muted_st = SpanStyle::mono(11.5, palette.text_muted);
     if devtools.active_tab == DevToolsTab::Dom {
-        let count = devtools.snapshot.dom.len();
-        for (idx, node) in devtools.snapshot.dom.iter().enumerate() {
+        let chain = dom_ancestor_chain(&devtools.snapshot.dom);
+        let count = chain.len();
+        for (idx, node) in chain.into_iter().enumerate() {
             if idx > 0 {
                 bx = canvas.span(bx, ty, max_left, br_st, " › ");
             }
-            let crumb = node
-                .text_preview
-                .strip_prefix("class=\"")
-                .and_then(|r| r.strip_suffix('"'))
-                .map_or_else(|| node.tag.clone(), |cls| format!("{}.{cls}", node.tag));
+            let crumb = format_dom_crumb(node);
             let st = if idx + 1 == count {
                 SpanStyle::mono_med(11.5, accent)
             } else {
@@ -403,19 +439,32 @@ pub(crate) fn draw_devtools_footer(
         s,
     );
     let ty = vertical_center_text_y(footer_y, footer_h, 11.5, UiFont::Regular);
-    let err_count = devtools
+    let console_errs = devtools
         .snapshot
         .console
         .iter()
         .filter(|c| c.level.eq_ignore_ascii_case("error"))
         .count();
-    let status = if devtools.active_tab == DevToolsTab::Dom {
-        format!("{} nodes · {err_count} errors", devtools.snapshot.dom.len())
+    let net_errs = devtools
+        .snapshot
+        .network
+        .iter()
+        .filter(|n| n.status >= 400)
+        .count();
+    let err_count = if devtools.active_tab == DevToolsTab::Network {
+        net_errs
     } else {
-        format!(
-            "{} entries · {err_count} errors",
-            devtools.visible_rows_for_active_tab().len()
-        )
+        console_errs
+    };
+    let err_label = if err_count == 1 { "error" } else { "errors" };
+    let status = if devtools.active_tab == DevToolsTab::Dom {
+        let count = devtools.snapshot.dom.len();
+        let noun = if count == 1 { "node" } else { "nodes" };
+        format!("{count} {noun} · {err_count} {err_label}")
+    } else {
+        let count = devtools.visible_rows_for_active_tab().len();
+        let noun = if count == 1 { "entry" } else { "entries" };
+        format!("{count} {noun} · {err_count} {err_label}")
     };
     let status_w = measure_logical(11.5, UiFont::Regular, &status, s);
     let right = dock.x.saturating_add(dock.width);

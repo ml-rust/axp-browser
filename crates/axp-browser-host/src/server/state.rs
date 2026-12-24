@@ -13,7 +13,6 @@ use axp_browser_sandbox::SandboxReport;
 use axp_browser_store::{BrowserStore, UndoEntry};
 use axp_core::{ArtifactStore, HostStateStore};
 use tokio::sync::{Mutex, Semaphore};
-use zeroize::Zeroize;
 
 use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
@@ -168,13 +167,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             Some(ledger) => ledger,
             None => Arc::new(ReceiptLedger::in_memory()?),
         };
-        let mut key_bytes = [0u8; 32];
-        if let Err(err) = getrandom::fill(&mut key_bytes) {
-            key_bytes.zeroize();
-            return Err(HostError::Entropy(err.to_string()));
-        }
-        let session_key = SessionKey::from_bytes(key_bytes);
-        key_bytes.zeroize();
+        let session_key = crate::server::state_tabs::generate_session_key()?;
         let transfer_dir = match options.transfer_root {
             Some(root) => {
                 create_dir_0700(&root)?;
@@ -207,7 +200,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             options.durable_store.as_deref(),
             initial_rev,
         );
-        let downloads = init_download_manager(download_dir, options.allow_loopback_downloads)?;
+        let downloads = init_download_manager(
+            download_dir,
+            options.state_dir.as_deref(),
+            options.allow_loopback_downloads,
+            options.download_event_tx,
+        )?;
         let permissions = SitePermissionBroker::in_memory()?;
         let mut windows = HashMap::new();
         windows.insert(DEFAULT_WINDOW_ID, WindowRecord::default_primary());

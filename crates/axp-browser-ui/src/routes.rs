@@ -314,13 +314,16 @@ pub fn lookup_route(id: &str) -> Option<RouteMeta> {
     PROTOTYPE_ROUTES.iter().copied().find(|meta| meta.id == id)
 }
 
-/// Extract the route identifier from a `browsr://<id>` URL.
+/// Extract the route identifier from a `browsr://<id>` or `axp://<id>` URL.
 ///
 /// Ignores surrounding ASCII whitespace, trailing slashes, query strings, and fragments.
-/// Returns `None` for non-`browsr://` URLs or empty route identifiers.
+/// Returns `None` for other schemes or empty route identifiers.
 #[must_use]
 pub fn parse_browsr_url(url: &str) -> Option<&str> {
-    let rest = url.trim().strip_prefix("browsr://")?;
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("browsr://")
+        .or_else(|| trimmed.strip_prefix("axp://"))?;
     let id = rest.split(['/', '?', '#']).next()?;
     if id.is_empty() { None } else { Some(id) }
 }
@@ -340,6 +343,13 @@ mod tests {
             Some("axp-inspect")
         );
         assert_eq!(parse_browsr_url("browsr://"), None);
+        assert_eq!(parse_browsr_url("axp://privacy"), Some("privacy"));
+        assert_eq!(parse_browsr_url("axp://settings/"), Some("settings"));
+        assert_eq!(
+            parse_browsr_url("  axp://axp-inspect?tab=1#top  "),
+            Some("axp-inspect")
+        );
+        assert_eq!(parse_browsr_url("axp://"), None);
         assert_eq!(parse_browsr_url("https://example.com"), None);
     }
 

@@ -47,7 +47,7 @@ pub(crate) fn draw_find_bar_and_highlights(
             .saturating_sub(12.min(content.width.saturating_sub(w))),
         y: content
             .y
-            .saturating_add(8.min(content.height.saturating_sub(h))),
+            .saturating_add(56.min(content.height.saturating_sub(h))),
         width: w,
         height: h,
     };

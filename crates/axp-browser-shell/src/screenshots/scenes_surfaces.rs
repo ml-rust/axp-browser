@@ -83,7 +83,7 @@ pub(super) fn surface_shots() -> Vec<ShowcaseShot> {
         ShowcaseShot {
             slug: "permission-prompt",
             title: "Site Permission Prompt",
-            alt: "Browsr site permission infobar requesting camera access over the editorial hero page",
+            alt: "Browsr anchored site permission prompt card requesting camera access over the editorial hero page",
             fixture: FixtureKind::HeroEditorial,
             min_viewport_area_ratio: 0.65,
             min_web_pane_fidelity: 0.40,

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{
-    ActorContext, BrowserServerOptions, BrowserServerState, EngineAdapter, ExecOptions,
-    LiveTabScheduler, SocketPairAdapter, TabFrameUpdate,
+    ActorContext, BrowserServerState, EngineAdapter, ExecOptions, LiveTabScheduler,
+    SocketPairAdapter, TabFrameUpdate,
 };
 use axp_browser_ipc::FramedTransport;
 use axp_browser_present::{ViewerInputEvent, validate_canvas_budget};
@@ -128,6 +128,7 @@ fn run_desktop_with_transport(
         thread: Some(thread),
     };
 
+    let (data_dir, _) = desktop_downloads::load_desktop_profile_and_settings(&profile);
     let config = ShellLaunchConfig {
         profile,
         initial_url: Some(target_url),
@@ -139,6 +140,7 @@ fn run_desktop_with_transport(
         control_socket: endpoints.control_socket,
         control_endpoint: endpoints.control_endpoint,
         control_token: Some(endpoints.control_token),
+        data_dir,
     };
     match run_desktop_shell(config) {
         Ok(()) => ExitCode::SUCCESS,
@@ -271,21 +273,8 @@ async fn init_desktop_session(
     allow_degraded_sandbox: bool,
 ) -> Result<DesktopSessionInit, String> {
     let (profile_dir, settings) = desktop_downloads::load_desktop_profile_and_settings(profile_id);
-    let (cookie_jar, web_storage) = match profile_dir.as_deref() {
-        Some(dir) => {
-            let jar =
-                axp_browser_net::CookieJar::open_persistent(&dir.join("cookies.redb"), profile_id)
-                    .unwrap_or_else(|_| axp_browser_net::CookieJar::new());
-            let storage = axp_browser_net::PartitionedStorage::open(&dir.join("webstorage.redb"))
-                .ok()
-                .map(Arc::new);
-            (Arc::new(std::sync::Mutex::new(jar)), storage)
-        }
-        None => (
-            Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
-            None,
-        ),
-    };
+    let (cookie_jar, web_storage) =
+        desktop_downloads::open_desktop_cookie_and_storage(profile_dir.as_deref(), profile_id);
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
@@ -327,10 +316,13 @@ async fn init_desktop_session(
             return Err(err.to_string());
         }
     };
-    let options = BrowserServerOptions {
-        default_profile_id: profile_id.to_owned(),
-        ..BrowserServerOptions::default()
-    };
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
+    let options = desktop_downloads::build_desktop_options(
+        profile_dir.as_deref(),
+        profile_id,
+        allow_loopback,
+        &event_tx,
+    );
     let state = match BrowserServerState::with_options(adapter, options) {
         Ok(s) => Arc::new(s),
         Err(err) => {
@@ -353,9 +345,11 @@ async fn init_desktop_session(
         shutdown_renderer(&mut renderer_task).await;
         return Err(err.to_string());
     }
-    let downloads = match desktop_downloads::create_host_backed_downloads(
+    let downloads = match desktop_downloads::create_host_backed_downloads_with_events(
         state.download_manager(),
         allow_loopback,
+        event_tx,
+        event_rx,
     ) {
         Ok(dl) => dl,
         Err(err) => {
@@ -746,6 +740,7 @@ async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axp_browser_host::BrowserServerOptions;
     use axp_browser_present::{TcpSidebandClient, ViewerInputEvent};
     use axp_browser_proto::ShellControlRequest;
     use axp_browser_shell::send_control_request_endpoint;
@@ -4007,6 +4002,7 @@ window.addEventListener('message', function(e) {{
         srv_b.abort();
     }
 
+    #[allow(clippy::too_many_lines)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn regression_item2_origin_keyed_storage_isolation() {
         let (_tmp, port_b, srv_b) = spawn_http_router(|path, _req| {
@@ -4219,6 +4215,7 @@ try {
         srv_a.abort();
     }
 
+    #[allow(clippy::too_many_lines)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn regression_item4_cookie_referrer_get_root_node_timers_content_window() {
         let (ob, _pb, srv_b) = spawn_http_router(|path, _req| {
@@ -4391,6 +4388,7 @@ window.parent.postMessage('rs=' + document.referrer, '*');
         (origin, port, task)
     }
 
+    #[allow(clippy::too_many_lines)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn regression_item1_callbacks_in_registering_frame_and_removed_iframe() {
         let (ob, _pb, srv_b) = spawn_http_router(|path, _req| {
@@ -4608,6 +4606,7 @@ window.postMessage('ports', '*', [mc2.port1]);
         srv.abort();
     }
 
+    #[allow(clippy::too_many_lines)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn regression_item3_cookie_jar_bidirectional_sync() {
         let (ob, _pb, srv_b) = spawn_http_router_headers(|path, req| {

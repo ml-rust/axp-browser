@@ -4993,6 +4993,7 @@ fn attach_cli_validates_session_and_attaches_to_live_sideband() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "media")]
 #[tokio::test(flavor = "multi_thread")]
 async fn media_cli_writes_pdf_y4m_wav_and_stream_summary() -> TestResult {
     use axp_browser_bin::{audio_async, pdf_async, record_async, stream_async};
@@ -5094,6 +5095,7 @@ async fn screenshot_masks_password_input_sensitive_rects() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "sync")]
 #[test]
 fn sync_cli_parses_and_roundtrips_local_dir() -> TestResult {
     use axp_browser_bin::{Cli, Command, SyncAction, SyncBackendKind};
@@ -5182,6 +5184,7 @@ fn sync_cli_parses_and_roundtrips_local_dir() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "sync")]
 fn assert_sync_cli_push_pull(
     data_dir: &std::path::Path,
     data_str: &str,
@@ -5248,6 +5251,7 @@ fn assert_sync_cli_push_pull(
     Ok(())
 }
 
+#[cfg(feature = "ext")]
 #[test]
 fn ext_cli_install_list_check_and_uninstall() -> TestResult {
     use axp_browser_host::{ext_check_url, ext_list, ext_uninstall};
@@ -5359,6 +5363,7 @@ fn ext_cli_install_list_check_and_uninstall() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "ai")]
 #[test]
 fn ai_cli_status_and_frame_commands() -> TestResult {
     use axp_browser_host::{ai_frame_content, ai_status};

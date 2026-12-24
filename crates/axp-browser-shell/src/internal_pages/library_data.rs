@@ -246,9 +246,12 @@ fn space_rows(state: &ShellState) -> Vec<LibraryRow> {
 
 fn external_route_rows() -> Vec<LibraryRow> {
     vec![
-        make_row("route:calendar", "calendar.example", "Work", "edit-rule"),
-        make_row("route:photos", "photos.example", "Studio", "edit-rule"),
-        make_row("route:default", "Other links", "Always ask", "routing"),
+        make_row(
+            "route:empty",
+            "No custom link rules",
+            "External links open in the active profile",
+            "routing",
+        ),
         make_row(
             "route:new",
             "New rule",
@@ -328,11 +331,12 @@ fn download_rows(state: &ShellState) -> Vec<LibraryRow> {
 }
 
 fn reading_rows() -> Vec<LibraryRow> {
-    vec![
-        make_row("reading:alpine", "Alpine sunrise", "6 min left", "article"),
-        make_row("reading:notes", "Route notes", "3 min left", "notes"),
-        make_row("reading:camera", "Camera settings", "Read", "article"),
-    ]
+    vec![make_row(
+        "reading:empty",
+        "Reading list is empty",
+        "Save articles to read them later",
+        "home",
+    )]
 }
 
 fn extension_rows(state: &ShellState) -> Vec<LibraryRow> {
@@ -369,8 +373,12 @@ fn password_rows(state: &ShellState) -> Vec<LibraryRow> {
 
 fn address_rows() -> Vec<LibraryRow> {
     vec![
-        make_row("addr:home", "Alex Tan", "Kuala Lumpur", "address"),
-        make_row("addr:studio", "Studio", "Penang", "address"),
+        make_row(
+            "addr:empty",
+            "No saved addresses",
+            "Addresses you add are stored locally in this profile",
+            "new-address",
+        ),
         make_row(
             "addr:new",
             "New address",

@@ -1,6 +1,10 @@
 //! Unified 19-section Settings route definitions and live state bindings.
 
-use axp_browser_proto::{LayoutPreference, SearchEngine, ShieldMode, ThemePreference};
+use axp_browser_proto::{
+    AutoplayPolicy, LayoutPreference, SearchEngine, ShieldMode, ThemePreference,
+};
+
+use super::sync_settings::SyncBackendOption;
 
 use crate::model::ShellState;
 
@@ -27,6 +31,7 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("extension-settings", "Extension access"),
     ("providers", "Optional AI"),
     ("axp", "AXP & agents"),
+    ("sync", "Sync"),
     ("developer", "Developer settings"),
     ("transfer", "Import, export & reset"),
 ];
@@ -213,12 +218,12 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
             select("Microphone", &["Ask", "Block"], 0),
             select("Location", &["Ask", "Block"], 0),
             select("Notifications", &["Block", "Ask"], 0),
-            drill("lake.example", "site-edit"),
+            drill("Manage site permissions", "site-edit"),
         ],
         "storage-settings" => vec![
             select("Third-party cookies", &["Partition", "Block", "Allow"], 0),
             toggle("Clear on exit", false),
-            drill("lake.example · 3.1 MB", "site-edit"),
+            drill("Manage site data & storage", "site-edit"),
             drill("Remove site data", "clear"),
         ],
         "autofill-settings" => vec![
@@ -300,6 +305,14 @@ fn section_items_system(route_id: &str, state: &ShellState) -> Option<Vec<Settin
             drill("Connections", "connections"),
             drill("Session history", "sessions-axp"),
             drill("Audit log", "audit"),
+        ],
+        "sync" => vec![
+            toggle("Sync enabled", state.sync_ui.enabled),
+            select(
+                "Sync backend",
+                &["Local folder", "WebDAV", "Self-hosted HTTP", "LAN pairing"],
+                sync_backend_index(state.sync_ui.backend),
+            ),
         ],
         "developer" => vec![
             drill("Open DevTools", "network"),
@@ -436,66 +449,134 @@ fn parse_shield(value: &str) -> Option<ShieldMode> {
     }
 }
 
+fn parse_autoplay(value: &str) -> Option<AutoplayPolicy> {
+    match value.to_ascii_lowercase().as_str() {
+        "allow" | "allow all" | "allow-all" => Some(AutoplayPolicy::AllowAll),
+        "block audio" | "block-audio" | "block audible" | "block-audible" => {
+            Some(AutoplayPolicy::BlockAudible)
+        }
+        "block all" | "block-all" | "block" => Some(AutoplayPolicy::BlockAll),
+        _ => None,
+    }
+}
+
+fn parse_sync_backend(value: &str) -> Option<SyncBackendOption> {
+    match value.to_ascii_lowercase().as_str() {
+        "local folder" | "localdir" | "local" => Some(SyncBackendOption::LocalDir),
+        "webdav" => Some(SyncBackendOption::WebDav),
+        "self-hosted http" | "http" => Some(SyncBackendOption::Http),
+        "lan pairing" | "lan" => Some(SyncBackendOption::LanPairing),
+        _ => None,
+    }
+}
+
+const fn sync_backend_index(backend: SyncBackendOption) -> usize {
+    match backend {
+        SyncBackendOption::LocalDir => 0,
+        SyncBackendOption::WebDav => 1,
+        SyncBackendOption::Http => 2,
+        SyncBackendOption::LanPairing => 3,
+    }
+}
+
 /// Apply a live preference mutation from the unified settings UI to [`ShellState`].
 ///
 /// Returns `true` when `key` and `value` matched a known setting update.
 pub fn apply_settings_change(state: &mut ShellState, key: &str, value: &str) -> bool {
     match key {
-        "Theme" => {
-            let Some(pref) = parse_theme(value) else {
-                return false;
-            };
-            state.settings.theme = pref;
-            state.sync_from_settings();
-            true
-        }
-        "Accent" => {
-            let Some(rgb) = parse_accent(value) else {
-                return false;
-            };
-            state.settings.accent_rgb = rgb;
-            state.sync_from_settings();
-            true
-        }
-        "Tab layout" => {
-            let Some(layout) = parse_layout(value) else {
-                return false;
-            };
-            state.settings.layout = layout;
-            state.sync_from_settings();
-            true
-        }
-        "Default engine" => {
-            let Some(engine) = parse_engine(value) else {
-                return false;
-            };
-            state.settings.search_engine = engine;
-            true
-        }
+        "Theme" => parse_theme(value)
+            .map(|pref| {
+                state.settings.theme = pref;
+                state.sync_from_settings();
+            })
+            .is_some(),
+        "Accent" => parse_accent(value)
+            .map(|rgb| {
+                state.settings.accent_rgb = rgb;
+                state.sync_from_settings();
+            })
+            .is_some(),
+        "Tab layout" => parse_layout(value)
+            .map(|layout| {
+                state.settings.layout = layout;
+                state.sync_from_settings();
+            })
+            .is_some(),
+        "Default engine" => parse_engine(value)
+            .map(|engine| state.settings.search_engine = engine)
+            .is_some(),
         "Online suggestions" => parse_bool(value)
             .map(|on| state.settings.search_suggestions = on)
             .is_some(),
         "Tracker protection" => parse_shield(value)
             .map(|mode| state.settings.content_blocking.shield_mode = mode)
             .is_some(),
-        "Block ads" => {
-            let Some(on) = parse_bool(value) else {
-                return false;
-            };
-            state.settings.content_blocking.shield_mode = if !on {
-                ShieldMode::Off
-            } else if state.settings.content_blocking.shield_mode == ShieldMode::Off {
-                ShieldMode::Standard
-            } else {
-                state.settings.content_blocking.shield_mode
-            };
-            true
-        }
+        "Block ads" => parse_bool(value)
+            .map(|on| {
+                state.settings.content_blocking.shield_mode = if !on {
+                    ShieldMode::Off
+                } else if state.settings.content_blocking.shield_mode == ShieldMode::Off {
+                    ShieldMode::Standard
+                } else {
+                    state.settings.content_blocking.shield_mode
+                };
+            })
+            .is_some(),
         "Ask where to save" => parse_bool(value)
             .map(|on| state.settings.ask_download_location = on)
             .is_some(),
         "Page zoom" => parse_zoom_percent(value)
             .map(|pct| state.settings.default_zoom_percent = pct)
+            .is_some(),
+        "Show home button" => parse_bool(value)
+            .map(|on| state.settings.show_home_button = on)
+            .is_some(),
+        "Home URL" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            state.settings.home_url = trimmed.to_owned();
+            true
+        }
+        "Check for updates" => parse_bool(value)
+            .map(|on| state.settings.check_for_updates = on)
+            .is_some(),
+        "Max concurrent downloads" => value
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .map(|n| state.settings.max_concurrent_downloads = n.clamp(1, 8))
+            .is_some(),
+        "Autoplay policy" => parse_autoplay(value)
+            .map(|policy| state.settings.autoplay_policy = policy)
+            .is_some(),
+        "Download directory" => {
+            let trimmed = value.trim();
+            state.settings.download_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            true
+        }
+        "Crash report endpoint" => {
+            let trimmed = value.trim();
+            state.settings.crash_report_endpoint =
+                (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            true
+        }
+        "Onboarding completed" => parse_bool(value)
+            .map(|on| state.settings.onboarding_completed = on)
+            .is_some(),
+        "Sync enabled" => parse_bool(value)
+            .map(|on| {
+                state.sync_ui.enabled = on;
+                state.sync_ui.status_text = if on {
+                    "Sync enabled (pending host)".to_owned()
+                } else {
+                    "Disabled (local only)".to_owned()
+                };
+            })
+            .is_some(),
+        "Sync backend" => parse_sync_backend(value)
+            .map(|backend| state.sync_ui.backend = backend)
             .is_some(),
         _ => false,
     }

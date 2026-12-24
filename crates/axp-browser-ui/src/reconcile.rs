@@ -140,12 +140,14 @@ fn enumerate_hit_targets(layout: &ChromeLayout) -> Vec<InteractiveRegion> {
         ChromeHitTarget::Omnibox,
     );
     if let Some(rect) = layout.takeover_banner {
-        push_if_non_empty(
-            &mut regions,
-            rect,
-            "takeover_banner".to_owned(),
-            ChromeHitTarget::TakeoverBanner,
-        );
+        for key in ["takeover_button", "takeover_banner"] {
+            push_if_non_empty(
+                &mut regions,
+                rect,
+                key.to_owned(),
+                ChromeHitTarget::TakeoverBanner,
+            );
+        }
     }
     for (tab, rect) in &layout.devtools_tab_rects {
         push_if_non_empty(

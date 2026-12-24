@@ -2,13 +2,14 @@
 //! overlays, dialogs, exception surfaces, agent co-browsing, and DevTools.
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, DOWNLOADS_URL, DevToolsDomNode, DevToolsSnapshot, DownloadState, EXTENSIONS_URL,
-    ExtensionEntry, HISTORY_URL, LayoutPreference, ThemePreference, WELCOME_URL,
+    BOOKMARKS_URL, CRASHES_URL, CrashKind, CrashReport, DOWNLOADS_URL, DevToolsDomNode,
+    DevToolsSnapshot, DownloadState, EXTENSIONS_URL, ExtensionEntry, HISTORY_URL, LayoutPreference,
+    PASSWORDS_URL, REPORT_SITE_URL, ThemePreference, WELCOME_URL,
 };
 
 use crate::agent_sessions::ScopedGrant;
 use crate::bookmarks::BookmarkEntry;
-use crate::daily_data::{DownloadEntry, HistoryEntry};
+use crate::daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry};
 use crate::devtools::DevToolsTab;
 use crate::interaction::UiInteractionState;
 use crate::model::{ShellState, SidebarMode, ThemeMode};
@@ -67,14 +68,85 @@ const OFFLINE_TABS: &[(u64, &str, &str)] = &[
     (2, "Offline", OFFLINE_URL),
 ];
 
-/// Return the twenty extended dual-theme screenshot definitions.
+const PASSWORDS_TABS: &[(u64, &str, &str)] = &[
+    (1, "Browsr Architecture", HERO_URL),
+    (2, "Passwords", PASSWORDS_URL),
+];
+
+const CRASHES_TABS: &[(u64, &str, &str)] = &[
+    (1, "Browsr Architecture", HERO_URL),
+    (2, "Crash Reports", CRASHES_URL),
+];
+
+const REPORT_TABS: &[(u64, &str, &str)] = &[
+    (1, "Browsr Architecture", HERO_URL),
+    (2, "Report Broken Site", REPORT_SITE_URL),
+];
+
+/// Return the extended dual-theme screenshot definitions.
 #[must_use]
 pub fn extended_page_shots() -> Vec<ShowcaseShot> {
     let mut shots = library_and_settings_shots();
     shots.extend(overlay_and_tool_shots());
+    shots.extend(coverage_expansion_shots());
     shots.extend(super::scenes_surfaces::surface_shots());
     shots.extend(super::scenes_devtools::devtools_studio_shots());
     shots
+}
+
+fn coverage_expansion_shots() -> Vec<ShowcaseShot> {
+    vec![
+        ShowcaseShot {
+            slug: "library-passwords",
+            title: "Passwords Manager",
+            alt: "Browsr passwords manager displaying saved sign-in metadata",
+            fixture: FixtureKind::None,
+            min_viewport_area_ratio: 0.65,
+            min_web_pane_fidelity: 0.90,
+            audit_redaction: false,
+            builder: build_library_passwords,
+        },
+        ShowcaseShot {
+            slug: "diagnostics-crashes",
+            title: "Crash Reports",
+            alt: "Browsr local crash reports diagnostics page listing recorded failures",
+            fixture: FixtureKind::None,
+            min_viewport_area_ratio: 0.65,
+            min_web_pane_fidelity: 0.90,
+            audit_redaction: false,
+            builder: build_diagnostics_crashes,
+        },
+        ShowcaseShot {
+            slug: "diagnostics-report",
+            title: "Report Broken Site",
+            alt: "Browsr broken site report diagnostics page with issue categories",
+            fixture: FixtureKind::None,
+            min_viewport_area_ratio: 0.65,
+            min_web_pane_fidelity: 0.90,
+            audit_redaction: false,
+            builder: build_diagnostics_report,
+        },
+        ShowcaseShot {
+            slug: "workspace-top-tabs",
+            title: "Top Tabs Workspace",
+            alt: "Browsr desktop shell using horizontal top-tab layout over the editorial hero page",
+            fixture: FixtureKind::HeroEditorial,
+            min_viewport_area_ratio: 0.65,
+            min_web_pane_fidelity: 0.90,
+            audit_redaction: false,
+            builder: build_workspace_top_tabs,
+        },
+        ShowcaseShot {
+            slug: "dialog-agent-approve",
+            title: "Agent Approval Dialog",
+            alt: "Browsr modal agent approval dialog requiring explicit confirmation before action submission",
+            fixture: FixtureKind::HeroEditorial,
+            min_viewport_area_ratio: 0.65,
+            min_web_pane_fidelity: 0.0,
+            audit_redaction: false,
+            builder: build_dialog_agent_approve,
+        },
+    ]
 }
 
 fn library_and_settings_shots() -> Vec<ShowcaseShot> {
@@ -370,7 +442,77 @@ fn build_dialog_clear_data(theme: ThemeMode) -> (ShellState, UiInteractionState)
 }
 
 fn build_exception_offline(theme: ThemeMode) -> (ShellState, UiInteractionState) {
-    let state = build_base_state(theme, OFFLINE_TABS, 2);
+    let mut state = build_base_state(theme, OFFLINE_TABS, 2);
+    state.toasts.push_undo("Tab closed", "undo-close-tab");
+    let interaction = UiInteractionState::settled_for(&state);
+    (state, interaction)
+}
+
+fn build_library_passwords(theme: ThemeMode) -> (ShellState, UiInteractionState) {
+    let mut state = build_base_state(theme, PASSWORDS_TABS, 2);
+    state.saved_logins = vec![
+        SavedLoginEntry {
+            origin: "https://docs.browsr.dev".to_owned(),
+            username: "engineer@browsr.dev".to_owned(),
+        },
+        SavedLoginEntry {
+            origin: "https://git.browsr.dev".to_owned(),
+            username: "maintainer@browsr.dev".to_owned(),
+        },
+    ];
+    let interaction = UiInteractionState::settled_for(&state);
+    (state, interaction)
+}
+
+fn build_diagnostics_crashes(theme: ThemeMode) -> (ShellState, UiInteractionState) {
+    let mut state = build_base_state(theme, CRASHES_TABS, 2);
+    state.crash_reports = vec![
+        CrashReport {
+            report_id: "crash-001".to_owned(),
+            timestamp_ms: 1_766_534_400_000,
+            kind: CrashKind::RendererExit {
+                exit_code: None,
+                signal: Some(11),
+            },
+            app_version: "0.4.0".to_owned(),
+            message: "Renderer exited unexpectedly while decoding image".to_owned(),
+            renderer_slot: Some(3),
+            sanitized_url: Some("https://perf.browsr.dev/nightly".to_owned()),
+        },
+        CrashReport {
+            report_id: "crash-002".to_owned(),
+            timestamp_ms: 1_766_533_200_000,
+            kind: CrashKind::RendererHang {
+                unresponsive_ms: 8_400,
+            },
+            app_version: "0.4.0".to_owned(),
+            message: "Main frame unresponsive beyond watchdog limit".to_owned(),
+            renderer_slot: Some(5),
+            sanitized_url: Some("https://spec.browsr.dev/axp/1.0".to_owned()),
+        },
+    ];
+    let interaction = UiInteractionState::settled_for(&state);
+    (state, interaction)
+}
+
+fn build_diagnostics_report(theme: ThemeMode) -> (ShellState, UiInteractionState) {
+    let state = build_base_state(theme, REPORT_TABS, 2);
+    let interaction = UiInteractionState::settled_for(&state);
+    (state, interaction)
+}
+
+fn build_workspace_top_tabs(theme: ThemeMode) -> (ShellState, UiInteractionState) {
+    let mut state = build_base_state(theme, HERO_TABS, 1);
+    state.settings.layout = LayoutPreference::TabsOnTop;
+    state.sync_from_settings();
+    state.sidebar_mode = SidebarMode::TopTabStrip;
+    let interaction = UiInteractionState::settled_for(&state);
+    (state, interaction)
+}
+
+fn build_dialog_agent_approve(theme: ThemeMode) -> (ShellState, UiInteractionState) {
+    let mut state = build_base_state(theme, HERO_TABS, 1);
+    state.modal_dialog.open("approve");
     let interaction = UiInteractionState::settled_for(&state);
     (state, interaction)
 }

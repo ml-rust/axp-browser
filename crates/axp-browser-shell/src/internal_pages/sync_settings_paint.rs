@@ -25,21 +25,32 @@ fn backend_meta(opt: SyncBackendOption) -> (UiIcon, &'static str, &'static str) 
     }
 }
 
-fn backend_detail_meta(opt: SyncBackendOption) -> (&'static str, &'static str, &'static str) {
+fn backend_detail_meta(
+    opt: SyncBackendOption,
+    enabled: bool,
+) -> (&'static str, &'static str, &'static str) {
     match opt {
         SyncBackendOption::LocalDir => (
             "Local Folder Path",
-            "~/.local/share/browsr/sync",
+            "Local profile sync folder",
             "Configure Local Folder",
         ),
         SyncBackendOption::WebDav => (
             "WebDAV Server URL",
-            "https://dav.example.com/sync",
+            if enabled {
+                "Encrypted WebDAV sync endpoint"
+            } else {
+                "Not configured — set WebDAV endpoint"
+            },
             "Configure WebDAV",
         ),
         SyncBackendOption::Http => (
             "HTTP API Endpoint",
-            "https://sync.example.com/v1",
+            if enabled {
+                "Self-hosted HTTP sync endpoint"
+            } else {
+                "Not configured — set sync server URL"
+            },
             "Configure HTTP",
         ),
         SyncBackendOption::LanPairing => (
@@ -414,11 +425,16 @@ fn build_backend_detail_strip(
     acc: [u8; 4],
 ) -> u32 {
     let strip = rect(x, y, w, 58);
-    let (label, value, action) = backend_detail_meta(sync.backend);
+    let (label, value, action) = backend_detail_meta(sync.backend, sync.enabled);
     let vw = measure_text_styled(13.0, UiFont::Medium, value);
     let dot_x = strip.x + 18 + vw + 12;
     let (status_lbl, status_fg) = if sync.enabled {
         ("Connected", acc)
+    } else if matches!(
+        sync.backend,
+        SyncBackendOption::WebDav | SyncBackendOption::Http
+    ) {
+        ("Not configured", pal.text_muted)
     } else {
         ("Standby", pal.text_muted)
     };

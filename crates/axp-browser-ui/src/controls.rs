@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::commands::UiCommand;
-use crate::layout::{ChromeHitTarget, ChromeLayout, LayoutInput, PixelRect};
+use crate::layout::{
+    ChromeHitTarget, ChromeLayout, LayoutInput, PixelRect, omnibox_input_rect,
+    toolbar_overflow_button_rect,
+};
 
 /// Surface owning a [`ControlNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,7 +447,7 @@ fn toolbar_buttons(layout: &ChromeLayout, input: &LayoutInput) -> [ToolbarButton
             selected: None,
             expanded: None,
             actions: toggle_activate,
-            shortcut: Some("Ctrl+Shift+B"),
+            shortcut: Some("Ctrl+Shift+S"),
         },
         ToolbarButtonSpec {
             key: "profile_button",
@@ -454,13 +457,30 @@ fn toolbar_buttons(layout: &ChromeLayout, input: &LayoutInput) -> [ToolbarButton
             selected: None,
             expanded: Some(input.profile_switcher_open),
             actions: toggle_activate,
-            shortcut: None,
+            shortcut: Some("Ctrl+Shift+P"),
         },
     ]
 }
 
 fn push_toolbar_nodes(reg: &mut ControlRegistry, layout: &ChromeLayout, input: &LayoutInput) {
     let omnibox_parent = opaque_control_id(input.window_id, "omnibox");
+    if let Some(overflow_rect) = toolbar_overflow_button_rect(layout, input.show_home_button) {
+        push_toolbar_button(
+            reg,
+            input,
+            Some(omnibox_parent.clone()),
+            ToolbarButtonSpec {
+                key: "toolbar_overflow_button",
+                name: "More Toolbar Actions".to_owned(),
+                command: "app.open_internal",
+                bounds: overflow_rect,
+                selected: None,
+                expanded: Some(false),
+                actions: [ControlNodeAction::Activate, ControlNodeAction::Hover],
+                shortcut: None,
+            },
+        );
+    }
     for spec in toolbar_buttons(layout, input) {
         if spec.key == "layout_toggle"
             && let Some(home_rect) = layout.home_button
@@ -531,6 +551,7 @@ fn push_omnibox_and_banner_nodes(
     layout: &ChromeLayout,
     input: &LayoutInput,
 ) {
+    let omnibox_bounds = omnibox_input_rect(layout, input.show_home_button);
     push_node(
         reg,
         input,
@@ -542,7 +563,7 @@ fn push_omnibox_and_banner_nodes(
             role: "textbox",
             name: "Address Bar".to_owned(),
             command: "omnibox.focus",
-            bounds: layout.omnibox,
+            bounds: omnibox_bounds,
             focused: input.omnibox_focused,
             selected: None,
             expanded: None,
@@ -556,6 +577,45 @@ fn push_omnibox_and_banner_nodes(
         },
     );
     if let Some(banner_rect) = layout.takeover_banner {
+        let banner_id = opaque_control_id(input.window_id, "takeover_banner");
+        let btn_w = 140u32.min(banner_rect.width);
+        let btn_h = banner_rect
+            .height
+            .saturating_sub(8)
+            .max(banner_rect.height.min(1));
+        let btn_x = banner_rect
+            .x
+            .saturating_add(banner_rect.width)
+            .saturating_sub(btn_w.saturating_add(8))
+            .max(banner_rect.x);
+        let btn_y = banner_rect
+            .y
+            .saturating_add(banner_rect.height.saturating_sub(btn_h) / 2);
+        push_node(
+            reg,
+            input,
+            NodeSpec {
+                key: "takeover_button".to_owned(),
+                layer: ControlLayer::Base,
+                parent_id: Some(banner_id),
+                sensitive: None,
+                role: "button",
+                name: "Take Over Control".to_owned(),
+                command: "control.takeover_human",
+                bounds: PixelRect {
+                    x: btn_x,
+                    y: btn_y,
+                    width: btn_w,
+                    height: btn_h,
+                },
+                focused: false,
+                selected: None,
+                expanded: None,
+                value: None,
+                actions: vec![ControlNodeAction::Activate],
+                shortcut: None,
+            },
+        );
         push_node(
             reg,
             input,
@@ -565,14 +625,14 @@ fn push_omnibox_and_banner_nodes(
                 parent_id: None,
                 sensitive: None,
                 role: "status",
-                name: "Take Over Control".to_owned(),
+                name: "Agent is controlling this tab".to_owned(),
                 command: "control.takeover_human",
                 bounds: banner_rect,
                 focused: false,
                 selected: None,
                 expanded: None,
                 value: None,
-                actions: vec![ControlNodeAction::Activate, ControlNodeAction::Dismiss],
+                actions: vec![ControlNodeAction::Dismiss],
                 shortcut: None,
             },
         );
@@ -665,10 +725,8 @@ fn push_devtools_and_pane_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{
-        DevToolsTab, SidebarMode, TabLayoutItem, compute_chrome_layout, hit_test_chrome,
-    };
-    use crate::layout_types::ProfileRowInput;
+    use crate::layout::{DevToolsTab, SidebarMode, compute_chrome_layout, hit_test_chrome};
+    use crate::layout_types::{ProfileRowInput, TabLayoutItem};
 
     fn full_input(mode: SidebarMode) -> LayoutInput {
         LayoutInput {
@@ -883,10 +941,25 @@ mod tests {
                 1,
                 "expected omnibox sensitive rect in {label}"
             );
+            let expected_omnibox = omnibox_input_rect(&layout, input.show_home_button);
             assert_eq!(
-                sensitive[0].rect, layout.omnibox,
+                sensitive[0].rect, expected_omnibox,
                 "omnibox rect mismatch in {label}"
             );
+            for btn_key in [
+                "home_button",
+                "theme_toggle",
+                "settings_button",
+                "layout_toggle",
+                "profile_button",
+            ] {
+                if let Some(btn) = reg.find_by_id(&opaque_control_id(input.window_id, btn_key)) {
+                    assert!(
+                        !rects_have_positive_overlap(expected_omnibox, btn.bounds),
+                        "omnibox overlaps {btn_key} in {label}"
+                    );
+                }
+            }
             assert_eq!(
                 sensitive[0].reason,
                 UiSensitiveReason::SensitiveOmniboxToken,
@@ -898,5 +971,40 @@ mod tests {
                 reg.sibling_overlaps()
             );
         }
+    }
+
+    #[test]
+    fn narrow_viewport_exposes_toolbar_overflow_button_and_synced_shortcuts() {
+        let mut input = full_input(SidebarMode::TopTabStrip);
+        input.tabs[0].agent_active = true;
+        let layout = compute_chrome_layout(&input, 340, 600);
+        let reg = build_chrome_control_tree(&layout, &input);
+
+        assert!(
+            reg.find_by_id(&opaque_control_id(
+                input.window_id,
+                "toolbar_overflow_button"
+            ))
+            .is_some(),
+            "expected toolbar_overflow_button on narrow viewport"
+        );
+        let layout_btn = reg
+            .find_by_id(&opaque_control_id(input.window_id, "layout_toggle"))
+            .expect("layout_toggle present");
+        assert_eq!(layout_btn.shortcut.as_deref(), Some("Ctrl+Shift+S"));
+        let profile_btn = reg
+            .find_by_id(&opaque_control_id(input.window_id, "profile_button"))
+            .expect("profile_button present");
+        assert_eq!(profile_btn.shortcut.as_deref(), Some("Ctrl+Shift+P"));
+
+        let banner = reg
+            .find_by_id(&opaque_control_id(input.window_id, "takeover_banner"))
+            .expect("takeover_banner present");
+        assert_eq!(banner.role, "status");
+        let takeover_btn = reg
+            .find_by_id(&opaque_control_id(input.window_id, "takeover_button"))
+            .expect("takeover_button present");
+        assert_eq!(takeover_btn.role, "button");
+        assert_eq!(takeover_btn.parent_id.as_deref(), Some(banner.id.as_str()));
     }
 }

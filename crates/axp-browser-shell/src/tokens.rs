@@ -12,7 +12,7 @@ pub const SIDEBAR_COMPACT_WIDTH: u32 = 60;
 pub const TOOLBAR_HEIGHT: u32 = 56;
 
 /// Horizontal tab strip height in logical pixels.
-pub const TAB_STRIP_HEIGHT: u32 = 43;
+pub const TAB_STRIP_HEIGHT: u32 = 40;
 
 /// Mobile toolbar height in logical pixels.
 pub const PHONE_TOOLBAR_HEIGHT: u32 = 126;

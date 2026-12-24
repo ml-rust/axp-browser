@@ -1,11 +1,10 @@
 module = "profiles"
-expose = [
-  "browser.profiles.list",
-  "browser.profiles.create",
-  "browser.profiles.isolate",
-]
+expose = []
 
 [restricted]
+"browser.profiles.list" = "Listing profiles reveals container names and identity separation metadata."
+"browser.profiles.create" = "Creating a profile allocates a new persistent storage container."
+"browser.profiles.isolate" = "Isolating a profile alters active session and storage boundaries."
 "browser.profiles.switch" = "Switching profiles changes active cookies, credentials, and session identity."
 "browser.profiles.configure" = "Profile configuration can alter security, privacy, and sync defaults."
 "browser.profiles.delete" = "Deleting a profile permanently removes user data, history, and credentials."

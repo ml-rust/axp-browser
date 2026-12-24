@@ -47,6 +47,17 @@ pub enum UiCommand {
     },
     /// Create a new tab and make it active.
     TabsCreate,
+    /// Close the tab with the given identifier.
+    TabsClose {
+        /// Identifier of the tab to close.
+        tab_id: u64,
+    },
+    /// Navigate the active tab back in history.
+    NavBack,
+    /// Navigate the active tab forward in history.
+    NavForward,
+    /// Reload the active tab.
+    NavReload,
     /// Navigate the active tab to the configured home page.
     TabsNavigateHome,
     /// Move keyboard focus to the omnibox.
@@ -95,6 +106,10 @@ impl UiCommand {
         match self {
             Self::TabsActivate { .. } => "tabs.activate",
             Self::TabsCreate => "tabs.create",
+            Self::TabsClose { .. } => "tabs.close",
+            Self::NavBack => "nav.back",
+            Self::NavForward => "nav.forward",
+            Self::NavReload => "nav.reload",
             Self::TabsNavigateHome => "tabs.navigate_home",
             Self::OmniboxFocus => "omnibox.focus",
             Self::OmniboxSubmit { .. } => "omnibox.submit",
@@ -200,6 +215,14 @@ impl UiCommandHandler for UiState {
         let changed = match command {
             UiCommand::TabsActivate { tab_id } => self.activate_tab(*tab_id)?,
             UiCommand::TabsCreate => self.create_tab(),
+            UiCommand::TabsClose { tab_id } => self.close_tab(*tab_id)?,
+            UiCommand::NavBack | UiCommand::NavForward => {
+                vec![
+                    "state://browser/tabs".to_owned(),
+                    "state://browser/omnibox".to_owned(),
+                ]
+            }
+            UiCommand::NavReload => vec!["state://browser/tabs".to_owned()],
             UiCommand::TabsNavigateHome => {
                 self.omnibox_text = self.home_url.clone();
                 self.omnibox_focused = false;
@@ -292,6 +315,23 @@ impl UiState {
         self.focused_pane_tab_id = Some(id);
         vec!["state://browser/tabs".to_owned()]
     }
+
+    fn close_tab(&mut self, tab_id: u64) -> Result<Vec<String>, UiError> {
+        let Some(pos) = self.tabs.iter().position(|id| *id == tab_id) else {
+            return Err(UiError::CommandRejected {
+                command: "tabs.close".to_owned(),
+                reason: format!("unknown tab_id {tab_id}"),
+            });
+        };
+        self.tabs.remove(pos);
+        if self.active_tab_id == Some(tab_id) {
+            self.active_tab_id = self.tabs.first().copied();
+        }
+        if self.focused_pane_tab_id == Some(tab_id) {
+            self.focused_pane_tab_id = self.active_tab_id;
+        }
+        Ok(vec!["state://browser/tabs".to_owned()])
+    }
 }
 
 /// Dispatcher executing [`UiCommand`]s through a single code path for both human and agent origins.
@@ -379,6 +419,10 @@ mod tests {
                 page: "settings".to_owned(),
             },
             UiCommand::TabsNavigateHome,
+            UiCommand::NavBack,
+            UiCommand::NavForward,
+            UiCommand::NavReload,
+            UiCommand::TabsClose { tab_id: 2 },
         ]
     }
 
@@ -410,5 +454,6 @@ mod tests {
         }
 
         assert_eq!(human.state(), agent.state());
+        assert_eq!(human.state().tabs, vec![1]);
     }
 }

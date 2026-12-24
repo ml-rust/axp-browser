@@ -56,37 +56,13 @@ pub struct DialogSpec {
     pub fields: &'static [DialogFieldSpec],
 }
 
-const fn txt(label: &'static str, default_value: &'static str) -> DialogFieldSpec {
-    DialogFieldSpec {
-        label,
-        kind: DialogFieldKind::Text,
-        default_value,
-    }
-}
-
-const fn pwd(label: &'static str) -> DialogFieldSpec {
-    DialogFieldSpec {
-        label,
-        kind: DialogFieldKind::Password,
-        default_value: "",
-    }
-}
-
-const fn sel(label: &'static str, options: &'static str) -> DialogFieldSpec {
-    DialogFieldSpec {
-        label,
-        kind: DialogFieldKind::Select,
-        default_value: options,
-    }
-}
-
-const fn tog(label: &'static str, enabled: bool) -> DialogFieldSpec {
-    DialogFieldSpec {
-        label,
-        kind: DialogFieldKind::Toggle,
-        default_value: if enabled { "true" } else { "false" },
-    }
-}
+use crate::dialog_fields::{
+    F_ADD_RULE, F_ADDR, F_AGENT_ATTACH, F_AGENT_CONNECT, F_AGENT_GRANT, F_AUTH, F_BACKUP,
+    F_BOOKMARK, F_BYOK, F_CLEAR, F_CREATE_PROFILE, F_CREATE_SPACE, F_CRED, F_DEVICES, F_DOWNLOAD,
+    F_EDIT_KEY, F_EDIT_PROFILE, F_EDIT_RULE, F_EDIT_SPACE, F_ENDPT, F_ENGINE, F_EXCL, F_EXPORT,
+    F_EXT_DETAIL, F_GROUP, F_IMPORT, F_INSTALL, F_LANG, F_NEW_ADDR, F_PATH, F_PRINT, F_PROMPT,
+    F_PROXY, F_SAVE, F_SAVE_SESS, F_SHARE_MAIL, F_SITE, F_SYS_SHARE, F_UPLOAD, F_WALL, NONE,
+};
 
 const fn d(
     id: &'static str,
@@ -110,103 +86,8 @@ const fn d(
 
 const N: DialogSafety = DialogSafety::Normal;
 const D: DialogSafety = DialogSafety::Destructive;
-const NONE: &[DialogFieldSpec] = &[];
-
-const F_CREATE_PROFILE: &[DialogFieldSpec] = &[txt("Name", ""), sel("Accent", "Mint,Blue,Peach")];
-const F_EDIT_PROFILE: &[DialogFieldSpec] =
-    &[txt("Name", "Personal"), sel("Accent", "Mint,Blue,Peach")];
-const F_CREATE_SPACE: &[DialogFieldSpec] =
-    &[txt("Name", ""), sel("Icon", "Mountain,Camera,Book,Leaf")];
-const F_EDIT_SPACE: &[DialogFieldSpec] = &[
-    txt("Name", "Travel"),
-    sel("Icon", "Mountain,Camera,Book,Leaf"),
-];
-const F_EDIT_RULE: &[DialogFieldSpec] = &[
-    txt("Host", "calendar.example"),
-    sel("Profile", "Work,Personal,Studio"),
-];
-const F_ADD_RULE: &[DialogFieldSpec] = &[txt("Host", ""), sel("Profile", "Personal,Work,Studio")];
-const F_BOOKMARK: &[DialogFieldSpec] = &[
-    txt("Title", "Alpine sunrise"),
-    sel("Folder", "Canada,Reading,Unfiled"),
-];
-const F_EXT_DETAIL: &[DialogFieldSpec] = &[
-    sel("Site access", "On click,lake.example,All pages"),
-    tog("Enabled", true),
-];
-const F_CRED: &[DialogFieldSpec] = &[
-    txt("Site", "lake.example"),
-    txt("User", "alex@example.test"),
-    pwd("Password"),
-];
-const F_ADDR: &[DialogFieldSpec] = &[
-    txt("Name", "Alex Tan"),
-    txt("Address", "12 Jalan Damai"),
-    txt("City", "Kuala Lumpur"),
-];
-const F_NEW_ADDR: &[DialogFieldSpec] = &[txt("Name", ""), txt("Address", ""), txt("City", "")];
-const F_SAVE_SESS: &[DialogFieldSpec] = &[txt("Name", "Weekend itinerary")];
-const F_GROUP: &[DialogFieldSpec] = &[txt("Name", "Rockies"), tog("Include notes", true)];
-const F_EDIT_KEY: &[DialogFieldSpec] = &[txt("Shortcut", "Ctrl + Shift + C")];
-const F_WALL: &[DialogFieldSpec] = &[sel("Scene", "Lake,Fuji,Solid"), tog("Show clock", true)];
-const F_ENGINE: &[DialogFieldSpec] = &[
-    txt("Name", "Example"),
-    txt("Query URL", "https://search.example/?q=%s"),
-];
-const F_SITE: &[DialogFieldSpec] = &[
-    sel("Camera", "Ask,Block,Allow"),
-    sel("Location", "Block,Ask"),
-    tog("Clear data on exit", true),
-];
-const F_PATH: &[DialogFieldSpec] = &[txt("Location", "~/Downloads")];
-const F_LANG: &[DialogFieldSpec] = &[
-    sel("First", "English,Bahasa Melayu,日本語"),
-    sel("Second", "Bahasa Melayu,English,日本語"),
-];
-const F_PROXY: &[DialogFieldSpec] = &[txt("Server", "localhost"), txt("Port", "8080")];
-const F_EXCL: &[DialogFieldSpec] = &[txt("Hosts", "localhost")];
-const F_ENDPT: &[DialogFieldSpec] = &[
-    txt("Base URL", "http://127.0.0.1:11434"),
-    txt("Model", "Local assistant"),
-];
-const F_BYOK: &[DialogFieldSpec] = &[
-    txt("Compatible endpoint", "https://api.example/v1"),
-    pwd("API key"),
-    txt("Model", "assistant"),
-];
-const F_EXPORT: &[DialogFieldSpec] = &[sel("Format", "HTML,JSON")];
-const F_BACKUP: &[DialogFieldSpec] = &[txt("Archive", "Personal.zip")];
-const F_PROMPT: &[DialogFieldSpec] = &[txt("Route", "North shore")];
-const F_UPLOAD: &[DialogFieldSpec] = &[sel("File", "Trail.jpg,Route.gpx,Map.pdf")];
-const F_DOWNLOAD: &[DialogFieldSpec] = &[sel("Folder", "Downloads,Documents")];
-const F_SAVE: &[DialogFieldSpec] = &[
-    txt("Filename", "Alpine sunrise.html"),
-    sel("Format", "Complete page,HTML only,PDF"),
-];
-const F_PRINT: &[DialogFieldSpec] = &[
-    sel("Destination", "Save as PDF,Office printer"),
-    sel("Paper", "A4,Letter"),
-    sel("Orientation", "Portrait,Landscape"),
-];
-const F_AUTH: &[DialogFieldSpec] = &[txt("User", "alex@example.test"), pwd("Password")];
-const F_CLEAR: &[DialogFieldSpec] = &[
-    sel("Time range", "Last hour,Today,All time"),
-    tog("History", true),
-    tog("Cached files", true),
-    tog("Cookies", false),
-];
-const F_IMPORT: &[DialogFieldSpec] = &[
-    sel("From", "Arc,Chrome,Firefox,HTML file"),
-    tog("Bookmarks", true),
-    tog("Spaces and pinned tabs", true),
-    tog("History", false),
-];
-const F_INSTALL: &[DialogFieldSpec] = &[tog("Allow private access", false)];
-const F_SHARE_MAIL: &[DialogFieldSpec] = &[txt("Address", "https://lake.example/alpine")];
-const F_DEVICES: &[DialogFieldSpec] = &[sel("Device", "Studio laptop,Personal tablet")];
-const F_SYS_SHARE: &[DialogFieldSpec] = &[sel("Destination", "Notes,Messages,Nearby device")];
-
-/// Ordered list of all 54 dialog and editor identifiers from `map.js`.
+const A: DialogSafety = DialogSafety::AgentApproval;
+/// Ordered list of all 60 dialog and editor identifiers.
 pub const DIALOG_IDS: &[&str] = &[
     // Editors (31)
     "create-profile",
@@ -264,6 +145,13 @@ pub const DIALOG_IDS: &[&str] = &[
     "share-mail",
     "devices",
     "system-share",
+    // Agent approval & receipts (6)
+    "connect",
+    "grant",
+    "approve",
+    "attach",
+    "disconnect",
+    "receipt",
 ];
 
 const ALL_SPECS: &[DialogSpec] = &[
@@ -749,11 +637,66 @@ const ALL_SPECS: &[DialogSpec] = &[
     d(
         "system-share",
         "Share via system",
-        "Alpine sunrise · lake.example",
-        "Share sample",
+        "Share the active page.",
+        "Share",
         "done",
         N,
         F_SYS_SHARE,
+    ),
+    // Agent approval & receipts (6) — DialogSafety::AgentApproval blocks Enter auto-confirm.
+    d(
+        "connect",
+        "Connect local assistant?",
+        "Allow an agent session to request scoped browser access.",
+        "Connect",
+        "connections",
+        A,
+        F_AGENT_CONNECT,
+    ),
+    d(
+        "grant",
+        "Allow page access?",
+        "Grant this agent scoped access to the active tab and origin.",
+        "Allow",
+        "active",
+        A,
+        F_AGENT_GRANT,
+    ),
+    d(
+        "approve",
+        "Send this form?",
+        "Review the pending action before the agent submits data.",
+        "Approve action",
+        "receipt",
+        A,
+        NONE,
+    ),
+    d(
+        "attach",
+        "Attach a window?",
+        "Subscribe a window to this session without reloading tabs.",
+        "Attach window",
+        "active",
+        A,
+        F_AGENT_ATTACH,
+    ),
+    d(
+        "disconnect",
+        "Disconnect assistant?",
+        "Revoke all active grants and stop pending agent actions.",
+        "Disconnect",
+        "connections",
+        A,
+        NONE,
+    ),
+    d(
+        "receipt",
+        "Action receipt",
+        "Immutable record of the last committed agent action.",
+        "Close",
+        "audit",
+        A,
+        NONE,
     ),
 ];
 

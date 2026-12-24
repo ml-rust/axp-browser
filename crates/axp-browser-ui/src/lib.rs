@@ -7,6 +7,7 @@ mod controls;
 mod error;
 mod input;
 mod layout;
+mod layout_sidebar;
 mod layout_types;
 mod reconcile;
 mod routes;
@@ -27,9 +28,10 @@ pub use input::{
 };
 pub use layout::{
     CANVAS_INSET_PX, SIDEBAR_BREAKPOINT_NARROW_PX, SIDEBAR_NARROW_PX, SIDEBAR_RAIL_PX,
-    SIDEBAR_WIDE_PX, TOOLBAR_HEIGHT_PX, compute_chrome_layout, hit_test_chrome, sidebar_foot_rect,
-    sidebar_space_switcher_rect, split_handle_rect,
+    SIDEBAR_WIDE_PX, TOOLBAR_HEIGHT_PX, compute_chrome_layout, hit_test_chrome, omnibox_input_rect,
+    split_handle_rect, toolbar_overflow_button_rect,
 };
+pub use layout_sidebar::{sidebar_foot_rect, sidebar_space_switcher_rect};
 pub use layout_types::{
     ChromeHitTarget, ChromeLayout, DevToolsTab, LayoutInput, PixelRect, ProfileRowInput,
     SidebarMode, TabLayoutItem,

@@ -19,7 +19,7 @@ pub const TOAST_DEFAULT_MS: u32 = 3300;
 /// Minimum availability duration for undo action toasts in milliseconds (`8.0s`).
 pub const TOAST_UNDO_MS: u32 = 8000;
 
-/// Canonical route identifiers for all 13 error, empty, and skeleton exception views.
+/// Canonical route identifiers for all 16 error, empty, skeleton, and status exception views.
 pub const EXCEPTION_ROUTES: &[&str] = &[
     "offline",
     "dns",
@@ -34,6 +34,9 @@ pub const EXCEPTION_ROUTES: &[&str] = &[
     "empty",
     "skeleton",
     "agent-error",
+    "toast",
+    "notification",
+    "done",
 ];
 
 const TOAST_HEIGHT: u32 = 44;
@@ -75,7 +78,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
     ExceptionSpec {
         id: "dns",
         title: "Address not found",
-        body: "Check the spelling of lake.example. The DNS server returned no address.",
+        body: "Check the spelling of the address. The DNS server returned no match.",
         cta_label: "Edit address",
         target_route: "editurl",
         icon: UiIcon::Globe,
@@ -83,7 +86,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
     ExceptionSpec {
         id: "timeout",
         title: "The page took too long",
-        body: "lake.example did not respond within 30 seconds.",
+        body: "The site did not respond within 30 seconds.",
         cta_label: "Retry",
         target_route: "reload",
         icon: UiIcon::Reload,
@@ -139,15 +142,15 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
     ExceptionSpec {
         id: "download-error",
         title: "Download interrupted",
-        body: "Survey.zip · The connection closed at 6.1 MB.",
+        body: "The connection closed before the file finished downloading.",
         cta_label: "Retry download",
-        target_route: "download-progress",
+        target_route: "downloads",
         icon: UiIcon::Download,
     },
     ExceptionSpec {
         id: "empty",
         title: "Nothing here yet",
-        body: "Pages you bookmark will appear in this profile.",
+        body: "Items you save will appear in this profile.",
         cta_label: "Open a new tab",
         target_route: "home",
         icon: UiIcon::Star,
@@ -163,10 +166,34 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
     ExceptionSpec {
         id: "agent-error",
         title: "Connection lost",
-        body: "Session AX-084 stopped responding. Actions are paused. Check access before reconnecting.",
+        body: "The agent session stopped responding. Actions are paused until you reconnect.",
         cta_label: "Review connection",
-        target_route: "connect",
+        target_route: "connections",
         icon: UiIcon::Activity,
+    },
+    ExceptionSpec {
+        id: "toast",
+        title: "Action noted",
+        body: "Your recent change has been recorded.",
+        cta_label: "Back to home",
+        target_route: "home",
+        icon: UiIcon::Info,
+    },
+    ExceptionSpec {
+        id: "notification",
+        title: "Notifications",
+        body: "Background events and completed tasks appear here.",
+        cta_label: "Back to home",
+        target_route: "home",
+        icon: UiIcon::Activity,
+    },
+    ExceptionSpec {
+        id: "done",
+        title: "Done",
+        body: "The requested operation completed.",
+        cta_label: "Back to home",
+        target_route: "home",
+        icon: UiIcon::Check,
     },
 ];
 
@@ -390,9 +417,15 @@ pub(crate) fn paint_toast(
 
     let icon_cx = f64::from(card.x.saturating_add(TOAST_PAD_X)) + TOAST_ICON_SIZE * 0.5;
     let icon_cy = f64::from(card.y) + f64::from(card.height) * 0.5;
+    let toast_icon = match toast.kind {
+        ToastKind::Info => UiIcon::Info,
+        ToastKind::Undo => UiIcon::RotateCcw,
+        ToastKind::Notification => UiIcon::Activity,
+        ToastKind::Done => UiIcon::Check,
+    };
     draw_icon(
         &mut painter,
-        UiIcon::Check,
+        toast_icon,
         icon_cx,
         icon_cy,
         TOAST_ICON_SIZE,
@@ -474,14 +507,14 @@ const EXC_BTN_PAD_X: u32 = 20;
 const EXC_BTN_GAP: u32 = 12;
 const EXC_BADGE_RADIUS: f64 = 12.0;
 
-struct ExceptionStackLayout {
+pub(crate) struct ExceptionStackLayout {
     badge: PixelRect,
     inner_x: u32,
     inner_w: u32,
     title_y: u32,
     body_y: u32,
-    primary_btn: PixelRect,
-    secondary_btn: PixelRect,
+    pub(crate) primary_btn: PixelRect,
+    pub(crate) secondary_btn: PixelRect,
 }
 
 fn semantic_exception_color(id: &str, palette: &ShellPalette, accent: [u8; 4]) -> [u8; 4] {
@@ -500,11 +533,13 @@ fn semantic_exception_color(id: &str, palette: &ShellPalette, accent: [u8; 4]) -
     }
 }
 
-fn compute_exception_layout(
+pub(crate) fn compute_exception_layout(
     viewport: PixelRect,
     cta_label: &str,
     secondary_label: &str,
+    scale: f32,
 ) -> ExceptionStackLayout {
+    let s = clamp_scale_factor(scale);
     let inner_w = viewport
         .width
         .saturating_sub(56)
@@ -531,10 +566,15 @@ fn compute_exception_layout(
     let title_y = badge.y.saturating_add(EXC_BADGE_SIZE).saturating_add(20);
     let body_y = title_y.saturating_add(34).saturating_add(10);
     let btn_y = body_y.saturating_add(24).saturating_add(26);
-    let primary_w = measure_text_styled(EXC_BTN_FONT_PX, UiFont::SemiBold, cta_label)
+    let p_px = (measure_text_styled(EXC_BTN_FONT_PX * s, UiFont::SemiBold, cta_label) as f32 / s)
+        .ceil() as u32;
+    let s_px = (measure_text_styled(EXC_BTN_FONT_PX * s, UiFont::Regular, secondary_label) as f32
+        / s)
+        .ceil() as u32;
+    let primary_w = p_px
         .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
         .clamp(96, inner_w);
-    let secondary_w = measure_text_styled(EXC_BTN_FONT_PX, UiFont::Regular, secondary_label)
+    let secondary_w = s_px
         .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
         .clamp(96, inner_w);
     let primary_btn = PixelRect {
@@ -580,8 +620,8 @@ pub(crate) fn paint_exception_page(
         return;
     }
     let secondary_label = "Go back";
-    let layout = compute_exception_layout(viewport, spec.cta_label, secondary_label);
     let s = clamp_scale_factor(scale);
+    let layout = compute_exception_layout(viewport, spec.cta_label, secondary_label, s);
     let btn_radius = f64::from(RADIUS_CONTROL_PX);
     let sem_color = semantic_exception_color(spec.id, palette, accent);
 
@@ -743,7 +783,7 @@ mod tests {
 
     #[test]
     fn all_exception_routes_resolve_with_recovery_ctas() {
-        assert_eq!(EXCEPTION_ROUTES.len(), 13);
+        assert_eq!(EXCEPTION_ROUTES.len(), 16);
         for &route in EXCEPTION_ROUTES {
             let spec = exception_spec(route);
             assert!(spec.is_some(), "missing ExceptionSpec for route {route}");

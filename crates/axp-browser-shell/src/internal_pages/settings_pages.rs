@@ -1,6 +1,4 @@
-//! Unified 19-section Settings responsive scene builder.
-
-use axp_browser_proto::SettingsCategory;
+//! Unified Settings responsive scene builder.
 
 use crate::model::ShellState;
 use crate::shell::font_vector::{UiFont, measure_text_styled, vertical_center_text_y};
@@ -20,6 +18,7 @@ use super::settings_specs::{
     SETTINGS_ROUTES, SettingControl, parse_accent, parse_engine, parse_layout, parse_theme,
     settings_section_spec,
 };
+use super::sync_settings::build_sync_panel;
 use super::widgets::PageScene;
 
 const NAV_ITEM_H: u32 = 34;
@@ -47,21 +46,10 @@ fn settings_route_icon(route_id: &str) -> UiIcon {
         "extension-settings" => UiIcon::Puzzle,
         "providers" => UiIcon::Sparkles,
         "axp" => UiIcon::Bot,
+        "sync" => UiIcon::RotateCcw,
         "developer" => UiIcon::Code,
         "transfer" => UiIcon::RotateCcw,
         _ => UiIcon::Settings,
-    }
-}
-
-fn category_for_route(route_id: &str) -> SettingsCategory {
-    match route_id {
-        "appearance" | "tabs-settings" | "access" => SettingsCategory::Appearance,
-        "engines" => SettingsCategory::Search,
-        "privacy" | "permissions" | "storage-settings" => SettingsCategory::ContentBlocking,
-        "profile-settings" | "transfer" => SettingsCategory::Profiles,
-        "download-settings" => SettingsCategory::Downloads,
-        "axp" | "providers" => SettingsCategory::AgentAxp,
-        _ => SettingsCategory::PrivacySecurity,
     }
 }
 
@@ -209,7 +197,10 @@ fn populate_nav(
         );
         scene.hit(
             r,
-            InternalHitTarget::SelectSettingsCategory(category_for_route(id)),
+            InternalHitTarget::NavigateUrl {
+                url: format!("browsr://{id}"),
+                title: title.to_owned(),
+            },
         );
         cy = cy.saturating_add(NAV_ITEM_H);
     }
@@ -257,7 +248,10 @@ fn populate_nav_horizontal(
         );
         scene.hit(
             r,
-            InternalHitTarget::SelectSettingsCategory(category_for_route(id)),
+            InternalHitTarget::NavigateUrl {
+                url: format!("browsr://{id}"),
+                title: title.to_owned(),
+            },
         );
         cx = cx.saturating_add(w.saturating_add(4));
     }
@@ -503,7 +497,10 @@ fn populate_row(
             }
             scene.hit(
                 row,
-                InternalHitTarget::SelectSettingsCategory(category_for_route(target_route)),
+                InternalHitTarget::NavigateUrl {
+                    url: format!("browsr://{target_route}"),
+                    title: (*label).to_owned(),
+                },
             );
         }
     }
@@ -635,6 +632,21 @@ pub(super) fn build_settings_route_styled(
         .saturating_add(lib_area.width.saturating_sub(col_w) / 2);
     let content_top = lib_area.y.saturating_add(HEADER_TOP_Y);
     let content_bottom = lib_area.y.saturating_add(lib_area.height);
+
+    if spec.id == "sync" {
+        build_sync_panel(
+            painter,
+            &mut scene,
+            &mut styled,
+            state,
+            col_x,
+            content_top,
+            col_w,
+            palette,
+            accent,
+        );
+        return (scene, styled);
+    }
 
     let trimmed = filter.trim();
     let col_box = PixelRect {
@@ -786,9 +798,9 @@ mod tests {
     }
 
     #[test]
-    fn all_19_settings_routes_resolve() {
+    fn all_settings_routes_resolve() {
         let state = test_state();
-        assert_eq!(SETTINGS_ROUTES.len(), 19);
+        assert_eq!(SETTINGS_ROUTES.len(), 20);
         for &(id, title) in SETTINGS_ROUTES {
             let spec = settings_section_spec(id, &state).expect("route must resolve");
             assert_eq!(spec.id, id);

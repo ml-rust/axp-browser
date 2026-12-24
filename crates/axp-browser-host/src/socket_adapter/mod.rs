@@ -1,9 +1,12 @@
 //! `SocketPairAdapter` multiplexing `EngineAdapter` calls over framed Unix IPC.
 
 mod adapter;
+mod adapter_engine;
 mod bench;
+mod bench_drain;
 mod input;
 mod net_bridge;
+mod net_bridge_streaming;
 mod observe;
 mod oopif;
 mod storage;

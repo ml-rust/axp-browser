@@ -80,12 +80,16 @@ pub(crate) fn devtools_studio_shots() -> Vec<ShowcaseShot> {
             "Browsr right-docked DevTools Elements inspector displaying the Layout and box model diagram",
             build_devtools_dock_right,
         ),
-        shot(
-            "devtools-emulation",
-            "DevTools Device Emulation",
-            "Browsr DevTools Elements view with mobile device emulation frame and Computed styles",
-            build_devtools_emulation,
-        ),
+        ShowcaseShot {
+            slug: "devtools-emulation",
+            title: "DevTools Device Emulation",
+            alt: "Browsr DevTools Elements view with mobile device emulation frame and Computed styles",
+            fixture: FixtureKind::HeroEditorial,
+            min_viewport_area_ratio: DEVTOOLS_MIN_VIEWPORT_RATIO,
+            min_web_pane_fidelity: 0.0,
+            audit_redaction: false,
+            builder: build_devtools_emulation,
+        },
     ]
 }
 

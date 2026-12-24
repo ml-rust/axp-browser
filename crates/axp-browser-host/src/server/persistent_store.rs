@@ -79,7 +79,9 @@ impl PersistentStoreHandle {
             category: "internal".to_owned(),
             updated_at_millis: self.now_millis(),
         };
-        let _ = self.store.set_setting(&setting);
+        if let Err(err) = self.store.set_setting(&setting) {
+            eprintln!("axp-browser-host: failed to persist revision {rev}: {err}");
+        }
     }
 
     /// Generate a monotonically increasing identifier with the given prefix.

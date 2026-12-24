@@ -14,18 +14,54 @@ const STORAGE_SUBTABS: [(&str, &str); 3] = [
     ("Session storage", "session"),
 ];
 
-const AXP_EVENTS: [(&str, &str, &str); 4] = [
-    ("browser.observe", "3 semantic nodes · rev 42", "4 ms"),
-    ("browser.find", "1 match · heading \"Fuji\"", "2 ms"),
-    ("browser.query", "article scope · 0 errors", "3 ms"),
-    ("browser.capture", "1280 × 720 · redacted", "11 ms"),
-];
+const AXP_EVENT_COUNT: usize = 4;
 
-const AXP_SEMANTIC_NODES: [(&str, &str, &str); 3] = [
-    ("r18", "heading", "In the shadow of Fuji"),
-    ("r19", "image", "Lake Kawaguchi"),
-    ("r04", "button", "Menu"),
-];
+fn active_page_label(devtools: &DevToolsState) -> &str {
+    let title = devtools.snapshot.title.trim();
+    if !title.is_empty() {
+        return title;
+    }
+    let origin = extract_origin(&devtools.snapshot.url);
+    if !origin.is_empty() {
+        origin
+    } else {
+        "Active page"
+    }
+}
+
+fn axp_event_rows(
+    devtools: &DevToolsState,
+) -> [(&'static str, String, &'static str); AXP_EVENT_COUNT] {
+    let page_label = active_page_label(devtools);
+    let node_count = devtools.snapshot.axp_summary.len();
+    let observe_summary = if node_count > 0 {
+        format!("{node_count} semantic nodes in snapshot")
+    } else {
+        "Awaiting snapshot".to_owned()
+    };
+    let find_summary = if devtools.snapshot.title.trim().is_empty() {
+        "Awaiting document title".to_owned()
+    } else {
+        format!("Active title \"{page_label}\"")
+    };
+    let query_summary = if devtools.snapshot.url.trim().is_empty() {
+        "No active URL".to_owned()
+    } else {
+        extract_origin(&devtools.snapshot.url).to_owned()
+    };
+    let capture_summary = if node_count > 0 {
+        "Snapshot active · redacted".to_owned()
+    } else {
+        "Not captured".to_owned()
+    };
+    let status = if node_count > 0 { "live" } else { "—" };
+    [
+        ("browser.observe", observe_summary, status),
+        ("browser.find", find_summary, status),
+        ("browser.query", query_summary, status),
+        ("browser.capture", capture_summary, "—"),
+    ]
+}
 
 fn extract_origin(url: &str) -> &str {
     let trimmed = url.trim();
@@ -320,6 +356,7 @@ fn draw_axp_timeline_col(
     cw: u32,
     ch: u32,
     col: PixelRect,
+    events: &[(&'static str, String, &'static str); AXP_EVENT_COUNT],
     selected: usize,
     palette: &ShellPalette,
     accent: [u8; 4],
@@ -330,7 +367,7 @@ fn draw_axp_timeline_col(
     let gap = 8u32;
     let mut vp = VectorPainter::new(cw, ch);
     vp.set_scale(s);
-    for (idx, _) in AXP_EVENTS.iter().enumerate() {
+    for (idx, _) in events.iter().enumerate() {
         let cy = col.y + (idx as u32) * (card_h + gap);
         if cy + card_h > col.y + col.height {
             break;
@@ -355,7 +392,7 @@ fn draw_axp_timeline_col(
     }
     vp.render_into_rgba(buf, cw, ch);
 
-    for (idx, (op, summary, ms)) in AXP_EVENTS.iter().enumerate() {
+    for (idx, (op, summary, ms)) in events.iter().enumerate() {
         let cy = col.y + (idx as u32) * (card_h + gap);
         if cy + card_h > col.y + col.height {
             break;
@@ -406,7 +443,7 @@ fn draw_axp_receipt_col(
     cw: u32,
     ch: u32,
     col: PixelRect,
-    selected: usize,
+    event: &(&'static str, String, &'static str),
     palette: &ShellPalette,
     accent: [u8; 4],
     syn: &SyntaxColors,
@@ -424,13 +461,11 @@ fn draw_axp_receipt_col(
         palette.text_muted,
         "OPERATION RECEIPT",
     );
-    let (op, summary, _ms) = AXP_EVENTS[selected];
-    let lines: [(String, [u8; 4]); 7] = [
+    let (op, summary, status) = event;
+    let lines: [(String, [u8; 4]); 5] = [
         ("{".to_string(), syn.bracket),
         (format!("  \"operation\": \"{op}\","), syn.blue),
-        ("  \"scope\": \"article\",".to_string(), syn.blue),
-        ("  \"revision\": 42,".to_string(), syn.prop),
-        ("  \"status\": \"verified\",".to_string(), accent),
+        (format!("  \"status\": \"{status}\","), accent),
         (format!("  \"result\": \"{summary}\""), syn.blue),
         ("}".to_string(), syn.bracket),
     ];
@@ -453,7 +488,7 @@ fn draw_axp_receipt_col(
             text,
         );
     }
-    let note_y = start_y + 7 * 22 + 12;
+    let note_y = start_y + 5 * 22 + 12;
     if note_y + 18 <= col.y + col.height {
         draw_text_styled(
             buf,
@@ -471,7 +506,8 @@ fn draw_axp_receipt_col(
 }
 
 fn resolve_axp_projection_cards(devtools: &DevToolsState) -> Vec<(String, String)> {
-    if devtools.snapshot.axp_summary.len() >= 3 {
+    let page_label = active_page_label(devtools);
+    if !devtools.snapshot.axp_summary.is_empty() {
         devtools
             .snapshot
             .axp_summary
@@ -479,15 +515,23 @@ fn resolve_axp_projection_cards(devtools: &DevToolsState) -> Vec<(String, String
             .take(3)
             .enumerate()
             .map(|(i, line)| {
-                let (ref_id, role, _) = AXP_SEMANTIC_NODES[i];
-                (format!("{ref_id}  {role}"), line.clone())
+                if let Some((head, body)) = line.split_once(" · ") {
+                    let badge = match head.trim().split_once(' ') {
+                        Some((ref_id, role)) => format!("{ref_id}  {}", role.trim()),
+                        None => head.trim().to_owned(),
+                    };
+                    (badge, body.trim().to_owned())
+                } else {
+                    (format!("r{:02}  node", i + 1), line.trim().to_owned())
+                }
             })
             .collect()
     } else {
-        AXP_SEMANTIC_NODES
-            .iter()
-            .map(|(r, role, lbl)| (format!("{r}  {role}"), (*lbl).to_string()))
-            .collect()
+        vec![
+            ("r18  heading".to_owned(), page_label.to_owned()),
+            ("r19  main".to_owned(), "Primary content".to_owned()),
+            ("r04  button".to_owned(), "Menu".to_owned()),
+        ]
     }
 }
 
@@ -699,7 +743,8 @@ pub(crate) fn draw_axp_pane(
 
     let body_y = hdr_y + 48;
     let body_h = (pane.y + pane.height).saturating_sub(body_y + 10);
-    let selected = devtools.selected_axp_idx.min(AXP_EVENTS.len() - 1);
+    let events = axp_event_rows(devtools);
+    let selected = devtools.selected_axp_idx.min(events.len() - 1);
     let col = |x, width| PixelRect {
         x,
         y: body_y,
@@ -724,8 +769,20 @@ pub(crate) fn draw_axp_pane(
             None,
         )
     };
-    draw_axp_timeline_col(buf, cw, ch, left_col, selected, palette, accent, syn, s);
-    draw_axp_receipt_col(buf, cw, ch, center_col, selected, palette, accent, syn, s);
+    draw_axp_timeline_col(
+        buf, cw, ch, left_col, &events, selected, palette, accent, syn, s,
+    );
+    draw_axp_receipt_col(
+        buf,
+        cw,
+        ch,
+        center_col,
+        &events[selected],
+        palette,
+        accent,
+        syn,
+        s,
+    );
     if let Some(rc) = right_col {
         draw_axp_projection_col(buf, cw, ch, rc, devtools, palette, accent, syn, s);
     }

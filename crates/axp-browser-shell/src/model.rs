@@ -323,6 +323,8 @@ pub struct OmniboxState {
     pub text: String,
     /// Whether the omnibox currently holds keyboard focus.
     pub focused: bool,
+    /// Caret, selection, undo/redo, and IME preedit buffer backing omnibox editing.
+    pub input: crate::text_input::TextInputState,
 }
 
 /// In-page find bar state.
@@ -432,6 +434,10 @@ pub struct ShellState {
     pub route_nav: RouteNavState,
     /// Most recent credential-stripped URL copied via shortcut (`Ctrl+Shift+C`).
     pub last_copied_url: Option<String>,
+    /// Vertical scroll offset in CSS pixels for internal pages (`axp://` / `browsr://`).
+    pub internal_page_scroll_y: u32,
+    /// Fractional pixel wheel accumulator for smooth trackpad scrolling.
+    pub wheel_pixel_accum: f64,
     pub(crate) host_backed: bool,
     pub(crate) pending_control_commands: Vec<ShellControlCommand>,
 }
@@ -489,6 +495,7 @@ impl ShellState {
             sidebar_mode: SidebarMode::default(),
             theme_mode: ThemeMode::default(),
             omnibox: OmniboxState {
+                input: crate::text_input::TextInputState::with_text(start_url.clone()),
                 text: start_url,
                 focused: false,
             },
@@ -526,6 +533,8 @@ impl ShellState {
             update_ready: None,
             route_nav: RouteNavState::default(),
             last_copied_url: None,
+            internal_page_scroll_y: 0,
+            wheel_pixel_accum: 0.0,
             host_backed: true,
             pending_control_commands: Vec::new(),
         };

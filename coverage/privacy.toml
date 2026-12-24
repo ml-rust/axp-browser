@@ -1,17 +1,16 @@
 module = "privacy"
-expose = [
-  "browser.privacy.cookies_list",
-  "browser.privacy.tracking_protection_read",
-  "browser.privacy.site_data_inspect",
-  "browser.privacy.content_blocker_status",
-  "browser.privacy.content_blocker_rules_list",
-  "browser.privacy.doh_read",
-  "browser.privacy.proxy_read",
-  "browser.privacy.tls_exception_list",
-  "browser.privacy.referrer_policy_read",
-]
+expose = []
 
 [restricted]
+"browser.privacy.cookies_list" = "Listing cookies reveals origin session metadata."
+"browser.privacy.tracking_protection_read" = "Reading privacy posture exposes tracking protection configuration."
+"browser.privacy.site_data_inspect" = "Inspecting site data reveals stored origins and session footprint."
+"browser.privacy.content_blocker_status" = "Reading blocker status exposes privacy filtering configuration."
+"browser.privacy.content_blocker_rules_list" = "Listing blocker rules reveals active content filtering rules."
+"browser.privacy.doh_read" = "Reading DNS-over-HTTPS settings exposes network routing configuration."
+"browser.privacy.proxy_read" = "Reading proxy settings exposes network routing configuration."
+"browser.privacy.tls_exception_list" = "Listing TLS exceptions reveals weakened transport trust entries."
+"browser.privacy.referrer_policy_read" = "Reading referrer policy exposes cross-origin privacy settings."
 "browser.privacy.cookies_write" = "Writing cookies can forge or overwrite authenticated sessions."
 "browser.privacy.cookies_delete" = "Deleting cookies terminates active authenticated sessions."
 "browser.privacy.cookies_clear" = "Clearing all cookies is destructive across authenticated origins."

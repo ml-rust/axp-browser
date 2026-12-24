@@ -154,7 +154,7 @@ pub enum PermissionBarHitTarget {
     Block,
 }
 
-/// Compute the bounding rectangle of the permission popover card anchored at top-right of `content`.
+/// Compute the bounding rectangle of the permission popover card anchored under the omnibox left/shield area.
 #[must_use]
 pub fn permission_infobar_rect_in_content(content: PixelRect, top_y: f32) -> PixelRect {
     let margin = 12_u32;
@@ -164,13 +164,10 @@ pub fn permission_infobar_rect_in_content(content: PixelRect, top_y: f32) -> Pix
     } else {
         0
     };
-    let x = content
-        .x
-        .saturating_add(content.width)
-        .saturating_sub(card_w.saturating_add(margin));
+    let x = content.x.saturating_add(margin);
     PixelRect {
         x,
-        y: y.saturating_add(2),
+        y: y.saturating_add(4),
         width: card_w,
         height: PERMISSION_CARD_H,
     }

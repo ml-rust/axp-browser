@@ -51,6 +51,7 @@ fn run_attach_gui(socket_path: PathBuf, token: String) -> ExitCode {
         control_socket: None,
         control_endpoint: None,
         control_token: None,
+        data_dir: None,
     };
     match axp_browser_shell::run_desktop_shell(config) {
         Ok(()) => ExitCode::SUCCESS,

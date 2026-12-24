@@ -1,19 +1,21 @@
 //! New Tab / Home page (`browsr://home`) with atmospheric backdrop and quick-access cards.
 
 use crate::dialogs::is_dark_palette;
+use crate::model::ShellState;
 use crate::shell::font_vector::{UiFont, measure_text_styled, vertical_center_text_y};
 use crate::shell::icons::{UiIcon, draw_icon};
 use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::VectorPainter;
 
+use super::actions::InternalHitTarget;
 use super::manager_ui::{StyledLabel, push_styled};
 use super::widgets::PageScene;
 
-const CLOCK_H: u32 = 58;
-const GREETING_H: u32 = 22;
-const GREETING_GAP_Y: u32 = 10;
-const SEARCH_MAX_W: u32 = 400;
+const HERO_H: u32 = 46;
+const SUBTITLE_H: u32 = 22;
+const SUBTITLE_GAP_Y: u32 = 10;
+const SEARCH_MAX_W: u32 = 420;
 const SEARCH_MARGIN_X: u32 = 48;
 const SEARCH_H: u32 = 46;
 const SEARCH_GAP_Y: u32 = 28;
@@ -28,42 +30,28 @@ const CARD_RADIUS: f64 = 12.0;
 const CARD_ICON_SIZE: f64 = 18.0;
 const CARD_PAD_X: u32 = 16;
 const ICON_STROKE: f64 = 1.8;
+const MAX_QUICK_LINKS: usize = 4;
 
 const DARK_GRAD: ([u8; 4], [u8; 4]) = ([0x10, 0x1d, 0x2d, 0xff], [0x0d, 0x38, 0x3c, 0xff]);
 const LIGHT_GRAD: ([u8; 4], [u8; 4]) = ([0xe9, 0xf3, 0xf5, 0xff], [0xd5, 0xed, 0xe8, 0xff]);
 
-struct QuickAccessCard {
-    icon: UiIcon,
-    title: &'static str,
-    domain: &'static str,
+fn url_host(url: &str) -> &str {
+    let trimmed = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    trimmed.split('/').next().unwrap_or(trimmed)
 }
-
-const QUICK_ACCESS_CARDS: [QuickAccessCard; 3] = [
-    QuickAccessCard {
-        icon: UiIcon::Mountain,
-        title: "Browsr Architecture",
-        domain: "docs.browsr.dev",
-    },
-    QuickAccessCard {
-        icon: UiIcon::FileText,
-        title: "AXP 1.0 Spec",
-        domain: "spec.browsr.dev",
-    },
-    QuickAccessCard {
-        icon: UiIcon::Activity,
-        title: "Benchmarks",
-        domain: "perf.browsr.dev",
-    },
-];
 
 /// Build the `browsr://home` vector scene and styled text operations inside `content_rect`.
 pub(super) fn build_home_page_styled(
+    state: &ShellState,
     content_rect: PixelRect,
     palette: &ShellPalette,
     mut painter: Option<&mut VectorPainter>,
     accent: [u8; 4],
 ) -> (PageScene, Vec<StyledLabel>) {
-    let scene = PageScene::new();
+    let mut scene = PageScene::new();
     let mut styled: Vec<StyledLabel> = Vec::new();
     if content_rect.width == 0 || content_rect.height == 0 {
         return (scene, styled);
@@ -78,43 +66,56 @@ pub(super) fn build_home_page_styled(
         p.fill_linear_gradient_rect(content_rect, 0.0, grad_start, grad_end);
     }
 
-    let hero_h = CLOCK_H + GREETING_GAP_Y + GREETING_H + SEARCH_GAP_Y + SEARCH_H;
+    let hero_h = HERO_H + SUBTITLE_GAP_Y + SUBTITLE_H + SEARCH_GAP_Y + SEARCH_H;
     let anchor_y = content_rect
         .y
         .saturating_add((content_rect.height as f32 * 0.34).round() as u32);
-    let clock_y = anchor_y
+    let title_y = anchor_y
         .saturating_sub(hero_h / 2)
         .max(content_rect.y.saturating_add(16));
-    let greeting_y = clock_y.saturating_add(CLOCK_H + GREETING_GAP_Y);
-    let search_y = greeting_y.saturating_add(GREETING_H + SEARCH_GAP_Y);
+    let subtitle_y = title_y.saturating_add(HERO_H + SUBTITLE_GAP_Y);
+    let search_y = subtitle_y.saturating_add(SUBTITLE_H + SEARCH_GAP_Y);
     let cards_y = search_y.saturating_add(SEARCH_H + CARDS_GAP_Y);
 
+    let space_name = state
+        .active_workspace()
+        .map_or("New Tab", |ws| ws.name.as_str());
     push_centered_label(
         &mut styled,
         content_rect,
-        clock_y,
-        58.0,
+        title_y,
+        42.0,
         UiFont::Bold,
         palette.text,
-        "09:41",
+        space_name,
     );
     push_centered_label(
         &mut styled,
         content_rect,
-        greeting_y,
-        18.0,
+        subtitle_y,
+        15.0,
         UiFont::Regular,
         palette.text_muted,
-        "Good morning",
+        "Search the web or jump to a saved bookmark",
     );
     paint_search_pill(
         painter.as_deref_mut(),
+        &mut scene,
         &mut styled,
         content_rect,
         search_y,
         palette,
     );
-    paint_quick_access_row(painter, &mut styled, content_rect, cards_y, palette, accent);
+    paint_quick_access_row(
+        painter,
+        &mut scene,
+        &mut styled,
+        state,
+        content_rect,
+        cards_y,
+        palette,
+        accent,
+    );
     (scene, styled)
 }
 
@@ -140,6 +141,7 @@ fn push_centered_label(
 
 fn paint_search_pill(
     painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
     styled: &mut Vec<StyledLabel>,
     content_rect: PixelRect,
     y: u32,
@@ -158,6 +160,7 @@ fn paint_search_pill(
         width: pill_w,
         height: SEARCH_H,
     };
+    scene.hit(pill_rect, InternalHitTarget::FocusOmnibox);
 
     if let Some(p) = painter {
         p.draw_shadow_stack(pill_rect, PILL_RADIUS, 0.8);
@@ -194,16 +197,33 @@ fn paint_search_pill(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_quick_access_row(
     mut painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
     styled: &mut Vec<StyledLabel>,
+    state: &ShellState,
     content_rect: PixelRect,
     y: u32,
     palette: &ShellPalette,
     accent: [u8; 4],
 ) {
-    let count = QUICK_ACCESS_CARDS.len() as u32;
-    let total_gaps = CARD_GAP_X * (count - 1);
+    let links: Vec<_> = state.bookmarks.iter().take(MAX_QUICK_LINKS).collect();
+    if links.is_empty() {
+        push_centered_label(
+            styled,
+            content_rect,
+            y.saturating_add(8),
+            13.0,
+            UiFont::Regular,
+            palette.text_muted,
+            "No bookmarks yet — save a page to see quick links here",
+        );
+        return;
+    }
+
+    let count = links.len() as u32;
+    let total_gaps = CARD_GAP_X * count.saturating_sub(1);
     let avail_w = content_rect
         .width
         .saturating_sub(SEARCH_MARGIN_X + total_gaps);
@@ -216,7 +236,7 @@ fn paint_quick_access_row(
         .x
         .saturating_add(content_rect.width.saturating_sub(row_w) / 2);
 
-    for (idx, card) in QUICK_ACCESS_CARDS.iter().enumerate() {
+    for (idx, bm) in links.iter().enumerate() {
         let card_x = start_x.saturating_add((idx as u32) * (card_w + CARD_GAP_X));
         let rect = PixelRect {
             x: card_x,
@@ -231,7 +251,7 @@ fn paint_quick_access_row(
             let icon_cy = f64::from(y) + f64::from(CARD_H) * 0.5;
             draw_icon(
                 p,
-                card.icon,
+                UiIcon::Star,
                 icon_cx,
                 icon_cy,
                 CARD_ICON_SIZE,
@@ -248,6 +268,11 @@ fn paint_quick_access_row(
         let title_y = vertical_center_text_y(y.saturating_add(14), 20, 12.5, UiFont::Medium);
         let domain_y = vertical_center_text_y(y.saturating_add(36), 16, 11.0, UiFont::Regular);
 
+        let title = if bm.title.is_empty() {
+            url_host(&bm.url)
+        } else {
+            bm.title.as_str()
+        };
         push_styled(
             styled,
             text_x,
@@ -256,7 +281,7 @@ fn paint_quick_access_row(
             12.5,
             UiFont::Medium,
             palette.text,
-            card.title,
+            title,
         );
         push_styled(
             styled,
@@ -266,7 +291,14 @@ fn paint_quick_access_row(
             11.0,
             UiFont::Regular,
             palette.text_muted,
-            card.domain,
+            url_host(&bm.url),
+        );
+        scene.hit(
+            rect,
+            InternalHitTarget::NavigateUrl {
+                url: bm.url.clone(),
+                title: title.to_owned(),
+            },
         );
     }
 }

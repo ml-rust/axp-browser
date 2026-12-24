@@ -49,6 +49,8 @@ pub struct ShellLaunchConfig {
     pub control_endpoint: Option<ControlEndpoint>,
     /// Optional privileged bearer token for authenticating with the control endpoint.
     pub control_token: Option<String>,
+    /// Optional profile data directory for persisting `settings.json`.
+    pub data_dir: Option<PathBuf>,
 }
 
 /// Build default window attributes for primary and secondary Browsr windows.
@@ -238,4 +240,166 @@ pub(super) fn resolved_control_endpoint(config: &ShellLaunchConfig) -> Option<Co
     {
         None
     }
+}
+
+/// Persist `state.settings` to `state.data_dir`, logging any I/O error to stderr.
+pub(super) fn persist_shell_settings(state: &ShellState) {
+    if let Some(dir) = state.data_dir.as_deref()
+        && let Err(err) = axp_browser_proto::save_settings(dir, &state.settings)
+    {
+        eprintln!(
+            "axp-browser-shell: failed to save settings to {}: {err}",
+            dir.display()
+        );
+    }
+}
+
+/// Synchronize the OS window IME enabled state with shell text-field focus.
+pub(super) fn sync_ime_allowed_flag(
+    state: &ShellState,
+    last_ime_allowed: &mut bool,
+    window: Option<&Arc<Window>>,
+) {
+    let want = state.omnibox.focused
+        || state.command_palette.open
+        || state.profile_switcher.open
+        || state.find_bar.open
+        || state.custom_rule_editor_focused;
+    if want != *last_ime_allowed {
+        *last_ime_allowed = want;
+        if let Some(win) = window {
+            win.set_ime_allowed(want);
+        }
+    }
+}
+
+/// Rebuild and store the latest AccessKit [`accesskit::TreeUpdate`] keyed by OS window ID.
+pub(super) fn update_a11y_snapshot(
+    state: &ShellState,
+    window: Option<&Arc<Window>>,
+    transform: &ViewportTransform,
+    out: &mut Option<(u64, accesskit::TreeUpdate)>,
+) {
+    let win_key = window.map_or(1_u64, |w| u64::from(w.id()));
+    let tree = crate::a11y::build_chrome_a11y_tree_with_size(
+        state,
+        "Browsr",
+        transform.width,
+        transform.height,
+    );
+    *out = Some((win_key, tree));
+}
+
+/// Outcome of routing an IME commit string against active shell focus.
+pub(super) enum ImeCommitOutcome {
+    None,
+    Redraw,
+    PageText(String),
+}
+
+/// Apply an IME commit string to the active chrome input or signal page text delivery.
+pub(super) fn apply_ime_commit(state: &mut ShellState, text: String) -> ImeCommitOutcome {
+    if text.is_empty() {
+        return ImeCommitOutcome::None;
+    }
+    if state.command_palette.open {
+        state.command_palette.query.push_str(&text);
+        state.command_palette.selected_index = 0;
+        ImeCommitOutcome::Redraw
+    } else if state.profile_switcher.open {
+        let mut q = state.profile_switcher.query.clone();
+        q.push_str(&text);
+        state.set_profile_switcher_query(q);
+        ImeCommitOutcome::Redraw
+    } else if state.find_bar.open {
+        let mut q = state.find_bar.query.clone();
+        q.push_str(&text);
+        state.set_find_query(q);
+        ImeCommitOutcome::Redraw
+    } else if state.omnibox.focused {
+        if state.omnibox.input.text() != state.omnibox.text {
+            state.omnibox.input.set_text(state.omnibox.text.clone());
+        }
+        state.omnibox.input.insert_text(&text);
+        state.omnibox.text = state.omnibox.input.text().to_owned();
+        ImeCommitOutcome::Redraw
+    } else {
+        ImeCommitOutcome::PageText(text)
+    }
+}
+
+/// Apply `Ime::Preedit` / `Ime::Disabled` events to shell omnibox state.
+pub(super) fn apply_ime_preedit(
+    state: &mut ShellState,
+    ime_preedit_active: &mut bool,
+    preedit: Option<String>,
+) -> bool {
+    *ime_preedit_active = preedit.as_deref().is_some_and(|s| !s.is_empty());
+    if state.omnibox.focused {
+        match preedit {
+            Some(text) => state.omnibox.input.set_preedit(Some(text)),
+            None => state.omnibox.input.clear_preedit(),
+        }
+        return true;
+    }
+    false
+}
+
+/// Dispatch a pressed/released mouse button inside the content pane.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_content_pane_button(
+    state: &mut ShellState,
+    transform: &ViewportTransform,
+    last_pointer_phys: (f64, f64),
+    last_layout: Option<&ShellLayout>,
+    active_dialog_request: &mut Option<u64>,
+    next_dialog_request_id: &mut u64,
+    event_loop_proxy: Option<
+        &winit::event_loop::EventLoopProxy<crate::sideband_bridge::ShellUserEvent>,
+    >,
+    pending_inputs: &mut Vec<axp_browser_present::ViewerInputEvent>,
+    button_state: winit::event::ElementState,
+    button: winit::event::MouseButton,
+    local_x: f32,
+    local_y: f32,
+) -> (bool, Option<axp_browser_proto::ShellControlCommand>) {
+    let on_internal = state
+        .active_tab()
+        .is_some_and(|t| crate::internal_pages::is_internal_url(&t.url));
+    let (mut redraw, mut command) = (false, None);
+    if button_state == winit::event::ElementState::Pressed
+        && button == winit::event::MouseButton::Left
+    {
+        let (cx, cy) =
+            transform.physical_to_css(last_pointer_phys.0 as f32, last_pointer_phys.1 as f32);
+        let outcome = crate::app_events::apply_content_left_press(
+            state,
+            on_internal,
+            last_layout.map(|l| l.content),
+            cx,
+            cy,
+            active_dialog_request,
+            next_dialog_request_id,
+            event_loop_proxy,
+        );
+        redraw = outcome.redraw;
+        command = outcome.command;
+    }
+    if !on_internal {
+        let (x, y, btn) = (
+            crate::app_events::css_coord_u32(local_x),
+            crate::app_events::css_coord_u32(local_y),
+            crate::app_events::mouse_button_code(button),
+        );
+        let ev = match button_state {
+            winit::event::ElementState::Pressed => {
+                axp_browser_present::ViewerInputEvent::PointerDown { x, y, button: btn }
+            }
+            winit::event::ElementState::Released => {
+                axp_browser_present::ViewerInputEvent::PointerUp { x, y, button: btn }
+            }
+        };
+        pending_inputs.push(ev);
+    }
+    (redraw, command)
 }

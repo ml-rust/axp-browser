@@ -19,9 +19,8 @@ pub(crate) use crate::socket_adapter::url_util::{
     parse_origin, resolve_subresource_url, should_fetch_url,
 };
 use crate::socket_adapter::url_util::{
-    MAX_FETCH_RESPONSE_HEADERS, TabFetchLimiter, acquire_fetch_permits, extract_raw_cache_headers,
-    fail_subresource_outcome, is_data_url, is_passthrough_challenge_response,
-    prepare_subresource_request_headers, response_content_type,
+    MAX_FETCH_RESPONSE_HEADERS, extract_raw_cache_headers, fail_subresource_outcome, is_data_url,
+    is_passthrough_challenge_response, prepare_subresource_request_headers, response_content_type,
 };
 
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
@@ -47,19 +46,19 @@ pub(crate) struct FetchedDocument {
     pub(crate) final_url: String,
 }
 
-fn active_profile(client: &NetworkClient, fallback: &str) -> String {
+pub(super) fn active_profile(client: &NetworkClient, fallback: &str) -> String {
     client
         .attached_cookie_profile()
         .unwrap_or_else(|| fallback.to_owned())
 }
 
 #[derive(Clone)]
-struct FetchCtx {
-    client: NetworkClient,
-    profile: String,
-    cookie_origin: String,
-    page_origin: Option<String>,
-    committed_origins: std::collections::HashSet<String>,
+pub(super) struct FetchCtx {
+    pub(super) client: NetworkClient,
+    pub(super) profile: String,
+    pub(super) cookie_origin: String,
+    pub(super) page_origin: Option<String>,
+    pub(super) committed_origins: std::collections::HashSet<String>,
 }
 
 fn net_err(message: impl Into<String>) -> HostError {
@@ -225,7 +224,7 @@ fn fnv1a_64_hex(bytes: &[u8]) -> Option<String> {
     (!bytes.is_empty()).then(|| axp_browser_ipc::fnv1a_64_hex(bytes))
 }
 
-fn fetch_body_hash(kind: WireSubresourceKind, body: Option<&[u8]>) -> Option<String> {
+pub(super) fn fetch_body_hash(kind: WireSubresourceKind, body: Option<&[u8]>) -> Option<String> {
     (kind == WireSubresourceKind::Fetch)
         .then_some(body)
         .flatten()
@@ -353,7 +352,7 @@ pub(crate) fn sanitize_fetch_response_headers(
     out
 }
 
-fn normalized_fetch_method(raw: Option<&str>) -> String {
+pub(super) fn normalized_fetch_method(raw: Option<&str>) -> String {
     raw.map(str::trim)
         .filter(|m| !m.is_empty())
         .map_or_else(|| "GET".to_owned(), str::to_ascii_uppercase)
@@ -494,7 +493,7 @@ fn build_subresource_network_request(
     }
 }
 
-async fn fetch_single_subresource(
+pub(super) async fn fetch_single_subresource(
     ctx: FetchCtx,
     mut hint: WireSubresourceHint,
     resolved: String,
@@ -743,109 +742,8 @@ pub(crate) async fn fetch_single_hint(
     fetch_single_subresource(ctx, hint, resolved, max_body_bytes).await
 }
 
-fn failed_non_fetchable_hint(hint: &WireSubresourceHint) -> Option<FetchedSubresource> {
-    match hint.kind {
-        WireSubresourceKind::Fetch => Some(failed_fetch_subresource(
-            hint.request_id,
-            hint.raw_url.clone(),
-            normalized_fetch_method(hint.method.as_deref()),
-            fetch_body_hash(hint.kind, hint.body.as_deref()),
-            hint.credentials,
-            false,
-        )),
-        WireSubresourceKind::Script => Some(failed_script_subresource(hint.raw_url.clone(), 0)),
-        WireSubresourceKind::Image => Some(failed_image_subresource(hint.raw_url.clone(), 0)),
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn fetch_page_subresources_streaming(
-    client: &NetworkClient,
-    base_url: &str,
-    committed_origins: &std::collections::HashSet<String>,
-    hints: Vec<WireSubresourceHint>,
-    fetch_https: bool,
-    profile_id: &str,
-    max_body_bytes: usize,
-    tx: tokio::sync::mpsc::UnboundedSender<(usize, FetchedSubresource)>,
-) -> u64 {
-    if hints.is_empty() {
-        return 0;
-    }
-    let page_origin = parse_origin(base_url).as_ref().map(format_origin);
-    let mut allowed_origins = committed_origins.clone();
-    if let Some(ref po) = page_origin {
-        allowed_origins.insert(po.clone());
-    }
-    let ctx = FetchCtx {
-        client: client.clone(),
-        profile: active_profile(client, profile_id),
-        cookie_origin: page_origin.clone().unwrap_or_else(|| "default".to_owned()),
-        page_origin,
-        committed_origins: allowed_origins,
-    };
-    let mut limiter = TabFetchLimiter::default();
-    let mut join_set = tokio::task::JoinSet::new();
-    let mut failures = 0u64;
-
-    for (idx, hint) in hints.into_iter().enumerate() {
-        if is_data_url(&hint.raw_url) {
-            if hint.kind == WireSubresourceKind::Fetch
-                && let Some(failed) = failed_non_fetchable_hint(&hint)
-            {
-                failures = failures.saturating_add(1);
-                let _ = tx.send((idx, failed));
-            }
-            continue;
-        }
-        let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
-            failures = failures.saturating_add(1);
-            if let Some(failed) = failed_non_fetchable_hint(&hint) {
-                let _ = tx.send((idx, failed));
-            }
-            continue;
-        };
-        if !should_fetch_url(&resolved, fetch_https) {
-            if let Some(failed) = failed_non_fetchable_hint(&hint) {
-                failures = failures.saturating_add(1);
-                let _ = tx.send((idx, failed));
-            }
-            continue;
-        }
-        let host_key = parse_origin(&resolved)
-            .map(|o| format_origin(&o))
-            .unwrap_or_else(|| "default".to_owned());
-        let (host_sem, tab_sem) = limiter.permits_for_host(&host_key);
-        let ctx_clone = ctx.clone();
-        let tx_clone = tx.clone();
-        join_set.spawn(async move {
-            let Some(_permits) = acquire_fetch_permits(host_sem, tab_sem).await else {
-                return false;
-            };
-            match fetch_single_subresource(ctx_clone, hint, resolved, max_body_bytes).await {
-                Some(item) => {
-                    let ok = if item.kind == WireSubresourceKind::Fetch {
-                        item.status != 0
-                    } else {
-                        (200..300).contains(&item.status)
-                    };
-                    let _ = tx_clone.send((idx, item));
-                    ok
-                }
-                None => false,
-            }
-        });
-    }
-
-    while let Some(res) = join_set.join_next().await {
-        match res {
-            Ok(true) => {}
-            Ok(false) | Err(_) => failures = failures.saturating_add(1),
-        }
-    }
-    failures
-}
+use super::net_bridge_streaming::failed_non_fetchable_hint;
+pub(crate) use super::net_bridge_streaming::fetch_page_subresources_streaming;
 
 #[cfg(test)]
 mod tests {

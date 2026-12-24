@@ -87,14 +87,7 @@ pub(super) fn build_crashes_scene(
         height: 28,
     };
     paint_option_card(painter.as_deref_mut(), clear_rect, false, palette, accent);
-    scene.text(
-        clear_rect.x.saturating_add(12),
-        clear_rect.y.saturating_add(8),
-        clear_rect.width.saturating_sub(24),
-        1,
-        palette.text,
-        "Clear All",
-    );
+    scene.text_centered(clear_rect, 1, palette.text, "Clear All");
     scene.hit(clear_rect, InternalHitTarget::ClearCrashReports);
     y = y.saturating_add(48);
 
@@ -167,14 +160,7 @@ fn draw_crash_row(
         height: 26,
     };
     paint_option_card(painter, delete_rect, false, palette, accent);
-    scene.text(
-        delete_rect.x.saturating_add(12),
-        delete_rect.y.saturating_add(7),
-        delete_rect.width.saturating_sub(24),
-        1,
-        palette.text,
-        "Delete",
-    );
+    scene.text_centered(delete_rect, 1, palette.text, "Delete");
     scene.hit(delete_rect, InternalHitTarget::DeleteCrashReport(idx));
 }
 

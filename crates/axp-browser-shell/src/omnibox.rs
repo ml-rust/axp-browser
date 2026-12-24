@@ -1,7 +1,9 @@
 //! Focused omnibox keyboard editing and navigation command generation.
 
+use std::collections::HashSet;
+
 use winit::event::KeyEvent;
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::model::ShellState;
 
@@ -107,9 +109,11 @@ pub fn build_omni_suggestions(
     let trimmed = query.trim();
     let needle = trimmed.to_ascii_lowercase();
     let mut out = Vec::new();
+    let mut seen_urls = HashSet::new();
 
     if !trimmed.is_empty() && is_direct_url(trimmed) {
         let target = classify_omnibox_input(trimmed, engine);
+        seen_urls.insert(normalize_suggestion_url(&target));
         out.push(OmniSuggestion {
             kind: OmniSuggestionKind::TypedUrl,
             label: target.clone(),
@@ -118,7 +122,7 @@ pub fn build_omni_suggestions(
     }
 
     for (_, title, url) in open_tabs {
-        if matches_query(title, url, &needle) {
+        if matches_query(title, url, &needle) && seen_urls.insert(normalize_suggestion_url(url)) {
             out.push(OmniSuggestion {
                 kind: OmniSuggestionKind::OpenTab,
                 label: if title.is_empty() {
@@ -132,7 +136,7 @@ pub fn build_omni_suggestions(
     }
 
     for (title, url) in bookmarks {
-        if matches_query(title, url, &needle) {
+        if matches_query(title, url, &needle) && seen_urls.insert(normalize_suggestion_url(url)) {
             out.push(OmniSuggestion {
                 kind: OmniSuggestionKind::Bookmark,
                 label: if title.is_empty() {
@@ -146,7 +150,7 @@ pub fn build_omni_suggestions(
     }
 
     for (title, url) in history {
-        if matches_query(title, url, &needle) {
+        if matches_query(title, url, &needle) && seen_urls.insert(normalize_suggestion_url(url)) {
             out.push(OmniSuggestion {
                 kind: OmniSuggestionKind::History,
                 label: if title.is_empty() {
@@ -181,21 +185,100 @@ pub(crate) enum OmniboxKeyOutcome {
     Navigate { tab_id: u64, url: String },
 }
 
+/// Sync `state.omnibox.input` from `state.omnibox.text` when an external caller mutated `text`.
+fn sync_omnibox_input_from_text(state: &mut ShellState) {
+    if state.omnibox.input.text() != state.omnibox.text {
+        state.omnibox.input.set_text(state.omnibox.text.clone());
+    }
+}
+
 /// Apply a pressed keyboard event to `state.omnibox` when focused.
-pub(crate) fn handle_omnibox_key(state: &mut ShellState, event: &KeyEvent) -> OmniboxKeyOutcome {
+pub(crate) fn handle_omnibox_key(
+    state: &mut ShellState,
+    modifiers: ModifiersState,
+    event: &KeyEvent,
+) -> OmniboxKeyOutcome {
+    sync_omnibox_input_from_text(state);
+    let primary = modifiers.control_key() || modifiers.super_key();
+    let shift = modifiers.shift_key();
     match &event.logical_key {
         Key::Named(NamedKey::Escape) => {
+            state.omnibox.input.clear_preedit();
             state.omnibox.focused = false;
             OmniboxKeyOutcome::Redraw
         }
         Key::Named(NamedKey::Backspace) => {
-            if state.omnibox.text.pop().is_some() {
+            let before = state.omnibox.input.text().len();
+            let had_sel = state.omnibox.input.selection_range().is_some();
+            state.omnibox.input.delete_backward();
+            state.omnibox.text = state.omnibox.input.text().to_owned();
+            if had_sel || state.omnibox.text.len() != before {
                 OmniboxKeyOutcome::Redraw
             } else {
                 OmniboxKeyOutcome::None
             }
         }
+        Key::Named(NamedKey::Delete) => {
+            let before = state.omnibox.input.text().len();
+            let had_sel = state.omnibox.input.selection_range().is_some();
+            state.omnibox.input.delete_forward();
+            state.omnibox.text = state.omnibox.input.text().to_owned();
+            if had_sel || state.omnibox.text.len() != before {
+                OmniboxKeyOutcome::Redraw
+            } else {
+                OmniboxKeyOutcome::None
+            }
+        }
+        Key::Named(NamedKey::ArrowLeft) => {
+            state.omnibox.input.move_left(shift, primary);
+            OmniboxKeyOutcome::Redraw
+        }
+        Key::Named(NamedKey::ArrowRight) => {
+            state.omnibox.input.move_right(shift, primary);
+            OmniboxKeyOutcome::Redraw
+        }
+        Key::Named(NamedKey::Home) => {
+            state.omnibox.input.move_home(shift);
+            OmniboxKeyOutcome::Redraw
+        }
+        Key::Named(NamedKey::End) => {
+            state.omnibox.input.move_end(shift);
+            OmniboxKeyOutcome::Redraw
+        }
         Key::Named(NamedKey::Enter) => submit_omnibox(state),
+        Key::Character(ch) if primary && !modifiers.alt_key() => {
+            match ch.to_ascii_lowercase().as_str() {
+                "a" => {
+                    state.omnibox.input.select_all();
+                    OmniboxKeyOutcome::Redraw
+                }
+                "z" if shift => {
+                    if state.omnibox.input.redo() {
+                        state.omnibox.text = state.omnibox.input.text().to_owned();
+                        OmniboxKeyOutcome::Redraw
+                    } else {
+                        OmniboxKeyOutcome::None
+                    }
+                }
+                "z" => {
+                    if state.omnibox.input.undo() {
+                        state.omnibox.text = state.omnibox.input.text().to_owned();
+                        OmniboxKeyOutcome::Redraw
+                    } else {
+                        OmniboxKeyOutcome::None
+                    }
+                }
+                "y" => {
+                    if state.omnibox.input.redo() {
+                        state.omnibox.text = state.omnibox.input.text().to_owned();
+                        OmniboxKeyOutcome::Redraw
+                    } else {
+                        OmniboxKeyOutcome::None
+                    }
+                }
+                _ => OmniboxKeyOutcome::None,
+            }
+        }
         _ => append_omnibox_text(state, event),
     }
 }
@@ -240,18 +323,28 @@ fn append_omnibox_text(state: &mut ShellState, event: &KeyEvent) -> OmniboxKeyOu
     if printable.is_empty() {
         return OmniboxKeyOutcome::None;
     }
-    state.omnibox.text.push_str(&printable);
+    state.omnibox.input.insert_text(&printable);
+    state.omnibox.text = state.omnibox.input.text().to_owned();
     OmniboxKeyOutcome::Redraw
 }
 
 fn submit_omnibox(state: &mut ShellState) -> OmniboxKeyOutcome {
+    state.omnibox.input.clear_preedit();
     state.omnibox.focused = false;
     let raw = state.omnibox.text.trim();
     if raw.is_empty() {
         return OmniboxKeyOutcome::Redraw;
     }
-    let normalized = classify_omnibox_input(raw, &DEFAULT_SEARCH_ENGINES[0]);
+    let normalized = if is_direct_url(raw) {
+        classify_omnibox_input(raw, &DEFAULT_SEARCH_ENGINES[0])
+    } else if let Some(search_url) = state.settings.search_engine.search_url(raw) {
+        search_url
+    } else {
+        classify_omnibox_input(raw, &DEFAULT_SEARCH_ENGINES[0])
+    };
+    state.omnibox.input.set_text(normalized.clone());
     state.omnibox.text = normalized.clone();
+    state.internal_page_scroll_y = 0;
     let Some(ws) = state.active_workspace_mut() else {
         return OmniboxKeyOutcome::Redraw;
     };
@@ -276,7 +369,16 @@ fn has_explicit_url_scheme(s: &str) -> bool {
     lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("browsr://")
+        || lower.starts_with("axp://")
         || lower.starts_with("about:")
+        || lower.starts_with("view-source:")
+        || lower.starts_with("file://")
+        || lower.starts_with("data:")
+}
+
+fn normalize_suggestion_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed.to_ascii_lowercase()
 }
 
 fn looks_like_host(s: &str) -> bool {
@@ -467,15 +569,30 @@ mod tests {
         )];
 
         let url_suggestions =
-            build_omni_suggestions("rust-lang.org", &tabs, &bookmarks, &history, engine);
+            build_omni_suggestions("rust-lang.org/learn", &tabs, &bookmarks, &history, engine);
         let kinds: Vec<OmniSuggestionKind> = url_suggestions.iter().map(|s| s.kind).collect();
         assert_eq!(
             kinds,
             vec![
                 OmniSuggestionKind::TypedUrl,
-                OmniSuggestionKind::OpenTab,
-                OmniSuggestionKind::Bookmark,
-                OmniSuggestionKind::History,
+                OmniSuggestionKind::SearchEngine,
+            ]
+        );
+
+        let deduped = build_omni_suggestions(
+            "rust-lang.org",
+            &tabs,
+            &[(
+                "Dup Bookmark".to_owned(),
+                "https://rust-lang.org/".to_owned(),
+            )],
+            &[("Dup History".to_owned(), "https://rust-lang.org".to_owned())],
+            engine,
+        );
+        assert_eq!(
+            deduped.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![
+                OmniSuggestionKind::TypedUrl,
                 OmniSuggestionKind::SearchEngine,
             ]
         );

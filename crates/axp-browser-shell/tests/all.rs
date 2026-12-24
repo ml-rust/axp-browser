@@ -743,7 +743,8 @@ fn settings_sync_panel_renders_light_and_dark_and_handles_actions() {
         &mut state,
         InternalHitTarget::SyncNow
     ));
-    assert_eq!(state.sync_ui.sync_now_count, 1);
+    assert_eq!(state.sync_ui.sync_now_count, 0);
+    assert_eq!(state.sync_ui.status_text, "Sync requested");
 
     state.theme_mode = ThemeMode::Light;
     let (_, light_rgba) = render_browser_frame(&state, 1024, 680, None).expect("sync light frame");

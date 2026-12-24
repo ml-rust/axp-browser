@@ -167,7 +167,9 @@ fn handle_navigation_control<A: EngineAdapter + 'static>(
 ) {
     match command {
         ShellControlCommand::Navigate { tab_id, url } => {
-            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
+            ctx.state
+                .prompt_coordinator()
+                .cancel_tab(tab_id, Some(&ctx.downloads.event_tx));
             let state = Arc::clone(ctx.state);
             let probe = ctx.downloads.probe_handle();
             ctx.scheduler
@@ -207,17 +209,23 @@ fn handle_navigation_control<A: EngineAdapter + 'static>(
                 });
         }
         ShellControlCommand::Back { tab_id } => {
-            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
+            ctx.state
+                .prompt_coordinator()
+                .cancel_tab(tab_id, Some(&ctx.downloads.event_tx));
             ctx.scheduler
                 .spawn_history_navigation(tab_id, HistoryNavKind::Back);
         }
         ShellControlCommand::Forward { tab_id } => {
-            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
+            ctx.state
+                .prompt_coordinator()
+                .cancel_tab(tab_id, Some(&ctx.downloads.event_tx));
             ctx.scheduler
                 .spawn_history_navigation(tab_id, HistoryNavKind::Forward);
         }
         ShellControlCommand::Reload { tab_id } => {
-            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
+            ctx.state
+                .prompt_coordinator()
+                .cancel_tab(tab_id, Some(&ctx.downloads.event_tx));
             ctx.scheduler
                 .spawn_history_navigation(tab_id, HistoryNavKind::Reload);
         }
@@ -233,7 +241,8 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
     match command {
         ShellControlCommand::CreateTab { url } => {
             let target = url.as_deref().unwrap_or(WELCOME_URL);
-            ctx.state
+            match ctx
+                .state
                 .commands()
                 .create_tab(
                     &ActorContext::Human,
@@ -243,32 +252,52 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
                     opts,
                 )
                 .await
-                .ok()
-                .map(|t| (t.frame_id, t.url))
+            {
+                Ok(t) => Some((t.frame_id, t.url)),
+                Err(err) => {
+                    eprintln!("axp-browser desktop: create_tab({target}) failed: {err}");
+                    None
+                }
+            }
         }
         ShellControlCommand::CloseTab { tab_id } => {
             ctx.scheduler.cancel_tab_navigation(tab_id);
-            ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
-            let closed = ctx
+            ctx.state
+                .prompt_coordinator()
+                .cancel_tab(tab_id, Some(&ctx.downloads.event_tx));
+            let closed = match ctx
                 .state
                 .commands()
                 .close_tab(&ActorContext::Human, tab_id, opts)
                 .await
-                .ok()?;
+            {
+                Ok(closed) => closed,
+                Err(err) => {
+                    eprintln!("axp-browser desktop: close_tab({tab_id}) failed: {err}");
+                    return None;
+                }
+            };
             let next = closed.next_active_tab_id?;
-            ctx.state
-                .get_tab(next)
-                .await
-                .ok()
-                .map(|t| (t.root_frame_id, t.url))
+            match ctx.state.get_tab(next).await {
+                Ok(t) => Some((t.root_frame_id, t.url)),
+                Err(err) => {
+                    eprintln!("axp-browser desktop: get_tab({next}) after close failed: {err}");
+                    None
+                }
+            }
         }
-        ShellControlCommand::ActivateTab { tab_id } => ctx
+        ShellControlCommand::ActivateTab { tab_id } => match ctx
             .state
             .commands()
             .activate_tab(&ActorContext::Human, DESKTOP_WINDOW_ID, tab_id, opts)
             .await
-            .ok()
-            .map(|t| (t.frame_id, t.url)),
+        {
+            Ok(t) => Some((t.frame_id, t.url)),
+            Err(err) => {
+                eprintln!("axp-browser desktop: activate_tab({tab_id}) failed: {err}");
+                None
+            }
+        },
         _ => None,
     }
 }

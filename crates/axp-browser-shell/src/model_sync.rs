@@ -97,6 +97,8 @@ impl ShellState {
             update_ready: None,
             route_nav: RouteNavState::default(),
             last_copied_url: None,
+            internal_page_scroll_y: 0,
+            wheel_pixel_accum: 0.0,
             host_backed: true,
             pending_control_commands: Vec::new(),
         };
@@ -164,8 +166,15 @@ impl ShellState {
                 .and_then(|id| ws.tabs.iter().find(|t| t.tab_id == id))
                 .map(|t| t.url.clone())
         };
+        if let Some(next_url) = &synced_url
+            && self.omnibox.text != *next_url
+        {
+            self.internal_page_scroll_y = 0;
+        }
         if !self.omnibox.focused {
-            self.omnibox.text = synced_url.unwrap_or_default();
+            let next = synced_url.unwrap_or_default();
+            self.omnibox.input.set_text(next.clone());
+            self.omnibox.text = next;
         }
     }
 

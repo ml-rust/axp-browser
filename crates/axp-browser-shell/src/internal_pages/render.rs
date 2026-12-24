@@ -1,7 +1,6 @@
 //! Vector scene builders and painters for `browsr://welcome` and `browsr://settings`.
 
-use axp_browser_proto::{SETTINGS_URL, SettingsCategory};
-
+use crate::agent_sessions::AGENT_ROUTES;
 use crate::exceptions::{exception_spec, paint_exception_page};
 use crate::model::ShellState;
 use crate::shell::font_bitmap::draw_text_rgba_scaled;
@@ -10,15 +9,15 @@ use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::{VectorPainter, clamp_scale_factor, fill_rect, scale_rect, scale_u32};
 
+use super::actions::{normalize_internal_route, settings_route_for_category};
+use super::agent_pages::build_agent_page_styled;
 use super::home_page::build_home_page_styled;
-use super::legacy_settings::{RAIL_W, build_settings_scene_styled};
 use super::library_pages::{LIBRARY_ROUTES, build_library_page_styled};
 use super::manager_ui::{StyledLabel, push_styled};
 use super::managers::build_manager_scene;
 use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled, paint_onboarding_card};
 use super::settings_pages::build_settings_route_styled;
 use super::settings_specs::SETTINGS_ROUTES;
-use super::sync_settings::SYNC_SETTINGS_URL;
 use super::widgets::PageScene;
 
 struct RenderedInternalPage {
@@ -44,7 +43,7 @@ pub(crate) fn render_internal_page(
     };
     let s = clamp_scale_factor(scale);
     fill_rect(buf, cw, ch, scale_rect(content_rect, s), palette.content_bg);
-    if let Some(route_id) = url.strip_prefix("browsr://")
+    if let Some(route_id) = normalize_internal_route(url)
         && let Some(spec) = exception_spec(route_id)
     {
         paint_exception_page(buf, cw, ch, content_rect, s, spec, palette, accent);
@@ -69,101 +68,94 @@ fn dispatch_internal_route(
     palette: &ShellPalette,
     accent: [u8; 4],
 ) -> Option<RenderedInternalPage> {
+    let route_id = normalize_internal_route(url)?;
     let mut scene = PageScene::new();
     let mut styled: Vec<StyledLabel> = Vec::new();
-    let mut legacy_heading: Option<(u32, u32, u32, &'static str)> = None;
+    let legacy_heading: Option<(u32, u32, u32, &'static str)> = None;
 
-    if url == SETTINGS_URL || url == SYNC_SETTINGS_URL {
-        build_settings_scene_styled(
-            Some(painter),
-            &mut scene,
-            &mut styled,
-            state,
+    if route_id == "home" {
+        let (sc, st) = build_home_page_styled(state, content_rect, palette, Some(painter), accent);
+        scene = sc;
+        styled = st;
+    } else if ONBOARDING_ROUTES.contains(&route_id) {
+        paint_onboarding_card(
+            painter,
+            route_id,
+            &state.onboarding,
             content_rect,
             palette,
             accent,
         );
-        let active_cat = if url == SYNC_SETTINGS_URL {
-            SettingsCategory::Sync
-        } else {
-            state.active_settings_category
-        };
-        if active_cat != SettingsCategory::Sync && active_cat != SettingsCategory::PrivacySecurity {
-            let rail_w = RAIL_W.min(content_rect.width / 3);
-            let main_x = content_rect.x.saturating_add(rail_w).saturating_add(36);
-            let main_w = content_rect
-                .width
-                .saturating_sub(rail_w)
-                .saturating_sub(72)
-                .min(860);
-            legacy_heading = Some((
-                main_x,
-                content_rect.y.saturating_add(28),
-                main_w,
-                active_cat.label(),
-            ));
-        }
-    } else {
-        let route_id = url.strip_prefix("browsr://")?;
-        if route_id == "home" {
-            let (sc, st) = build_home_page_styled(content_rect, palette, Some(painter), accent);
-            scene = sc;
-            styled = st;
-        } else if ONBOARDING_ROUTES.contains(&route_id) {
-            paint_onboarding_card(
-                painter,
-                route_id,
-                &state.onboarding,
-                content_rect,
-                palette,
-                accent,
-            );
-            let (sc, st) = build_onboarding_scene_styled(
-                route_id,
-                &state.onboarding,
-                content_rect,
-                palette,
-                accent,
-            );
-            scene = sc;
-            styled = st;
-        } else if SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id) {
-            let (sc, st) = build_settings_route_styled(
-                route_id,
-                state,
-                "",
-                0,
-                content_rect,
-                palette,
-                Some(painter),
-                accent,
-            );
-            scene = sc;
-            styled = st;
-        } else if LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id) {
-            let (sc, st) = build_library_page_styled(
-                route_id,
-                state,
-                "",
-                0,
-                content_rect,
-                palette,
-                Some(painter),
-                accent,
-            );
-            scene = sc;
-            styled = st;
-        } else if !build_manager_scene(
-            url,
-            Some(painter),
-            &mut scene,
-            state,
+        let (sc, st) = build_onboarding_scene_styled(
+            route_id,
+            &state.onboarding,
             content_rect,
             palette,
             accent,
-        ) {
-            return None;
-        }
+        );
+        scene = sc;
+        styled = st;
+    } else if route_id == "settings" {
+        let resolved = settings_route_for_category(state.active_settings_category);
+        let (sc, st) = build_settings_route_styled(
+            resolved,
+            state,
+            "",
+            state.internal_page_scroll_y,
+            content_rect,
+            palette,
+            Some(painter),
+            accent,
+        );
+        scene = sc;
+        styled = st;
+    } else if SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id) {
+        let (sc, st) = build_settings_route_styled(
+            route_id,
+            state,
+            "",
+            state.internal_page_scroll_y,
+            content_rect,
+            palette,
+            Some(painter),
+            accent,
+        );
+        scene = sc;
+        styled = st;
+    } else if LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id) {
+        let (sc, st) = build_library_page_styled(
+            route_id,
+            state,
+            "",
+            state.internal_page_scroll_y,
+            content_rect,
+            palette,
+            Some(painter),
+            accent,
+        );
+        scene = sc;
+        styled = st;
+    } else if AGENT_ROUTES.contains(&route_id) {
+        let (sc, st) = build_agent_page_styled(
+            route_id,
+            state,
+            content_rect,
+            palette,
+            Some(painter),
+            accent,
+        );
+        scene = sc;
+        styled = st;
+    } else if !build_manager_scene(
+        url,
+        Some(painter),
+        &mut scene,
+        state,
+        content_rect,
+        palette,
+        accent,
+    ) {
+        return None;
     }
 
     Some(RenderedInternalPage {
@@ -267,6 +259,7 @@ fn paint_internal_page_labels(
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_settings_scene(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
@@ -275,6 +268,16 @@ pub(super) fn build_settings_scene(
     palette: &ShellPalette,
     accent: [u8; 4],
 ) {
-    let mut styled = Vec::new();
-    build_settings_scene_styled(painter, scene, &mut styled, state, rect, palette, accent);
+    let resolved = settings_route_for_category(state.active_settings_category);
+    let (sc, _) = build_settings_route_styled(
+        resolved,
+        state,
+        "",
+        state.internal_page_scroll_y,
+        rect,
+        palette,
+        painter,
+        accent,
+    );
+    *scene = sc;
 }

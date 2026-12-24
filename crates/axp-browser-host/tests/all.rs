@@ -2687,6 +2687,7 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         mcp_bootstrap_token: None,
         allow_loopback_downloads: false,
         capture_permit_gate: None,
+        download_event_tx: None,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     assert_eq!(state.default_profile_id(), "work-1");
@@ -6551,14 +6552,24 @@ async fn capture_target_ref_crops_element_and_rejects_forged_or_mutual_exclusion
     srv.finish().await
 }
 
+fn solid_redacted_digest(width: u32, height: u32) -> String {
+    let pixel_count = (width as usize) * (height as usize);
+    let mut buf = Vec::with_capacity(pixel_count * 4);
+    for _ in 0..pixel_count {
+        buf.extend_from_slice(&[0x18, 0x18, 0x18, 0xFF]);
+    }
+    axp_browser_net::sha256_hex(&buf)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn capture_chrome_and_window_redact_omnibox_sensitive_rect() -> TestResult {
-    use axp_browser_ui::{LayoutInput, TabLayoutItem, compute_chrome_layout};
+    use axp_browser_ui::{LayoutInput, TabLayoutItem, compute_chrome_layout, omnibox_input_rect};
     use serde_json::json;
 
     let srv = CaptureTestServer::start("chrome-mask").await?;
     let layout_input = LayoutInput {
         window_id: 1,
+        show_home_button: true,
         tabs: vec![TabLayoutItem {
             tab_id: srv.tab_id,
             title: "https://example.test".to_owned(),
@@ -6568,13 +6579,16 @@ async fn capture_chrome_and_window_redact_omnibox_sensitive_rect() -> TestResult
         }],
         ..LayoutInput::default()
     };
-    let omnibox = compute_chrome_layout(&layout_input, 1280, 800).omnibox;
-    let pixel_count = (omnibox.width as usize) * (omnibox.height as usize);
-    let mut expected_all_redacted = Vec::with_capacity(pixel_count * 4);
-    for _ in 0..pixel_count {
-        expected_all_redacted.extend_from_slice(&[0x18, 0x18, 0x18, 0xFF]);
-    }
-    let expected_digest = axp_browser_net::sha256_hex(&expected_all_redacted);
+    let layout = compute_chrome_layout(&layout_input, 1280, 800);
+    let omnibox = omnibox_input_rect(&layout, layout_input.show_home_button);
+    let expected_digest = solid_redacted_digest(omnibox.width, omnibox.height);
+    let right_buttons = [
+        layout.home_button.unwrap_or_default(),
+        layout.theme_button,
+        layout.settings_button,
+        layout.layout_toggle_button,
+        layout.profile_button,
+    ];
 
     for target in ["chrome", "window"] {
         let full = run_cap_job(
@@ -6594,21 +6608,16 @@ async fn capture_chrome_and_window_redact_omnibox_sensitive_rect() -> TestResult
             "{target} expected redacted_regions >= 1, got {redacted_regions}"
         );
 
+        let region = json!({
+            "x": omnibox.x, "y": omnibox.y,
+            "width": omnibox.width, "height": omnibox.height,
+        });
         let omnibox_crop = run_cap_job(
             &srv.socket_path,
             &srv.sid,
             &srv.token,
             "browser.capture",
-            json!({
-                "tab_id": srv.tab_id,
-                "target": target,
-                "region": {
-                    "x": omnibox.x,
-                    "y": omnibox.y,
-                    "width": omnibox.width,
-                    "height": omnibox.height,
-                }
-            }),
+            json!({ "tab_id": srv.tab_id, "target": target, "region": region }),
         )
         .await?;
         assert_eq!(
@@ -6619,6 +6628,30 @@ async fn capture_chrome_and_window_redact_omnibox_sensitive_rect() -> TestResult
             omnibox_crop["result"]["digest_hex"], expected_digest,
             "{target} omnibox pixels were not 100% redacted to [0x18, 0x18, 0x18, 0xFF]"
         );
+
+        for btn in right_buttons.into_iter().filter(|b| b.is_non_empty()) {
+            let btn_region =
+                json!({ "x": btn.x, "y": btn.y, "width": btn.width, "height": btn.height });
+            let btn_crop = run_cap_job(
+                &srv.socket_path,
+                &srv.sid,
+                &srv.token,
+                "browser.capture",
+                json!({ "tab_id": srv.tab_id, "target": target, "region": btn_region }),
+            )
+            .await?;
+            assert_eq!(
+                btn_crop["status"], "exited",
+                "{target} toolbar button crop failed: {btn_crop}"
+            );
+            assert_ne!(
+                btn_crop["result"]["digest_hex"],
+                solid_redacted_digest(btn.width, btn.height),
+                "{target} right-side toolbar button at ({}, {}) was erroneously blacked out",
+                btn.x,
+                btn.y
+            );
+        }
     }
 
     srv.finish().await

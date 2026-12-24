@@ -34,25 +34,21 @@ The goal is one live browser session that serves fast, verifiable agent actions 
 
 ### AXP `1.0` capabilities
 
-| Capability | Purpose |
+All 40 shipped capabilities are grouped below by domain and exposure class:
+
+| Group | Capabilities |
 | --- | --- |
-| `browser.open` | Open a tab and navigate to a target URL |
-| `browser.observe` | Read a bounded snapshot or incremental delta of semantic page state |
-| `browser.find` | Search semantic elements matching caller criteria |
-| `browser.query` | Run a bounded structured semantic query |
-| `browser.act` | Execute an idempotent action with authenticated element references and durable receipts |
-| `browser.batch` | Execute a bounded sequence of semantic actions with precondition checks |
-| `browser.wait` | Wait for an event-driven page predicate |
-| `browser.capture` | Capture a redacted visual region on demand |
-| `browser.transfer` | Perform origin-scoped downloads and approved uploads |
-| `browser.control` | Switch between watching, pausing, resuming, detaching, and human takeover |
-| `browser.close` | Close a tab or browser session |
+| Core (15) | `browser.open`, `browser.observe`, `browser.find`, `browser.query`, `browser.act`, `browser.batch`, `browser.wait`, `browser.close`, `browser.control` *(restricted)*, `browser.transfer` *(restricted)*, `browser.capture`, `browser.navigate`, `browser.tabs`, `browser.cookies` *(restricted)*, `browser.undo` |
+| Chrome UI (5) | `browser.ui.chrome_controls_list`, `browser.ui.chrome_control_invoke`, `browser.ui.shortcut_invoke`, `browser.ui.menu_list`, `browser.ui.menu_invoke` |
+| Browser state (7) | `browser.windows`, `browser.bookmarks`, `browser.history`, `browser.downloads` *(restricted)*, `browser.permissions` *(restricted)*, `browser.profiles` *(restricted)*, `browser.settings` |
+| Inspection & extensions (4) | `browser.frames`, `browser.devtools`, `browser.diagnostics`, `browser.extensions` |
+| Workspaces & privacy (5) | `browser.tab_groups`, `browser.workspaces`, `browser.privacy` *(restricted)*, `browser.credentials` *(restricted)*, `browser.lifecycle` |
+| Prompts, sync, AI & recovery (4) | `browser.prompts` *(human-only)*, `browser.sync` *(restricted)*, `browser.ai` *(restricted)*, `browser.recovery` *(restricted)* |
 
 ### Roadmap
 
 These capabilities are planned and not shipped yet:
 
-- Interactive desktop viewer window attached directly to the live sideband stream
 - Broader open-web parity (ES modules, streaming `Response.body`, WebSockets, IndexedDB, `@font-face` webfonts, CJK/RTL shaping, GPU compositing)
 - macOS and Windows support
 
@@ -117,7 +113,7 @@ axp-browser viewer \
 
 ### Run the loopback benchmark harness
 
-Execute the deterministic fixture runner (`B01` through `B12`) against a local portal:
+Execute the deterministic fixture runner (`B01` through `B15`) against a local portal:
 
 ```bash
 axp-browser bench-core --portal http://127.0.0.1:8080 --fixture B01
@@ -131,7 +127,7 @@ axp-browser bench-core --portal http://127.0.0.1:8080 --fixture B01
 | `axp-browser renderer-child --ipc-fd 2` | Inherited IPC descriptor must be `>= 3` | Pass an inherited socket descriptor `>= 3` |
 | `axp-browser viewer --token ""` | Sideband authentication requires a non-empty token | Pass the token issued by the host |
 | `axp-browser viewer --max-frames 0` | Frame count must be between `1` and `100` | Pass `--max-frames 1` or higher |
-| `axp-browser bench-core --fixture B99` | Fixture identifier must be `B01` through `B12` | Pass a supported fixture identifier |
+| `axp-browser bench-core --fixture B99` | Fixture identifier must be `B01` through `B15` | Pass a supported fixture identifier |
 
 ## Contributing
 

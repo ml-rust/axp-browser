@@ -450,12 +450,13 @@ pub const OPERATION_REGISTRY: &[OperationSpec] = &[
         SYNC_URI,
         "Inspect status, push, or pull encrypted CRDT sync deltas.",
     ),
-    ro(
+    rw(
         BROWSER_AI,
         "wave8",
+        E::Restricted,
         A::Subsystems,
         AI_URIS,
-        "Inspect AI router mode or summarize untrusted text under policy.",
+        "Inspect AI router mode, summarize text, or manage approvals under policy.",
     ),
     OperationSpec {
         name: BROWSER_RECOVERY,
