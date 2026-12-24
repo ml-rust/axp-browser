@@ -154,10 +154,28 @@ pub(crate) fn child_doc_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     let Some(doc_id) = read_doc_id(vm, this) else {
         return Ok(this);
     };
+    let (parent_doc_id, iframe_slot) = lookup_frame_origin(vm, doc_id);
     let generation = with_bridge(vm, |state| {
+        let parent_url = state
+            .document_base_url_for(parent_doc_id)
+            .map(str::to_owned);
+        let (sandbox_attr, slot_gen) = {
+            let prev = swap_active_doc(state, parent_doc_id);
+            let node = state.dom.get(iframe_slot);
+            let sb = node.and_then(|n| n.attr("sandbox")).map(str::to_owned);
+            let g = node.map_or(0, |n| n.generation);
+            let _ = swap_active_doc(state, prev);
+            (sb, g)
+        };
+        let (opaque_origin, allow_scripts) =
+            crate::js::iframe::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
+        let _ = crate::js::iframe::ensure_child_frame_doc(state, doc_id, slot_gen);
         let child = state.child_frames.get_mut(&doc_id)?;
         child.write_buf.clear();
         child.loaded = false;
+        child.opaque_origin = opaque_origin;
+        child.allow_scripts = allow_scripts;
+        child.inherited_origin_url = parent_url;
         let frame_gen = child.generation;
         let empty = parse_html_chunked(ABOUT_BLANK_HTML);
         if state.active_doc == Some(doc_id) {
@@ -361,10 +379,20 @@ fn flush_child_doc(vm: &mut Vm, doc_id: u32, is_closing: bool) -> EcmaResult<()>
 }
 
 fn eval_written_doc_scripts(vm: &mut Vm, doc_id: u32, generation: u32, scripts: &[String]) {
-    if let Some(err_msg) = crate::js::iframe_isolated::eval_written_doc_scripts_isolated(
-        vm, doc_id, generation, scripts,
-    ) {
-        report_child_script_error(vm, doc_id, generation, &err_msg);
+    let allow_scripts = with_bridge(vm, |state| {
+        state
+            .child_frames
+            .get(&doc_id)
+            .is_none_or(|c| c.allow_scripts)
+    })
+    .unwrap_or(true);
+    if !allow_scripts {
+        return;
+    }
+    for src in scripts {
+        if let Err(err) = eval_child_script_in_context(vm, doc_id, generation, src) {
+            report_child_script_error(vm, doc_id, generation, &err.to_string());
+        }
     }
 }
 

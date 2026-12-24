@@ -3401,4 +3401,406 @@ setTimeout(function(){
         }
         srv.abort();
     }
+
+    async fn spawn_regression_servers() -> (
+        String,
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a");
+        let port_a = listener_a.local_addr().expect("addr a").port();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind b");
+        let port_b = listener_b.local_addr().expect("addr b").port();
+        let origin_a = format!("http://127.0.0.1:{port_a}");
+        let origin_b = format!("http://127.0.0.1:{port_b}");
+
+        let ob = origin_b.clone();
+        let oa_for_a = origin_a.clone();
+        let srv_a = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener_a.accept().await else {
+                    break;
+                };
+                let ob = ob.clone();
+                let oa = oa_for_a.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let origin_hdr = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("origin").then(|| v.trim())
+                        })
+                        .unwrap_or("none")
+                        .to_owned();
+                    let p_base = path.split('?').next().unwrap_or(path);
+                    if p_base == "/slow_req" {
+                        tokio::time::sleep(Duration::from_millis(2000)).await;
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if p_base == "/redir_to_b" {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {ob}/redir_target.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let (status, ct, body) = match p_base {
+                        "/echo_origin" => ("200 OK", "text/plain", origin_hdr),
+                        "/xorig_parent.html" => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                r#"<!doctype html><body><iframe id="f" src="{ob}/xorig_child.html"></iframe><script>
+window.parentSecret = 'top-secret';
+function finish(msg){{ var p=document.createElement('div'); p.id='done'; p.textContent=msg; document.body.appendChild(p); }}
+window.addEventListener('message', function(e){{
+  var r = [];
+  r.push('child=' + e.data);
+  var f = document.getElementById('f');
+  var cw = f.contentWindow;
+  var f0 = window.frames[0];
+  var es = e.source;
+  r.push('cdNull=' + (f.contentDocument === null));
+  r.push('len=' + window.length);
+  r.push('closed=' + (cw.closed === false));
+  r.push('hasAllowed=' + (typeof cw.postMessage === 'function' && typeof cw.close === 'function' && typeof cw.focus === 'function' && typeof cw.blur === 'function' && cw.opener !== undefined && cw.parent !== undefined && cw.self !== undefined && cw.top !== undefined && cw.window !== undefined && cw.frames !== undefined && typeof cw.location.replace === 'function'));
+  function isSec(fn){{ try{{ fn(); return false; }}catch(err){{ return err && err.name === 'SecurityError'; }} }}
+  r.push('pSecCw=' + isSec(function(){{ return cw.secret; }}));
+  r.push('pSecF0=' + isSec(function(){{ return f0.document; }}));
+  r.push('pSecEs=' + isSec(function(){{ return es.secret; }}));
+  r.push('pSecLoc=' + isSec(function(){{ return cw.location.pathname; }}));
+  finish(r.join('|'));
+}});
+</script></body>"#
+                            ),
+                        ),
+                        "/redir_parent.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><iframe id="f" src="/redir_to_b"></iframe><script>
+window.parentSecret = 'no-peek';
+window.addEventListener('message', function(e){
+  var f = document.getElementById('f');
+  var cdNull = f.contentDocument === null;
+  var p = document.createElement('div');
+  p.id = 'done';
+  p.textContent = e.data + '|cdNull=' + cdNull;
+  document.body.appendChild(p);
+});
+</script></body>"#
+                                .to_owned(),
+                        ),
+                        "/sb_parent.html" => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                r#"<!doctype html><body>
+<iframe id="sb1" sandbox="allow-scripts" src="{oa}/sb_scripts.html"></iframe>
+<iframe id="sb2" sandbox="" src="{oa}/sb_noscripts.html"></iframe>
+<script>
+window.parentSecret = 'sb-secret';
+window.noscriptRan = false;
+window.addEventListener('message', function(e){{
+  if (e.data === 'NO_SCRIPTS_RAN') {{ window.noscriptRan = true; return; }}
+  setTimeout(function(){{
+    var p = document.createElement('div');
+    p.id = 'done';
+    p.textContent = 'evOrigin=' + e.origin + '|' + e.data + '|noscript=' + window.noscriptRan;
+    document.body.appendChild(p);
+  }}, 120);
+}});
+</script></body>"#
+                            ),
+                        ),
+                        "/sb_scripts.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><script>
+(async function(){
+  function isSec(fn){ try{ fn(); return false; }catch(e){ return e && e.name === 'SecurityError'; } }
+  var pBlocked = isSec(function(){ return window.parent.parentSecret; });
+  var lsBlocked = isSec(function(){ return window.localStorage.getItem('x'); });
+  var fetched = await fetch('/echo_origin').then(function(r){ return r.text(); }).catch(function(e){ return 'ERR:' + e; });
+  window.parent.postMessage('locOrigin=' + location.origin + '|pBlk=' + pBlocked + '|lsBlk=' + lsBlocked + '|hdr=' + fetched, '*');
+})();
+</script></body>"#
+                                .to_owned(),
+                        ),
+                        "/sb_noscripts.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><script>window.parent.postMessage('NO_SCRIPTS_RAN', '*');</script></body>"#
+                                .to_owned(),
+                        ),
+                        "/srcdoc_parent.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body>
+<iframe id="sd" srcdoc="<!doctype html><body><script>(async function(){var t=await fetch('/echo_origin').then(function(r){return r.text();}); window.parent.postMessage('sd='+location.origin+'|'+t, '*');})();</script></body>"></iframe>
+<iframe id="ab" src="about:blank"></iframe>
+<script>
+var got = {};
+var sdLoaded = false;
+document.getElementById('sd').onload = function(){ sdLoaded = true; maybeDone(); };
+function maybeDone(){
+  if (got.sd && got.ab && sdLoaded) {
+    var p = document.createElement('div');
+    p.id = 'done';
+    p.textContent = got.sd + ' ; ' + got.ab + ' ; sdLoad=' + sdLoaded;
+    document.body.appendChild(p);
+  }
+}
+window.addEventListener('message', function(e){
+  if (String(e.data).indexOf('sd=') === 0) got.sd = e.data;
+  if (String(e.data).indexOf('ab=') === 0) got.ab = e.data;
+  maybeDone();
+});
+var ad = document.getElementById('ab').contentDocument;
+ad.open();
+ad.write("<!doctype html><body><script>(async function(){var t=await fetch('/echo_origin').then(function(r){return r.text();}); window.parent.postMessage('ab='+t, '*');})();<\/script></body>");
+ad.close();
+</script></body>"#
+                                .to_owned(),
+                        ),
+                        "/limits_parent.html" => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                r#"<!doctype html><body><script>
+(function(){{
+  for (var i = 0; i < 64; i++) {{ fetch('/slow_req?i=' + i).catch(function(){{}}); }}
+  var t0 = Date.now();
+  fetch('{ob}/fast_req').then(function(r){{ return r.text(); }}).then(function(t){{
+    var dt = Date.now() - t0;
+    var p = document.createElement('div');
+    p.id = 'done';
+    p.textContent = t + '|fast=' + (dt < 500);
+    document.body.appendChild(p);
+  }});
+}})();
+</script></body>"#
+                            ),
+                        ),
+                        "/pm_parent.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><iframe id="c" srcdoc="<!doctype html><body><script>
+window.addEventListener('message', function(e){
+  var d = e.data;
+  if (d && d.kind === 'clone') { window.parent.postMessage({kind:'ackClone', v:d.v}, '*'); }
+  else if (d instanceof ArrayBuffer) {
+    var u = new Uint8Array(d);
+    window.parent.postMessage({kind:'ackBuf', bytes: Array.from(u).join(',')}, '*');
+  }
+});
+window.parent.postMessage('READY', '*');
+</script></body>"></iframe><script>
+var res = [];
+var buf = new Uint8Array([1, 2, 3, 4]).buffer;
+window.addEventListener('message', function(e){
+  var d = e.data;
+  if (d === 'READY') {
+    var cw = document.getElementById('c').contentWindow;
+    var obj = { kind: 'clone', v: 1 };
+    cw.postMessage(obj, '*');
+    obj.v = 999;
+    var fnErr = 'none';
+    try { cw.postMessage(function(){}, '*'); } catch (err) { fnErr = err && err.name; }
+    res.push('fnErr=' + fnErr);
+    cw.postMessage(buf, '*', [buf]);
+    res.push('detachedLen=' + buf.byteLength);
+  } else if (d && d.kind === 'ackClone') {
+    res.push('cloneV=' + d.v);
+  } else if (d && d.kind === 'ackBuf') {
+    res.push('rxBytes=' + d.bytes);
+    var p = document.createElement('div');
+    p.id = 'done';
+    p.textContent = res.join('|');
+    document.body.appendChild(p);
+  }
+});
+</script></body>"#
+                                .to_owned(),
+                        ),
+                        _ => ("404 Not Found", "text/plain", "nf".to_owned()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let oa_for_b = origin_a.clone();
+        let ob_for_b = origin_b.clone();
+        let srv_b = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener_b.accept().await else {
+                    break;
+                };
+                let oa = oa_for_b.clone();
+                let ob = ob_for_b.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let p_base = path.split('?').next().unwrap_or(path);
+                    let (status, ct, body) = match p_base {
+                        "/fast_req" => ("200 OK", "text/plain", "fast-ok".to_owned()),
+                        "/xorig_child.html" => (
+                            "200 OK",
+                            "text/html",
+                            r#"<!doctype html><body><script>
+window.secret = 'child-secret';
+function isSec(fn){ try{ fn(); return false; }catch(err){ return err && err.name === 'SecurityError'; } }
+var out = [];
+out.push('bare=' + (typeof parentSecret));
+out.push('feNull=' + (window.frameElement === null));
+out.push('cSecP=' + isSec(function(){ return window.parent.parentSecret; }));
+out.push('cSecTop=' + isSec(function(){ return window.top.document; }));
+out.push('cSecPP=' + isSec(function(){ return window.parent.parent.parentSecret; }));
+window.parent.postMessage(out.join(','), '*');
+</script></body>"#
+                                .to_owned(),
+                        ),
+                        "/redir_target.html" => (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                r#"<!doctype html><body><script>
+(async function(){{
+  var sec = false;
+  try {{ window.parent.parentSecret; }} catch(e) {{ sec = e && e.name === 'SecurityError'; }}
+  var hdr = await fetch('{oa}/echo_origin').then(function(r){{ return r.text(); }}).catch(function(e){{ return 'ERR:' + e; }});
+  var okHref = location.href.indexOf('{ob}') === 0;
+  var okOrig = location.origin === '{ob}';
+  window.parent.postMessage('okHref=' + okHref + '|okOrig=' + okOrig + '|sec=' + sec + '|hdr=' + (hdr === '{ob}'), '*');
+}})();
+</script></body>"#
+                            ),
+                        ),
+                        _ => ("404 Not Found", "text/plain", "nf".to_owned()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        (origin_a, origin_b, srv_a, srv_b)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_cross_origin_redirect_sandbox_srcdoc_limits_post_message() {
+        let (oa, _ob, srv_a, srv_b) = spawn_regression_servers().await;
+        let expected_xorig = "child=bare=undefined,feNull=true,cSecP=true,cSecTop=true,cSecPP=true|cdNull=true|len=1|closed=true|hasAllowed=true|pSecCw=true|pSecF0=true|pSecEs=true|pSecLoc=true";
+        let expected_redir = "okHref=true|okOrig=true|sec=true|hdr=true|cdNull=true";
+        let expected_sb =
+            "evOrigin=null|locOrigin=null|pBlk=true|lsBlk=true|hdr=null|noscript=false";
+        let expected_srcdoc = format!("sd={oa}|none ; ab=none ; sdLoad=true");
+        let cases = [
+            ("/xorig_parent.html", expected_xorig),
+            ("/redir_parent.html", expected_redir),
+            ("/sb_parent.html", expected_sb),
+            ("/srcdoc_parent.html", expected_srcdoc.as_str()),
+            ("/limits_parent.html", "fast-ok|fast=true"),
+            (
+                "/pm_parent.html",
+                "fnErr=DataCloneError|detachedLen=0|cloneV=1|rxBytes=1,2,3,4",
+            ),
+        ];
+        for (path, expected) in cases {
+            let url = format!("{oa}{path}");
+            for mode in ["bench-url", "live-loop"] {
+                let out = if mode == "bench-url" {
+                    Box::pin(run_bench_url_until_done(url.clone())).await
+                } else {
+                    Box::pin(run_live_loop_until_done(&url)).await
+                };
+                assert_eq!(out, expected, "{mode} {path}");
+            }
+        }
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_loop_in_flight_fetch_entries_returns_to_zero_after_fetches_complete() {
+        let (base, _hits, srv) = spawn_fetch_test_server().await;
+        let url = format!("{base}/f.html");
+        let h = spawn_live_desktop_harness(&url).await;
+        let mut scheduler = LiveTabScheduler::new(Arc::clone(&h._state), None);
+        scheduler.sync_tabs().await;
+        let (_, fid, _) = active_tab_frame(&h._state).await.expect("active frame");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut done = false;
+        while tokio::time::Instant::now() < deadline {
+            let _ = scheduler.run_due_tabs().await;
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(10), scheduler.recv_bg_event()).await
+            {
+                let _ = scheduler.handle_bg_event(ev).await;
+            }
+            let q = h
+                ._state
+                .adapter()
+                .inner
+                .query_selector_text(fid, "#done")
+                .await
+                .expect("query #done");
+            if q.found {
+                done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        assert!(done, "#done must appear during scheduler test");
+        let settle = tokio::time::Instant::now() + Duration::from_secs(2);
+        while scheduler.in_flight_fetch_entries() > 0 && tokio::time::Instant::now() < settle {
+            let _ = scheduler.run_due_tabs().await;
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(10), scheduler.recv_bg_event()).await
+            {
+                let _ = scheduler.handle_bg_event(ev).await;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            scheduler.in_flight_fetch_entries(),
+            0,
+            "in_flight_fetch_entries must return to 0 after fetches complete"
+        );
+        let _ = h.shutdown_tx.send(true);
+        drop(h.client);
+        let _ = h.loop_task.await;
+        srv.abort();
+    }
 }

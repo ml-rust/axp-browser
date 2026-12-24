@@ -103,7 +103,7 @@ pub(crate) fn take_pending_navigation(vm: &mut Vm) -> Option<(String, bool)> {
     get_vm_data_mut::<PendingNavigationUrl>(vm).and_then(|p| p.0.take())
 }
 
-fn record_pending_navigation(vm: &mut Vm, url: String, replace: bool) {
+pub(crate) fn record_pending_navigation(vm: &mut Vm, url: String, replace: bool) {
     if let Some(slot) = get_vm_data_mut::<PendingNavigationUrl>(vm) {
         slot.0 = Some((url, replace));
     } else {
@@ -195,9 +195,8 @@ pub(crate) fn update_document_url(vm: &mut Vm, next: String) -> EcmaResult<bool>
         }
         if let Some(doc_id) = state.active_doc {
             if let Some(child) = state.child_frames.get_mut(&doc_id) {
-                child.url = next.clone();
+                child.url = next;
             }
-            state.base_url = Some(next);
         } else {
             state.base_url = Some(next.clone());
             state.last_url = Some(next);
@@ -209,9 +208,9 @@ pub(crate) fn update_document_url(vm: &mut Vm, next: String) -> EcmaResult<bool>
 fn current_url_string(vm: &Vm) -> EcmaResult<String> {
     with_bridge(vm, |state| {
         state
-            .base_url
-            .clone()
-            .unwrap_or_else(|| "about:blank".to_owned())
+            .active_document_url()
+            .unwrap_or("about:blank")
+            .to_owned()
     })
 }
 
@@ -564,9 +563,7 @@ fn location_get_hash(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResu
 }
 
 fn location_get_origin(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let current = current_url_string(vm)?;
-    let origin = Url::parse(&current)
-        .map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization());
+    let origin = with_bridge(vm, |state| state.active_document_origin())?;
     js_str(vm, &origin)
 }
 

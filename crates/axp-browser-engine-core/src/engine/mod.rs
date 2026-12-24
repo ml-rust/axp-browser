@@ -10,6 +10,7 @@ mod ecmar_runner;
 mod find_in_page;
 mod frame_font;
 mod frame_state;
+mod iframe_ingest;
 mod ime;
 mod input;
 mod ipc_loop;
@@ -17,6 +18,7 @@ mod media_frames;
 mod navigation;
 mod renderer;
 mod repl;
+mod script_manifest;
 mod subresource_ingest;
 
 pub use find_in_page::FindInPageResult;

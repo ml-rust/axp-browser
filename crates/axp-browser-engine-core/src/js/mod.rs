@@ -6,10 +6,12 @@ mod autoplay;
 mod backend;
 mod blob;
 mod class_list;
+mod cross_origin;
 mod crypto;
 mod cssom_sheet;
 mod data_url;
 mod dom_bridge;
+mod dom_bridge_doc;
 mod dom_constructors;
 mod dom_extras;
 mod dom_index;
@@ -30,12 +32,13 @@ mod history;
 pub(crate) mod http_cache;
 mod iframe;
 pub(crate) mod iframe_globals;
-mod iframe_isolated;
 #[cfg(debug_assertions)]
 pub(crate) mod iframe_leak_check;
 mod iframe_lifecycle;
 mod iframe_nav;
 mod iframe_prototypes;
+mod iframe_src;
+mod iframe_store;
 mod indexed_db;
 mod isolated_world;
 pub(crate) mod location;
@@ -81,7 +84,7 @@ pub use ecmar_dom::{
     EcmarDomOutcome, MAX_DOM_MUTATIONS, MAX_TEXT_BYTES, execute_dom_script_with_ecmar,
 };
 pub use http_cache::FetchCacheMode;
-pub(crate) use iframe::ChildFrameDoc;
+pub(crate) use iframe::{ChildFrameDoc, parse_iframe_sandbox_flags};
 pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
 pub(crate) use module_imports::{parse_dynamic_module_imports, parse_static_module_imports};
 pub use modules::{

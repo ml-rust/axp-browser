@@ -86,29 +86,6 @@ fn unwrap_window_proxy(vm: &Vm, mut val: JsValue) -> JsValue {
     val
 }
 
-fn origin_from_url_str(url: &str) -> String {
-    Url::parse(url).map_or_else(
-        |_| "null".to_owned(),
-        |u| {
-            let o = u.origin();
-            if o.is_tuple() {
-                o.ascii_serialization()
-            } else {
-                "null".to_owned()
-            }
-        },
-    )
-}
-
-fn root_url_string(vm: &Vm) -> EcmaResult<String> {
-    with_bridge(vm, |state| {
-        state
-            .base_url
-            .clone()
-            .unwrap_or_else(|| "about:blank".to_owned())
-    })
-}
-
 fn parse_post_message_target_origin(
     vm: &mut Vm,
     arg_val: JsValue,
@@ -164,7 +141,7 @@ fn resolve_post_message_source(
                 st.child_frames
                     .get(&s_doc)
                     .filter(|c| c.generation == s_gen)
-                    .is_some_and(|c| origin_from_url_str(&c.url) == sender_origin)
+                    .is_some_and(|_| st.document_origin_for(Some(s_doc)) == sender_origin)
             })?;
             if !alive_same_origin {
                 return Ok(js_null());
@@ -173,8 +150,8 @@ fn resolve_post_message_source(
             crate::js::iframe_nav::wrap_frame_window_proxy(vm, child_win, Some(s_doc))
         }
         None => {
-            let root_url = root_url_string(vm)?;
-            if origin_from_url_str(&root_url) != sender_origin {
+            let root_origin = with_bridge(vm, |st| st.document_origin_for(None))?;
+            if root_origin != sender_origin {
                 return Ok(js_null());
             }
             let Some(root_win) = vm.get_global("window").and_then(|v| v.as_handle()) else {
@@ -251,21 +228,21 @@ fn deliver_next_post_message(
             .map(|cw| (cw.doc_id, cw.generation));
         let target_current_origin = match target_child {
             Some((doc_id, generation)) => {
-                let Some(url) = with_bridge(vm, |st| {
+                let Some(origin) = with_bridge(vm, |st| {
                     st.child_frames
                         .get(&doc_id)
                         .filter(|c| c.generation == generation)
-                        .map(|c| c.url.clone())
+                        .map(|_| st.document_origin_for(Some(doc_id)))
                 })?
                 else {
                     return Ok(js_undef());
                 };
-                origin_from_url_str(&url)
+                origin
             }
-            None => origin_from_url_str(&root_url_string(vm)?),
+            None => with_bridge(vm, |st| st.document_origin_for(None))?,
         };
         if let PostMessageTargetOrigin::Exact(ref expected) = entry.target_origin
-            && expected != &target_current_origin
+            && (expected == "null" || expected != &target_current_origin)
         {
             return Ok(js_undef());
         }
@@ -305,28 +282,32 @@ fn deliver_next_post_message(
     res
 }
 
-/// Native `window.postMessage(data, targetOriginOrOptions)` scheduling async message delivery.
+/// Native `window.postMessage(data, targetOriginOrOptions, transfer?)` scheduling async message delivery.
 pub(crate) fn window_post_message(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let data = arg(args, 0);
-    let (sender_doc, sender_url) = with_bridge(vm, |state| {
+    let (sender_doc, sender_origin) = with_bridge(vm, |state| {
         let sender_doc = state.active_doc.and_then(|doc_id| {
             state
                 .child_frames
                 .get(&doc_id)
                 .map(|c| (doc_id, c.generation))
         });
-        let url = state
-            .active_document_url()
-            .unwrap_or("about:blank")
-            .to_owned();
-        (sender_doc, url)
+        let origin = state.active_document_origin();
+        (sender_doc, origin)
     })?;
-    let sender_origin = origin_from_url_str(&sender_url);
-    let target_origin = parse_post_message_target_origin(vm, arg(args, 1), &sender_origin)?;
+    let second = arg(args, 1);
+    let target_origin = parse_post_message_target_origin(vm, second, &sender_origin)?;
+    let transfer_val = if let Some(h) = second.as_handle()
+        && matches!(h.kind(), ecmar::HeapKind::Object | ecmar::HeapKind::Proxy)
+    {
+        vm.get_property(second, "transfer")?
+    } else {
+        arg(args, 2)
+    };
+    let data = crate::js::web_std::structured_clone_with_transfer(vm, arg(args, 0), transfer_val)?;
     let target_win = if this.as_handle().is_some() {
         this
     } else {

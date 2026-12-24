@@ -126,36 +126,7 @@ impl TabClockEntry {
     }
 }
 
-const MAX_CONCURRENT_FETCHES_PER_TAB: usize = 64;
-const MAX_CONCURRENT_FETCHES_PER_HOST: usize = 6;
-
-struct TabFetchConcurrency {
-    tab_sem: Arc<tokio::sync::Semaphore>,
-    host_sems: HashMap<String, Arc<tokio::sync::Semaphore>>,
-}
-
-impl TabFetchConcurrency {
-    fn new() -> Self {
-        Self {
-            tab_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES_PER_TAB)),
-            host_sems: HashMap::new(),
-        }
-    }
-
-    fn permits_for_host(
-        &mut self,
-        host_key: &str,
-    ) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
-        let h = Arc::clone(
-            self.host_sems
-                .entry(host_key.to_owned())
-                .or_insert_with(|| {
-                    Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES_PER_HOST))
-                }),
-        );
-        (Arc::clone(&self.tab_sem), h)
-    }
-}
+type InFlightFetchMap = Arc<std::sync::Mutex<HashMap<u64, HashMap<u64, tokio::task::AbortHandle>>>>;
 
 /// Shared, headless live-page scheduler driving timers, animation frames, and subresources.
 pub struct LiveTabScheduler<A: EngineAdapter + 'static> {
@@ -165,8 +136,8 @@ pub struct LiveTabScheduler<A: EngineAdapter + 'static> {
     tabs: HashMap<u64, TabClockEntry>,
     in_flight_navs: HashMap<u64, (u64, watch::Sender<bool>)>,
     next_nav_req_id: u64,
-    tab_fetch_limits: HashMap<u64, TabFetchConcurrency>,
-    in_flight_fetches: HashMap<u64, HashMap<u64, tokio::task::AbortHandle>>,
+    tab_fetch_limits: HashMap<u64, crate::socket_adapter::TabFetchLimiter>,
+    in_flight_fetches: InFlightFetchMap,
     next_synth_fetch_key: u64,
     bg_tx: mpsc::UnboundedSender<LiveBgEvent>,
     bg_rx: mpsc::UnboundedReceiver<LiveBgEvent>,
@@ -186,7 +157,7 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             in_flight_navs: HashMap::new(),
             next_nav_req_id: 0,
             tab_fetch_limits: HashMap::new(),
-            in_flight_fetches: HashMap::new(),
+            in_flight_fetches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_synth_fetch_key: 1u64 << 63,
             bg_tx,
             bg_rx,
@@ -477,22 +448,38 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
     }
 
     fn abort_tab_fetch_ids(&mut self, tab_id: u64, request_ids: &[u64]) {
-        if let Some(map) = self.in_flight_fetches.get_mut(&tab_id) {
+        if let Ok(mut guard) = self.in_flight_fetches.lock()
+            && let Some(map) = guard.get_mut(&tab_id)
+        {
             for &id in request_ids {
                 if let Some(handle) = map.remove(&id) {
                     handle.abort();
                 }
             }
+            if map.is_empty() {
+                guard.remove(&tab_id);
+            }
         }
     }
 
     fn abort_tab_fetches(&mut self, tab_id: u64) {
-        if let Some(map) = self.in_flight_fetches.remove(&tab_id) {
+        if let Ok(mut guard) = self.in_flight_fetches.lock()
+            && let Some(map) = guard.remove(&tab_id)
+        {
             for handle in map.into_values() {
                 handle.abort();
             }
         }
         self.tab_fetch_limits.remove(&tab_id);
+    }
+
+    /// Return the number of currently tracked in-flight fetch handles across all tabs.
+    #[must_use]
+    pub fn in_flight_fetch_entries(&self) -> usize {
+        self.in_flight_fetches
+            .lock()
+            .map(|g| g.values().map(HashMap::len).sum())
+            .unwrap_or(0)
     }
 
     fn spawn_subresources(
@@ -546,10 +533,10 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         request_id: Option<u64>,
         batch: Vec<WireSubresourceHint>,
     ) {
-        let (tab_sem, host_sem) = self
+        let (host_sem, tab_sem) = self
             .tab_fetch_limits
             .entry(tab_id)
-            .or_insert_with(TabFetchConcurrency::new)
+            .or_default()
             .permits_for_host(host_key);
         let key = request_id.unwrap_or_else(|| {
             self.next_synth_fetch_key = self.next_synth_fetch_key.wrapping_add(1);
@@ -557,9 +544,9 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         });
         let state = Arc::clone(&self.state);
         let tx = self.bg_tx.clone();
+        let in_flight = Arc::clone(&self.in_flight_fetches);
         let handle = tokio::spawn(async move {
-            let _tab_permit = tab_sem.acquire_owned().await;
-            let _host_permit = host_sem.acquire_owned().await;
+            let _permits = crate::socket_adapter::acquire_fetch_permits(host_sem, tab_sem).await;
             if let Err(err) = state
                 .adapter()
                 .fetch_and_push_subresources(frame_id, batch)
@@ -569,16 +556,28 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                     "axp-browser live loop: subresource push(tab={tab_id}, frame={frame_id}) failed: {err}"
                 );
             }
+            if let Ok(mut guard) = in_flight.lock()
+                && let Some(map) = guard.get_mut(&tab_id)
+            {
+                map.remove(&key);
+                if map.is_empty() {
+                    guard.remove(&tab_id);
+                }
+            }
             let _ = tx.send(LiveBgEvent::SubresourcesReady {
                 tab_id,
                 frame_id,
                 document_epoch,
             });
         });
-        self.in_flight_fetches
-            .entry(tab_id)
-            .or_default()
-            .insert(key, handle.abort_handle());
+        if !handle.is_finished()
+            && let Ok(mut guard) = self.in_flight_fetches.lock()
+        {
+            guard
+                .entry(tab_id)
+                .or_default()
+                .insert(key, handle.abort_handle());
+        }
     }
 
     fn register_nav_cancel(&mut self, tab_id: u64, req_id: u64, cancel_tx: watch::Sender<bool>) {

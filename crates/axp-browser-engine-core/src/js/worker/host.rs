@@ -257,8 +257,10 @@ fn flush_worker_pending_fetches(
                 cache_hits.push((req.request_id, resp));
                 continue;
             }
+            let req_origin = crate::js::http_cache::origin_key_from_url(base.as_deref());
             match state.fetch_cache.resolve_or_build_pending(
                 base.as_deref(),
+                &req_origin,
                 &req.raw_url,
                 &req.method,
                 req.headers,

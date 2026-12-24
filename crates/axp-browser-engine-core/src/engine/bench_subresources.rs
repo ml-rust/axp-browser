@@ -302,6 +302,20 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         if (!is_script && !is_iframe) || (is_script && slot.attr("nomodule").is_some()) {
             continue;
         }
+        if is_iframe && let Some(srcdoc) = slot.attr("srcdoc") {
+            let (slot_index, generation) = (slot.slot_index, slot.generation);
+            let sandbox_attr = slot.attr("sandbox").map(str::to_owned);
+            let srcdoc_owned = srcdoc.to_owned();
+            queue_dynamic_srcdoc_iframe(
+                frame,
+                slot_index,
+                generation,
+                &srcdoc_owned,
+                sandbox_attr.as_deref(),
+                max_hints,
+            );
+            continue;
+        }
         let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
             if is_script {
                 let slot_index = slot.slot_index;
@@ -325,28 +339,51 @@ pub(super) fn discover_dynamic_dom_subresources(frame: &mut FrameState, max_hint
         }
         let (slot_index, generation, src_owned) =
             (slot.slot_index, slot.generation, src.to_owned());
-        let resolved = resolve_url_against_base(&frame.url, &src_owned);
-        if is_iframe {
-            queue_dynamic_iframe_hint(
-                frame,
-                slot_index,
-                generation,
-                &src_owned,
-                &resolved,
-                &mut newly_found,
-            );
-        } else if frame
-            .seen_subresource_urls
-            .insert(format!("script:{slot_index}:{generation}:{resolved}"))
-        {
-            newly_found.push(WireSubresourceHint::get(
-                WireSubresourceKind::Script,
-                src_owned,
-            ));
-        }
+        let sandbox_opaque =
+            is_iframe && crate::js::parse_iframe_sandbox_flags(slot.attr("sandbox")).0;
+        queue_dynamic_src_hint(
+            frame,
+            is_iframe,
+            slot_index,
+            generation,
+            src_owned,
+            sandbox_opaque,
+            &mut newly_found,
+        );
     }
     collect_nested_iframe_hints(frame, &mut newly_found);
     commit_dynamic_subresource_hints(frame, newly_found, max_hints, scan_epoch);
+}
+
+fn queue_dynamic_src_hint(
+    frame: &mut FrameState,
+    is_iframe: bool,
+    slot_index: u32,
+    generation: u32,
+    src_owned: String,
+    sandbox_opaque: bool,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    let resolved = resolve_url_against_base(&frame.url, &src_owned);
+    if is_iframe {
+        queue_dynamic_iframe_hint(
+            frame,
+            slot_index,
+            generation,
+            &src_owned,
+            &resolved,
+            sandbox_opaque,
+            newly_found,
+        );
+    } else if frame
+        .seen_subresource_urls
+        .insert(format!("script:{slot_index}:{generation}:{resolved}"))
+    {
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Script,
+            src_owned,
+        ));
+    }
 }
 
 fn commit_dynamic_subresource_hints(
@@ -374,12 +411,79 @@ fn commit_dynamic_subresource_hints(
     }
 }
 
+fn queue_dynamic_srcdoc_iframe(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    srcdoc: &str,
+    sandbox_attr: Option<&str>,
+    max_hints: usize,
+) {
+    let key = format!("srcdoc:{slot_index}:{generation}:{}", srcdoc.len());
+    let loaded = frame
+        .child_frames
+        .get(&slot_index)
+        .is_some_and(|c| c.generation == generation && c.loaded && c.url == "about:srcdoc");
+    let pending = frame
+        .pending_iframes
+        .get(&slot_index)
+        .is_some_and(|p| p.generation == generation && p.resolved_url == "about:srcdoc");
+    if loaded || pending || !frame.seen_subresource_urls.insert(key) {
+        return;
+    }
+    let (opaque_origin, allow_scripts) = crate::js::parse_iframe_sandbox_flags(sandbox_attr);
+    let child_dom = crate::dom::parse_html_chunked(srcdoc);
+    let base_url = frame.url.clone();
+    let (pending_script_urls, pending_script_order, import_map) = if allow_scripts {
+        let manifest = super::bench::collect_ordered_scripts(&child_dom, &base_url);
+        let im = std::sync::Arc::new(manifest.import_map);
+        let missing = super::subresource_ingest::collect_iframe_missing_scripts(
+            frame,
+            &im,
+            &manifest.entries,
+            &base_url,
+            max_hints,
+        );
+        (missing, manifest.entries, im)
+    } else {
+        (
+            std::collections::HashSet::new(),
+            Vec::new(),
+            std::sync::Arc::new(crate::js::ImportMap::default()),
+        )
+    };
+    frame.child_frames.insert(
+        slot_index,
+        crate::js::ChildFrameDoc {
+            dom: child_dom,
+            url: "about:srcdoc".to_owned(),
+            generation,
+            loaded: false,
+            write_buf: String::new(),
+            opaque_origin,
+            allow_scripts,
+            inherited_origin_url: Some(base_url),
+        },
+    );
+    frame.pending_iframes.insert(
+        slot_index,
+        super::frame_state::PendingIframeLoad {
+            generation,
+            resolved_url: "about:srcdoc".to_owned(),
+            pending_script_urls,
+            pending_script_order,
+            import_map,
+        },
+    );
+}
+
 fn queue_dynamic_iframe_hint(
     frame: &mut FrameState,
     slot_index: u32,
     generation: u32,
     src: &str,
     resolved: &str,
+    sandbox_opaque: bool,
     newly_found: &mut Vec<WireSubresourceHint>,
 ) {
     let no_frag = strip_url_fragment(resolved);
@@ -393,10 +497,11 @@ fn queue_dynamic_iframe_hint(
     let queued = has_document_hint(&frame.pending_tick_subresources, &frame.url, src, resolved)
         || has_document_hint(newly_found, &frame.url, src, resolved);
     if !loaded && !pending && !queued && frame.seen_subresource_urls.insert(key) {
-        newly_found.push(WireSubresourceHint::get(
-            WireSubresourceKind::Document,
-            src.to_owned(),
-        ));
+        let mut hint = WireSubresourceHint::get(WireSubresourceKind::Document, src.to_owned());
+        if sandbox_opaque {
+            hint.request_origin = Some("null".to_owned());
+        }
+        newly_found.push(hint);
     }
 }
 

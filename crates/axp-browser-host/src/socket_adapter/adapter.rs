@@ -92,7 +92,7 @@ pub struct SocketPairAdapter {
     pub(super) in_flight_fetches:
         Arc<std::sync::Mutex<HashMap<(u64, u64), tokio::task::AbortHandle>>>,
     pub(super) frame_fetch_limiters:
-        Arc<std::sync::Mutex<HashMap<u64, super::bench::FrameFetchLimiter>>>,
+        Arc<std::sync::Mutex<HashMap<u64, super::url_util::TabFetchLimiter>>>,
 }
 
 impl SocketPairAdapter {

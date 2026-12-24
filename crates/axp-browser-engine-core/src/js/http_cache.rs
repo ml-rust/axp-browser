@@ -425,6 +425,7 @@ impl FetchCacheStore {
     pub(crate) fn resolve_or_build_pending(
         &self,
         base_url: Option<&str>,
+        req_origin: &str,
         raw_url: &str,
         method: &str,
         headers: Vec<(String, String)>,
@@ -435,7 +436,6 @@ impl FetchCacheStore {
     ) -> Result<JsFetchResponse, Box<JsPendingFetch>> {
         let normalized_method = method.to_ascii_uppercase();
         let credentials_str = credentials.as_header_str();
-        let req_origin = origin_key_from_url(base_url);
         let resolved = base_url
             .and_then(|base| url::Url::parse(base).ok())
             .and_then(|base| base.join(raw_url).ok())
@@ -446,7 +446,7 @@ impl FetchCacheStore {
             cache_mode
         };
         if let Some(resp) = self.lookup_http_cache(
-            &req_origin,
+            req_origin,
             &normalized_method,
             raw_url,
             resolved.as_deref(),
@@ -460,7 +460,7 @@ impl FetchCacheStore {
             None
         } else {
             self.lookup_revalidation_etag(
-                &req_origin,
+                req_origin,
                 &normalized_method,
                 raw_url,
                 resolved.as_deref(),
@@ -479,7 +479,7 @@ impl FetchCacheStore {
             timeout_ms,
             cache_mode: effective_mode,
             revalidation_etag,
-            request_origin: (!req_origin.is_empty()).then_some(req_origin),
+            request_origin: (!req_origin.is_empty()).then(|| req_origin.to_owned()),
         }))
     }
 
@@ -925,6 +925,7 @@ mod tests {
         let pending = store
             .resolve_or_build_pending(
                 Some("http://example.test/page"),
+                "http://example.test",
                 "/r",
                 "GET",
                 vec![("If-None-Match".to_owned(), "\"v1\"".to_owned())],

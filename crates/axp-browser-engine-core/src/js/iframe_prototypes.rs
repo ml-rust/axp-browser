@@ -196,6 +196,28 @@ pub(crate) fn parent_window_handles(vm: &Vm) -> Option<(JsValue, JsValue, JsValu
     ))
 }
 
+/// Return the names of all current globals that are NOT in the startup built-in list.
+pub(crate) fn non_builtin_global_names(vm: &mut Vm) -> Vec<String> {
+    let Some(root) = get_vm_data::<PristinePrototypesRoot>(vm).map(|r| r.0) else {
+        return Vec::new();
+    };
+    let Some((window_obj, native_fn, builtins)) =
+        vm.host_data::<PristinePrototypes>(root).and_then(|s| {
+            Some((
+                s.window_obj?,
+                s.native_get_own_prop_names,
+                s.builtin_names.clone(),
+            ))
+        })
+    else {
+        return Vec::new();
+    };
+    collect_all_global_names(vm, window_obj, native_fn)
+        .into_iter()
+        .filter(|name| !builtins.contains(name))
+        .collect()
+}
+
 /// Record the names of all built-in globals at startup before any page scripts run.
 pub(crate) fn record_builtin_global_names(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     let root = ensure_pristine_prototypes_root(vm)?;

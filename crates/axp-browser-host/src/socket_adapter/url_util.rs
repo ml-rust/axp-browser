@@ -288,11 +288,70 @@ pub(crate) fn prepare_subresource_request_headers(
 }
 
 pub(crate) const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
+/// Maximum concurrent HTTP/1.1 subresource requests per origin/host per tab.
+pub(crate) const MAX_CONCURRENT_PER_HOST: usize = 6;
+/// Maximum concurrent subresource requests per tab across all hosts.
+pub(crate) const MAX_CONCURRENT_PER_TAB: usize = 64;
+
+/// Shared per-tab and per-host concurrency limiter.
+///
+/// Always acquire the host permit BEFORE the tab permit so slow requests to one
+/// host never exhaust tab permits for other hosts.
+#[derive(Clone)]
+pub(crate) struct TabFetchLimiter {
+    tab_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    host_sems: std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>,
+}
+
+impl Default for TabFetchLimiter {
+    fn default() -> Self {
+        Self {
+            tab_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_TAB)),
+            host_sems: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl TabFetchLimiter {
+    /// Return `(host_sem, tab_sem)` for `host_key`. Acquire `host_sem` first.
+    pub(crate) fn permits_for_host(
+        &mut self,
+        host_key: &str,
+    ) -> (
+        std::sync::Arc<tokio::sync::Semaphore>,
+        std::sync::Arc<tokio::sync::Semaphore>,
+    ) {
+        let host_sem = std::sync::Arc::clone(
+            self.host_sems
+                .entry(host_key.to_owned())
+                .or_insert_with(|| {
+                    std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_HOST))
+                }),
+        );
+        (host_sem, std::sync::Arc::clone(&self.tab_sem))
+    }
+}
+
+/// Acquire the per-host permit first, then the per-tab permit, preventing one slow host
+/// from starving other hosts in the same tab.
+pub(crate) async fn acquire_fetch_permits(
+    host_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    tab_sem: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Option<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+)> {
+    let host_permit = host_sem.acquire_owned().await.ok()?;
+    let tab_permit = tab_sem.acquire_owned().await.ok()?;
+    Some((host_permit, tab_permit))
+}
 
 pub(crate) struct FetchedSubresource {
     pub(crate) request_id: Option<u64>,
     pub(crate) kind: axp_browser_ipc::WireSubresourceKind,
     pub(crate) raw_url: String,
+    pub(crate) final_url: Option<String>,
+    pub(crate) sandboxed: bool,
     pub(crate) status: u16,
     pub(crate) content_type: Option<String>,
     pub(crate) headers: Vec<(String, String)>,
@@ -316,6 +375,8 @@ pub(crate) fn failed_fetch_subresource(
         request_id,
         kind: axp_browser_ipc::WireSubresourceKind::Fetch,
         raw_url,
+        final_url: None,
+        sandboxed: false,
         status: 0,
         content_type: None,
         headers: Vec::new(),
@@ -333,6 +394,8 @@ pub(crate) fn failed_script_subresource(raw_url: String, status: u16) -> Fetched
         request_id: None,
         kind: axp_browser_ipc::WireSubresourceKind::Script,
         raw_url,
+        final_url: None,
+        sandboxed: false,
         status,
         content_type: None,
         headers: Vec::new(),
@@ -398,6 +461,11 @@ pub(crate) fn build_subresource_headers(
         ("x-axp-kind".to_owned(), kind_str.to_owned()),
         ("x-axp-frame-id".to_owned(), frame_id.to_string()),
     ];
+    if let Some(ref fu) = item.final_url
+        && !fu.is_empty()
+    {
+        headers.push(("x-axp-final-url".to_owned(), fu.clone()));
+    }
     if let Some(req_id) = item.request_id {
         headers.push(("x-axp-request-id".to_owned(), req_id.to_string()));
     }

@@ -340,7 +340,7 @@ pub(crate) struct SavedWindowGlobals {
     prev_doc_id: Option<u32>,
     target_doc_id: Option<u32>,
     prev_base_url: Option<String>,
-    fixed: [(&'static str, Option<JsValue>); 5],
+    fixed: [(&'static str, Option<JsValue>); 9],
     target_child_win: Option<Handle>,
     extra: Vec<ExtraGlobalEntry>,
     gc_root_mark: usize,
@@ -385,7 +385,11 @@ fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<Cow<'static, str>> 
         .collect()
 }
 
-fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> {
+fn collect_swap_extras(
+    vm: &mut Vm,
+    child_win: Handle,
+    hide_parent_globals: bool,
+) -> Vec<ExtraGlobalEntry> {
     let child_keys = collect_child_win_keys(vm, child_win);
     let mut extra = Vec::with_capacity(child_keys.len() + PATCHABLE_GLOBALS.len());
     let mut seen_patchable = [false; PATCHABLE_GLOBALS.len()];
@@ -418,6 +422,28 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
                 write_back: !is_fixed_child_prop(key),
                 is_decl: false,
             });
+        }
+    }
+    // Hide parent-defined non-builtin globals in cross-origin / sandboxed iframes so bare
+    // identifiers in the iframe cannot reach parent variables or functions.
+    if hide_parent_globals {
+        let existing: std::collections::HashSet<String> =
+            extra.iter().map(|e| e.key.to_string()).collect();
+        for name in crate::js::iframe_prototypes::non_builtin_global_names(vm) {
+            if name.starts_with("__axp_") || is_fixed_child_prop(&name) || existing.contains(&name)
+            {
+                continue;
+            }
+            if let Some(prev) = vm.get_global(&name).filter(|v| !v.is_undefined()) {
+                vm.remove_global(&name);
+                extra.push(ExtraGlobalEntry {
+                    key: Cow::Owned(name),
+                    prev: Some(prev),
+                    pushed: None,
+                    write_back: true,
+                    is_decl: false,
+                });
+            }
         }
     }
     extra
@@ -460,20 +486,11 @@ pub(crate) fn swap_window_globals(
     let (prev_doc_id, prev_base_url, replaced_id) = with_bridge(vm, |state| {
         let prev_base_url = state.base_url.clone();
         let mut replaced_id = None;
-        if let Some(id) = target_doc_id {
-            if let Some(g) = state.child_frames.get(&id).map(|c| c.generation)
-                && ensure_child_frame_doc(state, id, g)
-            {
-                replaced_id = Some(id);
-            }
-            if let Some(child_url) = state
-                .child_frames
-                .get(&id)
-                .map(|c| c.url.as_str())
-                .filter(|u| !u.is_empty())
-            {
-                state.base_url = Some(child_url.to_owned());
-            }
+        if let Some(id) = target_doc_id
+            && let Some(g) = state.child_frames.get(&id).map(|c| c.generation)
+            && ensure_child_frame_doc(state, id, g)
+        {
+            replaced_id = Some(id);
         }
         (
             swap_active_doc(state, target_doc_id),
@@ -488,27 +505,58 @@ pub(crate) fn swap_window_globals(
         ensure_pristine_prototypes_snapshot(vm, doc_id)?;
     }
     let gc_root_mark = save_gc_roots(vm);
-    let fixed =
-        ["document", "location", "window", "self", "globalThis"].map(|k| (k, vm.get_global(k)));
+    let fixed = [
+        "document",
+        "location",
+        "window",
+        "self",
+        "globalThis",
+        "parent",
+        "top",
+        "frameElement",
+        "frames",
+    ]
+    .map(|k| (k, vm.get_global(k)));
     for &(_, prev) in &fixed {
         if let Some(v) = prev {
             push_gc_root(vm, v);
         }
     }
+    let unwrapped_target = unwrap_window_target(vm, target_win);
+    let (target_parent, target_top, target_frame_el) = if target_doc_id.is_some()
+        && let Some(cw) = unwrapped_target
+    {
+        (
+            get_prop(vm, cw, "parent").unwrap_or(target_win),
+            get_prop(vm, cw, "top").unwrap_or(target_win),
+            get_prop(vm, cw, "frameElement").unwrap_or_else(|_| JsValue::null()),
+        )
+    } else {
+        (target_win, target_win, JsValue::null())
+    };
     for (k, v) in [
         ("document", target_doc),
         ("location", target_loc),
         ("window", target_win),
         ("self", target_win),
         ("globalThis", target_win),
+        ("parent", target_parent),
+        ("top", target_top),
+        ("frameElement", target_frame_el),
+        ("frames", target_win),
     ] {
         vm.set_global(k, v);
     }
     let (target_child_win, extra) = if let Some(doc_id) = target_doc_id
         && prev_doc_id != Some(doc_id)
     {
+        let hide_parent_globals =
+            !with_bridge(vm, |st| st.is_same_origin_docs(None, Some(doc_id))).unwrap_or(true);
         match unwrap_window_target(vm, target_win) {
-            Some(child_win) => (Some(child_win), collect_swap_extras(vm, child_win)),
+            Some(child_win) => (
+                Some(child_win),
+                collect_swap_extras(vm, child_win, hide_parent_globals),
+            ),
             None => (None, Vec::new()),
         }
     } else {

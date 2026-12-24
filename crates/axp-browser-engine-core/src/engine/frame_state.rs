@@ -198,6 +198,7 @@ pub(super) struct BuiltDocumentState {
     pub(super) missing_module_urls: Vec<String>,
     pub(super) canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     pub(super) pending_navigation: Option<(String, bool)>,
+    pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) js_actor: Option<JsRealmActor>,
 }
 
@@ -216,7 +217,7 @@ pub(super) fn build_document_state(
     let has_scripts =
         !defer_scripts && (!collect_script_items(&dom).is_empty() || has_body_onload_attr(&dom));
     let script_start = std::time::Instant::now();
-    let (outcome, last_script_error, js_actor) = if has_scripts {
+    let (outcome, last_script_error, child_frames, js_actor) = if has_scripts {
         let mut actor = JsRealmActor::new(document_epoch);
         let turn_state = TurnState {
             dom: std::mem::take(&mut dom),
@@ -238,9 +239,14 @@ pub(super) fn build_document_state(
         dom = returned.dom;
         *local_storage = returned.local_storage;
         *session_storage = returned.session_storage;
-        (outcome, err.map(|e| e.to_string()), Some(actor))
+        (
+            outcome,
+            err.map(|e| e.to_string()),
+            returned.child_frames,
+            Some(actor),
+        )
     } else {
-        (JsRunOutcome::default(), None, None)
+        (JsRunOutcome::default(), None, HashMap::new(), None)
     };
     let script_us = if has_scripts {
         elapsed_us(script_start)
@@ -270,6 +276,7 @@ pub(super) fn build_document_state(
         pending_navigation: outcome
             .pending_navigation_url
             .map(|u| (u, outcome.pending_navigation_replace)),
+        child_frames,
         js_actor,
     }
 }
@@ -318,7 +325,13 @@ pub(super) fn discover_subresource_hints(
         {
             continue;
         }
-        hints.push(WireSubresourceHint::get(kind, trimmed.to_owned()));
+        let mut hint = WireSubresourceHint::get(kind, trimmed.to_owned());
+        if kind == WireSubresourceKind::Document
+            && crate::js::parse_iframe_sandbox_flags(slot.attr("sandbox")).0
+        {
+            hint.request_origin = Some("null".to_owned());
+        }
+        hints.push(hint);
         if hints.len() >= max_hints {
             break;
         }

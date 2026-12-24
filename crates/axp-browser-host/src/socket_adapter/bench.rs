@@ -1,7 +1,7 @@
 //! Host-side benchmark-mode RPC helpers and multi-round subresource draining
 //! for [`SocketPairAdapter`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,43 +12,13 @@ use axp_browser_ipc::{
 
 use super::adapter::SocketPairAdapter;
 use super::net_bridge::{
-    FetchedSubresource, MAX_BENCH_SUBRESOURCE_BYTES, MAX_CONCURRENT_PER_HOST,
-    MAX_CONCURRENT_PER_TAB, MAX_SUBRESOURCE_BYTES, build_subresource_headers,
-    failed_fetch_subresource, fetch_page_subresources_streaming, fetch_single_hint,
-    host_key_for_url,
+    FetchedSubresource, MAX_BENCH_SUBRESOURCE_BYTES, MAX_SUBRESOURCE_BYTES,
+    build_subresource_headers, failed_fetch_subresource, fetch_page_subresources_streaming,
+    fetch_single_hint, host_key_for_url,
 };
+use super::url_util::{TabFetchLimiter, acquire_fetch_permits};
 use super::wire_codec::unexpected_or_error;
 use crate::error::HostError;
-
-/// Per-frame/tab concurrency limiter enforcing 6 concurrent requests per host and 64 per tab.
-#[derive(Clone)]
-pub(super) struct FrameFetchLimiter {
-    tab_sem: Arc<tokio::sync::Semaphore>,
-    host_sems: HashMap<String, Arc<tokio::sync::Semaphore>>,
-}
-
-impl Default for FrameFetchLimiter {
-    fn default() -> Self {
-        Self {
-            tab_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_TAB)),
-            host_sems: HashMap::new(),
-        }
-    }
-}
-
-impl FrameFetchLimiter {
-    fn permits_for_host(
-        &mut self,
-        host_key: &str,
-    ) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
-        let host_sem = Arc::clone(
-            self.host_sems
-                .entry(host_key.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_HOST))),
-        );
-        (Arc::clone(&self.tab_sem), host_sem)
-    }
-}
 
 /// Maximum multi-round subresource fetch iterations per [`SocketPairAdapter::drain_subresources`] call.
 pub const MAX_SUBRESOURCE_ROUNDS: usize = 32;
@@ -385,6 +355,12 @@ impl SocketPairAdapter {
         }
     }
 
+    pub(super) async fn record_committed_opaque_origin(&self, frame_id: u64) {
+        if let Some(meta) = self.state.lock().await.frames.get_mut(&frame_id) {
+            meta.committed_origins.insert("null".to_owned());
+        }
+    }
+
     /// Spawn each `Fetch` hint as an independent, cancellable background task enforcing
     /// per-tab (64) and per-host (6) concurrency and streaming each response immediately.
     /// Returns a `Notify` signalled once all hints in this batch finish.
@@ -409,16 +385,11 @@ impl SocketPairAdapter {
         let remaining = Arc::new(AtomicUsize::new(hints.len()));
         for hint in hints {
             let host_key = host_key_for_url(&base_url, &hint.raw_url);
-            let (tab_sem, host_sem) = self
+            let (host_sem, tab_sem) = self
                 .frame_fetch_limiters
                 .lock()
                 .map(|mut map| map.entry(frame_id).or_default().permits_for_host(&host_key))
-                .unwrap_or_else(|_| {
-                    (
-                        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_TAB)),
-                        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PER_HOST)),
-                    )
-                });
+                .unwrap_or_else(|_| TabFetchLimiter::default().permits_for_host(&host_key));
             let adapter = self.clone();
             let client_c = client.clone();
             let base_c = base_url.clone();
@@ -429,8 +400,7 @@ impl SocketPairAdapter {
                 self.next_stream_id.fetch_add(1, Ordering::Relaxed) | (1u64 << 63)
             });
             let handle = tokio::spawn(async move {
-                let _tab_permit = tab_sem.acquire_owned().await;
-                let _host_permit = host_sem.acquire_owned().await;
+                let _permits = acquire_fetch_permits(host_sem, tab_sem).await;
                 let item = fetch_single_hint(
                     &client_c,
                     &base_c,
@@ -490,13 +460,22 @@ impl SocketPairAdapter {
         base_url: &str,
         item: &FetchedSubresource,
     ) -> bool {
-        if item.kind == WireSubresourceKind::Document
-            && (200..300).contains(&item.status)
-            && let Some(resolved) =
-                super::net_bridge::resolve_subresource_url(base_url, &item.raw_url)
-        {
-            self.record_committed_frame_origin(frame_id, &resolved)
-                .await;
+        if item.kind == WireSubresourceKind::Document && (200..300).contains(&item.status) {
+            if item.sandboxed {
+                self.record_committed_opaque_origin(frame_id).await;
+            } else {
+                let effective = item
+                    .final_url
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        super::net_bridge::resolve_subresource_url(base_url, &item.raw_url)
+                    });
+                if let Some(url) = effective {
+                    self.record_committed_frame_origin(frame_id, &url).await;
+                }
+            }
         }
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let headers = build_subresource_headers(item, frame_id);

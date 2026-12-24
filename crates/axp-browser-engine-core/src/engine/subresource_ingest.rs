@@ -3,27 +3,23 @@
 
 use std::sync::Arc;
 
-use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 use url::Url;
 
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
-use crate::js::{
-    ChildFrameDoc, JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState,
-    parse_static_module_imports,
-};
+use crate::js::{ChildFrameDoc, JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState};
 use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
-use super::bench::{
-    PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url, queue_module_static_imports,
-};
+use super::bench::{collect_ordered_scripts, is_tracked_script_url, queue_module_static_imports};
 use super::frame_state::{
     PendingIframeLoad, SubresourceKind, append_external_stylesheet, append_pending_fetch_hints,
     apply_script_to_frame, apply_turn_side_effects, classify_subresource, diff_local_storage,
     is_module_script_url, normalized_origin, parse_fetch_subresource_meta, replay_document_scripts,
     target_frame_id,
 };
+pub(super) use super::iframe_ingest::collect_iframe_missing_scripts;
+use super::iframe_ingest::{collect_iframe_scripts, mark_iframe_script_completed};
 use super::renderer::CoreRenderer;
 
 impl CoreRenderer {
@@ -370,55 +366,65 @@ impl CoreRenderer {
         else {
             return Vec::new();
         };
+        let final_url_header = completed.headers.iter().find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("x-axp-final-url")
+                .then(|| v.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
         let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
+        let effective_base_url = final_url_header.unwrap_or_else(|| resolved_url.clone());
         let resolved_no_frag = strip_url_fragment(&resolved_url);
         let raw_no_frag = strip_url_fragment(&raw_url);
-        let matching_slots: Vec<(u32, u32, String)> = frame
-            .dom
-            .iter_slots()
-            .filter_map(|slot| {
-                if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe"))
-                    || !frame.dom.is_connected(slot.slot_index)
-                {
-                    return None;
-                }
-                let src = slot.attr("src")?.trim();
-                let is_blob = src
-                    .get(..5)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
-                if src.is_empty() || src.eq_ignore_ascii_case("about:blank") || is_blob {
-                    return None;
-                }
-                let slot_resolved = resolve_url_against_base(&frame.url, src);
-                (strip_url_fragment(&slot_resolved) == resolved_no_frag
-                    || strip_url_fragment(src) == raw_no_frag)
-                    .then_some((slot.slot_index, slot.generation, slot_resolved))
-            })
-            .collect();
+        let matching_slots = super::iframe_ingest::collect_matching_iframe_slots(
+            frame,
+            resolved_no_frag,
+            raw_no_frag,
+        );
 
-        for (iframe_slot, generation, slot_resolved) in matching_slots {
+        let effective_no_frag = strip_url_fragment(&effective_base_url);
+        for (iframe_slot, generation, slot_resolved, sandbox_attr) in matching_slots {
             let loaded = frame.child_frames.get(&iframe_slot).is_some_and(|c| {
                 c.generation == generation
                     && c.loaded
-                    && strip_url_fragment(&c.url) == resolved_no_frag
+                    && (strip_url_fragment(&c.url) == resolved_no_frag
+                        || strip_url_fragment(&c.url) == effective_no_frag)
             });
             let pending = frame.pending_iframes.get(&iframe_slot).is_some_and(|p| {
                 p.generation == generation
-                    && strip_url_fragment(&p.resolved_url) == resolved_no_frag
+                    && (strip_url_fragment(&p.resolved_url) == resolved_no_frag
+                        || strip_url_fragment(&p.resolved_url) == effective_no_frag)
             });
             if loaded || pending {
                 continue;
             }
-            let effective_url = if !resolved_url.contains('#')
+            let effective_url = if !effective_base_url.contains('#')
                 && let Some(frag_idx) = slot_resolved.find('#')
             {
-                format!("{resolved_url}{}", &slot_resolved[frag_idx..])
+                format!("{effective_base_url}{}", &slot_resolved[frag_idx..])
             } else {
-                resolved_url.clone()
+                effective_base_url.clone()
             };
+            let (opaque_origin, allow_scripts) =
+                crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
             let child_dom = parse_html_chunked(html);
-            let manifest = collect_ordered_scripts(&child_dom, &effective_url);
-            let iframe_import_map = Arc::new(manifest.import_map);
+            let (missing_scripts, pending_script_order, iframe_import_map) = if allow_scripts {
+                let manifest = collect_ordered_scripts(&child_dom, &effective_url);
+                let im = Arc::new(manifest.import_map);
+                let missing = collect_iframe_missing_scripts(
+                    frame,
+                    &im,
+                    &manifest.entries,
+                    &effective_url,
+                    max_hints,
+                );
+                (missing, manifest.entries, im)
+            } else {
+                (
+                    std::collections::HashSet::new(),
+                    Vec::new(),
+                    Arc::new(crate::js::ImportMap::default()),
+                )
+            };
             frame.child_frames.insert(
                 iframe_slot,
                 ChildFrameDoc {
@@ -427,14 +433,10 @@ impl CoreRenderer {
                     generation,
                     loaded: false,
                     write_buf: String::new(),
+                    opaque_origin,
+                    allow_scripts,
+                    inherited_origin_url: None,
                 },
-            );
-            let missing_scripts = collect_iframe_missing_scripts(
-                frame,
-                &iframe_import_map,
-                &manifest.entries,
-                &effective_url,
-                max_hints,
             );
             frame.pending_iframes.insert(
                 iframe_slot,
@@ -442,7 +444,7 @@ impl CoreRenderer {
                     generation,
                     resolved_url: effective_url,
                     pending_script_urls: missing_scripts,
-                    pending_script_order: manifest.entries,
+                    pending_script_order,
                     import_map: iframe_import_map,
                 },
             );
@@ -450,7 +452,10 @@ impl CoreRenderer {
         self.try_finalize_pending_iframes(frame_id)
     }
 
-    fn try_finalize_pending_iframes(&mut self, frame_id: u64) -> Vec<(String, Option<String>)> {
+    pub(super) fn try_finalize_pending_iframes(
+        &mut self,
+        frame_id: u64,
+    ) -> Vec<(String, Option<String>)> {
         let limits = self.active_js_limits();
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
@@ -546,237 +551,6 @@ impl CoreRenderer {
         }
         diff_local_storage(&before_storage, local_storage)
     }
-}
-
-fn collect_iframe_missing_scripts(
-    frame: &mut super::frame_state::FrameState,
-    import_map: &crate::js::ImportMap,
-    entries: &[PendingScriptEntry],
-    iframe_url: &str,
-    max_hints: usize,
-) -> std::collections::HashSet<String> {
-    let mut missing = std::collections::HashSet::new();
-    let mut new_hints = Vec::new();
-    let budget = max_hints.saturating_sub(frame.pending_tick_subresources.len());
-    for entry in entries {
-        match entry {
-            PendingScriptEntry::ExternalModule { resolved_url, .. } => {
-                if let Some(src) = frame
-                    .module_sources
-                    .get(resolved_url)
-                    .map(|m| m.source.clone())
-                {
-                    let rem = budget.saturating_sub(new_hints.len());
-                    queue_iframe_module_imports(
-                        import_map,
-                        &frame.module_sources,
-                        &mut frame.seen_subresource_urls,
-                        &mut missing,
-                        &mut new_hints,
-                        resolved_url,
-                        &src,
-                        rem,
-                    );
-                } else {
-                    push_missing_script(
-                        resolved_url,
-                        &mut missing,
-                        &mut frame.seen_subresource_urls,
-                        &mut new_hints,
-                        budget,
-                    );
-                }
-            }
-            PendingScriptEntry::ExternalClassic { resolved_url, .. }
-            | PendingScriptEntry::ExternalDefer { resolved_url, .. } => {
-                if !frame.script_sources.contains_key(resolved_url) {
-                    push_missing_script(
-                        resolved_url,
-                        &mut missing,
-                        &mut frame.seen_subresource_urls,
-                        &mut new_hints,
-                        budget,
-                    );
-                }
-            }
-            PendingScriptEntry::InlineModule(src) => {
-                let rem = budget.saturating_sub(new_hints.len());
-                queue_iframe_module_imports(
-                    import_map,
-                    &frame.module_sources,
-                    &mut frame.seen_subresource_urls,
-                    &mut missing,
-                    &mut new_hints,
-                    iframe_url,
-                    src,
-                    rem,
-                );
-            }
-            PendingScriptEntry::InlineClassic(_) | PendingScriptEntry::ImportMap(_) => {}
-        }
-    }
-    frame.pending_tick_subresources.extend(new_hints);
-    missing
-}
-
-fn push_missing_script(
-    url: &str,
-    missing: &mut std::collections::HashSet<String>,
-    seen: &mut std::collections::HashSet<String>,
-    new_hints: &mut Vec<WireSubresourceHint>,
-    budget: usize,
-) {
-    if new_hints.len() < budget && !missing.contains(url) && seen.insert(url.to_owned()) {
-        missing.insert(url.to_owned());
-        new_hints.push(WireSubresourceHint::get(
-            WireSubresourceKind::Script,
-            url.to_owned(),
-        ));
-    }
-}
-
-fn mark_iframe_script_completed(
-    frame: &mut crate::engine::frame_state::FrameState,
-    resolved: &str,
-    raw_url: &str,
-    source: &str,
-    max_hints: usize,
-) -> bool {
-    let mut iframe_tracked = false;
-    let mut queues: Vec<(u32, String)> = Vec::new();
-    for (&slot, pending) in &mut frame.pending_iframes {
-        if pending.pending_script_urls.remove(resolved)
-            || pending.pending_script_urls.remove(raw_url)
-        {
-            iframe_tracked = true;
-            if !is_classic_iframe_entry(&pending.pending_script_order, raw_url, resolved) {
-                queues.push((slot, resolved.to_owned()));
-            }
-        }
-    }
-    for (slot, mod_url) in queues {
-        let mut new_hints = Vec::new();
-        if let Some(pending) = frame.pending_iframes.get_mut(&slot) {
-            queue_iframe_module_imports(
-                &pending.import_map,
-                &frame.module_sources,
-                &mut frame.seen_subresource_urls,
-                &mut pending.pending_script_urls,
-                &mut new_hints,
-                &mod_url,
-                source,
-                max_hints.saturating_sub(frame.pending_tick_subresources.len()),
-            );
-        }
-        frame.pending_tick_subresources.extend(new_hints);
-    }
-    iframe_tracked
-}
-
-fn is_classic_iframe_entry(
-    entries: &[PendingScriptEntry],
-    raw_url: &str,
-    resolved_url: &str,
-) -> bool {
-    entries.iter().any(|entry| match entry {
-        PendingScriptEntry::ExternalClassic {
-            raw_url: r,
-            resolved_url: res,
-        }
-        | PendingScriptEntry::ExternalDefer {
-            raw_url: r,
-            resolved_url: res,
-        } => r == raw_url || res == resolved_url,
-        _ => false,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn queue_iframe_module_imports(
-    import_map: &crate::js::ImportMap,
-    module_sources: &std::collections::HashMap<String, ModuleFetchResponse>,
-    seen_urls: &mut std::collections::HashSet<String>,
-    pending_urls: &mut std::collections::HashSet<String>,
-    new_hints: &mut Vec<WireSubresourceHint>,
-    root_url: &str,
-    root_source: &str,
-    hint_budget: usize,
-) {
-    let mut visited = std::collections::HashSet::new();
-    let mut stack = vec![(root_url.to_owned(), root_source.to_owned())];
-    while let Some((mod_url, src)) = stack.pop() {
-        if !visited.insert(mod_url.clone()) {
-            continue;
-        }
-        for spec in parse_static_module_imports(&src) {
-            let Some(resolved) = import_map.resolve(&spec, Some(&mod_url)) else {
-                continue;
-            };
-            if let Some(cached) = module_sources.get(&resolved) {
-                if !visited.contains(&resolved) {
-                    stack.push((resolved, cached.source.clone()));
-                }
-                continue;
-            }
-            pending_urls.insert(resolved.clone());
-            if new_hints.len() < hint_budget && seen_urls.insert(resolved.clone()) {
-                new_hints.push(WireSubresourceHint::get(
-                    WireSubresourceKind::Script,
-                    resolved,
-                ));
-            }
-        }
-    }
-}
-
-fn collect_iframe_scripts(
-    frame: &super::frame_state::FrameState,
-    iframe_url: &str,
-    entries: Vec<PendingScriptEntry>,
-) -> (Vec<String>, Vec<(String, String)>) {
-    let mut classic = Vec::new();
-    let mut modules = Vec::new();
-    for entry in entries {
-        match entry {
-            PendingScriptEntry::InlineClassic(src) => {
-                classic.push(src);
-            }
-            PendingScriptEntry::InlineModule(src) => {
-                modules.push((iframe_url.to_owned(), src));
-            }
-            PendingScriptEntry::ExternalClassic {
-                raw_url,
-                resolved_url,
-            }
-            | PendingScriptEntry::ExternalDefer {
-                raw_url,
-                resolved_url,
-            } => {
-                if let Some(src) = frame
-                    .script_sources
-                    .get(&resolved_url)
-                    .or_else(|| frame.script_sources.get(&raw_url))
-                {
-                    classic.push(src.clone());
-                }
-            }
-            PendingScriptEntry::ExternalModule {
-                raw_url,
-                resolved_url,
-            } => {
-                if let Some(src) = frame
-                    .module_sources
-                    .get(&resolved_url)
-                    .or_else(|| frame.module_sources.get(&raw_url))
-                    .map(|m| m.source.clone())
-                {
-                    modules.push((resolved_url, src));
-                }
-            }
-            PendingScriptEntry::ImportMap(_) => {}
-        }
-    }
-    (classic, modules)
 }
 
 /// Resolve `raw` against `base_url` if possible, falling back to `raw`.

@@ -57,7 +57,14 @@ fn build_storage_object(vm: &mut Vm, kind: StorageKind) -> EcmaResult<Handle> {
     Ok(obj)
 }
 
-fn read_storage_kind(vm: &Vm, this: JsValue) -> EcmaResult<StorageKind> {
+fn read_storage_kind(vm: &mut Vm, this: JsValue) -> EcmaResult<StorageKind> {
+    if with_bridge(vm, |state| state.active_doc_is_opaque())? {
+        return Err(throw_dom_exception(
+            vm,
+            "SecurityError",
+            "Access to storage is denied for an opaque-origin document.",
+        ));
+    }
     get_this_data::<StorageKind>(vm, this)
         .cloned()
         .ok_or_else(|| type_error("invalid Storage receiver"))
@@ -84,7 +91,10 @@ fn storage_get_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn current_document_url(state: &DomBridgeState) -> String {
-    state.base_url.clone().unwrap_or_default()
+    state
+        .document_base_url_for(state.active_doc)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn dispatch_storage_event(

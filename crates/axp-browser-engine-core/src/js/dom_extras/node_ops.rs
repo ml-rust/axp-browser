@@ -186,6 +186,9 @@ pub(crate) fn document_create_html_document(
                 generation: 0,
                 loaded: true,
                 write_buf: String::new(),
+                opaque_origin: false,
+                allow_scripts: true,
+                inherited_origin_url: None,
             },
         );
         (id, state.active_doc)
@@ -275,6 +278,9 @@ pub(crate) fn document_create_document(
                 generation: 0,
                 loaded: true,
                 write_buf: String::new(),
+                opaque_origin: false,
+                allow_scripts: true,
+                inherited_origin_url: None,
             },
         );
         (id, state.active_doc)

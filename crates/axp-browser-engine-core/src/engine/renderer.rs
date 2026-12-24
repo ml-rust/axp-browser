@@ -379,7 +379,7 @@ impl CoreRenderer {
             completed_script_slots: std::collections::HashSet::new(),
             pending_tick_subresources: prep.overflow_subresources,
             pending_cancelled_fetch_ids: Vec::new(),
-            child_frames: HashMap::new(),
+            child_frames: prep.built.child_frames,
             pending_iframes: HashMap::new(),
             initial_html: prep.initial_html,
             replay_local_storage: prep.replay_local_storage,

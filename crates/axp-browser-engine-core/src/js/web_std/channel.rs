@@ -2,15 +2,16 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use ecmar::heap::TypedArrayKind;
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::heap::CellRef;
+use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_accessor, define_method, define_readonly_prop, get_prop,
     get_this_data, get_this_data_mut, get_vm_data, install_host_data_object, js_null, js_str,
-    js_undef, range_error, set_prop, set_vm_data, type_error,
+    js_undef, range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
 
@@ -204,7 +205,7 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     let Some(peer) = peer else {
         return Ok(js_undef());
     };
-    let cloned = structured_clone_value(vm, arg(args, 0), 0)?;
+    let cloned = structured_clone_with_transfer(vm, arg(args, 0), arg(args, 1))?;
     let root = ensure_message_port_queue(vm)?;
     let Some(q) = vm.host_data_mut::<MessagePortQueue>(root) else {
         return Ok(js_undef());
@@ -276,32 +277,141 @@ fn deliver_port_msg_inner(
     Ok(js_undef())
 }
 
-fn structured_clone_value(vm: &mut Vm, val: JsValue, depth: usize) -> EcmaResult<JsValue> {
-    if depth > 32 {
-        return Err(type_error("DataCloneError: max clone depth exceeded"));
+fn data_clone_error(vm: &mut Vm, msg: &str) -> ecmar::EcmaError {
+    throw_dom_exception(vm, "DataCloneError", msg)
+}
+
+fn parse_transfer_list(vm: &mut Vm, transfer_val: JsValue) -> EcmaResult<Vec<Handle>> {
+    if transfer_val.is_nullish() {
+        return Ok(Vec::new());
+    }
+    let Some(h) = transfer_val.as_handle() else {
+        return Err(type_error(
+            "Transfer list must be an array of transferables.",
+        ));
+    };
+    let items: Vec<JsValue> = if let Some(arr) = vm.heap.array(h) {
+        arr.to_vec()
+    } else {
+        return Err(type_error(
+            "Transfer list must be an array of transferables.",
+        ));
+    };
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(th) = item.as_handle() else {
+            return Err(data_clone_error(vm, "Value could not be transferred."));
+        };
+        let Some(ab) = vm.heap.array_buffer(th) else {
+            return Err(data_clone_error(
+                vm,
+                "Object in transfer list is not transferable.",
+            ));
+        };
+        if ab.detached {
+            return Err(data_clone_error(
+                vm,
+                "ArrayBuffer in transfer list is already detached.",
+            ));
+        }
+        if !seen.insert(th) {
+            return Err(data_clone_error(
+                vm,
+                "Duplicate transferable in transfer list.",
+            ));
+        }
+        out.push(th);
+    }
+    Ok(out)
+}
+
+fn clone_array_buffer(
+    vm: &mut Vm,
+    handle: Handle,
+    transfer_set: &HashSet<Handle>,
+    memo: &mut HashMap<Handle, JsValue>,
+) -> EcmaResult<JsValue> {
+    if let Some(&existing) = memo.get(&handle) {
+        return Ok(existing);
+    }
+    let detached = vm.heap.array_buffer(handle).is_some_and(|ab| ab.detached);
+    if detached {
+        return Err(data_clone_error(vm, "Cannot clone a detached ArrayBuffer."));
+    }
+    let bytes = vm
+        .heap
+        .array_buffer(handle)
+        .map(|ab| ab.data.clone())
+        .unwrap_or_default();
+    if transfer_set.contains(&handle) {
+        vm.detach_array_buffer(JsValue::from_handle(handle))?;
+    }
+    let cloned = JsValue::from_handle(alloc_array_buffer(vm, bytes)?);
+    memo.insert(handle, cloned);
+    Ok(cloned)
+}
+
+fn structured_clone_inner(
+    vm: &mut Vm,
+    val: JsValue,
+    depth: usize,
+    transfer_set: &HashSet<Handle>,
+    memo: &mut HashMap<Handle, JsValue>,
+) -> EcmaResult<JsValue> {
+    if depth > 64 {
+        return Err(data_clone_error(
+            vm,
+            "Maximum structured clone depth exceeded.",
+        ));
     }
     let Some(handle) = val.as_handle() else {
         return Ok(val);
     };
-    if let Some(bytes) = vm.heap.array_buffer(handle).map(|ab| ab.data.clone()) {
-        return Ok(JsValue::from_handle(alloc_array_buffer(vm, bytes)?));
+    if let Some(&existing) = memo.get(&handle) {
+        return Ok(existing);
     }
-    if let Some((kind, bytes)) = vm.heap.typed_array(handle).map(|ta| {
-        let byte_len = ta.length.saturating_mul(ta.kind.byte_width());
-        let slice = vm
-            .heap
-            .buffer_bytes(ta.buffer)
-            .and_then(|d| d.get(ta.byte_offset..ta.byte_offset.saturating_add(byte_len)))
+    match handle.kind() {
+        HeapKind::String | HeapKind::BigInt => return Ok(val),
+        HeapKind::Symbol => return Err(data_clone_error(vm, "Symbol could not be cloned.")),
+        HeapKind::Function
+        | HeapKind::NativeFn
+        | HeapKind::Generator
+        | HeapKind::Promise
+        | HeapKind::Proxy
+        | HeapKind::WeakMap
+        | HeapKind::WeakSet
+        | HeapKind::WeakRef => {
+            return Err(data_clone_error(vm, "Value could not be cloned."));
+        }
+        _ => {}
+    }
+    if vm.heap.array_buffer(handle).is_some() {
+        return clone_array_buffer(vm, handle, transfer_set, memo);
+    }
+    if let Some((kind, buf_handle, byte_offset, length)) = vm
+        .heap
+        .typed_array(handle)
+        .map(|ta| (ta.kind, ta.buffer, ta.byte_offset, ta.length))
+    {
+        let cloned_buf_val = clone_array_buffer(vm, buf_handle, transfer_set, memo)?;
+        let byte_len = length.saturating_mul(kind.byte_width());
+        let slice = cloned_buf_val
+            .as_handle()
+            .and_then(|bh| vm.heap.buffer_bytes(bh))
+            .and_then(|d| d.get(byte_offset..byte_offset.saturating_add(byte_len)))
             .map(<[u8]>::to_vec)
             .unwrap_or_default();
-        (ta.kind, slice)
-    }) {
-        let ta_kind = if matches!(kind, TypedArrayKind::Uint8) {
-            TypedArrayKind::Uint8
-        } else {
-            kind
-        };
-        return Ok(JsValue::from_handle(alloc_typed_array(vm, ta_kind, bytes)?));
+        let out = JsValue::from_handle(alloc_typed_array(vm, kind, slice)?);
+        memo.insert(handle, out);
+        return Ok(out);
+    }
+    if let Some(CellRef::Object(_)) = vm.heap.cell(handle)
+        && vm
+            .host_data::<crate::js::element::ElementHandle>(handle)
+            .is_some()
+    {
+        return Err(data_clone_error(vm, "DOM Node could not be cloned."));
     }
     if is_array(vm, handle) {
         let items: Vec<JsValue> = vm
@@ -309,23 +419,61 @@ fn structured_clone_value(vm: &mut Vm, val: JsValue, depth: usize) -> EcmaResult
             .array(handle)
             .map(|arr| arr.to_vec())
             .unwrap_or_default();
-        let mut cloned = Vec::with_capacity(items.len());
-        for item in items {
-            cloned.push(structured_clone_value(vm, item, depth + 1)?);
-        }
-        return Ok(JsValue::from_handle(alloc_array(vm, cloned)?));
+        let out_arr = alloc_array(vm, Vec::new())?;
+        let out_val = JsValue::from_handle(out_arr);
+        memo.insert(handle, out_val);
+        let mark = save_gc_roots(vm);
+        push_gc_root(vm, out_val);
+        push_gc_roots(vm, &items);
+        let res = (|| -> EcmaResult<()> {
+            for (idx, item) in items.into_iter().enumerate() {
+                let cloned = structured_clone_inner(vm, item, depth + 1, transfer_set, memo)?;
+                set_prop(vm, out_arr, &idx.to_string(), cloned)?;
+            }
+            Ok(())
+        })();
+        restore_gc_roots(vm, mark);
+        res?;
+        return Ok(out_val);
     }
     if vm.heap.obj(handle).is_some() {
         let keys = object_own_keys(vm, handle);
         let out = alloc_object(vm)?;
-        for key in keys {
-            let v = get_prop(vm, handle, &key)?;
-            let cloned = structured_clone_value(vm, v, depth + 1)?;
-            set_prop(vm, out, &key, cloned)?;
-        }
-        return Ok(JsValue::from_handle(out));
+        let out_val = JsValue::from_handle(out);
+        memo.insert(handle, out_val);
+        let mark = save_gc_roots(vm);
+        push_gc_root(vm, out_val);
+        let res = (|| -> EcmaResult<()> {
+            for key in keys {
+                let v = get_prop(vm, handle, &key)?;
+                let cloned = structured_clone_inner(vm, v, depth + 1, transfer_set, memo)?;
+                set_prop(vm, out, &key, cloned)?;
+            }
+            Ok(())
+        })();
+        restore_gc_roots(vm, mark);
+        res?;
+        return Ok(out_val);
     }
-    Ok(val)
+    Err(data_clone_error(vm, "Object could not be cloned."))
+}
+
+/// Perform HTML structured clone of `val`, applying `transfer_val` (if provided).
+pub(crate) fn structured_clone_with_transfer(
+    vm: &mut Vm,
+    val: JsValue,
+    transfer_val: JsValue,
+) -> EcmaResult<JsValue> {
+    let transfers = parse_transfer_list(vm, transfer_val)?;
+    let transfer_set: HashSet<Handle> = transfers.iter().copied().collect();
+    let mut memo = HashMap::new();
+    let cloned = structured_clone_inner(vm, val, 0, &transfer_set, &mut memo)?;
+    for th in transfers {
+        if !memo.contains_key(&th) {
+            let _ = vm.detach_array_buffer(JsValue::from_handle(th));
+        }
+    }
+    Ok(cloned)
 }
 
 pub(super) fn global_structured_clone(
@@ -333,5 +481,12 @@ pub(super) fn global_structured_clone(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    structured_clone_value(vm, arg(args, 0), 0)
+    let transfer = if let Some(opt_h) = arg(args, 1).as_handle()
+        && matches!(opt_h.kind(), HeapKind::Object | HeapKind::Proxy)
+    {
+        get_prop(vm, opt_h, "transfer")?
+    } else {
+        js_undef()
+    };
+    structured_clone_with_transfer(vm, arg(args, 0), transfer)
 }

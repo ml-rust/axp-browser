@@ -288,7 +288,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         }
     }
 
-    /// Subscribe to live host state-change events emitted via [`Self::notify_state_changed`].
+    /// Subscribe to live host state-change events emitted via `Self::notify_state_changed`.
     #[must_use]
     pub fn subscribe_state_events(
         &self,

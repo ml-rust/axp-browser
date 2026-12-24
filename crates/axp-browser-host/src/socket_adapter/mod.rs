@@ -14,3 +14,4 @@ pub use bench::{
     ClickSelectorOutcome, MAX_SUBRESOURCE_ROUNDS, QuerySelectorTextOutcome, TickFrameOutcome,
 };
 pub(crate) use net_bridge::host_key_for_url;
+pub(crate) use url_util::{TabFetchLimiter, acquire_fetch_permits};

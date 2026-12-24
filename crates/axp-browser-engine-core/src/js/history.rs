@@ -64,7 +64,10 @@ pub(crate) fn install_history_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult
 
 fn ensure_seeded(vm: &mut Vm) -> EcmaResult<()> {
     let initial_url = with_bridge(vm, |state| {
-        state.base_url.clone().unwrap_or_else(|| "/".to_owned())
+        state
+            .document_base_url_for(state.active_doc)
+            .unwrap_or("/")
+            .to_owned()
     })?;
     let store = get_vm_data_mut::<HistoryStore>(vm)
         .ok_or_else(|| type_error("history store not initialized"))?;
@@ -217,7 +220,12 @@ fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaRes
     ensure_seeded(vm)?;
     let state_json = serialize_state_arg(vm, arg(args, 0))?;
     let (base_url, max_entries) = with_bridge(vm, |state| {
-        (state.base_url.clone(), state.limits.max_history_entries)
+        (
+            state
+                .document_base_url_for(state.active_doc)
+                .map(str::to_owned),
+            state.limits.max_history_entries,
+        )
     })?;
     let fallback_url = base_url.unwrap_or_else(|| "/".to_owned());
     let url_arg = arg(args, 2);

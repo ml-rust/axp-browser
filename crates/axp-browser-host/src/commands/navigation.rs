@@ -191,7 +191,7 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
     }
 
     /// Advance `tab_id`'s event loop by `advance_ms`, drain subresources, and follow any
-    /// script-initiated navigation within [`MAX_SCRIPT_REDIRECTS`].
+    /// script-initiated navigation within `MAX_SCRIPT_REDIRECTS`.
     pub async fn tick_tab_turn(
         &self,
         actor: &ActorContext,
