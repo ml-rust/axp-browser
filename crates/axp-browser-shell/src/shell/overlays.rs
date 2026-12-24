@@ -3,10 +3,14 @@
 use crate::devtools::{DevToolsState, DevToolsTab};
 use crate::interaction::UiInteractionState;
 use crate::model::ShellState;
+use crate::shell::devtools_console::draw_console_pane;
+use crate::shell::devtools_network::draw_network_pane;
 use crate::shell::devtools_paint::{
-    CanvasCtx, devtools_tab_title, draw_devtools_footer, draw_devtools_generic_rows,
+    CanvasCtx, devtools_tab_title, draw_device_emulation_banner, draw_devtools_footer,
     draw_dom_tree_pane, draw_styles_pane, hline, measure_logical, syntax_colors, vline,
 };
+use crate::shell::devtools_sources_perf::{draw_performance_pane, draw_sources_pane};
+use crate::shell::devtools_storage_axp::{draw_axp_pane, draw_storage_pane};
 use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
 use crate::shell::font_vector::{UiFont, draw_text_styled};
 use crate::shell::icons::{UiIcon, draw_icon};
@@ -46,6 +50,16 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
         );
     }
     if let Some(dock) = layout.devtools_dock {
+        if state.devtools.device_emulation {
+            let above = PixelRect {
+                x: layout.content.x,
+                y: layout.content.y,
+                width: layout.content.width,
+                height: layout.content.height.saturating_sub(dock.height),
+            };
+            let syn = syntax_colors(palette, accent);
+            draw_device_emulation_banner(buf, cw, ch, above, palette, accent, &syn, s);
+        }
         draw_devtools_dock(
             buf,
             cw,
@@ -387,7 +401,7 @@ fn draw_devtools_header_tabs(
         let label = devtools_tab_title(*tab);
         let tw = measure_logical(12.5, UiFont::Medium, label, s);
         let slot_w = tw.saturating_add(18);
-        if tx.saturating_add(tw) > tabs_right {
+        if tx.saturating_add(slot_w) > tabs_right {
             break;
         }
         let is_active = *tab == active_tab;
@@ -452,6 +466,9 @@ fn draw_devtools_dock(
     );
     let top_line = PixelRect { height: 1, ..dock };
     hline(canvas.buf, cw, ch, top_line, palette.divider, s);
+    if devtools.dock == crate::devtools_suite::DevToolsDock::Right {
+        vline(canvas.buf, cw, ch, dock, palette.divider, s);
+    }
     let bot_line = PixelRect {
         y: dock.y.saturating_add(tab_bar_h.saturating_sub(1)),
         height: 1,
@@ -496,93 +513,83 @@ fn draw_devtools_body(
     let syn = syntax_colors(palette, accent);
 
     if footer_y > body_y {
-        let body_h = footer_y.saturating_sub(body_y);
-        if devtools.active_tab == DevToolsTab::Dom && dock.width >= 520 {
-            let split_x = dock.x.saturating_add((dock.width.saturating_mul(62)) / 100);
-            draw_dom_tree_pane(
-                buf,
-                cw,
-                ch,
-                PixelRect {
-                    x: dock.x,
-                    y: body_y,
-                    width: split_x.saturating_sub(dock.x),
-                    height: body_h,
-                },
-                devtools,
-                palette,
-                accent,
-                &syn,
-                s,
-            );
+        let body = PixelRect {
+            x: dock.x,
+            y: body_y,
+            width: dock.width,
+            height: footer_y.saturating_sub(body_y),
+        };
+        dispatch_devtools_tab_body(buf, cw, ch, body, devtools, palette, accent, &syn, s);
+    }
+    if footer_h >= 16 {
+        draw_devtools_footer(
+            buf, cw, ch, dock, footer_y, footer_h, devtools, palette, accent, &syn, s,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_devtools_tab_body(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    body: PixelRect,
+    devtools: &DevToolsState,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+    syn: &crate::shell::devtools_paint::SyntaxColors,
+    s: f32,
+) {
+    match devtools.active_tab {
+        DevToolsTab::Dom if body.width >= 520 => {
+            let split_x = body.x.saturating_add((body.width.saturating_mul(62)) / 100);
+            let left = PixelRect {
+                width: split_x.saturating_sub(body.x),
+                ..body
+            };
+            draw_dom_tree_pane(buf, cw, ch, left, devtools, palette, accent, syn, s);
             vline(
                 buf,
                 cw,
                 ch,
                 PixelRect {
                     x: split_x,
-                    y: body_y,
                     width: 1,
-                    height: body_h,
+                    ..body
                 },
                 palette.divider,
                 s,
             );
             let rx = split_x.saturating_add(1);
-            draw_styles_pane(
-                buf,
-                cw,
-                ch,
-                PixelRect {
-                    x: rx,
-                    y: body_y,
-                    width: dock.x.saturating_add(dock.width).saturating_sub(rx),
-                    height: body_h,
-                },
-                devtools,
-                palette,
-                accent,
-                &syn,
-                s,
-            );
-        } else if devtools.active_tab == DevToolsTab::Dom {
-            draw_dom_tree_pane(
-                buf,
-                cw,
-                ch,
-                PixelRect {
-                    x: dock.x,
-                    y: body_y,
-                    width: dock.width,
-                    height: body_h,
-                },
-                devtools,
-                palette,
-                accent,
-                &syn,
-                s,
-            );
-        } else {
-            draw_devtools_generic_rows(
-                buf,
-                cw,
-                ch,
-                PixelRect {
-                    x: dock.x,
-                    y: body_y,
-                    width: dock.width,
-                    height: body_h,
-                },
-                devtools,
-                palette,
-                s,
-            );
+            let right = PixelRect {
+                x: rx,
+                width: body.x.saturating_add(body.width).saturating_sub(rx),
+                ..body
+            };
+            draw_styles_pane(buf, cw, ch, right, devtools, palette, accent, syn, s);
         }
-    }
-    if footer_h >= 16 {
-        draw_devtools_footer(
-            buf, cw, ch, dock, footer_y, footer_h, devtools, palette, accent, &syn, s,
-        );
+        DevToolsTab::Dom => {
+            draw_dom_tree_pane(buf, cw, ch, body, devtools, palette, accent, syn, s);
+        }
+        DevToolsTab::Css => draw_styles_pane(buf, cw, ch, body, devtools, palette, accent, syn, s),
+        DevToolsTab::Network => {
+            draw_network_pane(buf, cw, ch, body, devtools, palette, accent, syn, s);
+        }
+        DevToolsTab::Console => {
+            draw_console_pane(buf, cw, ch, body, devtools, palette, accent, syn, s);
+        }
+        DevToolsTab::Sources => {
+            draw_sources_pane(buf, cw, ch, body, devtools, palette, accent, syn, s);
+        }
+        DevToolsTab::Performance => {
+            draw_performance_pane(buf, cw, ch, body, devtools, palette, accent, syn, s);
+        }
+        DevToolsTab::Storage => {
+            draw_storage_pane(buf, cw, ch, body, devtools, palette, accent, syn, s);
+        }
+        DevToolsTab::AxpSemantic => {
+            draw_axp_pane(buf, cw, ch, body, devtools, palette, accent, syn, s);
+        }
     }
 }
 

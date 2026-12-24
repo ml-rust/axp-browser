@@ -58,17 +58,77 @@ pub fn layout_input_from_shell(state: &ShellState) -> LayoutInput {
     }
 }
 
-/// Compute non-overlapping chrome and pane rectangles for the given shell state and window size.
+/// Compute non-overlapping shell and pane rectangles for the given shell state and window size.
 #[must_use]
 pub fn compute_shell_layout(state: &ShellState, width: u32, height: u32) -> ShellLayout {
     let input = layout_input_from_shell(state);
     let mut layout = axp_browser_ui::compute_chrome_layout(&input, width, height);
+    if state.devtools.open && layout.content.is_non_empty() {
+        match state.devtools.dock {
+            crate::devtools_suite::DevToolsDock::Right => {
+                let dock_w = ((layout.content.width.saturating_mul(48)) / 100)
+                    .clamp(380, 620)
+                    .min(layout.content.width.saturating_sub(240));
+                let dock_rect = PixelRect {
+                    x: layout
+                        .content
+                        .x
+                        .saturating_add(layout.content.width.saturating_sub(dock_w)),
+                    y: layout.content.y,
+                    width: dock_w,
+                    height: layout.content.height,
+                };
+                layout.devtools_dock = Some(dock_rect);
+                layout.devtools_tab_rects = devtools_tabs_for_dock(dock_rect);
+            }
+            crate::devtools_suite::DevToolsDock::Bottom => {
+                if state.devtools.active_tab != axp_browser_ui::DevToolsTab::Dom
+                    && layout.content.height >= 640
+                {
+                    let dock_h = ((layout.content.height.saturating_mul(46)) / 100)
+                        .clamp(320, 440)
+                        .min(layout.content.height.saturating_sub(180));
+                    let dock_rect = PixelRect {
+                        x: layout.content.x,
+                        y: layout
+                            .content
+                            .y
+                            .saturating_add(layout.content.height.saturating_sub(dock_h)),
+                        width: layout.content.width,
+                        height: dock_h,
+                    };
+                    layout.devtools_dock = Some(dock_rect);
+                    layout.devtools_tab_rects = devtools_tabs_for_dock(dock_rect);
+                }
+            }
+            crate::devtools_suite::DevToolsDock::Detached => {
+                let pad = 28u32;
+                let dock_rect = PixelRect {
+                    x: layout.content.x.saturating_add(pad),
+                    y: layout.content.y.saturating_add(pad),
+                    width: layout.content.width.saturating_sub(pad.saturating_mul(2)),
+                    height: layout.content.height.saturating_sub(pad.saturating_mul(2)),
+                };
+                layout.devtools_dock = Some(dock_rect);
+                layout.devtools_tab_rects = devtools_tabs_for_dock(dock_rect);
+            }
+        }
+    }
     let pane_bounds = if let Some(dock) = layout.devtools_dock {
-        PixelRect {
-            x: layout.content.x,
-            y: layout.content.y,
-            width: layout.content.width,
-            height: layout.content.height.saturating_sub(dock.height),
+        match state.devtools.dock {
+            crate::devtools_suite::DevToolsDock::Right => PixelRect {
+                x: layout.content.x,
+                y: layout.content.y,
+                width: layout.content.width.saturating_sub(dock.width),
+                height: layout.content.height,
+            },
+            crate::devtools_suite::DevToolsDock::Bottom => PixelRect {
+                x: layout.content.x,
+                y: layout.content.y,
+                width: layout.content.width,
+                height: layout.content.height.saturating_sub(dock.height),
+            },
+            crate::devtools_suite::DevToolsDock::Detached => layout.content,
         }
     } else {
         layout.content
@@ -81,6 +141,40 @@ pub fn compute_shell_layout(state: &ShellState, width: u32, height: u32) -> Shel
         layout.panes = layout_split_panes(tree, pane_bounds);
     }
     layout
+}
+
+fn devtools_tabs_for_dock(dock: PixelRect) -> Vec<(axp_browser_ui::DevToolsTab, PixelRect)> {
+    const TABS: [axp_browser_ui::DevToolsTab; 8] = [
+        axp_browser_ui::DevToolsTab::Dom,
+        axp_browser_ui::DevToolsTab::Css,
+        axp_browser_ui::DevToolsTab::Network,
+        axp_browser_ui::DevToolsTab::Console,
+        axp_browser_ui::DevToolsTab::Sources,
+        axp_browser_ui::DevToolsTab::Performance,
+        axp_browser_ui::DevToolsTab::Storage,
+        axp_browser_ui::DevToolsTab::AxpSemantic,
+    ];
+    let left_pad = 72u32;
+    let right_pad = 96u32;
+    let usable = dock
+        .width
+        .saturating_sub(left_pad.saturating_add(right_pad));
+    let slot_w = (usable / TABS.len() as u32).clamp(44, 92);
+    let mut tx = dock.x.saturating_add(left_pad);
+    let mut out = Vec::with_capacity(TABS.len());
+    for tab in TABS {
+        out.push((
+            tab,
+            PixelRect {
+                x: tx,
+                y: dock.y,
+                width: slot_w,
+                height: 34.min(dock.height),
+            },
+        ));
+        tx = tx.saturating_add(slot_w);
+    }
+    out
 }
 
 fn layout_split_panes(tree: &crate::model::SplitNode, content: PixelRect) -> Vec<(u64, PixelRect)> {

@@ -2,6 +2,7 @@
 
 mod render;
 mod scenes;
+mod scenes_devtools;
 mod scenes_extended;
 mod scenes_surfaces;
 mod spec;

@@ -73,6 +73,7 @@ pub fn extended_page_shots() -> Vec<ShowcaseShot> {
     let mut shots = library_and_settings_shots();
     shots.extend(overlay_and_tool_shots());
     shots.extend(super::scenes_surfaces::surface_shots());
+    shots.extend(super::scenes_devtools::devtools_studio_shots());
     shots
 }
 

@@ -1,11 +1,15 @@
 //! DevTools dock pane, syntax highlighting, and footer painters.
 
 use crate::devtools::{DevToolsState, DevToolsTab};
-use crate::shell::font_vector::{UiFont, draw_text_styled, measure_text_styled};
+use crate::shell::font_vector::{
+    UiFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
 use crate::shell::icons::{UiIcon, draw_icon};
 use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::{VectorPainter, fill_rect, scale_rect, scale_u32};
+
+pub(crate) use crate::shell::devtools_styles::{draw_device_emulation_banner, draw_styles_pane};
 
 const DEVTOOLS_ROW_H: u32 = 20;
 const DOM_INDENT_STEP_PX: u32 = 10;
@@ -13,12 +17,21 @@ const DOM_BASE_X_PX: u32 = 22;
 const DOM_CHEVRON_X_PX: u32 = 14;
 
 pub(crate) struct SyntaxColors {
-    bracket: [u8; 4],
-    tag: [u8; 4],
-    attr: [u8; 4],
-    val: [u8; 4],
-    prop: [u8; 4],
-    swatch: [u8; 4],
+    pub(crate) bracket: [u8; 4],
+    pub(crate) tag: [u8; 4],
+    pub(crate) attr: [u8; 4],
+    pub(crate) val: [u8; 4],
+    pub(crate) prop: [u8; 4],
+    pub(crate) swatch: [u8; 4],
+    pub(crate) red: [u8; 4],
+    pub(crate) bad_bg: [u8; 4],
+    pub(crate) amber: [u8; 4],
+    pub(crate) warn_bg: [u8; 4],
+    pub(crate) blue: [u8; 4],
+    pub(crate) vio: [u8; 4],
+    pub(crate) low_bg: [u8; 4],
+    pub(crate) head_bg: [u8; 4],
+    pub(crate) is_dark: bool,
 }
 
 pub(crate) fn syntax_colors(palette: &ShellPalette, accent: [u8; 4]) -> SyntaxColors {
@@ -32,6 +45,15 @@ pub(crate) fn syntax_colors(palette: &ShellPalette, accent: [u8; 4]) -> SyntaxCo
             val: [134, 214, 176, 255],
             prop: [136, 186, 255, 255],
             swatch: [235, 242, 246, 255],
+            red: [255, 146, 136, 255],
+            bad_bg: [57, 38, 41, 255],
+            amber: [255, 209, 138, 255],
+            warn_bg: [51, 44, 33, 255],
+            blue: [136, 186, 255, 255],
+            vio: [198, 172, 255, 255],
+            low_bg: [25, 32, 40, 255],
+            head_bg: [29, 37, 45, 255],
+            is_dark: true,
         }
     } else {
         SyntaxColors {
@@ -41,6 +63,15 @@ pub(crate) fn syntax_colors(palette: &ShellPalette, accent: [u8; 4]) -> SyntaxCo
             val: [18, 128, 86, 255],
             prop: [39, 93, 188, 255],
             swatch: [23, 45, 57, 255],
+            red: [179, 39, 42, 255],
+            bad_bg: [255, 240, 239, 255],
+            amber: [149, 80, 11, 255],
+            warn_bg: [255, 246, 230, 255],
+            blue: [39, 93, 188, 255],
+            vio: [99, 68, 176, 255],
+            low_bg: [246, 249, 250, 255],
+            head_bg: [237, 242, 244, 255],
+            is_dark: false,
         }
     }
 }
@@ -83,7 +114,7 @@ pub(crate) fn measure_logical(font_px: f32, font: UiFont, text: &str, s: f32) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_span(
+pub(crate) fn draw_span(
     buf: &mut [u8],
     cw: u32,
     ch: u32,
@@ -123,14 +154,31 @@ pub(crate) struct CanvasCtx<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct SpanStyle {
-    font_px: f32,
-    font: UiFont,
-    color: [u8; 4],
+pub(crate) struct SpanStyle {
+    pub(crate) font_px: f32,
+    pub(crate) font: UiFont,
+    pub(crate) color: [u8; 4],
+}
+
+impl SpanStyle {
+    pub(crate) const fn mono(font_px: f32, color: [u8; 4]) -> Self {
+        Self {
+            font_px,
+            font: UiFont::Mono,
+            color,
+        }
+    }
+    pub(crate) const fn mono_med(font_px: f32, color: [u8; 4]) -> Self {
+        Self {
+            font_px,
+            font: UiFont::MonoMedium,
+            color,
+        }
+    }
 }
 
 impl CanvasCtx<'_> {
-    fn span(&mut self, x: u32, y: u32, max_x: u32, style: SpanStyle, text: &str) -> u32 {
+    pub(crate) fn span(&mut self, x: u32, y: u32, max_x: u32, style: SpanStyle, text: &str) -> u32 {
         draw_span(
             self.buf,
             self.cw,
@@ -155,31 +203,11 @@ fn draw_dom_attr_tokens(
     syn: &SyntaxColors,
 ) {
     let (mut x, ty, max_x) = pos;
-    let bracket = SpanStyle {
-        font_px: 12.0,
-        font: UiFont::Mono,
-        color: syn.bracket,
-    };
-    let tag = SpanStyle {
-        font_px: 12.0,
-        font: UiFont::Mono,
-        color: syn.tag,
-    };
-    let attr_st = SpanStyle {
-        font_px: 12.0,
-        font: UiFont::Mono,
-        color: syn.attr,
-    };
-    let val_st = SpanStyle {
-        font_px: 12.0,
-        font: UiFont::Mono,
-        color: syn.val,
-    };
-    let text_st = SpanStyle {
-        font_px: 12.0,
-        font: UiFont::Mono,
-        color: palette.text,
-    };
+    let bracket = SpanStyle::mono(12.0, syn.bracket);
+    let tag = SpanStyle::mono(12.0, syn.tag);
+    let attr_st = SpanStyle::mono(12.0, syn.attr);
+    let val_st = SpanStyle::mono(12.0, syn.val);
+    let text_st = SpanStyle::mono(12.0, palette.text);
     let preview = node.text_preview.trim();
     if let Some((attr, val)) = preview.split_once('=').filter(|(k, _)| !k.contains(' ')) {
         x = canvas.span(x, ty, max_x, attr_st, &format!(" {attr}"));
@@ -205,24 +233,11 @@ fn draw_dom_node_row(
     syn: &SyntaxColors,
 ) {
     let (pane_x, row_y, max_x) = row;
-    let ty = crate::shell::font_vector::vertical_center_text_y(
-        row_y,
-        DEVTOOLS_ROW_H,
-        12.0,
-        UiFont::Mono,
-    );
+    let ty = vertical_center_text_y(row_y, DEVTOOLS_ROW_H, 12.0, UiFont::Mono);
     let indent = u32::from(node.depth.min(8)).saturating_mul(DOM_INDENT_STEP_PX);
     let mut x = pane_x.saturating_add(DOM_BASE_X_PX).saturating_add(indent);
-    let bracket = SpanStyle {
-        font_px: 12.0,
-        font: UiFont::Mono,
-        color: syn.bracket,
-    };
-    let tag = SpanStyle {
-        font_px: 12.0,
-        font: UiFont::MonoMedium,
-        color: syn.tag,
-    };
+    let bracket = SpanStyle::mono(12.0, syn.bracket);
+    let tag = SpanStyle::mono_med(12.0, syn.tag);
     x = canvas.span(x, ty, max_x, bracket, "<");
     x = canvas.span(x, ty, max_x, tag, &node.tag);
     draw_dom_attr_tokens(canvas, (x, ty, max_x), node, palette, syn);
@@ -274,8 +289,7 @@ pub(crate) fn draw_dom_tree_pane(
                 accent,
             );
         }
-        let has_children = nodes.get(vis_i + 1).is_some_and(|n| n.depth > node.depth);
-        if has_children {
+        if nodes.get(vis_i + 1).is_some_and(|n| n.depth > node.depth) {
             let indent = u32::from(node.depth.min(8)).saturating_mul(DOM_INDENT_STEP_PX);
             let cx = f64::from(
                 pane.x
@@ -295,7 +309,6 @@ pub(crate) fn draw_dom_tree_pane(
         }
     }
     chevrons.render_into_rgba(buf, cw, ch);
-
     let mut canvas = CanvasCtx { buf, cw, ch, s };
     for (vis_i, node) in nodes.iter().enumerate().skip(start).take(max_visible) {
         let row_y = pane
@@ -309,264 +322,6 @@ pub(crate) fn draw_dom_tree_pane(
     }
 }
 
-fn draw_styles_subtabs(
-    canvas: &mut CanvasCtx<'_>,
-    pane: PixelRect,
-    sub_h: u32,
-    palette: &ShellPalette,
-    accent: [u8; 4],
-) {
-    let s = canvas.s;
-    let bar = PixelRect {
-        height: sub_h,
-        ..pane
-    };
-    fill_rect(
-        canvas.buf,
-        canvas.cw,
-        canvas.ch,
-        scale_rect(bar, s),
-        palette.bg,
-    );
-    let div = PixelRect {
-        y: pane.y.saturating_add(sub_h.saturating_sub(1)),
-        height: 1,
-        ..pane
-    };
-    hline(canvas.buf, canvas.cw, canvas.ch, div, palette.divider, s);
-
-    let max_x = pane.x.saturating_add(pane.width).saturating_sub(10);
-    let mut sx = pane.x.saturating_add(12);
-    let sy = pane.y.saturating_add(sub_h.saturating_sub(12) / 2);
-    for (idx, tab_lbl) in ["Styles", "Computed", "Layout"].iter().enumerate() {
-        let tw = measure_logical(11.5, UiFont::Medium, tab_lbl, s);
-        if sx.saturating_add(tw) > max_x {
-            break;
-        }
-        let active = idx == 0;
-        let col = if active { accent } else { palette.text_muted };
-        let font = if active {
-            UiFont::Medium
-        } else {
-            UiFont::Regular
-        };
-        draw_text_styled(
-            canvas.buf,
-            canvas.cw,
-            canvas.ch,
-            scale_u32(sx, s),
-            scale_u32(sy, s),
-            scale_u32(tw.saturating_add(2), s),
-            11.5 * s,
-            font,
-            col,
-            tab_lbl,
-        );
-        if active {
-            let line = PixelRect {
-                x: sx,
-                y: pane.y.saturating_add(sub_h.saturating_sub(2)),
-                width: tw,
-                height: 2,
-            };
-            fill_rect(
-                canvas.buf,
-                canvas.cw,
-                canvas.ch,
-                scale_rect(line, s),
-                accent,
-            );
-        }
-        sx = sx.saturating_add(tw.saturating_add(16));
-    }
-}
-
-fn draw_styles_rule_decls(
-    canvas: &mut CanvasCtx<'_>,
-    bounds: (u32, u32, u32, u32),
-    sel_tag: &str,
-    palette: &ShellPalette,
-    syn: &SyntaxColors,
-) {
-    let (rx, mut ry, max_x, bottom) = bounds;
-    let s = canvas.s;
-    let prop_st = SpanStyle {
-        font_px: 11.5,
-        font: UiFont::Mono,
-        color: syn.prop,
-    };
-    let bracket_st = SpanStyle {
-        font_px: 11.5,
-        font: UiFont::Mono,
-        color: syn.bracket,
-    };
-    let val_st = SpanStyle {
-        font_px: 11.5,
-        font: UiFont::Mono,
-        color: palette.text,
-    };
-    let decls: &[(&str, &str, bool)] = if sel_tag == "h1" {
-        &[
-            ("font-size", "32px", false),
-            ("font-weight", "700", false),
-            ("line-height", "1.15", false),
-            ("color", "var(--ink)", true),
-        ]
-    } else {
-        &[
-            ("display", "block", false),
-            ("margin", "0", false),
-            ("color", "var(--ink)", true),
-        ]
-    };
-    for (prop, val, is_color) in decls {
-        if ry.saturating_add(14) > bottom {
-            break;
-        }
-        let mut dx = canvas.span(rx.saturating_add(14), ry, max_x, prop_st, prop);
-        dx = canvas.span(dx, ry, max_x, bracket_st, ": ");
-        if *is_color && dx.saturating_add(14) < max_x {
-            let outer = PixelRect {
-                x: dx,
-                y: ry.saturating_add(1),
-                width: 11,
-                height: 11,
-            };
-            fill_rect(
-                canvas.buf,
-                canvas.cw,
-                canvas.ch,
-                scale_rect(outer, s),
-                palette.divider,
-            );
-            let inner = PixelRect {
-                x: dx.saturating_add(1),
-                y: ry.saturating_add(2),
-                width: 9,
-                height: 9,
-            };
-            fill_rect(
-                canvas.buf,
-                canvas.cw,
-                canvas.ch,
-                scale_rect(inner, s),
-                syn.swatch,
-            );
-            dx = dx.saturating_add(15);
-        }
-        dx = canvas.span(dx, ry, max_x, val_st, val);
-        let _ = canvas.span(dx, ry, max_x, bracket_st, ";");
-        ry = ry.saturating_add(16);
-    }
-    if ry.saturating_add(12) <= bottom {
-        let _ = canvas.span(rx, ry, max_x, bracket_st, "}");
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_styles_pane(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    pane: PixelRect,
-    devtools: &DevToolsState,
-    palette: &ShellPalette,
-    accent: [u8; 4],
-    syn: &SyntaxColors,
-    s: f32,
-) {
-    let sub_h = 28u32.min(pane.height);
-    let mut canvas = CanvasCtx { buf, cw, ch, s };
-    draw_styles_subtabs(&mut canvas, pane, sub_h, palette, accent);
-
-    let max_x = pane.x.saturating_add(pane.width).saturating_sub(10);
-    let sel_tag = devtools
-        .snapshot
-        .dom
-        .last()
-        .map_or("h1", |n| n.tag.as_str());
-    let selector = if sel_tag == "h1" {
-        "h1.hero-title"
-    } else {
-        sel_tag
-    };
-    let ry = pane.y.saturating_add(sub_h).saturating_add(8);
-    let bottom = pane.y.saturating_add(pane.height).saturating_sub(4);
-    if ry.saturating_add(14) > bottom {
-        return;
-    }
-    let rx = pane.x.saturating_add(12);
-    let tag_st = SpanStyle {
-        font_px: 11.5,
-        font: UiFont::MonoMedium,
-        color: syn.tag,
-    };
-    let br_st = SpanStyle {
-        font_px: 11.5,
-        font: UiFont::Mono,
-        color: syn.bracket,
-    };
-    let nx = canvas.span(rx, ry, max_x, tag_st, selector);
-    let _ = canvas.span(nx, ry, max_x, br_st, " {");
-    let src_w = measure_logical(11.0, UiFont::Mono, "styles.css:42", s);
-    if max_x > nx.saturating_add(src_w).saturating_add(8) {
-        draw_text_styled(
-            canvas.buf,
-            cw,
-            ch,
-            scale_u32(max_x.saturating_sub(src_w), s),
-            scale_u32(ry, s),
-            scale_u32(src_w.saturating_add(2), s),
-            11.0 * s,
-            UiFont::Mono,
-            syn.prop,
-            "styles.css:42",
-        );
-    }
-    let decl_bounds = (rx, ry.saturating_add(16), max_x, bottom);
-    draw_styles_rule_decls(&mut canvas, decl_bounds, sel_tag, palette, syn);
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_devtools_generic_rows(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    pane: PixelRect,
-    devtools: &DevToolsState,
-    palette: &ShellPalette,
-    s: f32,
-) {
-    let max_visible =
-        usize::try_from((pane.height.saturating_sub(6) / DEVTOOLS_ROW_H).max(1)).unwrap_or(1);
-    let rows = devtools.visible_rows_for_active_tab();
-    let start = devtools.scroll_offset.min(rows.len().saturating_sub(1));
-    let max_x = pane.x.saturating_add(pane.width).saturating_sub(10);
-    for (idx, line) in rows.iter().skip(start).take(max_visible).enumerate() {
-        let ry = pane
-            .y
-            .saturating_add(4)
-            .saturating_add((idx as u32).saturating_mul(DEVTOOLS_ROW_H));
-        if ry.saturating_add(DEVTOOLS_ROW_H) > pane.y.saturating_add(pane.height) {
-            break;
-        }
-        let ty = ry.saturating_add(DEVTOOLS_ROW_H.saturating_sub(12) / 2);
-        let _ = draw_span(
-            buf,
-            cw,
-            ch,
-            pane.x.saturating_add(12),
-            ty,
-            max_x,
-            12.0,
-            UiFont::Mono,
-            palette.text,
-            line,
-            s,
-        );
-    }
-}
-
 fn draw_devtools_breadcrumbs(
     canvas: &mut CanvasCtx<'_>,
     bounds: (u32, u32, u32),
@@ -576,16 +331,8 @@ fn draw_devtools_breadcrumbs(
     syn: &SyntaxColors,
 ) {
     let (mut bx, ty, max_left) = bounds;
-    let br_st = SpanStyle {
-        font_px: 11.5,
-        font: UiFont::Mono,
-        color: syn.bracket,
-    };
-    let muted_st = SpanStyle {
-        font_px: 11.5,
-        font: UiFont::Mono,
-        color: palette.text_muted,
-    };
+    let br_st = SpanStyle::mono(11.5, syn.bracket);
+    let muted_st = SpanStyle::mono(11.5, palette.text_muted);
     if devtools.active_tab == DevToolsTab::Dom {
         let count = devtools.snapshot.dom.len();
         for (idx, node) in devtools.snapshot.dom.iter().enumerate() {
@@ -595,14 +342,10 @@ fn draw_devtools_breadcrumbs(
             let crumb = node
                 .text_preview
                 .strip_prefix("class=\"")
-                .and_then(|rest| rest.strip_suffix('"'))
+                .and_then(|r| r.strip_suffix('"'))
                 .map_or_else(|| node.tag.clone(), |cls| format!("{}.{cls}", node.tag));
             let st = if idx + 1 == count {
-                SpanStyle {
-                    font_px: 11.5,
-                    font: UiFont::MonoMedium,
-                    color: accent,
-                }
+                SpanStyle::mono_med(11.5, accent)
             } else {
                 muted_st
             };
@@ -633,19 +376,33 @@ pub(crate) fn draw_devtools_footer(
     syn: &SyntaxColors,
     s: f32,
 ) {
-    let bar = PixelRect {
-        y: footer_y,
-        height: footer_h,
-        ..dock
-    };
-    fill_rect(buf, cw, ch, scale_rect(bar, s), palette.bg);
-    let div = PixelRect {
-        y: footer_y,
-        height: 1,
-        ..dock
-    };
-    hline(buf, cw, ch, div, palette.divider, s);
-    let ty = footer_y.saturating_add(footer_h.saturating_sub(11) / 2);
+    fill_rect(
+        buf,
+        cw,
+        ch,
+        scale_rect(
+            PixelRect {
+                y: footer_y,
+                height: footer_h,
+                ..dock
+            },
+            s,
+        ),
+        palette.bg,
+    );
+    hline(
+        buf,
+        cw,
+        ch,
+        PixelRect {
+            y: footer_y,
+            height: 1,
+            ..dock
+        },
+        palette.divider,
+        s,
+    );
+    let ty = vertical_center_text_y(footer_y, footer_h, 11.5, UiFont::Regular);
     let err_count = devtools
         .snapshot
         .console
