@@ -65,17 +65,17 @@ struct ShadowLayer {
 }
 
 const OVERLAY_AMBIENT_SHADOW: ShadowLayer = ShadowLayer {
-    y_offset: 12.0,
-    blur: 42.0,
-    peak_alpha: 34.0 / 255.0,
-    max_alpha: 140,
+    y_offset: 8.0,
+    blur: 24.0,
+    peak_alpha: 18.0 / 255.0,
+    max_alpha: 96,
 };
 
 const OVERLAY_KEY_SHADOW: ShadowLayer = ShadowLayer {
-    y_offset: 2.0,
-    blur: 6.0,
-    peak_alpha: 16.0 / 255.0,
-    max_alpha: 72,
+    y_offset: 1.5,
+    blur: 4.0,
+    peak_alpha: 10.0 / 255.0,
+    max_alpha: 48,
 };
 
 /// Offscreen `vello_cpu` vector painter that alpha-blends rendered chrome layers into RGBA8.

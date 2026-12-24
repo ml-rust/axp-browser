@@ -31,11 +31,11 @@ const fn sub(icon: UiIcon, label: &'static str, target: &'static str) -> MenuRow
 const SEP: MenuRowKind = MenuRowKind::Separator;
 
 const PROFILE_ROWS: &[MenuRowKind] = &[
-    act(UiIcon::Home, "Personal", "profile0", None),
-    act(UiIcon::SlidersHorizontal, "Work", "profile1", None),
-    act(UiIcon::Star, "Studio", "profile2", None),
-    act(UiIcon::ShieldOutline, "Guest window", "guest", None),
-    act(UiIcon::Activity, "Temporary profile", "temporary", None),
+    act(UiIcon::Check, "Personal", "profile0", None),
+    act(UiIcon::Users, "Work", "profile1", None),
+    act(UiIcon::Users, "Studio", "profile2", None),
+    act(UiIcon::Users, "Guest window", "guest", None),
+    act(UiIcon::Clock, "Temporary profile", "temporary", None),
     SEP,
     act(UiIcon::NewTab, "Create profile", "create-profile", None),
     act(UiIcon::Settings, "Manage profiles", "profiles", None),

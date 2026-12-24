@@ -7,16 +7,19 @@ use axp_browser_proto::{PermissionDecision, PermissionKind, ShellControlCommand}
 
 use crate::model::ShellState;
 use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::font_vector::{UiFont, draw_text_styled, vertical_center_text_y};
+use crate::shell::icons::{UiIcon, draw_icon};
 use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
+use crate::tokens::ICON_STROKE_PX;
 
-const PERMISSION_BAR_H: u32 = 36;
-const PERMISSION_BTN_H: u32 = 24;
-const PERMISSION_BTN_GAP: u32 = 8;
-const PERMISSION_BTN_W_ALLOW: u32 = 64;
-const PERMISSION_BTN_W_ALLOW_ONCE: u32 = 92;
-const PERMISSION_BTN_W_BLOCK: u32 = 64;
+const PERMISSION_CARD_W: u32 = 280;
+const PERMISSION_CARD_H: u32 = 208;
+const PERMISSION_CARD_RADIUS: f64 = 16.0;
+const PERMISSION_ROW_H: u32 = 38;
+const PERMISSION_ROW_GAP: u32 = 4;
+const PERMISSION_ROW_RADIUS: f64 = 10.0;
 const STATUS_PILL_H: u32 = 26;
 
 /// Minimum time a permission prompt must stay visible before an Allow click is accepted.
@@ -151,21 +154,25 @@ pub enum PermissionBarHitTarget {
     Block,
 }
 
-/// Compute the bounding rectangle of the permission infobar anchored inside `content`.
+/// Compute the bounding rectangle of the permission popover card anchored at top-right of `content`.
 #[must_use]
 pub fn permission_infobar_rect_in_content(content: PixelRect, top_y: f32) -> PixelRect {
-    let margin = 8_u32;
-    let bar_w = content.width.saturating_sub(margin * 2);
+    let margin = 12_u32;
+    let card_w = PERMISSION_CARD_W.min(content.width.saturating_sub(margin * 2));
     let y = if top_y.is_finite() && top_y >= 0.0 {
         top_y as u32
     } else {
         0
     };
+    let x = content
+        .x
+        .saturating_add(content.width)
+        .saturating_sub(card_w.saturating_add(margin));
     PixelRect {
-        x: content.x.saturating_add(margin),
-        y: y.saturating_add(6),
-        width: bar_w,
-        height: PERMISSION_BAR_H,
+        x,
+        y: y.saturating_add(2),
+        width: card_w,
+        height: PERMISSION_CARD_H,
     }
 }
 
@@ -183,32 +190,46 @@ pub fn permission_infobar_rect(width: u32, top_y: f32) -> PixelRect {
     )
 }
 
-fn permission_button_rects(bar: PixelRect) -> (PixelRect, PixelRect, PixelRect) {
-    let y = bar.y + (bar.height.saturating_sub(PERMISSION_BTN_H)) / 2;
-    let right = bar.x + bar.width;
-    let block_x = right.saturating_sub(10 + PERMISSION_BTN_W_BLOCK);
-    let allow_once_x = block_x.saturating_sub(PERMISSION_BTN_GAP + PERMISSION_BTN_W_ALLOW_ONCE);
-    let allow_x = allow_once_x.saturating_sub(PERMISSION_BTN_GAP + PERMISSION_BTN_W_ALLOW);
-    (
-        PixelRect {
-            x: allow_x,
-            y,
-            width: PERMISSION_BTN_W_ALLOW,
-            height: PERMISSION_BTN_H,
-        },
-        PixelRect {
-            x: allow_once_x,
-            y,
-            width: PERMISSION_BTN_W_ALLOW_ONCE,
-            height: PERMISSION_BTN_H,
-        },
-        PixelRect {
-            x: block_x,
-            y,
-            width: PERMISSION_BTN_W_BLOCK,
-            height: PERMISSION_BTN_H,
-        },
-    )
+fn permission_button_rects(card: PixelRect) -> (PixelRect, PixelRect, PixelRect) {
+    let pad_x = 12_u32;
+    let row_w = card.width.saturating_sub(pad_x * 2);
+    let row_x = card.x.saturating_add(pad_x);
+    let first_y = card.y.saturating_add(74);
+    let step = PERMISSION_ROW_H + PERMISSION_ROW_GAP;
+    let allow_once = PixelRect {
+        x: row_x,
+        y: first_y,
+        width: row_w,
+        height: PERMISSION_ROW_H,
+    };
+    let allow = PixelRect {
+        x: row_x,
+        y: first_y.saturating_add(step),
+        width: row_w,
+        height: PERMISSION_ROW_H,
+    };
+    let block = PixelRect {
+        x: row_x,
+        y: first_y.saturating_add(step * 2),
+        width: row_w,
+        height: PERMISSION_ROW_H,
+    };
+    (allow, allow_once, block)
+}
+
+fn permission_title_and_icon(kind: PermissionKind) -> (&'static str, UiIcon) {
+    match kind {
+        PermissionKind::Camera => ("Allow camera access?", UiIcon::Camera),
+        PermissionKind::Microphone => ("Allow microphone access?", UiIcon::Activity),
+        PermissionKind::Geolocation => ("Allow location access?", UiIcon::Globe),
+        PermissionKind::Notifications => ("Allow notifications?", UiIcon::Lock),
+        PermissionKind::ClipboardRead => ("Allow clipboard access?", UiIcon::FileText),
+        PermissionKind::ClipboardWrite => ("Allow clipboard write?", UiIcon::FileText),
+        PermissionKind::JavaScript => ("Allow JavaScript?", UiIcon::Code),
+        PermissionKind::WebAuthn => ("Allow passkey access?", UiIcon::Key),
+        PermissionKind::LocalNetwork => ("Allow local network access?", UiIcon::Network),
+        PermissionKind::Autoplay => ("Allow autoplay?", UiIcon::Globe),
+    }
 }
 
 fn point_in_rect(r: PixelRect, x: f32, y: f32) -> bool {
@@ -241,7 +262,7 @@ pub fn hit_test_permission_infobar(
     }
 }
 
-/// Paint the vector chrome for the active tab's permission infobar.
+/// Paint the vector surface and icons for the active tab's permission popover card.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_permission_infobar(
     painter: &mut VectorPainter,
@@ -258,38 +279,37 @@ pub(crate) fn paint_permission_infobar(
     let Some(prompt) = state.permissions.active_for_tab(tab_id) else {
         return;
     };
-    let bar = permission_infobar_rect_in_content(content, top_y);
-    if bar.width == 0 {
+    let card = permission_infobar_rect_in_content(content, top_y);
+    if card.width == 0 {
         return;
     }
-    painter.fill_rounded_rect(bar, 8.0, palette.overlay_bg);
-    painter.stroke_rounded_rect(bar, 8.0, 1.0, palette.overlay_border);
+    painter.draw_shadow_stack(card, PERMISSION_CARD_RADIUS, 1.0);
+    painter.fill_rounded_rect(card, PERMISSION_CARD_RADIUS, palette.overlay_bg);
+    painter.stroke_rounded_rect(card, PERMISSION_CARD_RADIUS, 1.0, palette.overlay_border);
 
-    let (allow, allow_once, block) = permission_button_rects(bar);
+    let (allow, allow_once, block) = permission_button_rects(card);
     let allow_ready = PermissionQueue::can_accept_allow(prompt, now_ms);
-    let allow_bg = if allow_ready {
+    let ring_color = if allow_ready {
         accent
     } else {
-        [accent[0], accent[1], accent[2], 100]
+        palette.overlay_border
     };
-    let once_bg = if allow_ready {
-        palette.hover_bg
-    } else {
-        [
-            palette.hover_bg[0],
-            palette.hover_bg[1],
-            palette.hover_bg[2],
-            120,
-        ]
+    painter.stroke_rounded_rect(allow_once, PERMISSION_ROW_RADIUS, 1.5, ring_color);
+
+    let (_, kind_icon) = permission_title_and_icon(prompt.kind);
+    let icon_color = palette.text_muted;
+    let draw_row_icon = |p: &mut VectorPainter, row: PixelRect, icon: UiIcon, col: [u8; 4]| {
+        let icon_px = 16.0_f64;
+        let cx = f64::from(row.x) + 20.0;
+        let cy = f64::from(row.y) + f64::from(row.height) * 0.5;
+        draw_icon(p, icon, cx, cy, icon_px, f64::from(ICON_STROKE_PX), col);
     };
-    painter.fill_rounded_rect(allow, 6.0, allow_bg);
-    painter.fill_rounded_rect(allow_once, 6.0, once_bg);
-    painter.stroke_rounded_rect(allow_once, 6.0, 1.0, palette.overlay_border);
-    painter.fill_rounded_rect(block, 6.0, palette.hover_bg);
-    painter.stroke_rounded_rect(block, 6.0, 1.0, palette.overlay_border);
+    draw_row_icon(painter, allow_once, kind_icon, icon_color);
+    draw_row_icon(painter, allow, UiIcon::Clock, icon_color);
+    draw_row_icon(painter, block, UiIcon::ShieldOutline, icon_color);
 }
 
-/// Draw text labels inside the active tab's permission infobar.
+/// Draw text labels inside the active tab's permission popover card.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_permission_infobar_labels(
     buf: &mut [u8],
@@ -308,70 +328,71 @@ pub(crate) fn paint_permission_infobar_labels(
     let Some(prompt) = state.permissions.active_for_tab(tab_id) else {
         return;
     };
-    let bar = permission_infobar_rect_in_content(content, top_y);
-    if bar.width == 0 {
+    let card = permission_infobar_rect_in_content(content, top_y);
+    if card.width == 0 {
         return;
     }
-    let text_y = bar.y + (bar.height.saturating_sub(GLYPH_H)) / 2;
-    let label = format!("{} requests {:?}", prompt.origin, prompt.kind);
-    draw_text_rgba_scaled(
+    let (title, _) = permission_title_and_icon(prompt.kind);
+    let text_x = scale_u32(card.x + 16, s);
+    let max_w = scale_u32(card.width.saturating_sub(32), s);
+    draw_text_styled(
         buf,
         width,
         height,
-        scale_u32(bar.x + 12, s),
-        scale_u32(text_y, s),
-        scale_u32(bar.width.saturating_sub(260), s),
-        s,
+        text_x,
+        scale_u32(card.y + 18, s),
+        max_w,
+        14.0 * s,
+        UiFont::Bold,
         palette.text,
-        &label,
+        title,
+    );
+    draw_text_styled(
+        buf,
+        width,
+        height,
+        text_x,
+        scale_u32(card.y + 44, s),
+        max_w,
+        12.5 * s,
+        UiFont::Regular,
+        palette.text_muted,
+        &prompt.origin,
     );
 
-    let (allow, allow_once, block) = permission_button_rects(bar);
+    let (allow, allow_once, block) = permission_button_rects(card);
     let allow_ready = PermissionQueue::can_accept_allow(prompt, now_ms);
-    let btn_y = allow.y + (allow.height.saturating_sub(GLYPH_H)) / 2;
     let allow_fg = if allow_ready {
-        palette.on_accent
-    } else {
-        palette.text_muted
-    };
-    let once_fg = if allow_ready {
         palette.text
     } else {
         palette.text_muted
     };
-    draw_text_rgba_scaled(
-        buf,
-        width,
-        height,
-        scale_u32(allow.x + 12, s),
-        scale_u32(btn_y, s),
-        scale_u32(allow.width, s),
-        s,
-        allow_fg,
-        "Allow",
-    );
-    draw_text_rgba_scaled(
-        buf,
-        width,
-        height,
-        scale_u32(allow_once.x + 8, s),
-        scale_u32(btn_y, s),
-        scale_u32(allow_once.width, s),
-        s,
-        once_fg,
-        "Allow Once",
-    );
-    draw_text_rgba_scaled(
-        buf,
-        width,
-        height,
-        scale_u32(block.x + 12, s),
-        scale_u32(btn_y, s),
-        scale_u32(block.width, s),
-        s,
-        palette.text,
-        "Block",
-    );
+    let rows = [
+        (allow_once, "Allow this time", allow_fg),
+        (allow, "Ask next time", allow_fg),
+        (block, "Block for this site", palette.text),
+    ];
+    for (row, label, fg) in rows {
+        let font_px = 13.5 * s;
+        let label_y = vertical_center_text_y(
+            scale_u32(row.y, s),
+            scale_u32(row.height, s),
+            font_px,
+            UiFont::Regular,
+        );
+        draw_text_styled(
+            buf,
+            width,
+            height,
+            scale_u32(row.x + 38, s),
+            label_y,
+            scale_u32(row.width.saturating_sub(48), s),
+            font_px,
+            UiFont::Regular,
+            fg,
+            label,
+        );
+    }
 }
 
 /// Hit-test target for compact status pills rendered below the chrome or permission bar.

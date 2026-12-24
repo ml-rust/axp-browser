@@ -390,44 +390,17 @@ pub(crate) fn paint_popover_menu(
                     width: inner_w,
                     height: MENU_ROW_H_PX,
                 };
-                let is_active = idx == selected_idx;
-                let fg = if is_active {
-                    painter.fill_rounded_rect(
-                        row_rect,
-                        f64::from(RADIUS_CONTROL_PX),
-                        palette.panel,
-                    );
-                    painter.stroke_rounded_rect(
-                        row_rect,
-                        f64::from(RADIUS_CONTROL_PX),
-                        MENU_ACTIVE_STROKE_PX,
-                        accent,
-                    );
-                    palette.text
-                } else {
-                    palette.text_muted
-                };
-                let cy = f64::from(row_rect.y) + f64::from(row_rect.height) * 0.5;
-                draw_icon(
+                paint_popover_action_row(
                     &mut painter,
+                    row_rect,
                     icon,
-                    f64::from(row_rect.x.saturating_add(MENU_ICON_OFFSET_X)),
-                    cy,
-                    MENU_ICON_SIZE,
-                    f64::from(ICON_STROKE_PX),
-                    palette.text_muted,
+                    submenu,
+                    idx == selected_idx,
+                    matches!(spec.id, "profile" | "space"),
+                    dark,
+                    palette,
+                    accent,
                 );
-                if submenu {
-                    draw_icon(
-                        &mut painter,
-                        UiIcon::ChevronRight,
-                        f64::from(row_rect.x.saturating_add(row_rect.width).saturating_sub(14)),
-                        cy,
-                        MENU_CHEVRON_SIZE,
-                        f64::from(ICON_STROKE_PX),
-                        fg,
-                    );
-                }
                 cursor_y = cursor_y.saturating_add(MENU_ROW_H_PX);
             }
         }
@@ -447,6 +420,64 @@ pub(crate) fn paint_popover_menu(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paint_popover_action_row(
+    painter: &mut VectorPainter,
+    row_rect: PixelRect,
+    icon: UiIcon,
+    submenu: bool,
+    is_active: bool,
+    is_switcher: bool,
+    dark: bool,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+) {
+    let tint = if dark {
+        DARK_TOKENS.tint
+    } else {
+        LIGHT_TOKENS.tint
+    };
+    let fg = if is_active {
+        let active_fill = if is_switcher { tint } else { palette.panel };
+        painter.fill_rounded_rect(row_rect, f64::from(RADIUS_CONTROL_PX), active_fill);
+        painter.stroke_rounded_rect(
+            row_rect,
+            f64::from(RADIUS_CONTROL_PX),
+            MENU_ACTIVE_STROKE_PX,
+            accent,
+        );
+        if is_switcher { accent } else { palette.text }
+    } else {
+        palette.text_muted
+    };
+    let icon_col = if is_active && is_switcher {
+        accent
+    } else {
+        palette.text_muted
+    };
+    let cy = f64::from(row_rect.y) + f64::from(row_rect.height) * 0.5;
+    draw_icon(
+        painter,
+        icon,
+        f64::from(row_rect.x.saturating_add(MENU_ICON_OFFSET_X)),
+        cy,
+        MENU_ICON_SIZE,
+        f64::from(ICON_STROKE_PX),
+        icon_col,
+    );
+    if submenu {
+        draw_icon(
+            painter,
+            UiIcon::ChevronRight,
+            f64::from(row_rect.x.saturating_add(row_rect.width).saturating_sub(14)),
+            cy,
+            MENU_CHEVRON_SIZE,
+            f64::from(ICON_STROKE_PX),
+            fg,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_popover_labels(
     buf: &mut [u8],
     phys_w: u32,
@@ -454,30 +485,28 @@ fn draw_popover_labels(
     rect: PixelRect,
     s: f32,
     spec: &MenuSpec,
-    _selected_idx: usize,
+    selected_idx: usize,
     palette: &ShellPalette,
-    _accent: [u8; 4],
+    accent: [u8; 4],
 ) {
     let inner_x = rect.x.saturating_add(MENU_PAD_PX);
     let inner_w = rect.width.saturating_sub(MENU_PAD_PX.saturating_mul(2));
     let header_h = menu_header_height(spec);
     let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
     if header_h > 0 {
-        let header_x = rect.x.saturating_add(MENU_HEADER_PAD_X_PX);
         let header_y = vertical_center_text_y(
             scale_u32(cursor_y, s),
             scale_u32(header_h, s),
             MENU_HEADER_FONT_PX * s,
             UiFont::Bold,
         );
-        let header_max_w = rect.width.saturating_sub(MENU_HEADER_PAD_X_PX * 2);
         draw_text_styled(
             buf,
             phys_w,
             phys_h,
-            scale_u32(header_x, s),
+            scale_u32(rect.x.saturating_add(MENU_HEADER_PAD_X_PX), s),
             header_y,
-            scale_u32(header_max_w, s),
+            scale_u32(rect.width.saturating_sub(MENU_HEADER_PAD_X_PX * 2), s),
             MENU_HEADER_FONT_PX * s,
             UiFont::Bold,
             palette.text,
@@ -486,46 +515,47 @@ fn draw_popover_labels(
         cursor_y = cursor_y.saturating_add(header_h);
     }
 
-    for row in spec.rows {
+    let is_switcher = matches!(spec.id, "profile" | "space");
+    for (idx, row) in spec.rows.iter().enumerate() {
         if cursor_y >= rect.y.saturating_add(rect.height) {
             break;
         }
         match *row {
-            MenuRowKind::Separator => {
-                cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX);
-            }
+            MenuRowKind::Separator => cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX),
             MenuRowKind::Action {
                 label,
                 shortcut,
                 submenu,
                 ..
             } => {
-                let text_color = palette.text;
-                let label_x = inner_x.saturating_add(MENU_LABEL_OFFSET_X);
+                let text_color = if is_switcher && idx == selected_idx {
+                    accent
+                } else {
+                    palette.text
+                };
                 let row_y_phys = scale_u32(cursor_y, s);
                 let row_h_phys = scale_u32(MENU_ROW_H_PX, s);
-                let label_y = vertical_center_text_y(
-                    row_y_phys,
-                    row_h_phys,
-                    MENU_FONT_PX * s,
-                    UiFont::Regular,
-                );
                 let sc_w_opt =
                     shortcut.map(|sc| measure_text_styled(SHORTCUT_FONT_PX, UiFont::Mono, sc));
-                let shortcut_reserve = sc_w_opt.map_or(0, |w| w.saturating_add(16));
-                let trail_reserve =
-                    if submenu { MENU_TRAIL_PAD_X } else { 12 }.saturating_add(shortcut_reserve);
-                let label_max_w = inner_w
-                    .saturating_sub(MENU_LABEL_OFFSET_X)
-                    .saturating_sub(trail_reserve);
-
+                let trail_reserve = if submenu { MENU_TRAIL_PAD_X } else { 12 }
+                    .saturating_add(sc_w_opt.map_or(0, |w| w.saturating_add(16)));
                 draw_text_styled(
                     buf,
                     phys_w,
                     phys_h,
-                    scale_u32(label_x, s),
-                    label_y,
-                    scale_u32(label_max_w, s),
+                    scale_u32(inner_x.saturating_add(MENU_LABEL_OFFSET_X), s),
+                    vertical_center_text_y(
+                        row_y_phys,
+                        row_h_phys,
+                        MENU_FONT_PX * s,
+                        UiFont::Regular,
+                    ),
+                    scale_u32(
+                        inner_w
+                            .saturating_sub(MENU_LABEL_OFFSET_X)
+                            .saturating_sub(trail_reserve),
+                        s,
+                    ),
                     MENU_FONT_PX * s,
                     UiFont::Regular,
                     text_color,

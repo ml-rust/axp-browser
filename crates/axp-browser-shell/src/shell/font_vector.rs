@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::sync::LazyLock;
 
 use skrifa::instance::{Location, LocationRef, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlinePen};
 use skrifa::{FontRef, MetadataProvider};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::BezPath;
@@ -84,13 +84,21 @@ impl UiFont {
     }
 
     /// Computes the normalized variation location for this preset at `font_px`.
+    ///
+    /// UI body sizes (`<= 34px` physical, i.e. `<= 17px` logical at 2x) stay on the
+    /// `14pt` text optical master so counters and tracking stay crisp instead of
+    /// tightening into display mode at 2x HiDPI.
     fn location_for(self, font: &FontRef<'_>, font_px: f32) -> Location {
         let wght = self.weight();
         if self.is_mono() {
             font.axes().location([("wght", wght)])
         } else {
-            font.axes()
-                .location([("wght", wght), ("opsz", font_px.clamp(8.0, 72.0))])
+            let opsz = if font_px <= 34.0 {
+                14.0
+            } else {
+                (font_px * 0.5).clamp(14.0, 72.0)
+            };
+            font.axes().location([("wght", wght), ("opsz", opsz)])
         }
     }
 }
@@ -288,6 +296,7 @@ fn draw_text_with_font_rgba(
     let charmap = font.charmap();
     let metrics = font.glyph_metrics(size, location);
     let outlines = font.outline_glyphs();
+    let hinting = HintingInstance::new(&outlines, size, location, HintingOptions::default()).ok();
     let baseline_y = ascent.min(f64::from(strip_h.saturating_sub(1)));
     let fallback_advance = f64::from(GLYPH_ADVANCE) * f64::from(scale_f);
 
@@ -312,9 +321,11 @@ fn draw_text_with_font_rgba(
                     ox: pen_x,
                     oy: baseline_y,
                 };
-                glyph
-                    .draw(DrawSettings::unhinted(size, location), &mut pen)
-                    .is_ok()
+                let draw_settings = match &hinting {
+                    Some(h) => DrawSettings::hinted(h, false),
+                    None => DrawSettings::unhinted(size, location),
+                };
+                glyph.draw(draw_settings, &mut pen).is_ok()
             } else {
                 false
             }
