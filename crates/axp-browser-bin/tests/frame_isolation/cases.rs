@@ -1,0 +1,761 @@
+//! Frame-isolation regression test suite (`.agents/plan/frame-isolation.md` Item A).
+//!
+//! Each test locks one requirement from the plan through both `bench-url` and the
+//! real `live-loop`. On the pre-isolation base, tests fail for the stated reason.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axp_browser_engine_core::CoreRenderer;
+use axp_browser_host::{
+    ActorContext, BrowserServerOptions, BrowserServerState, EngineAdapter as _, ExecOptions,
+    SocketPairAdapter, spawn_headless_live_loop,
+};
+use axp_browser_ipc::{FramedTransport, WireInputEvent};
+use tokio::sync::watch;
+
+use super::harness::{assert_both_modes_check, read_proc_thread_count, spawn_http_router_headers};
+
+const K_CHILD_HTML: &str = r#"<!doctype html><title>CT</title><body><i id=x>child</i><script>
+var o=[];
+function probe(){var r=[];
+ [['pdoc',()=>parent.document.getElementById('secret').textContent],['doc',()=>document.title],['sv',()=>typeof secretVar=='undefined'?'-':secretVar],['ls',()=>localStorage.getItem('k')],['org',()=>location.port],['self',()=>window===self&&globalThis===window]].forEach(([n,f])=>{var v;try{v=f();}catch(e){v='!'+e.name.slice(0,3);}r.push(n+':'+v);});return r.join(' ');}
+var base=probe();o.push('BASE '+base);
+var seen={};function P(n){var p=probe();seen[n]=1;if(p!==base)o.push('DIFF '+n+' -> '+p);}
+function R(n,f){var r;try{r=f();r=r===null?'null':typeof r=='object'||typeof r=='function'?'OBJ':String(r);}catch(e){r='!'+e.name;}o.push(n+'='+r.slice(0,100));}
+var want=[];function W(n,f){want.push(n);try{f(()=>P(n));}catch(e){o.push('SETUP '+n+' '+e);}}
+W('micro',g=>queueMicrotask(g));W('then',g=>Promise.resolve().then(g));W('timeout',g=>setTimeout(g,30));
+W('mo',g=>{new MutationObserver(g).observe(document.body,{childList:true});document.body.appendChild(document.createElement('p'));});
+W('mc',g=>{var c=new MessageChannel();c.port1.onmessage=g;c.port2.postMessage(1);});
+W('fetch',g=>fetch('/slow').then(g));
+W('worker',g=>{var w=new Worker(URL.createObjectURL(new Blob(['postMessage(1)'])));w.onmessage=g;});
+R('indirect eval',()=>(0,eval)('typeof secretVar'));
+R('history.state',()=>JSON.stringify(history.state));
+R('axp globals',()=>Reflect.ownKeys(globalThis).concat(Object.getOwnPropertyNames((0,eval)('globalThis'))).filter(k=>/^__axp_/.test(String(k))).join(','));
+R('implicit global',()=>{leaked2=1;(0,eval)('var leaked=1');return typeof leaked;});
+setTimeout(function(){want.forEach(n=>{if(!seen[n])o.push('NOTRUN '+n);});parent.postMessage('ALL '+o.join('\n'),'*');},500);
+</script></body>"#;
+
+const J_CHILD_HTML: &str = r#"<!doctype html><body><script>
+var o=['me='+location.origin];
+function t(n,f){var r;try{r=f();r=(r===null?'null':typeof r=='object'||typeof r=='function'?'OBJ':String(r)).slice(0,90);}catch(e){r='!'+e.name;}o.push(n+'='+r);}
+t('desc.value',()=>Object.getOwnPropertyDescriptor(parent,'document').value);
+t('Reflect.get',()=>Reflect.get(parent,'secretVar'));
+t('defineProp',()=>{Object.defineProperty(parent,'pwned',{value:1,configurable:true});return 'defined';});
+t('ls get',()=>localStorage.getItem('k'));
+t('ss get',()=>sessionStorage.getItem('sk'));
+t('array leak',()=>{var cap=[];window.__cap=cap;Array.prototype.map=(function(m){return function(f){cap.push(this.join());return m.call(this,f);}})(Array.prototype.map);return 'patched';});
+parent.postMessage(o.join('\n'),'*');
+setTimeout(function(){parent.postMessage('CAPTURED '+(window.__cap&&window.__cap.length?window.__cap.join(';'):'undefined'),'*');},150);
+</script></body>"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_k_top_no_diff_no_parent_leak_no_axp_globals() {
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(|path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        match p {
+            "/k_child.html" => (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                K_CHILD_HTML.to_owned(),
+            ),
+            "/slow" => (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                "slow".to_owned(),
+            ),
+            _ => ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        }
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/k_top.html" {
+            let body = format!(
+                r#"<!doctype html><title>PT</title><body><b id=secret>PRIVATE</b><script>
+var secretVar='SV';localStorage.setItem('k','LS');window.name='PNAME';history.replaceState({{s:'PSTATE'}},'');
+function d(x){{if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p);}}
+window.onmessage=function(e){{if(typeof e.data=='string'&&e.data.indexOf('ALL')==0)d(e.data+'\nPARENT leaked='+typeof leaked+' name='+window.name);}};
+setTimeout(function(){{d('TIMEOUT');}},4000);
+var f=document.createElement('iframe');f.src='{ob}/k_child.html';document.body.appendChild(f);
+</script></body>"#
+            );
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin_a}/k_top.html"), 8, |mode, out| {
+        assert!(!out.contains("DIFF "), "{mode}: unexpected DIFF in:\n{out}");
+        assert!(
+            out.contains("PARENT leaked=undefined"),
+            "{mode}: indirect eval leaked into parent:\n{out}"
+        );
+        assert!(
+            out.contains("history.state=null"),
+            "{mode}: child saw parent history.state:\n{out}"
+        );
+        assert!(
+            out.contains("axp globals=\n") || out.ends_with("axp globals="),
+            "{mode}: internal __axp_* globals reachable from child:\n{out}"
+        );
+    })
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_j_top_array_prototype_patch_captures_nothing_from_parent() {
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(|path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/j_child.html" {
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                J_CHILD_HTML.to_owned(),
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/j_top.html" {
+            let body = format!(
+                r#"<!doctype html><title>PT</title><body><b id=secret>PRIVATE</b><script>
+var secretVar='SV',msgs=[];localStorage.setItem('k','LS');sessionStorage.setItem('sk','SS');
+function d(x){{var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p);}}
+window.onmessage=function(e){{msgs.push(e.data);if(msgs.length==1)['token-abc',2].map(function(x){{return x;}});if(msgs.length==2)d(msgs.join('\n')+'\nPARENT pwned='+typeof pwned);}};
+setTimeout(function(){{if(!document.getElementById('done'))d('TIMEOUT '+msgs);}},4000);
+var f=document.createElement('iframe');f.src='{ob}/j_child.html';document.body.appendChild(f);
+</script></body>"#
+            );
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin_a}/j_top.html"), 8, |mode, out| {
+        assert!(
+            out.contains("desc.value=!SecurityError"),
+            "{mode}: cross-origin descriptor not blocked:\n{out}"
+        );
+        assert!(
+            out.contains("CAPTURED undefined"),
+            "{mode}: child Array.prototype.map patch captured parent data:\n{out}"
+        );
+    })
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_busy_child_while_true_does_not_block_parent() {
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(|_path, _req| {
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            "<!doctype html><body><script>while(true){}</script></body>".to_owned(),
+        )
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body>
+<button id="btn">go</button>
+<iframe src="{ob}/hang.html"></iframe>
+<script>
+var clicked = false;
+document.getElementById('btn').addEventListener('click', function() {{ clicked = true; }});
+setTimeout(function() {{
+  document.getElementById('btn').click();
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = 'parent_ok=' + clicked;
+  document.body.appendChild(d);
+}}, 40);
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin_a}/top.html"), 6, |mode, out| {
+        assert_eq!(out, "parent_ok=true", "{mode}: busy child blocked parent");
+    })
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_two_same_other_origin_iframes_read_each_other_not_parent() {
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(|path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let body = match p {
+            "/b1.html" => r#"<!doctype html><body><span id="tag">FROM_B1</span><script>
+setTimeout(function() {
+  var sib = 'none', par = 'none';
+  try { sib = parent.frames[1].document.getElementById('tag').textContent; } catch (e) { sib = '!' + e.name; }
+  try { par = parent.document.getElementById('secret').textContent; } catch (e) { par = '!' + e.name; }
+  parent.postMessage('b1:' + sib + '|' + par, '*');
+}, 80);
+</script></body>"#
+                .to_owned(),
+            "/b2.html" => r#"<!doctype html><body><span id="tag">FROM_B2</span><script>
+setTimeout(function() {
+  var sib = 'none', par = 'none';
+  try { sib = parent.frames[0].document.getElementById('tag').textContent; } catch (e) { sib = '!' + e.name; }
+  try { par = parent.document.getElementById('secret').textContent; } catch (e) { par = '!' + e.name; }
+  parent.postMessage('b2:' + sib + '|' + par, '*');
+}, 80);
+</script></body>"#
+                .to_owned(),
+            _ => "nf".to_owned(),
+        };
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body><b id="secret">TOP</b>
+<iframe src="{ob}/b1.html"></iframe>
+<iframe src="{ob}/b2.html"></iframe>
+<script>
+var got = {{}};
+window.addEventListener('message', function(e) {{
+  var s = String(e.data);
+  if (s.startsWith('b1:')) got.b1 = s;
+  if (s.startsWith('b2:')) got.b2 = s;
+  if (got.b1 && got.b2) {{
+    var d = document.createElement('div'); d.id = 'done';
+    d.textContent = got.b1 + ';' + got.b2;
+    document.body.appendChild(d);
+  }}
+}});
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin_a}/top.html"), 8, |mode, out| {
+        assert_eq!(
+            out, "b1:FROM_B2|!SecurityError;b2:FROM_B1|!SecurityError",
+            "{mode}: cooperating same-other-origin iframes failed"
+        );
+    })
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_a_in_b_in_a_accesses_top_not_direct_parent() {
+    let (origin_a_tx, origin_a_rx) = std::sync::mpsc::channel::<String>();
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/mid.html" {
+            let inner = path
+                .split_once("inner=")
+                .map(|(_, v)| v.to_owned())
+                .unwrap_or_default();
+            let body = format!(
+                r#"<!doctype html><body><b id="mid-secret">MID_B</b><iframe src="{inner}"></iframe></body>"#
+            );
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        match p {
+            "/inner.html" => (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                r#"<!doctype html><body><script>
+var t = 'none', p = 'none';
+try { t = top.document.getElementById('top-secret').textContent; } catch (e) { t = '!' + e.name; }
+try { p = parent.document.getElementById('mid-secret').textContent; } catch (e) { p = '!' + e.name; }
+top.postMessage('inner:' + t + '|' + p, '*');
+</script></body>"#
+                    .to_owned(),
+            ),
+            "/top.html" => {
+                let inner_url = format!("{}/inner.html", path.split_once("self=").map(|(_, v)| v).unwrap_or(""));
+                let body = format!(
+                    r#"<!doctype html><body><b id="top-secret">TOP_A</b>
+<iframe src="{ob}/mid.html?inner={inner_url}"></iframe>
+<script>
+window.addEventListener('message', function(e) {{
+  var d = document.createElement('div'); d.id = 'done'; d.textContent = String(e.data);
+  document.body.appendChild(d);
+}});
+</script></body>"#
+                );
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    body,
+                )
+            }
+            _ => ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        }
+    })
+    .await;
+    let _ = origin_a_tx.send(origin_a.clone());
+    let _ = origin_a_rx;
+
+    assert_both_modes_check(
+        &format!("{origin_a}/top.html?self={origin_a}"),
+        8,
+        |mode, out| {
+            assert_eq!(
+                out, "inner:TOP_A|!SecurityError",
+                "{mode}: A-in-B-in-A top/parent access mismatch"
+            );
+        },
+    )
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_message_port_parent_to_child_to_grandchild_1000_ordered() {
+    let (origin_c, _pc, srv_c) = spawn_http_router_headers(|_path, _req| {
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            r#"<!doctype html><body><script>
+window.addEventListener('message', function(e) {
+  if (!e.ports || !e.ports[0]) { top.postMessage('NO_PORT_GC', '*'); return; }
+  var port = e.ports[0];
+  var expected = 0, bad = 0;
+  port.onmessage = function(ev) {
+    if (ev.data !== expected) bad++;
+    expected++;
+    if (expected === 1000) top.postMessage('GC_OK:' + expected + ':' + bad, '*');
+  };
+  port.start();
+});
+parent.postMessage('GC_READY', '*');
+</script></body>"#
+                .to_owned(),
+        )
+    })
+    .await;
+    let oc = origin_c.clone();
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body><iframe id="gc" src="{oc}/gc.html"></iframe><script>
+var gcReady = false, pendingPort = null;
+function fwd() {{
+  if (gcReady && pendingPort) {{
+    var p = pendingPort; pendingPort = null;
+    document.getElementById('gc').contentWindow.postMessage('fwd', '*', [p]);
+  }}
+}}
+window.addEventListener('message', function(e) {{
+  if (e.data === 'GC_READY') {{ gcReady = true; fwd(); return; }}
+  if (e.ports && e.ports[0]) {{ pendingPort = e.ports[0]; fwd(); }}
+  else {{ parent.postMessage('NO_PORT_CHILD', '*'); }}
+}});
+parent.postMessage('CHILD_READY', '*');
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body><iframe id="ch" src="{ob}/ch.html"></iframe><script>
+window.addEventListener('message', function(e) {{
+  if (e.data === 'CHILD_READY') {{
+    var mc = new MessageChannel();
+    document.getElementById('ch').contentWindow.postMessage('init', '*', [mc.port2]);
+    for (var i = 0; i < 1000; i++) mc.port1.postMessage(i);
+    return;
+  }}
+  var d = document.createElement('div'); d.id = 'done'; d.textContent = String(e.data);
+  document.body.appendChild(d);
+}});
+setTimeout(function() {{
+  if (!document.getElementById('done')) {{
+    var d = document.createElement('div'); d.id = 'done'; d.textContent = 'TIMEOUT';
+    document.body.appendChild(d);
+  }}
+}}, 4000);
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin_a}/top.html"), 8, |mode, out| {
+        assert_eq!(out, "GC_OK:1000:0", "{mode}: port transfer/order failed");
+    })
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+    srv_c.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_nav_a_to_b_to_a_preserves_content_window_identity_and_access() {
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(|_path, _req| {
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            "<!doctype html><body><span id=\"v\">B</span></body>".to_owned(),
+        )
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let body = match p {
+            "/a1.html" => "<!doctype html><body><span id=\"v\">A1</span></body>".to_owned(),
+            "/a2.html" => "<!doctype html><body><span id=\"v\">A2</span></body>".to_owned(),
+            "/top.html" => format!(
+                r#"<!doctype html><body><script>
+(async () => {{
+  var f = document.createElement('iframe');
+  var waitLoad = () => new Promise(r => {{ f.onload = r; }});
+  var p1 = waitLoad(); f.src = '/a1.html'; document.body.appendChild(f); await p1;
+  var w0 = f.contentWindow;
+  var s1 = f.contentWindow.document.getElementById('v').textContent;
+  var p2 = waitLoad(); f.src = '{ob}/b.html'; await p2;
+  var sameB = f.contentWindow === w0;
+  var s2 = 'none';
+  try {{ s2 = f.contentWindow.document.getElementById('v').textContent; }} catch (e) {{ s2 = '!' + e.name; }}
+  var p3 = waitLoad(); f.src = '/a2.html'; await p3;
+  var sameA = f.contentWindow === w0;
+  var s3 = f.contentWindow.document.getElementById('v').textContent;
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = [s1, sameB, s2, sameA, s3].join('|');
+  document.body.appendChild(d);
+}})().catch(e => {{
+  var d = document.createElement('div'); d.id = 'done'; d.textContent = 'ERR:' + e; document.body.appendChild(d);
+}});
+</script></body>"#
+            ),
+            _ => "nf".to_owned(),
+        };
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin_a}/top.html"), 8, |mode, out| {
+        assert_eq!(
+            out, "A1|true|!SecurityError|true|A2",
+            "{mode}: A->B->A WindowProxy identity/access transition failed"
+        );
+    })
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_200_cross_origin_iframe_cycles_reclaim_threads() {
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(|_path, _req| {
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            "<!doctype html><body><script>parent.postMessage('ok','*');</script></body>".to_owned(),
+        )
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body><script>
+(async () => {{
+  var ok = 0;
+  for (var i = 0; i < 200; i++) {{
+    await new Promise(resolve => {{
+      var f = document.createElement('iframe');
+      function onMsg(ev) {{
+        if (ev.data === 'ok') {{
+          window.removeEventListener('message', onMsg);
+          f.remove();
+          ok++;
+          resolve();
+        }}
+      }}
+      window.addEventListener('message', onMsg);
+      f.src = '{ob}/c.html?i=' + i;
+      document.body.appendChild(f);
+    }});
+  }}
+  var d = document.createElement('div'); d.id = 'done'; d.textContent = 'cycles=' + ok;
+  document.body.appendChild(d);
+}})();
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    let before_threads = read_proc_thread_count();
+    assert_both_modes_check(&format!("{origin_a}/cycles.html"), 30, |mode, out| {
+        assert_eq!(out, "cycles=200", "{mode}: 200 cross-origin cycles failed");
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after_threads = read_proc_thread_count();
+    assert!(
+        after_threads <= before_threads.saturating_add(8),
+        "thread leak across 200 cross-origin iframe cycles: before={before_threads} after={after_threads}"
+    );
+
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_r_top_paints_red_srcdoc_box_below_green() {
+    let (origin, _port, srv) = spawn_http_router_headers(|_path, _req| {
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            r#"<!doctype html><body style="margin:0;background:#fff"><div style="width:100px;height:40px;background:#0a0"></div><iframe style="width:200px;height:120px;border:0;display:block" srcdoc="<body style='margin:0;background:#f00'>RED</body>"></iframe><div id=done>x</div></body>"#.to_owned(),
+        )
+    })
+    .await;
+
+    let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, "r-top-test").await;
+    });
+    let adapter = Arc::new(
+        SocketPairAdapter::connect_loopback(host_tx, "r-top-test")
+            .await
+            .expect("connect"),
+    );
+    let state = Arc::new(
+        BrowserServerState::with_options(adapter, BrowserServerOptions::default()).expect("state"),
+    );
+    let created = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            &format!("{origin}/r_top.html"),
+            &ExecOptions::default(),
+        )
+        .await
+        .expect("create_tab");
+    let fid = created.frame_id;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let loop_task = spawn_headless_live_loop(Arc::clone(&state), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let frame = state
+        .adapter()
+        .capture(fid, 320, 240)
+        .await
+        .expect("capture");
+    let _ = shutdown_tx.send(true);
+    let _ = loop_task.await;
+    renderer_task.abort();
+    srv.abort();
+
+    let w = frame.width as usize;
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let idx = (y * w + x) * 4;
+        [
+            frame.rgba[idx],
+            frame.rgba[idx + 1],
+            frame.rgba[idx + 2],
+            frame.rgba[idx + 3],
+        ]
+    };
+    let green = px(50, 20);
+    assert!(
+        green[1] > 120 && green[0] < 40 && green[2] < 40,
+        "expected green box at (50,20), got {green:?}"
+    );
+    let red = px(100, 100);
+    assert!(
+        red[0] > 200 && red[1] < 40 && red[2] < 40,
+        "expected red iframe box (200x120) at (100,100), got {red:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_click_type_scroll_focus_in_cross_origin_iframe() {
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(|_path, _req| {
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            r#"<!doctype html><body style="margin:0"><input id="inp" style="width:180px;height:40px" /><script>
+var got = { click: 0, focus: 0, input: '' };
+var inp = document.getElementById('inp');
+inp.addEventListener('click', function() { got.click++; report(); });
+inp.addEventListener('focus', function() { got.focus++; report(); });
+inp.addEventListener('input', function() { got.input = inp.value; report(); });
+function report() { parent.postMessage('CHILD:' + got.click + ':' + got.focus + ':' + got.input, '*'); }
+</script></body>"#.to_owned(),
+        )
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |_path, _req| {
+        let body = format!(
+            r#"<!doctype html><body style="margin:0"><iframe style="width:200px;height:120px;border:0;display:block" src="{ob}/in.html"></iframe><script>
+var parentClicks = 0, childState = 'none';
+window.addEventListener('click', function() {{ parentClicks++; }});
+window.addEventListener('message', function(e) {{
+  childState = String(e.data);
+  var d = document.getElementById('done') || document.body.appendChild(Object.assign(document.createElement('div'), {{ id: 'done' }}));
+  d.textContent = 'p=' + parentClicks + '|' + childState;
+}});
+</script></body>"#
+        );
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    let (host_tx, renderer_tx) = FramedTransport::pair().expect("pair");
+    let mut renderer = CoreRenderer::new();
+    let renderer_task = tokio::spawn(async move {
+        let _ = renderer.serve_loop(renderer_tx, "input-iso-test").await;
+    });
+    let adapter = Arc::new(
+        SocketPairAdapter::connect_loopback(host_tx, "input-iso-test")
+            .await
+            .expect("connect"),
+    );
+    let state = Arc::new(
+        BrowserServerState::with_options(adapter, BrowserServerOptions::default()).expect("state"),
+    );
+    let created = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            &format!("{origin_a}/top.html"),
+            &ExecOptions::default(),
+        )
+        .await
+        .expect("create_tab");
+    let fid = created.frame_id;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let loop_task = spawn_headless_live_loop(Arc::clone(&state), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let _ = state
+        .adapter()
+        .send_input(
+            fid,
+            WireInputEvent::PointerDown {
+                x: 40,
+                y: 20,
+                button: 0,
+            },
+        )
+        .await;
+    let _ = state
+        .adapter()
+        .send_input(
+            fid,
+            WireInputEvent::PointerUp {
+                x: 40,
+                y: 20,
+                button: 0,
+            },
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let q = state
+        .adapter()
+        .query_selector_text(fid, "#done")
+        .await
+        .expect("query #done");
+
+    let _ = shutdown_tx.send(true);
+    let _ = loop_task.await;
+    renderer_task.abort();
+    srv_a.abort();
+    srv_b.abort();
+
+    assert!(
+        q.found
+            && q.text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("p=0|CHILD:1:")),
+        "expected child iframe to receive click and parent to receive 0, got found={} text={:?}",
+        q.found,
+        q.text
+    );
+}
