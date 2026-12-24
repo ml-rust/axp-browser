@@ -34,6 +34,10 @@ pub struct FrameTreeNode {
     pub epoch: u64,
     /// Whether this frame has been removed / closed.
     pub closed: bool,
+    /// Content-box viewport `(width, height)` in CSS pixels for this frame.
+    pub viewport_size: (u32, u32),
+    /// Referrer URL filtered through the parent document's referrer policy.
+    pub referrer: String,
 }
 
 /// Serializable structural snapshot of a frame's position in [`EngineFrameTree`].
@@ -86,6 +90,8 @@ impl EngineFrameTree {
             allow_scripts: true,
             epoch: 1,
             closed: false,
+            viewport_size: (1280, 720),
+            referrer: String::new(),
         };
         let mut nodes = HashMap::new();
         nodes.insert(root_frame_id, root);
@@ -143,6 +149,8 @@ impl EngineFrameTree {
             allow_scripts: true,
             epoch: 1,
             closed: false,
+            viewport_size: (300, 150),
+            referrer: String::new(),
         };
         self.nodes.insert(frame_id, node);
         self.by_doc_id.insert(Some(doc_id), frame_id);
@@ -204,6 +212,8 @@ impl EngineFrameTree {
             allow_scripts: true,
             epoch: 1,
             closed: false,
+            viewport_size: (300, 150),
+            referrer: String::new(),
         };
         self.nodes.insert(frame_id, node);
         if let Some(mut parent_node) = self.nodes.remove(&parent_frame_id) {
@@ -388,6 +398,37 @@ impl EngineFrameTree {
             node.name.clear();
             node.name.push_str(name);
         }
+    }
+
+    /// Set the content-box viewport `(width, height)` in CSS pixels for `frame_id`.
+    pub fn set_viewport_size(&mut self, frame_id: u64, size: (u32, u32)) {
+        if let Some(node) = self.nodes.get_mut(&frame_id) {
+            node.viewport_size = (size.0.max(1), size.1.max(1));
+        }
+    }
+
+    /// Return the content-box viewport `(width, height)` for `frame_id`.
+    #[must_use]
+    pub fn viewport_size(&self, frame_id: u64) -> (u32, u32) {
+        self.nodes
+            .get(&frame_id)
+            .map_or((1280, 720), |n| n.viewport_size)
+    }
+
+    /// Set the policy-filtered referrer string for `frame_id`.
+    pub fn set_referrer(&mut self, frame_id: u64, referrer: &str) {
+        if let Some(node) = self.nodes.get_mut(&frame_id) {
+            node.referrer.clear();
+            node.referrer.push_str(referrer);
+        }
+    }
+
+    /// Return the referrer string for `frame_id`, or `""` when unknown.
+    #[must_use]
+    pub fn referrer(&self, frame_id: u64) -> &str {
+        self.nodes
+            .get(&frame_id)
+            .map_or("", |n| n.referrer.as_str())
     }
 
     /// Return the name of `frame_id`, or `""` when unknown.

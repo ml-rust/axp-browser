@@ -317,6 +317,11 @@ fn resolve_iframe_nav_target(
         opaque_origin,
         allow_scripts,
     );
+    let vp_size = super::iframe_paint::compute_iframe_viewport_size(frame, iframe_slot);
+    let policy = crate::js::dom_bridge_doc::extract_meta_referrer_policy(&frame.dom);
+    let referrer = crate::js::dom_bridge_doc::apply_referrer_policy(policy, &frame.url, iframe_url);
+    frame.frame_tree.set_viewport_size(child_frame_id, vp_size);
+    frame.frame_tree.set_referrer(child_frame_id, &referrer);
     if !opaque_origin && child_origin == top_origin {
         if let Some(dropped_key) = frame.agent_pool.detach_frame(child_frame_id) {
             frame

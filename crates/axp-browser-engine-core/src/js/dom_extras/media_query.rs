@@ -166,13 +166,50 @@ pub(crate) fn evict_doc_media_queries(vm: &mut Vm, doc_id: u32) {
     }
 }
 
+/// Return the active document's viewport `(width, height)` in CSS pixels.
+#[must_use]
+pub(crate) fn active_viewport_size(vm: &Vm) -> (f64, f64) {
+    let from_tree = crate::js::dom_bridge::with_bridge(vm, |state| {
+        let fid = state
+            .frame_tree
+            .frame_id_for_doc(state.active_doc)
+            .unwrap_or_else(|| state.frame_tree.root_frame_id());
+        state.frame_tree.node(fid).map(|n| n.viewport_size)
+    })
+    .ok()
+    .flatten();
+    if let Some((w, h)) = from_tree
+        && w > 0
+        && h > 0
+    {
+        return (f64::from(w), f64::from(h));
+    }
+    let store = get_vm_data::<MediaQueryStore>(vm);
+    let w = store.map_or(DEFAULT_VIEWPORT_WIDTH, |s| s.viewport_width);
+    let h = store.map_or(DEFAULT_VIEWPORT_HEIGHT, |s| s.viewport_height);
+    (w, h)
+}
+
+/// Synchronize bare global `innerWidth`, `innerHeight`, `outerWidth`, and `outerHeight`
+/// with the active document's viewport size.
+pub(crate) fn sync_active_viewport_globals(vm: &mut Vm) {
+    let (w, h) = active_viewport_size(vm);
+    let wv = crate::js::ecmar_rt::js_num(w);
+    let hv = crate::js::ecmar_rt::js_num(h);
+    vm.set_global("innerWidth", wv);
+    vm.set_global("innerHeight", hv);
+    vm.set_global("outerWidth", wv);
+    vm.set_global("outerHeight", hv);
+}
+
 /// Return the current viewport and color-scheme [`MediaEnv`] for `vm`.
 #[must_use]
 pub(crate) fn current_media_env(vm: &Vm) -> MediaEnv {
+    let (w, h) = active_viewport_size(vm);
     let store = get_vm_data::<MediaQueryStore>(vm);
     MediaEnv {
-        viewport_width: store.map_or(DEFAULT_VIEWPORT_WIDTH as f32, |s| s.viewport_width as f32),
-        viewport_height: store.map_or(DEFAULT_VIEWPORT_HEIGHT as f32, |s| s.viewport_height as f32),
+        viewport_width: w as f32,
+        viewport_height: h as f32,
         color_scheme: store.map_or(ColorScheme::Light, |s| s.color_scheme),
     }
 }
@@ -201,6 +238,16 @@ pub(crate) fn set_viewport_media(
         store.viewport_height = h;
         store.color_scheme = color_scheme;
     }
+    let _ = crate::js::dom_bridge::with_bridge(vm, |state| {
+        let fid = state
+            .frame_tree
+            .frame_id_for_doc(state.active_doc)
+            .unwrap_or_else(|| state.frame_tree.root_frame_id());
+        state
+            .frame_tree
+            .set_viewport_size(fid, (w.round() as u32, h.round() as u32));
+    });
+    sync_active_viewport_globals(vm);
     notify_media_query_changes(vm)
 }
 

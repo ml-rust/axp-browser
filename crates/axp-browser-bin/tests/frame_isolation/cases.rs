@@ -1000,3 +1000,126 @@ o.push('loads='+loads+' leaked='+typeof leaked+','+typeof leaked2+','+[].push2+'
     srv_a.abort();
     srv_b.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_t_solo_viewport_referrer_and_match_media() {
+    let child_html = r#"<!doctype html><title>C2</title><body><script>
+var C_g=[];function C_R(k,f){var r;try{r=f()}catch(e){r=e.name}C_g.push(k+'='+r)}
+C_R('ref',()=>document.referrer);C_R('fe',()=>window.frameElement===null);C_R('w',()=>innerWidth+'x'+innerHeight);C_R('Img',()=>typeof Image);C_R('mm',()=>matchMedia('(max-width:400px)').matches);C_R('mm_min',()=>matchMedia('(min-width:400px)').matches);
+onmessage=function(e){if(e.data&&e.data.ping!==undefined){e.source.postMessage({pong:e.data.ping,src:e.source===parent,org:e.origin,m:e.data.m instanceof Map},e.origin);if(e.ports[0]){let p=e.ports[0];p.onmessage=x=>p.postMessage('P'+x.data)}}};
+var C_raf=0;requestAnimationFrame(function(){C_raf++;requestAnimationFrame(function(){C_raf++})});
+setTimeout(()=>{C_g.push('raf='+C_raf);parent.postMessage({ready:C_g.join('; ')},'*')},100);
+</script>"#;
+    let (origin_b, port_b, srv_b) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/t_c2.html" {
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                child_html.to_owned(),
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+    let _ = origin_b;
+    let (origin_a, port_a, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/t_solo.html" {
+            let body = r#"<!doctype html><title>PT</title><body><script>
+var P_o=[],P_pong=[],P_port=[];function D(x){if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}
+var a=location.search.slice(1).split(','),P_f=document.createElement('iframe');
+if(a[1]==='styled'){P_f.style.width='200px';P_f.style.height='60px';}
+P_f.src='http://'+a[0]+'/t_c2.html';document.body.appendChild(P_f);
+onmessage=function(e){if(e.data.ready){P_o.push(e.data.ready+' srcok='+(e.source===P_f.contentWindow));for(var q=0;q<20;q++)P_f.contentWindow.postMessage({ping:q,m:new Map([[1,2]])},'*');var c=new MessageChannel;c.port1.onmessage=m=>P_port.push(m.data);P_f.contentWindow.postMessage({ping:99},'*',[c.port2]);for(q=0;q<3;q++)c.port1.postMessage(q)}
+if(e.data.pong!==undefined){P_pong.push(e.data.pong);if(P_pong.length==1)P_o.push(JSON.stringify(e.data))}};
+var iv=setInterval(()=>{if(P_pong.length>=21&&P_port.length>=3)fin()},50);setTimeout(fin,8000);
+function fin(){clearInterval(iv);D(P_o.join('\n')+'\npongs='+P_pong.join()+' ports='+P_port.join())}
+</script>"#
+                .to_owned();
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+
+    let expected_ref = format!("ref=http://127.0.0.1:{port_a}/");
+    let expected_pongs = "pongs=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,99";
+
+    assert_both_modes_check(
+        &format!("{origin_a}/t_solo.html?localhost:{port_b}"),
+        10,
+        |mode, out| {
+            assert!(
+                out.contains(&expected_ref),
+                "{mode}: expected {expected_ref}, got:\n{out}"
+            );
+            assert!(
+                out.contains("fe=true"),
+                "{mode}: expected fe=true, got:\n{out}"
+            );
+            assert!(
+                out.contains("w=300x150"),
+                "{mode}: expected default iframe content box w=300x150, got:\n{out}"
+            );
+            assert!(
+                out.contains("Img=function"),
+                "{mode}: expected Img=function, got:\n{out}"
+            );
+            assert!(
+                out.contains("mm=true"),
+                "{mode}: expected mm=true, got:\n{out}"
+            );
+            assert!(
+                out.contains("mm_min=false"),
+                "{mode}: expected mm_min=false, got:\n{out}"
+            );
+            assert!(
+                out.contains(expected_pongs),
+                "{mode}: expected {expected_pongs}, got:\n{out}"
+            );
+            assert!(
+                out.contains("ports=P0,P1,P2"),
+                "{mode}: expected ports=P0,P1,P2, got:\n{out}"
+            );
+        },
+    )
+    .await;
+
+    assert_both_modes_check(
+        &format!("{origin_a}/t_solo.html?localhost:{port_b},styled"),
+        10,
+        |mode, out| {
+            assert!(
+                out.contains(&expected_ref),
+                "{mode} (styled): expected {expected_ref}, got:\n{out}"
+            );
+            assert!(
+                out.contains("w=200x60"),
+                "{mode} (styled): expected styled iframe content box w=200x60, got:\n{out}"
+            );
+            assert!(
+                out.contains("mm=true"),
+                "{mode} (styled): expected mm=true, got:\n{out}"
+            );
+            assert!(
+                out.contains(expected_pongs),
+                "{mode} (styled): expected {expected_pongs}, got:\n{out}"
+            );
+            assert!(
+                out.contains("ports=P0,P1,P2"),
+                "{mode} (styled): expected ports=P0,P1,P2, got:\n{out}"
+            );
+        },
+    )
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}

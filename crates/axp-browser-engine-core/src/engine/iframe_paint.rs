@@ -100,6 +100,37 @@ pub(super) fn iframe_content_box(box_: &LayoutBox, style: Option<&ComputedStyle>
     }
 }
 
+/// Compute the content-box viewport `(width, height)` for an `<iframe>` element in `frame`,
+/// falling back to HTML `width`/`height` attributes or `300x150` when not yet laid out.
+pub(super) fn compute_iframe_viewport_size(frame: &mut FrameState, iframe_slot: u32) -> (u32, u32) {
+    frame.ensure_layout_fresh();
+    if let Some(box_) = frame
+        .layout
+        .boxes()
+        .iter()
+        .find(|b| b.slot_index == iframe_slot)
+    {
+        let content = iframe_content_box(box_, frame.styles.get(&iframe_slot));
+        if content.width >= 1.0 && content.height >= 1.0 {
+            return (content.width.round() as u32, content.height.round() as u32);
+        }
+    }
+    iframe_attr_viewport_size(&frame.dom, iframe_slot)
+}
+
+/// Parse HTML `width`/`height` attributes on `iframe_slot`, defaulting to `(300, 150)`.
+#[must_use]
+pub(super) fn iframe_attr_viewport_size(dom: &SlabDom, iframe_slot: u32) -> (u32, u32) {
+    let parse_dim = |name: &str, fallback: u32| -> u32 {
+        dom.get(iframe_slot)
+            .and_then(|n| n.attr(name))
+            .and_then(|raw| raw.trim().trim_end_matches("px").trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map_or(fallback, |v| v.round() as u32)
+    };
+    (parse_dim("width", 300), parse_dim("height", 150))
+}
+
 /// Look up the live DOM for an `<iframe>` slot across same-origin and cross-origin stores.
 #[must_use]
 pub(super) fn lookup_child_dom(

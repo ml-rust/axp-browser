@@ -107,6 +107,19 @@ pub(super) fn finalize_nested_agent_iframe(
         opaque_origin,
         allow_scripts,
     );
+    if let Some(parent_meta) = frame
+        .agent_pool
+        .key_for_frame(parent_frame_id)
+        .and_then(|k| frame.agent_pool.get_agent(k))
+        .and_then(|a| a.docs.get(&parent_frame_id))
+    {
+        let vp_size = super::iframe_paint::iframe_attr_viewport_size(&parent_meta.dom, iframe_slot);
+        let policy = crate::js::dom_bridge_doc::extract_meta_referrer_policy(&parent_meta.dom);
+        let referrer =
+            crate::js::dom_bridge_doc::apply_referrer_policy(policy, &parent_meta.url, iframe_url);
+        frame.frame_tree.set_viewport_size(child_frame_id, vp_size);
+        frame.frame_tree.set_referrer(child_frame_id, &referrer);
+    }
     let top_origin = normalized_origin(&frame.url);
     let manifest = if allow_scripts {
         super::bench::collect_ordered_scripts(&child_dom, iframe_url)

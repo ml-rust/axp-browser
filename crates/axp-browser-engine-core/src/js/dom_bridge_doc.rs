@@ -573,7 +573,7 @@ fn document_set_cookie(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     }
 }
 
-fn extract_meta_referrer_policy(dom: &SlabDom) -> &str {
+pub(crate) fn extract_meta_referrer_policy(dom: &SlabDom) -> &str {
     let mut policy = "strict-origin-when-cross-origin";
     for slot in dom.iter_slots() {
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("meta"))
@@ -602,7 +602,7 @@ fn strip_url_for_referrer(raw: &str) -> Option<url::Url> {
     Some(parsed)
 }
 
-fn apply_referrer_policy(policy: &str, referrer_url: &str, target_url: &str) -> String {
+pub(crate) fn apply_referrer_policy(policy: &str, referrer_url: &str, target_url: &str) -> String {
     let Some(ref_url) = strip_url_for_referrer(referrer_url) else {
         return String::new();
     };
@@ -641,6 +641,15 @@ fn apply_referrer_policy(policy: &str, referrer_url: &str, target_url: &str) -> 
 fn document_get_referrer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let referrer = with_bridge(vm, |state| {
+        let fid = state
+            .frame_tree
+            .frame_id_for_doc(doc_id)
+            .unwrap_or_else(|| state.frame_tree.root_frame_id());
+        if let Some(node) = state.frame_tree.node(fid)
+            && !node.referrer.is_empty()
+        {
+            return node.referrer.clone();
+        }
         if doc_id.is_none() {
             return String::new();
         }

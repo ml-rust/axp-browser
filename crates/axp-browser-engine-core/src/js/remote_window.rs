@@ -171,6 +171,7 @@ pub(crate) fn sync_root_window_frame_bindings(vm: &mut Vm) -> EcmaResult<()> {
         let _ = crate::js::ecmar_rt::set_prop(vm, win_h, "top", proxy);
         vm.set_global("top", proxy);
     }
+    crate::js::dom_extras::sync_active_viewport_globals(vm);
     Ok(())
 }
 
