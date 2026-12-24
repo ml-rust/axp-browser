@@ -24,6 +24,7 @@ mod input;
 mod ipc_loop;
 mod media_frames;
 mod navigation;
+mod oopif_grandchild;
 mod oopif_routing;
 mod port_table;
 mod renderer;

@@ -30,7 +30,7 @@ pub const CRASHED_SITE_ERROR_HTML: &str = "<!doctype html><body>Site process cra
 /// renderer-local main frame IDs.
 const FIRST_OOPIF_FRAME_ID: u64 = 1_000_000;
 
-fn filter_cross_site_referrer(referrer: &str, target_url: &str) -> String {
+pub(super) fn filter_cross_site_referrer(referrer: &str, target_url: &str) -> String {
     let Ok(ref_url) = url::Url::parse(referrer) else {
         return String::new();
     };
@@ -73,6 +73,11 @@ pub enum OopifRouteDecision {
 pub struct OopifFrameBinding {
     /// Host frame ID of the parent document hosting the `<iframe>` slot.
     pub parent_frame_id: u64,
+    /// Host frame ID of the top-level page owning this frame tree.
+    pub top_frame_id: u64,
+    /// When `Some(host_fid)`, this frame shares `host_fid`'s `FrameState` and `JsRealmActor`
+    /// in the top-level process (used for same-origin `A -> B -> A` grandchildren).
+    pub shared_host_frame_id: Option<u64>,
     /// DOM element slot index of the `<iframe>` inside the parent document.
     pub iframe_slot: u32,
     /// Host-allocated OOPIF frame ID registered in [`FrameTree`] and [`SiteProcessPool`].
@@ -118,17 +123,19 @@ pub(super) struct LiveSiteProcess {
 }
 
 pub(super) struct BridgeState {
-    profile_id: String,
-    pool: SiteProcessPool,
-    frame_tree: FrameTree,
-    policy: ChildProcessSecurityPolicy,
+    pub(super) profile_id: String,
+    pub(super) pool: SiteProcessPool,
+    pub(super) frame_tree: FrameTree,
+    pub(super) policy: ChildProcessSecurityPolicy,
     pub(super) processes: HashMap<ProcessSlotId, LiveSiteProcess>,
-    slot_origins: HashMap<ProcessSlotId, HashSet<String>>,
+    pub(super) slot_origins: HashMap<ProcessSlotId, HashSet<String>>,
     pub(super) bindings: HashMap<u64, OopifFrameBinding>,
-    parent_slot_to_child: HashMap<(u64, u32), u64>,
-    parent_slots: HashMap<u64, ProcessSlotId>,
+    pub(super) parent_slot_to_child: HashMap<(u64, u32), u64>,
+    pub(super) parent_slots: HashMap<u64, ProcessSlotId>,
     pub(super) parent_adapters: HashMap<u64, SocketPairAdapter>,
     pub(super) parent_origins: HashMap<u64, String>,
+    pub(super) parent_urls: HashMap<u64, String>,
+    pub(super) parent_pids: HashMap<u64, u32>,
     pub(super) port_owners: HashMap<u64, u64>,
     pub(super) port_in_transit: HashSet<u64>,
     pub(super) port_queues: HashMap<u64, VecDeque<(String, Vec<u64>)>>,
@@ -150,6 +157,8 @@ impl BridgeState {
             parent_slots: HashMap::new(),
             parent_adapters: HashMap::new(),
             parent_origins: HashMap::new(),
+            parent_urls: HashMap::new(),
+            parent_pids: HashMap::new(),
             port_owners: HashMap::new(),
             port_in_transit: HashSet::new(),
             port_queues: HashMap::new(),
@@ -158,13 +167,13 @@ impl BridgeState {
         }
     }
 
-    fn alloc_child_frame_id(&mut self) -> u64 {
+    pub(super) fn alloc_child_frame_id(&mut self) -> u64 {
         let id = self.next_child_frame_id;
         self.next_child_frame_id = self.next_child_frame_id.saturating_add(1);
         id
     }
 
-    fn alloc_synthetic_pid(&mut self) -> u32 {
+    pub(super) fn alloc_synthetic_pid(&mut self) -> u32 {
         let pid = self.next_synthetic_pid;
         self.next_synthetic_pid = self.next_synthetic_pid.saturating_add(1);
         pid
@@ -306,7 +315,7 @@ fn default_rect() -> RectF32 {
     }
 }
 
-fn build_frame_entry(
+pub(super) fn build_frame_entry(
     tab_id: u64,
     parent_frame_id: Option<u64>,
     renderer_pid: u32,
@@ -327,6 +336,18 @@ fn build_frame_entry(
 }
 
 impl OopifProcessPoolBridge {
+    pub(super) fn config_clone(&self) -> Option<ChildRendererConfig> {
+        self.config.clone()
+    }
+
+    pub(super) fn cookie_jar_clone(&self) -> Arc<std::sync::Mutex<CookieJar>> {
+        Arc::clone(&self.cookie_jar)
+    }
+
+    pub(super) fn web_storage_clone(&self) -> Option<Arc<PartitionedStorage>> {
+        self.web_storage.clone()
+    }
+
     /// Create a bridge that spawns real sandboxed/unsandboxed renderer child processes
     /// for cross-site iframes using `config`.
     #[must_use]
@@ -379,6 +400,10 @@ impl OopifProcessPoolBridge {
         let _ = state.policy.bind_frame(slot_id, parent_frame_id);
         state.parent_slots.insert(parent_frame_id, slot_id);
         state.parent_origins.insert(parent_frame_id, origin);
+        state
+            .parent_urls
+            .insert(parent_frame_id, parent_url.to_owned());
+        state.parent_pids.insert(parent_frame_id, parent_pid);
         if state.frame_tree.get(parent_frame_id).is_none() {
             state.frame_tree.upsert(
                 parent_frame_id,
@@ -663,6 +688,8 @@ impl OopifProcessPoolBridge {
             state.parent_slots.clear();
             state.parent_adapters.clear();
             state.parent_origins.clear();
+            state.parent_urls.clear();
+            state.parent_pids.clear();
             state.port_owners.clear();
             state.port_in_transit.clear();
             state.port_queues.clear();
@@ -707,6 +734,8 @@ fn record_committed_binding(
     )?;
     let binding = OopifFrameBinding {
         parent_frame_id,
+        top_frame_id: parent_frame_id,
+        shared_host_frame_id: None,
         iframe_slot,
         child_frame_id,
         remote_frame_id,

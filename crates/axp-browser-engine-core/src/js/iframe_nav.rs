@@ -463,15 +463,29 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             &key,
         );
     }
-    if matches!(key.as_str(), "window" | "self" | "globalThis" | "frames")
-        || (data.target_doc_id.is_none() && matches!(key.as_str(), "parent" | "top"))
-    {
+    if matches!(key.as_str(), "window" | "self" | "globalThis" | "frames") {
         let receiver = arg(args, 2);
         return Ok(if receiver.is_undefined() {
             target
         } else {
             receiver
         });
+    }
+    if data.target_doc_id.is_none() && matches!(key.as_str(), "parent" | "top") {
+        let is_actual_top = with_bridge(vm, |st| {
+            let root = st.frame_tree.root_frame_id();
+            let self_fid = st.frame_tree.frame_id_for_doc(None).unwrap_or(root);
+            self_fid == root
+        })
+        .unwrap_or(true);
+        if is_actual_top {
+            let receiver = arg(args, 2);
+            return Ok(if receiver.is_undefined() {
+                target
+            } else {
+                receiver
+            });
+        }
     }
     if key == "length" {
         let count = crate::js::cross_origin::connected_iframe_count(vm, data.target_doc_id)?;

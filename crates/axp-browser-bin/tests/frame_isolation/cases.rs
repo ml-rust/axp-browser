@@ -1485,3 +1485,210 @@ var f=document.createElement('iframe');f.src='{child_origin}/events_child.html';
     srv_a.abort();
     srv_b.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_u_m_nested_cross_site_iframes_all_four_cases() {
+    Box::pin(run_u_m_nested_cross_site_iframes()).await;
+}
+
+async fn run_u_m_nested_cross_site_iframes() {
+    let u_m_html = r#"<!doctype html><title>TOP</title><body><script>
+var P_o=[];function D(x){if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}
+onmessage=function(e){P_o.push(e.origin+' '+e.data)};var P_f=document.createElement('iframe');P_f.src='http://localhost:{PORT_B}/u_m2.html'+location.search;document.body.appendChild(P_f);setTimeout(()=>D(P_o.join('\n')||'nothing'),2500);
+</script>"#;
+    let u_m2_html = r#"<!doctype html><body><script>
+parent.postMessage('MID up','*');var M_f=document.createElement('iframe');M_f.src='http://'+location.search.slice(1)+'/u_m3.html';document.body.appendChild(M_f);onmessage=function(e){parent.postMessage('MID got '+e.data+' from '+e.origin,'*')};
+</script>"#;
+    let u_m3_html = r#"<!doctype html><body><script>parent.postMessage('GC to parent','*');top.postMessage('GC to top','*')</script>"#;
+
+    let (_ob, port_b, srv_b) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let body = match p {
+            "/u_m2.html" => u_m2_html,
+            "/u_m3.html" => u_m3_html,
+            _ => return ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        };
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body.to_owned(),
+        )
+    })
+    .await;
+    let (origin_a, port_a, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let body = match p {
+            "/u_m.html" => u_m_html.replace("{PORT_B}", &port_b.to_string()),
+            "/u_m3.html" => u_m3_html.to_owned(),
+            _ => return ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        };
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    let gc_hosts = [
+        format!("localhost:{port_b}"),
+        format!("localhost:{port_a}"),
+        format!("127.0.0.1:{port_b}"),
+        format!("127.0.0.1:{port_a}"),
+    ];
+    for gc_host in &gc_hosts {
+        Box::pin(assert_both_modes_check(
+            &format!("{origin_a}/u_m.html?{gc_host}"),
+            10,
+            |mode, out| {
+                assert!(
+                    out.contains("MID got GC to parent"),
+                    "u_m.html?{gc_host} {mode}: missing 'MID got GC to parent' in:\n{out}"
+                );
+                assert!(
+                    out.contains("GC to top"),
+                    "u_m.html?{gc_host} {mode}: missing 'GC to top' in:\n{out}"
+                );
+            },
+        ))
+        .await;
+    }
+
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_u_n_a_in_b_in_a_across_site_processes() {
+    Box::pin(run_u_n_a_in_b_in_a()).await;
+}
+
+async fn run_u_n_a_in_b_in_a() {
+    use axp_browser_host::{OopifProcessPoolBridge, spawn_renderer_child};
+    use axp_browser_net::CookieJar;
+
+    let u_n_html = r#"<!doctype html><title>TOP</title><body><script>
+var topv='T';localStorage.setItem('k','TOPLS');var o=[];function D(x){if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}
+onmessage=function(e){o.push(e.origin+' '+e.data);if(o.length>=3)setTimeout(()=>D(o.join('\n')),200)};var f=document.createElement('iframe');f.src='http://localhost:{PORT_B}/u_n2.html';document.body.appendChild(f);setTimeout(()=>D('TIMEOUT\n'+o.join('\n')),6000);
+</script>"#;
+    let u_n2_html = r#"<!doctype html><title>MID</title><body><script>
+function t(f){try{return f()}catch(e){return e.name}}
+localStorage.setItem('mid','1');parent.postMessage('MID ls.k='+localStorage.getItem('k')+' len='+localStorage.length+' anc='+t(()=>location.ancestorOrigins&&location.ancestorOrigins.length),'*');
+onmessage=function(e){top.postMessage('viaMID '+e.data,'*')};var f=document.createElement('iframe');f.src='http://127.0.0.1:{PORT_A}/u_n3.html';document.body.appendChild(f);
+</script>"#;
+    let u_n3_html = r#"<!doctype html><title>IN</title><body><script>
+function t(f){try{return f()}catch(e){return e.name}}
+var r='IN top.title='+t(()=>top.document.title)+' topv='+t(()=>top.topv)+' parent.title='+t(()=>parent.document.title)+' ls='+t(()=>localStorage.getItem('k'))+' ck='+document.cookie;top.postMessage(r,'*');parent.postMessage('hello','*');
+</script>"#;
+
+    let (port_a_tx, port_a_rx) = std::sync::mpsc::channel::<u16>();
+    let port_a_shared = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let port_a_for_b = Arc::clone(&port_a_shared);
+    let (_ob, port_b, srv_b) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/u_n2.html" {
+            let pa = port_a_for_b.load(std::sync::atomic::Ordering::Relaxed);
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                u_n2_html.replace("{PORT_A}", &pa.to_string()),
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+    let (origin_a, port_a, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let body = match p {
+            "/u_n.html" => u_n_html.replace("{PORT_B}", &port_b.to_string()),
+            "/u_n3.html" => u_n3_html.to_owned(),
+            _ => return ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        };
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+    port_a_shared.store(port_a, std::sync::atomic::Ordering::Relaxed);
+    let _ = port_a_tx.send(port_a);
+    let _ = port_a_rx;
+
+    Box::pin(assert_both_modes_check(
+        &format!("{origin_a}/u_n.html"),
+        10,
+        |mode, out| {
+            assert!(
+                out.contains("IN top.title=TOP"),
+                "u_n.html {mode}: missing 'IN top.title=TOP' in:\n{out}"
+            );
+            assert!(
+                out.contains("topv=T"),
+                "u_n.html {mode}: missing 'topv=T' in:\n{out}"
+            );
+            assert!(
+                out.contains("parent.title=SecurityError"),
+                "u_n.html {mode}: missing 'parent.title=SecurityError' in:\n{out}"
+            );
+            assert!(
+                out.contains("ls=TOPLS"),
+                "u_n.html {mode}: missing 'ls=TOPLS' in:\n{out}"
+            );
+            assert!(
+                out.contains("viaMID hello"),
+                "u_n.html {mode}: missing 'viaMID hello' in:\n{out}"
+            );
+        },
+    ))
+    .await;
+
+    // Verify process placement directly with a real multi-process OopifProcessPoolBridge:
+    // u_n2.html runs in a separate localhost PID; u_n3.html runs in TOP's 127.0.0.1 PID.
+    let config = test_child_renderer_config();
+    let cookie_jar = Arc::new(std::sync::Mutex::new(CookieJar::new()));
+    let bridge = Arc::new(OopifProcessPoolBridge::new(
+        "default",
+        config.clone(),
+        cookie_jar,
+        None,
+    ));
+    let (adapter, mut parent_child) = spawn_renderer_child(&config)
+        .await
+        .expect("spawn parent renderer-child");
+    let adapter = adapter.with_oopif_bridge(Arc::clone(&bridge));
+    let parent_pid = parent_child.pid();
+
+    let top_url = format!("{origin_a}/u_n.html");
+    let nav = adapter.open_url(1, &top_url).await.expect("open u_n.html");
+    let fid = nav.frame_id;
+    let _ = bridge
+        .register_parent_frame(1, fid, &top_url, parent_pid)
+        .await;
+    let _ = adapter.drain_subresources(fid, Vec::new()).await;
+    for _ in 0..8 {
+        let _ = adapter.tick_frame(fid, 50).await;
+    }
+
+    let mid_bindings = bridge.child_bindings_for_parent(fid).await;
+    assert_eq!(mid_bindings.len(), 1, "expected 1 MID OOPIF binding");
+    let mid_binding = &mid_bindings[0];
+    assert_ne!(
+        mid_binding.renderer_pid, parent_pid,
+        "MID (localhost) must run in a distinct OS PID from TOP (127.0.0.1)"
+    );
+    let gc_bindings = bridge
+        .child_bindings_for_parent(mid_binding.child_frame_id)
+        .await;
+    assert_eq!(gc_bindings.len(), 1, "expected 1 grandchild OOPIF binding");
+    assert_eq!(
+        gc_bindings[0].renderer_pid, parent_pid,
+        "u_n3.html (127.0.0.1) must run in TOP's 127.0.0.1 OS PID, never in MID's localhost PID"
+    );
+
+    bridge.terminate_all().await;
+    let _ = parent_child.kill_now();
+    srv_a.abort();
+    srv_b.abort();
+}

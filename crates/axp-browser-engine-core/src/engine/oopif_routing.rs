@@ -189,6 +189,23 @@ impl CoreRenderer {
             html,
             local_storage_seed,
         } = args;
+        let same_origin_top = child_frame_id != top_frame_id
+            && self
+                .frames
+                .get(&top_frame_id)
+                .is_some_and(|top| normalized_origin(&top.url) == normalized_origin(&url));
+        if same_origin_top {
+            return self.open_same_origin_grandchild_in_top(
+                tab_id,
+                child_frame_id,
+                parent_frame_id,
+                top_frame_id,
+                (viewport_width.max(1), viewport_height.max(1)),
+                &referrer,
+                url,
+                html,
+            );
+        }
         let (vp_w, vp_h) = (viewport_width.max(1), viewport_height.max(1));
         let viewport = Viewport {
             width: vp_w as f32,
@@ -726,5 +743,101 @@ fn build_child_frame_state(
         pending_dialogs: Vec::new(),
         pending_navigation: init.pending_navigation,
         cosmetic_selectors: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subresource::CompletedSubresource;
+
+    #[test]
+    fn remote_child_same_origin_grandchild_routes_top_post_message_to_real_top() {
+        let mut renderer = CoreRenderer::new();
+        let mid_html = r#"<!doctype html><body><script>
+parent.postMessage('MID up','*');
+var f = document.createElement('iframe');
+f.src = 'http://localhost:8862/gc.html';
+document.body.appendChild(f);
+onmessage = function(e) { parent.postMessage('MID got ' + e.data, '*'); };
+</script></body>"#;
+        let reply = renderer
+            .open_child_frame(OpenChildFrameArgs {
+                tab_id: 1,
+                child_frame_id: 1_000_000,
+                parent_frame_id: 1,
+                top_frame_id: 1,
+                parent_length: 1,
+                viewport_width: 300,
+                viewport_height: 150,
+                referrer: "http://127.0.0.1:8861/".to_owned(),
+                url: "http://localhost:8862/mid.html".to_owned(),
+                html: mid_html.to_owned(),
+                local_storage_seed: Vec::new(),
+            })
+            .expect("open mid");
+        let RendererToHost::Navigated {
+            frame_id: mid_fid, ..
+        } = reply
+        else {
+            panic!("expected Navigated");
+        };
+        assert_eq!(mid_fid, 1_000_000);
+        let _ = renderer
+            .tick_frame_with_raf(mid_fid, 10, false)
+            .expect("pre-tick mid");
+
+        let gc_html = r#"<!doctype html><body><script>
+parent.postMessage('GC to parent','*');
+top.postMessage('GC to top','*');
+</script></body>"#;
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-frame-id".to_owned(), mid_fid.to_string()),
+                ("x-axp-kind".to_owned(), "document".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "http://localhost:8862/gc.html".to_owned(),
+                ),
+                ("content-type".to_owned(), "text/html".to_owned()),
+            ],
+            body: gc_html.as_bytes().to_vec(),
+        });
+        let tick = renderer
+            .tick_frame_with_raf(mid_fid, 10, false)
+            .expect("tick mid");
+        let RendererToHost::TickFrameResult {
+            outbound_cross_process_messages,
+            last_script_error,
+            ..
+        } = tick
+        else {
+            panic!("expected TickFrameResult");
+        };
+        let payloads: Vec<String> = outbound_cross_process_messages
+            .iter()
+            .filter_map(|m| match m {
+                WireCrossProcessMessage::PostMessage {
+                    target_frame_id,
+                    payload_json,
+                    ..
+                } => Some(format!("{target_frame_id}:{payload_json}")),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.starts_with("1:") && p.contains("GC to top")),
+            "expected GC to top targeting frame 1, got payloads={payloads:?} err={last_script_error:?}"
+        );
+        assert!(
+            payloads
+                .iter()
+                .any(|p| p.starts_with("1:") && p.contains("MID got GC to parent")),
+            "expected MID got GC to parent targeting frame 1, got payloads={payloads:?} err={last_script_error:?}"
+        );
     }
 }

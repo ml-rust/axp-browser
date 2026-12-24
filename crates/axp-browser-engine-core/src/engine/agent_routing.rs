@@ -427,7 +427,7 @@ pub(super) fn finalize_cross_origin_iframe(
     }
 
     outbound.push(CrossAgentMessage::FrameLoaded {
-        parent_frame_id: frame.frame_tree.root_frame_id(),
+        parent_frame_id: frame.frame_tree.current_doc_frame_id(),
         child_frame_id,
         iframe_slot,
         generation,
@@ -485,7 +485,7 @@ fn insert_agent_limit_error_doc(
         },
     );
     outbound.push(CrossAgentMessage::FrameLoaded {
-        parent_frame_id: frame.frame_tree.root_frame_id(),
+        parent_frame_id: frame.frame_tree.current_doc_frame_id(),
         child_frame_id,
         iframe_slot,
         generation,
@@ -630,7 +630,7 @@ fn handle_frame_loaded_msg(
     pending_fetch_meta: &mut PendingFetchMetaMap,
     queue: &mut Vec<CrossAgentMessage>,
 ) {
-    if parent_frame_id != frame.frame_tree.root_frame_id() {
+    if parent_frame_id != frame.frame_tree.current_doc_frame_id() {
         super::agent_nested::fire_agent_frame_loaded(
             frame,
             parent_frame_id,

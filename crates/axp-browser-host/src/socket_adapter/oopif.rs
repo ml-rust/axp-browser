@@ -156,6 +156,181 @@ impl SocketPairAdapter {
                 .await;
         }
     }
+
+    /// Fetch a single `Document` subresource hint using this adapter's origin/cookie/policy context.
+    pub(crate) async fn fetch_document_hint(
+        &self,
+        frame_id: u64,
+        hint: axp_browser_ipc::WireSubresourceHint,
+    ) -> Option<(String, super::net_bridge::FetchedSubresource)> {
+        let base_url = self.frame_url(frame_id).await.unwrap_or_default();
+        let client = self.net_client.clone().ok()?;
+        let committed_origins = self.frame_committed_origins(frame_id).await;
+        let max_bytes = self.max_subresource_bytes();
+        let fetch_https = self.fetch_https;
+        let profile_id = self.profile_id.clone();
+        let base_c = base_url.clone();
+        let item = tokio::spawn(async move {
+            super::net_bridge::fetch_single_hint(
+                &client,
+                &base_c,
+                &committed_origins,
+                hint,
+                fetch_https,
+                &profile_id,
+                max_bytes,
+            )
+            .await
+        })
+        .await
+        .ok()??;
+        Some((base_url, item))
+    }
+
+    /// Push a same-site document directly into this renderer process without OOPIF routing,
+    /// returning any outbound cross-process messages produced while running its scripts.
+    pub(crate) async fn push_same_site_document_direct(
+        &self,
+        frame_id: u64,
+        base_url: &str,
+        item: &super::net_bridge::FetchedSubresource,
+    ) -> Vec<WireCrossProcessMessage> {
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let mut headers = super::net_bridge::build_subresource_headers(item, frame_id);
+        let effective = item
+            .final_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .or_else(|| super::net_bridge::resolve_subresource_url(base_url, &item.raw_url));
+        if let Some(child_url) = effective {
+            self.record_committed_frame_origin(frame_id, &child_url)
+                .await;
+            let child_seed = self.load_child_local_storage_seed(base_url, &child_url);
+            if !child_seed.is_empty()
+                && let Ok(encoded) = serde_json::to_string(&child_seed)
+                && encoded.len() <= 32 * 1024
+            {
+                headers.push(("x-axp-child-storage".to_owned(), encoded));
+            }
+        }
+        if let Some(lines) = self.cookie_snapshot_lines(base_url) {
+            headers.push(("x-axp-cookie-sync".to_owned(), "1".to_owned()));
+            for line in lines {
+                headers.push(("x-axp-cookie".to_owned(), line));
+            }
+        }
+        match self
+            .push_subresource_with_headers_xproc(stream_id, item.status, headers, &item.body)
+            .await
+        {
+            Ok((writes, child_writes, xproc)) => {
+                self.persist_local_storage_writes(base_url, writes);
+                if !child_writes.is_empty() {
+                    let committed = self.frame_committed_origins(frame_id).await;
+                    let _ =
+                        self.persist_child_local_storage_writes(base_url, &committed, child_writes);
+                }
+                xproc
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn push_subresource_with_headers_xproc(
+        &self,
+        stream_id: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        bytes: &[u8],
+    ) -> Result<
+        (
+            Vec<(String, Option<String>)>,
+            Vec<(String, String, Option<String>)>,
+            Vec<WireCrossProcessMessage>,
+        ),
+        HostError,
+    > {
+        let reply = self
+            .call(HostToRenderer::SubresourceHeaders {
+                stream_id,
+                status,
+                headers,
+                total_len: Some(bytes.len() as u64),
+            })
+            .await?;
+        let (mut remaining_credits, mut writes, mut child_writes) =
+            super::wire_codec::check_subresource_ack(reply, stream_id)?;
+        let mut xproc = Vec::new();
+        let chunks: Vec<&[u8]> = if bytes.is_empty() {
+            vec![&[]]
+        } else {
+            bytes
+                .chunks(axp_browser_ipc::MAX_SUBRESOURCE_CHUNK_BYTES)
+                .collect()
+        };
+        let last_idx = chunks.len().saturating_sub(1);
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            if remaining_credits == 0 {
+                return Err(HostError::Ipc(
+                    "renderer granted zero subresource credits".to_owned(),
+                ));
+            }
+            remaining_credits -= 1;
+            let seq = u32::try_from(idx)
+                .map_err(|_| HostError::InvalidParams("subresource chunk index overflow".into()))?;
+            let reply = self
+                .call(HostToRenderer::SubresourceChunk {
+                    stream_id,
+                    seq,
+                    bytes: chunk.to_vec(),
+                    eof: idx == last_idx,
+                })
+                .await?;
+            match reply {
+                RendererToHost::SubresourceAck {
+                    stream_id: ack_id,
+                    credits,
+                    local_storage_writes,
+                    child_storage_writes,
+                    outbound_cross_process_messages,
+                } if ack_id == stream_id => {
+                    remaining_credits = remaining_credits.saturating_add(credits);
+                    writes.extend(local_storage_writes);
+                    child_writes.extend(child_storage_writes);
+                    xproc.extend(outbound_cross_process_messages);
+                }
+                other => {
+                    let _ = super::wire_codec::check_subresource_ack(other, stream_id)?;
+                }
+            }
+        }
+        Ok((writes, child_writes, xproc))
+    }
+
+    /// Push only a lightweight OOPIF placeholder document for a cross-site iframe slot.
+    pub(crate) async fn push_oopif_placeholder(
+        &self,
+        frame_id: u64,
+        item: &super::net_bridge::FetchedSubresource,
+        child_frame_id: u64,
+        origin: &str,
+        iframe_slot: u32,
+    ) {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let mut h = super::net_bridge::build_subresource_headers(item, frame_id);
+        h.push(("content-type".to_owned(), "text/html".to_owned()));
+        h.push((
+            "x-axp-oopif-frame-id".to_owned(),
+            child_frame_id.to_string(),
+        ));
+        h.push(("x-axp-oopif-origin".to_owned(), origin.to_owned()));
+        h.push(("x-axp-oopif-slot".to_owned(), iframe_slot.to_string()));
+        let placeholder = b"<!doctype html><body></body>";
+        let _ = self
+            .push_subresource_with_headers(sid, 200, h, placeholder)
+            .await;
+    }
 }
 
 /// Blit a child RGBA8 image onto a parent RGBA8 buffer at `(dst_x, dst_y)`, clipping cleanly.

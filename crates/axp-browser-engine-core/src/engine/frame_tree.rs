@@ -160,26 +160,61 @@ impl EngineFrameTree {
         self.by_doc_id.insert(Some(doc_id), frame_id);
         self.by_parent_slot
             .insert((parent_doc_id, iframe_slot), frame_id);
-        if let Some(pid) = parent_frame_id
-            && let Some(parent_node) = self.nodes.get_mut(&pid)
-            && !parent_node.children.contains(&frame_id)
-        {
-            parent_node.children.push(frame_id);
+        if let Some(pid) = parent_frame_id {
+            self.insert_child_sorted(pid, frame_id);
         }
-        // Keep sibling frames ordered by DOM slot so `frames[i]` matches document order
-        // even when cross-origin subresources finish downloading out of order.
-        if let Some(pid) = parent_frame_id
-            && let Some(mut parent_node) = self.nodes.remove(&pid)
-        {
+        (frame_id, doc_id)
+    }
+
+    fn insert_child_sorted(&mut self, parent_id: u64, child_id: u64) {
+        if let Some(mut parent_node) = self.nodes.remove(&parent_id) {
+            if !parent_node.children.contains(&child_id) {
+                parent_node.children.push(child_id);
+            }
             parent_node.children.sort_by_key(|&cid| {
                 self.nodes
                     .get(&cid)
                     .and_then(|n| n.iframe_slot)
                     .unwrap_or(u32::MAX)
             });
-            self.nodes.insert(pid, parent_node);
+            self.nodes.insert(parent_id, parent_node);
         }
-        (frame_id, doc_id)
+    }
+
+    /// Attach a child frame under `parent_frame_id` using host-assigned `child_frame_id`,
+    /// returning its allocated `local_doc_id`.
+    pub(crate) fn attach_child_under_frame_with_id(
+        &mut self,
+        parent_frame_id: u64,
+        child_frame_id: u64,
+        iframe_slot: u32,
+        name: &str,
+    ) -> u32 {
+        if let Some(node) = self.nodes.get(&child_frame_id) {
+            return node.doc_id.unwrap_or(iframe_slot);
+        }
+        let doc_id = NESTED_DOC_ID_BASE.wrapping_add(self.next_nested_doc_id);
+        self.next_nested_doc_id = self.next_nested_doc_id.wrapping_add(1);
+        let mut node = Self::remote_placeholder_node(
+            child_frame_id,
+            Some(parent_frame_id),
+            Vec::new(),
+            (300, 150),
+        );
+        node.doc_id = Some(doc_id);
+        node.iframe_slot = Some(iframe_slot);
+        node.name = name.to_owned();
+        node.url = "about:blank".to_owned();
+        node.opaque_origin = false;
+        node.allow_scripts = true;
+        node.remote_process = false;
+        self.nodes.insert(child_frame_id, node);
+        if let Some(parent_node) = self.nodes.get_mut(&parent_frame_id)
+            && !parent_node.children.contains(&child_frame_id)
+        {
+            parent_node.children.push(child_frame_id);
+        }
+        doc_id
     }
 
     /// Attach or reuse a child frame directly under `parent_frame_id` (including remote parents)
@@ -221,18 +256,7 @@ impl EngineFrameTree {
             remote_process: false,
         };
         self.nodes.insert(frame_id, node);
-        if let Some(mut parent_node) = self.nodes.remove(&parent_frame_id) {
-            if !parent_node.children.contains(&frame_id) {
-                parent_node.children.push(frame_id);
-            }
-            parent_node.children.sort_by_key(|&cid| {
-                self.nodes
-                    .get(&cid)
-                    .and_then(|n| n.iframe_slot)
-                    .unwrap_or(u32::MAX)
-            });
-            self.nodes.insert(parent_frame_id, parent_node);
-        }
+        self.insert_child_sorted(parent_frame_id, frame_id);
         (frame_id, doc_id)
     }
 
@@ -268,18 +292,7 @@ impl EngineFrameTree {
         self.nodes.insert(child_frame_id, node);
         self.by_parent_slot
             .insert((None, iframe_slot), child_frame_id);
-        if let Some(mut parent_node) = self.nodes.remove(&parent_frame_id) {
-            if !parent_node.children.contains(&child_frame_id) {
-                parent_node.children.push(child_frame_id);
-            }
-            parent_node.children.sort_by_key(|&cid| {
-                self.nodes
-                    .get(&cid)
-                    .and_then(|n| n.iframe_slot)
-                    .unwrap_or(u32::MAX)
-            });
-            self.nodes.insert(parent_frame_id, parent_node);
-        }
+        self.insert_child_sorted(parent_frame_id, child_frame_id);
     }
 
     /// Build a frame tree for a child site renderer process hosting an OOPIF document.
@@ -408,22 +421,13 @@ impl EngineFrameTree {
             let sibling_id = u64::MAX - u64::from(idx);
             if sibling_id != child_frame_id && sibling_id != parent_id {
                 parent.children.push(sibling_id);
-                self.nodes.entry(sibling_id).or_insert(FrameTreeNode {
-                    frame_id: sibling_id,
-                    doc_id: None,
-                    parent: Some(parent_id),
-                    iframe_slot: None,
-                    children: Vec::new(),
-                    name: String::new(),
-                    url: String::new(),
-                    origin: "null".to_owned(),
-                    opaque_origin: true,
-                    allow_scripts: false,
-                    epoch: 1,
-                    closed: false,
-                    viewport_size: (300, 150),
-                    referrer: String::new(),
-                    remote_process: true,
+                self.nodes.entry(sibling_id).or_insert_with(|| {
+                    Self::remote_placeholder_node(
+                        sibling_id,
+                        Some(parent_id),
+                        Vec::new(),
+                        (300, 150),
+                    )
                 });
             }
         }

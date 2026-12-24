@@ -702,6 +702,17 @@ impl CoreRenderer {
             fetch_cache,
             pending.import_map,
         );
+        let mut outbound = outcome.outbound_agent_messages;
+        if !outbound.is_empty() {
+            super::agent_routing::drain_agent_messages(
+                frame,
+                &mut outbound,
+                limits,
+                fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            );
+        }
         let default_origin = normalized_origin(&frame.url);
         for pf in &outcome.pending_fetches {
             let req_origin = pf
