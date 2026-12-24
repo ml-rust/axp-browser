@@ -458,9 +458,6 @@ pub(crate) fn cleanup_removed_iframes(
             queue.push((cid, None));
         }
     }
-    if !visited.is_empty() {
-        let _ = vm.collect_garbage();
-    }
 }
 
 const PATCHABLE_GLOBALS: &[&str] = &[

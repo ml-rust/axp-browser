@@ -785,7 +785,6 @@ pub(crate) fn reset_iframe_for_src(
         store.executed_script_counts.remove(&(doc_id, generation));
         store.listeners.remove(&(doc_id, generation));
     }
-    let _ = vm.collect_garbage();
     if value
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
