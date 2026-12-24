@@ -33,6 +33,7 @@ mod model_sync;
 mod omnibox;
 mod palette;
 mod rendr_bridge;
+mod screenshots;
 mod session_journal;
 mod sideband_bridge;
 mod svg_wgpu;
@@ -88,6 +89,10 @@ pub use model::{
 };
 pub use palette::{CommandPalette, PaletteEntry};
 pub use rendr_bridge::{ROOT_LAYER_ID, RendrShellCompositor, TOOLBAR_LAYER_ID, WEB_PANE_LAYER_ID};
+pub use screenshots::{
+    FixtureKind, RenderedShot, ShotMetrics, ShowcaseShot, render_shot, showcase_shots,
+    verify_dual_theme_pair,
+};
 pub use session_journal::{JournalSnapshot, JournalTab, JournalWorkspace, SessionJournal};
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 pub use svg_wgpu::{
