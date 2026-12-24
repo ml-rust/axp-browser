@@ -4,7 +4,7 @@ use std::any::Any;
 use std::collections::HashSet;
 
 use ecmar::heap::CellRef;
-use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyDescriptor, PropertyKind, Vm};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, OwnPropertySnapshot, Vm};
 
 use crate::dom::SlabDom;
 use crate::js::blob::evict_doc_blobs;
@@ -40,69 +40,16 @@ const PRISTINE_PROTO_CTORS: &str = "\
     DocumentFragment ShadowRoot Event CustomEvent Promise XMLHttpRequest \
     MutationObserver ResizeObserver IntersectionObserver AbortSignal MessagePort WebSocket";
 
-const PRISTINE_STATIC_PROPS: &[(&str, &str)] = &[
-    ("Date", "now parse UTC"),
-    ("Math", "random"),
-    (
-        "Promise",
-        "resolve reject all race allSettled any withResolvers",
-    ),
-    (
-        "Object",
-        "defineProperty defineProperties create assign keys values entries getOwnPropertyDescriptor getPrototypeOf setPrototypeOf",
-    ),
-    ("Array", "from isArray of"),
-    ("JSON", "parse stringify"),
-    (
-        "Reflect",
-        "get set apply construct defineProperty deleteProperty",
-    ),
+const PRISTINE_STATIC_OBJECTS: &[&str] = &[
+    "Date", "Math", "Promise", "Object", "Array", "JSON", "Reflect",
 ];
 
 struct PristinePrototypesRoot(Handle);
 
-#[derive(Clone)]
-struct ProtoSnapshotEntry {
-    handle: Handle,
-    props: Vec<(String, JsValue, PropertyDescriptor)>,
-    frozen: bool,
-    extensible: bool,
-}
-
-fn own_keys_of(vm: &Vm, handle: Handle) -> Vec<String> {
-    let Some(obj) = vm.heap.obj(handle) else {
-        return Vec::new();
-    };
-    if let Some(dict) = obj.dict() {
-        return dict
-            .entries
-            .iter()
-            .filter(|(k, _, _)| !k.is_private())
-            .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
-            .collect();
-    }
-    vm.shapes
-        .keys(obj.shape())
-        .iter()
-        .filter(|k| !k.is_private())
-        .map(|k| vm.shapes.key_name(*k).into_owned())
-        .collect()
-}
-
-fn trace_descriptor(desc: &PropertyDescriptor, visitor: &mut dyn FnMut(JsValue)) {
-    if let PropertyKind::Accessor { getter, setter } = desc.kind {
-        if let Some(g) = getter {
-            visitor(g);
-        }
-        if let Some(s) = setter {
-            visitor(s);
-        }
-    }
-}
-
+#[derive(Default)]
 struct PristinePrototypes {
-    entries: Vec<ProtoSnapshotEntry>,
-    static_props: Vec<(JsValue, &'static str, JsValue)>,
+    active_docs: HashSet<u32>,
+    snapshots: Vec<OwnPropertySnapshot>,
 }
 
 impl HostData for PristinePrototypes {
@@ -115,24 +62,26 @@ impl HostData for PristinePrototypes {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for entry in &self.entries {
-            visitor(JsValue::from_handle(entry.handle));
-            for (_, val, desc) in &entry.props {
-                visitor(*val);
-                trace_descriptor(desc, visitor);
-            }
-        }
-        for &(owner, _, val) in &self.static_props {
-            visitor(owner);
-            visitor(val);
+        for snap in &self.snapshots {
+            snap.trace(&mut *visitor);
         }
     }
 }
 
-/// Capture GC-rooted snapshots of intrinsic DOM and Web API prototypes before page scripts run.
-pub(crate) fn snapshot_pristine_prototypes(vm: &mut Vm) -> EcmaResult<()> {
+fn ensure_pristine_prototypes_root(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<PristinePrototypesRoot>(vm) {
+        return Ok(root.0);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(PristinePrototypes::default()))?;
+    vm.set_global(PRISTINE_PROTOTYPES_GLOBAL, JsValue::from_handle(holder));
+    set_vm_data(vm, PristinePrototypesRoot(holder));
+    Ok(holder)
+}
+
+fn collect_pristine_snapshots(vm: &mut Vm) -> Vec<OwnPropertySnapshot> {
     let mut seen = HashSet::new();
-    let mut entries = Vec::with_capacity(32);
+    let mut snapshots = Vec::with_capacity(40);
     for ctor_name in PRISTINE_PROTO_CTORS.split_ascii_whitespace() {
         let Some(ctor_val) = vm.get_global(ctor_name) else {
             continue;
@@ -146,98 +95,63 @@ pub(crate) fn snapshot_pristine_prototypes(vm: &mut Vm) -> EcmaResult<()> {
         let Some(proto_handle) = proto_val.as_handle() else {
             continue;
         };
-        if !seen.insert(proto_handle) {
-            continue;
-        }
-        let Some((frozen, extensible)) = vm
-            .heap
-            .obj(proto_handle)
-            .map(|obj| (obj.frozen(), obj.extensible()))
-        else {
-            continue;
-        };
-        let keys = own_keys_of(vm, proto_handle);
-        let mut props = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some((val, desc)) =
-                vm.heap
-                    .get_property_descriptor(proto_handle, &key, &vm.shapes)
-            {
-                props.push((key, val, desc));
-            }
-        }
-        entries.push(ProtoSnapshotEntry {
-            handle: proto_handle,
-            props,
-            frozen,
-            extensible,
-        });
-    }
-    let mut static_props = Vec::new();
-    for &(global_name, prop_list) in PRISTINE_STATIC_PROPS {
-        let Some(owner) = vm.get_global(global_name) else {
-            continue;
-        };
-        if owner.as_handle().is_none() {
-            continue;
-        }
-        for prop_name in prop_list.split_ascii_whitespace() {
-            if let Ok(val) = vm.get_property(owner, prop_name)
-                && !val.is_undefined()
-            {
-                static_props.push((owner, prop_name, val));
-            }
+        if seen.insert(proto_handle)
+            && let Ok(snap) = vm.own_property_snapshot(proto_handle)
+        {
+            snapshots.push(snap);
         }
     }
-    let holder = vm.heap.alloc_object(None)?;
-    vm.set_host_data(
-        holder,
-        Box::new(PristinePrototypes {
-            entries,
-            static_props,
-        }),
-    )?;
-    vm.set_global(PRISTINE_PROTOTYPES_GLOBAL, JsValue::from_handle(holder));
-    set_vm_data(vm, PristinePrototypesRoot(holder));
+    for &global_name in PRISTINE_STATIC_OBJECTS {
+        let Some(owner_handle) = vm.get_global(global_name).and_then(|v| v.as_handle()) else {
+            continue;
+        };
+        if seen.insert(owner_handle)
+            && let Ok(snap) = vm.own_property_snapshot(owner_handle)
+        {
+            snapshots.push(snap);
+        }
+    }
+    snapshots
+}
+
+/// Capture GC-rooted snapshots of intrinsic prototypes and static objects just before
+/// the first script of an open iframe runs. If another iframe is already open, keep
+/// the first snapshot and register `doc_id` as an active iframe.
+pub(crate) fn ensure_pristine_prototypes_snapshot(vm: &mut Vm, doc_id: u32) -> EcmaResult<()> {
+    let root = ensure_pristine_prototypes_root(vm)?;
+    let need_snapshot = vm
+        .host_data::<PristinePrototypes>(root)
+        .is_some_and(|s| s.active_docs.is_empty());
+    if need_snapshot {
+        let snapshots = collect_pristine_snapshots(vm);
+        if let Some(store) = vm.host_data_mut::<PristinePrototypes>(root) {
+            store.snapshots = snapshots;
+            store.active_docs.insert(doc_id);
+        }
+    } else if let Some(store) = vm.host_data_mut::<PristinePrototypes>(root) {
+        store.active_docs.insert(doc_id);
+    }
     Ok(())
 }
 
-/// Restore snapshotted intrinsic prototypes to discard monkey-patches from torn-down iframes.
-pub(crate) fn restore_pristine_prototypes(vm: &mut Vm) {
+/// Release `doc_id` from the active iframe set and restore the snapshotted intrinsic
+/// prototypes once the last open iframe closes or navigates away.
+pub(crate) fn release_pristine_prototypes_for_doc(vm: &mut Vm, doc_id: u32) {
     let Some(root) = get_vm_data::<PristinePrototypesRoot>(vm).map(|r| r.0) else {
         return;
     };
-    let Some((entries, static_props)) = vm
-        .host_data::<PristinePrototypes>(root)
-        .map(|store| (store.entries.clone(), store.static_props.clone()))
-    else {
+    let to_restore = vm
+        .host_data_mut::<PristinePrototypes>(root)
+        .and_then(|store| {
+            let was_active = store.active_docs.remove(&doc_id);
+            (was_active && store.active_docs.is_empty())
+                .then(|| std::mem::take(&mut store.snapshots))
+        });
+    let Some(snapshots) = to_restore else {
         return;
     };
-    for (owner, prop_name, orig_val) in static_props {
-        let _ = vm.set_property(owner, prop_name, orig_val);
-    }
-    for entry in entries {
-        if let Some(mut obj) = vm.heap.obj_mut(entry.handle) {
-            obj.set_frozen(false);
-            obj.set_extensible(true);
-        } else {
-            continue;
-        }
-        let saved_keys: HashSet<&str> = entry.props.iter().map(|(k, _, _)| k.as_str()).collect();
-        for key in own_keys_of(vm, entry.handle) {
-            if !saved_keys.contains(key.as_str()) {
-                let _ = vm.heap.remove_property(entry.handle, &key, &mut vm.shapes);
-            }
-        }
-        for (key, val, desc) in entry.props {
-            let _ = vm
-                .heap
-                .define_property(entry.handle, &key, val, desc, &mut vm.shapes);
-        }
-        if let Some(mut obj) = vm.heap.obj_mut(entry.handle) {
-            obj.set_frozen(entry.frozen);
-            obj.set_extensible(entry.extensible);
-        }
+    for snap in &snapshots {
+        let _ = vm.restore_own_properties(snap);
     }
 }
 
@@ -340,7 +254,7 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
     #[cfg(not(debug_assertions))]
     let _ = removed_window;
     let _ = vm.evict_modules_with_prefix(&format!("axp-frame://{doc_id}/"));
-    restore_pristine_prototypes(vm);
+    release_pristine_prototypes_for_doc(vm, doc_id);
 }
 
 /// Collect `(slot, generation)` for every `<iframe>` element inside `roots` (inclusive).
@@ -672,6 +586,9 @@ pub(crate) fn swap_window_globals(
     })?;
     if let Some(id) = replaced_id {
         cleanup_child_frame_state(vm, id);
+    }
+    if let Some(doc_id) = target_doc_id {
+        ensure_pristine_prototypes_snapshot(vm, doc_id)?;
     }
     let gc_root_mark = save_gc_roots(vm);
     let fixed =
@@ -1118,5 +1035,180 @@ mod tests {
             0,
             "reset_iframe_for_src should evict FocusState"
         );
+    }
+
+    #[test]
+    fn iframe_removal_restores_function_prototype_to_string() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var origToString = Function.prototype.toString;
+            var host = document.getElementById('host');
+            var f = document.createElement('iframe');
+            host.appendChild(f);
+            f.contentWindow.eval(
+                'Function.prototype.toString = function patched() { return "patched"; };'
+            );
+            f.remove();
+            document.getElementById('out').textContent =
+                String(Function.prototype.toString === origToString);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval iframe Function.prototype.toString test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true",
+            "parent Function.prototype.toString must be restored after iframe removal"
+        );
+    }
+
+    #[test]
+    fn iframe_removal_preserves_parent_added_array_prototype_method() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            Array.prototype.parentHelper = function() { return this.length * 10; };
+            var host = document.getElementById('host');
+            var f = document.createElement('iframe');
+            host.appendChild(f);
+            f.contentWindow.eval('var x = 1;');
+            f.remove();
+            var kind = typeof Array.prototype.parentHelper;
+            var val = kind === 'function' ? [1, 2, 3].parentHelper() : 'missing';
+            document.getElementById('out').textContent = kind + ':' + String(val);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval iframe Array.prototype parent method test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "function:30",
+            "parent-added Array.prototype method must survive iframe removal"
+        );
+    }
+
+    #[test]
+    fn two_iframes_open_at_once_closed_fifo_restores_on_last_close() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var origToString = Function.prototype.toString;
+            Array.prototype.parentTag = function() { return 'parent'; };
+            var host = document.getElementById('host');
+            var f1 = document.createElement('iframe');
+            var f2 = document.createElement('iframe');
+            host.appendChild(f1);
+            host.appendChild(f2);
+            f1.contentWindow.eval('Function.prototype.toString = function p1() { return "p1"; };');
+            f2.contentWindow.eval('Array.prototype.child2 = function() { return "c2"; };');
+            f1.remove();
+            var midKept = (Function.prototype.toString !== origToString)
+                && (typeof Array.prototype.child2 === 'function');
+            f2.remove();
+            var endRestored = (Function.prototype.toString === origToString)
+                && (Array.prototype.child2 === undefined)
+                && ([].parentTag() === 'parent');
+            document.getElementById('out').textContent =
+                String(midKept) + ':' + String(endRestored);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval two iframes FIFO test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true:true");
+    }
+
+    #[test]
+    fn two_iframes_open_at_once_closed_lifo_restores_on_last_close() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var origToString = Function.prototype.toString;
+            Array.prototype.parentTag = function() { return 'parent'; };
+            var host = document.getElementById('host');
+            var f1 = document.createElement('iframe');
+            var f2 = document.createElement('iframe');
+            host.appendChild(f1);
+            host.appendChild(f2);
+            f1.contentWindow.eval('Function.prototype.toString = function p1() { return "p1"; };');
+            f2.contentWindow.eval('Array.prototype.child2 = function() { return "c2"; };');
+            f2.remove();
+            var midKept = (Function.prototype.toString !== origToString)
+                && (typeof Array.prototype.child2 === 'function');
+            f1.remove();
+            var endRestored = (Function.prototype.toString === origToString)
+                && (Array.prototype.child2 === undefined)
+                && ([].parentTag() === 'parent');
+            document.getElementById('out').textContent =
+                String(midKept) + ':' + String(endRestored);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval two iframes LIFO test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true:true");
+    }
+
+    #[test]
+    fn iframe_navigation_to_new_src_restores_patched_prototypes() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var origToString = Function.prototype.toString;
+            var origDateNow = Date.now;
+            Array.prototype.parentTag = function() { return 'parent'; };
+            var host = document.getElementById('host');
+            var f = document.createElement('iframe');
+            host.appendChild(f);
+            f.contentWindow.eval(`
+                Function.prototype.toString = function patched() { return "patched"; };
+                Date.now = function() { return 12345; };
+                Array.prototype.childOnly = 1;
+            `);
+            f.src = 'about:blank';
+            var restored = (Function.prototype.toString === origToString)
+                && (Date.now === origDateNow)
+                && (Array.prototype.childOnly === undefined)
+                && ([].parentTag() === 'parent');
+            document.getElementById('out').textContent = String(restored);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval iframe navigation restore test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true");
     }
 }
