@@ -101,7 +101,8 @@ pub(crate) struct DomBridgeState {
     pub(crate) cancelled_fetch_ids: Vec<u64>,
     pub(crate) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
     pub(crate) session_storage_by_origin: HashMap<String, HashMap<String, String>>,
-    pub(crate) cookies_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(crate) cookies_by_host: HashMap<(String, String), Vec<super::dom_bridge_doc::DocCookie>>,
+    pub(crate) pending_cookie_writes: Vec<(String, String)>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
     pub(crate) element_namespaces: HashMap<(Option<u32>, u32, u32), Option<String>>,
@@ -116,7 +117,7 @@ impl DomBridgeState {
         limits: JsLimits,
         base_url: Option<String>,
         fetch_cache: FetchCacheMap,
-        local_storage: HashMap<String, String>,
+        mut local_storage: HashMap<String, String>,
         session_storage: HashMap<String, String>,
     ) -> Self {
         let time_origin_ms = SystemTime::now()
@@ -125,6 +126,12 @@ impl DomBridgeState {
         let mut local_storage_by_origin = HashMap::new();
         let mut session_storage_by_origin = HashMap::new();
         let top_origin = super::dom_bridge_doc::origin_from_url_str(base_url.as_deref());
+        let mut cookies_by_host = HashMap::new();
+        super::dom_bridge_doc::sync_cookies_from_local_storage_map(
+            base_url.as_deref(),
+            &mut cookies_by_host,
+            &mut local_storage,
+        );
         local_storage_by_origin.insert(top_origin.clone(), local_storage);
         session_storage_by_origin.insert(top_origin, session_storage);
         Self {
@@ -147,7 +154,8 @@ impl DomBridgeState {
             cancelled_fetch_ids: Vec::new(),
             local_storage_by_origin,
             session_storage_by_origin,
-            cookies_by_origin: HashMap::new(),
+            cookies_by_host,
+            pending_cookie_writes: Vec::new(),
             child_frames: HashMap::new(),
             dom_indices: HashMap::new(),
             element_namespaces: HashMap::new(),
@@ -163,9 +171,14 @@ impl DomBridgeState {
 
     pub(crate) fn sync_top_storage_in(
         &mut self,
-        local: HashMap<String, String>,
+        mut local: HashMap<String, String>,
         session: HashMap<String, String>,
     ) {
+        super::dom_bridge_doc::sync_cookies_from_local_storage_map(
+            self.base_url.as_deref(),
+            &mut self.cookies_by_host,
+            &mut local,
+        );
         let origin = self.top_document_origin();
         self.local_storage_by_origin.insert(origin.clone(), local);
         self.session_storage_by_origin.insert(origin, session);
@@ -645,7 +658,7 @@ fn window_scroll_to(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     Ok(JsValue::undefined())
 }
 
-fn alloc_dom_node(
+pub(super) fn alloc_dom_node(
     vm: &mut Vm,
     doc_id: Option<u32>,
     kind: NodeKind,
@@ -740,53 +753,4 @@ pub(super) fn document_query_selector(
         })?
     };
     wrap_opt_element(vm, found)
-}
-
-pub(super) fn document_create_element(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let raw_tag = read_str_arg(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&raw_tag, max_bytes, "tag name")?;
-    if !crate::js::dom_extras::is_valid_xml_name(&raw_tag) {
-        return Err(crate::js::ecmar_rt::throw_dom_exception(
-            vm,
-            "InvalidCharacterError",
-            "invalid tag name",
-        ));
-    }
-    let tag = raw_tag.to_ascii_lowercase();
-    let is_custom = tag.contains('-');
-    let el = alloc_dom_node(
-        vm,
-        doc_id,
-        NodeKind::Element { tag },
-        "createElement limit exceeded",
-    )?;
-    if is_custom && let Some(h) = crate::js::element::read_handle_from_value(vm, el) {
-        crate::js::dom_constructors::try_upgrade_custom_element(vm, h)?;
-    }
-    Ok(el)
-}
-
-pub(super) fn create_data_node(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-    comment: bool,
-) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let text = read_str_arg(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let label = if comment { "comment node" } else { "text node" };
-    check_string_limit(&text, max_bytes, label)?;
-    let (kind, msg) = if comment {
-        (NodeKind::Comment(text), "createComment limit exceeded")
-    } else {
-        (NodeKind::Text(text), "createTextNode limit exceeded")
-    };
-    alloc_dom_node(vm, doc_id, kind, msg)
 }

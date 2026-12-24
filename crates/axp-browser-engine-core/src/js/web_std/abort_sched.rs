@@ -13,7 +13,7 @@ use crate::js::ecmar_rt::{
     js_undef, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
-use crate::js::iframe_lifecycle::with_child_frame_globals;
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::observer::drain_mutation_observers;
 
 use super::channel::{global_structured_clone, install_message_channel};
@@ -275,9 +275,7 @@ pub(crate) fn drain_microtasks(
         };
         let mark = save_gc_roots(vm);
         push_gc_root(vm, next.callback);
-        let call_res = with_child_frame_globals(vm, next.doc_id, |vm| {
-            vm.call_value(next.callback, js_undef(), &[])
-        });
+        let call_res = call_in_doc(vm, next.doc_id, next.callback, js_undef(), &[]);
         restore_gc_roots(vm, mark);
         let _ = call_res.map_err(|e| CoreEngineError::Script(e.to_string()))?;
     }
@@ -317,10 +315,8 @@ pub(crate) fn pending_raf_count(vm: &Vm) -> u32 {
 }
 
 fn invoke_raf_callback(vm: &mut Vm, entry: &RafEntry, ts: JsValue) -> Result<(), CoreEngineError> {
-    let _ = with_child_frame_globals(vm, entry.doc_id, |vm| {
-        vm.call_value(entry.callback, js_undef(), &[ts])
-    })
-    .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    let _ = call_in_doc(vm, entry.doc_id, entry.callback, js_undef(), &[ts])
+        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
     Ok(())
 }
 
@@ -521,7 +517,7 @@ fn controller_abort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     } else {
         default_abort_reason(vm)?
     };
-    let callbacks: Vec<JsValue> = {
+    let (doc_id, callbacks): (Option<u32>, Vec<JsValue>) = {
         let store =
             abort_signal_store_mut(vm).ok_or_else(|| type_error("AbortSignal store missing"))?;
         let Some(entry) = store.entries.iter_mut().find(|e| e.id == id) else {
@@ -537,7 +533,7 @@ fn controller_abort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             cbs.push(cb);
         }
         cbs.extend(entry.listeners.iter().copied());
-        cbs
+        (entry.doc_id, cbs)
     };
     let mark = save_gc_roots(vm);
     push_gc_root(vm, reason);
@@ -566,7 +562,7 @@ fn controller_abort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         define_readonly_prop(vm, ev, "target", signal_val)?;
         for cb in callbacks {
             if is_callable(vm, cb) {
-                let _ = vm.call_value(cb, signal_val, &[event_val])?;
+                let _ = call_in_doc(vm, doc_id, cb, signal_val, &[event_val])?;
             }
         }
         Ok(())
@@ -653,7 +649,7 @@ fn signal_throw_if_aborted(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
 
 /// Queue a callback onto the realm's microtask store.
 pub(crate) fn enqueue_microtask(vm: &mut Vm, cb: JsValue) -> EcmaResult<()> {
-    let doc_id = with_bridge(vm, |state| state.active_doc).ok().flatten();
+    let doc_id = active_doc_id(vm);
     let store =
         microtask_store_mut(vm).ok_or_else(|| type_error("microtask store not initialized"))?;
     if store.entries.len() >= MAX_MICROTASKS {
@@ -684,7 +680,7 @@ fn global_request_animation_frame(
     if !is_callable(vm, cb) {
         return Err(type_error("requestAnimationFrame requires a callable"));
     }
-    let doc_id = with_bridge(vm, |state| state.active_doc).ok().flatten();
+    let doc_id = active_doc_id(vm);
     let store = raf_store_mut(vm).ok_or_else(|| type_error("rAF store not initialized"))?;
     if store.entries.len() >= MAX_RAF_CALLBACKS {
         return Err(range_error(

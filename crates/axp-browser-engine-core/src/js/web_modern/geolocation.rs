@@ -11,6 +11,7 @@ use crate::js::ecmar_rt::{
     alloc_object, arg, arg_f64, define_method, get_prop, get_vm_data, get_vm_data_mut, js_null,
     js_num, js_str, js_undef, set_prop, set_vm_data, type_error,
 };
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 use super::install::is_callable;
 
@@ -54,22 +55,30 @@ fn store_geo_callbacks(
     success_cb: JsValue,
     error_cb: JsValue,
 ) -> EcmaResult<()> {
+    let doc_id = active_doc_id(vm);
     let holder = ensure_geo_callbacks(vm)?;
     let pair = alloc_object(vm)?;
     set_prop(vm, pair, "s", success_cb)?;
     set_prop(vm, pair, "e", error_cb)?;
+    if let Some(d) = doc_id {
+        set_prop(vm, pair, "d", js_num(f64::from(d)))?;
+    }
     set_prop(vm, holder, &id.to_string(), JsValue::from_handle(pair))?;
     Ok(())
 }
 
-fn take_geo_callbacks(vm: &mut Vm, id: u64) -> Option<(JsValue, JsValue)> {
+fn take_geo_callbacks(vm: &mut Vm, id: u64) -> Option<(Option<u32>, JsValue, JsValue)> {
     let root = get_vm_data::<GeoCallbacksRoot>(vm).copied()?.0;
     let key = id.to_string();
     let pair = get_prop(vm, root, &key).ok()?.as_handle()?;
+    let doc_id = get_prop(vm, pair, "d")
+        .ok()
+        .filter(|v| !v.is_undefined())
+        .map(|v| vm.to_number(v) as u32);
     let success_cb = get_prop(vm, pair, "s").unwrap_or_else(|_| js_undef());
     let error_cb = get_prop(vm, pair, "e").unwrap_or_else(|_| js_undef());
     let _ = vm.heap.remove_property(root, &key, &mut vm.shapes);
-    Some((success_cb, error_cb))
+    Some((doc_id, success_cb, error_cb))
 }
 
 fn remove_geo_callbacks(vm: &mut Vm, id: u64) {
@@ -135,7 +144,7 @@ pub(crate) fn resolve_geo_response(
     if let Some(state) = get_vm_data_mut::<GeolocationState>(vm) {
         state.pending_requests.remove(&request_id);
     }
-    let Some((success_cb, error_cb)) = take_geo_callbacks(vm, request_id) else {
+    let Some((doc_id, success_cb, error_cb)) = take_geo_callbacks(vm, request_id) else {
         return;
     };
     match result {
@@ -160,10 +169,16 @@ pub(crate) fn resolve_geo_response(
             let _ = set_prop(vm, coords, "speed", js_null());
             let _ = set_prop(vm, pos_obj, "coords", JsValue::from_handle(coords));
             let _ = set_prop(vm, pos_obj, "timestamp", js_num(*timestamp_ms as f64));
-            let _ = vm.call_value(success_cb, js_undef(), &[JsValue::from_handle(pos_obj)]);
+            let _ = call_in_doc(
+                vm,
+                doc_id,
+                success_cb,
+                js_undef(),
+                &[JsValue::from_handle(pos_obj)],
+            );
         }
         axp_browser_ipc::WireGeolocationResult::Error { code, message } => {
-            let _ = invoke_geo_error(vm, error_cb, f64::from(*code), message);
+            let _ = invoke_geo_error(vm, doc_id, error_cb, f64::from(*code), message);
         }
     }
 }
@@ -217,7 +232,13 @@ fn current_geo_context(vm: &Vm) -> (Option<String>, bool) {
     }
 }
 
-fn invoke_geo_error(vm: &mut Vm, error_cb: JsValue, code: f64, message: &str) -> EcmaResult<()> {
+fn invoke_geo_error(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    error_cb: JsValue,
+    code: f64,
+    message: &str,
+) -> EcmaResult<()> {
     if !is_callable(error_cb) {
         return Ok(());
     }
@@ -225,19 +246,38 @@ fn invoke_geo_error(vm: &mut Vm, error_cb: JsValue, code: f64, message: &str) ->
     let msg_val = js_str(vm, message)?;
     set_prop(vm, err_obj, "code", js_num(code))?;
     set_prop(vm, err_obj, "message", msg_val)?;
-    let _ = vm.call_value(error_cb, js_undef(), &[JsValue::from_handle(err_obj)]);
+    let _ = call_in_doc(
+        vm,
+        doc_id,
+        error_cb,
+        js_undef(),
+        &[JsValue::from_handle(err_obj)],
+    );
     Ok(())
 }
 
 fn check_geo_allowed(vm: &mut Vm, error_cb: JsValue) -> EcmaResult<bool> {
+    let doc_id = active_doc_id(vm);
     let (url_opt, cross_origin) = current_geo_context(vm);
     let secure = url_opt.as_deref().is_some_and(is_secure_context_url);
     if !secure {
-        invoke_geo_error(vm, error_cb, GEO_PERMISSION_DENIED, SECURE_CONTEXT_MSG)?;
+        invoke_geo_error(
+            vm,
+            doc_id,
+            error_cb,
+            GEO_PERMISSION_DENIED,
+            SECURE_CONTEXT_MSG,
+        )?;
         return Ok(false);
     }
     if cross_origin {
-        invoke_geo_error(vm, error_cb, GEO_PERMISSION_DENIED, CROSS_ORIGIN_MSG)?;
+        invoke_geo_error(
+            vm,
+            doc_id,
+            error_cb,
+            GEO_PERMISSION_DENIED,
+            CROSS_ORIGIN_MSG,
+        )?;
         return Ok(false);
     }
     Ok(true)
@@ -310,7 +350,14 @@ fn watch_position(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
             Ok(js_num(f64::from(watch_id)))
         }
         None => {
-            invoke_geo_error(vm, error_cb, GEO_POSITION_UNAVAILABLE, WATCH_LIMIT_MSG)?;
+            let doc_id = active_doc_id(vm);
+            invoke_geo_error(
+                vm,
+                doc_id,
+                error_cb,
+                GEO_POSITION_UNAVAILABLE,
+                WATCH_LIMIT_MSG,
+            )?;
             Ok(js_num(0.0))
         }
     }

@@ -116,23 +116,8 @@ fn attach_child_location_accessors(vm: &mut Vm, loc: Handle) -> EcmaResult<()> {
         vm,
         loc,
         "hash",
-        Some(Box::new(|vm, t, _| {
-            child_loc_part(vm, t, |p| {
-                p.fragment()
-                    .filter(|f| !f.is_empty())
-                    .map(|f| format!("#{f}"))
-                    .unwrap_or_default()
-            })
-        })),
-        Some(Box::new(|vm, t, a| {
-            let _ = require_same_origin_child_loc(vm, t, "location.hash")?;
-            write_child_loc_url(
-                vm,
-                t,
-                compute_next_hash(&read_child_loc_url(vm, t), &arg_str(vm, a, 0)),
-            );
-            Ok(JsValue::undefined())
-        })),
+        Some(Box::new(child_loc_get_hash)),
+        Some(Box::new(child_loc_set_hash)),
     )?;
     define_method(vm, loc, "toString", Box::new(child_loc_href))?;
     define_method(vm, loc, "assign", Box::new(child_loc_set_href))?;
@@ -144,6 +129,39 @@ fn attach_child_location_accessors(vm: &mut Vm, loc: Handle) -> EcmaResult<()> {
         Box::new(|_, _, _| Ok(JsValue::undefined())),
     )?;
     Ok(())
+}
+
+fn child_loc_get_hash(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+    child_loc_part(vm, t, |p| {
+        p.fragment()
+            .filter(|f| !f.is_empty())
+            .map(|f| format!("#{f}"))
+            .unwrap_or_default()
+    })
+}
+
+fn child_loc_set_hash(vm: &mut Vm, t: JsValue, a: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = require_same_origin_child_loc(vm, t, "location.hash")?;
+    let old_url = read_child_loc_url(vm, t);
+    let next_url = compute_next_hash(&old_url, &arg_str(vm, a, 0));
+    write_child_loc_url(vm, t, next_url.clone());
+    if old_url != next_url
+        && let Ok(ev) = crate::js::ecmar_rt::alloc_object(vm)
+        && let Ok(ev_type) = js_str(vm, "hashchange")
+        && let Ok(old_v) = js_str(vm, &old_url)
+        && let Ok(new_v) = js_str(vm, &next_url)
+    {
+        let _ = crate::js::ecmar_rt::define_readonly_prop(vm, ev, "type", ev_type);
+        let _ = crate::js::ecmar_rt::define_readonly_prop(vm, ev, "oldURL", old_v);
+        let _ = crate::js::ecmar_rt::define_readonly_prop(vm, ev, "newURL", new_v);
+        let _ = crate::js::iframe_lifecycle::dispatch_window_event_for_doc(
+            vm,
+            Some(h.doc_id),
+            "hashchange",
+            JsValue::from_handle(ev),
+        );
+    }
+    Ok(JsValue::undefined())
 }
 
 fn read_child_loc_url(vm: &Vm, this: JsValue) -> String {

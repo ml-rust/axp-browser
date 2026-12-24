@@ -4057,7 +4057,7 @@ setTimeout(function() {{
         .await;
         assert_both_modes(
             &format!("{oa}/parent.html"),
-            "p=[ls=null,ss=null,ck=true,idb=false,bc=false]|h=[ls=null,ss=null,ck=true,idb=false,bc=false]|topHasChild=false",
+            "p=[ls=null,ss=null,ck=false,idb=false,bc=false]|h=[ls=null,ss=null,ck=true,idb=false,bc=false]|topHasChild=false",
             "item2",
         )
         .await;
@@ -4295,5 +4295,549 @@ window.parent.postMessage('rs=' + document.referrer, '*');
         assert_both_modes(&format!("{oa}/main_cw.html"), "cw=true", "item4-cw").await;
         srv_a.abort();
         srv_b.abort();
+    }
+
+    async fn spawn_http_router_headers<F>(handler: F) -> (String, u16, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String) -> (String, Vec<(String, String)>, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind router");
+        let port = listener.local_addr().expect("router addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let (status, headers, body) = handler(path, req.into_owned());
+                    let mut resp = format!("HTTP/1.1 {status}\r\n");
+                    for (k, v) in headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str(&format!(
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ));
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (origin, port, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item1_callbacks_in_registering_frame_and_removed_iframe() {
+        let (ob, _pb, srv_b) = spawn_http_router(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            match p {
+                "/x.json" => (
+                    "200 OK".to_owned(),
+                    "application/json".to_owned(),
+                    r#"{"ok":1}"#.to_owned(),
+                ),
+                "/w.js" => (
+                    "200 OK".to_owned(),
+                    "application/javascript".to_owned(),
+                    "self.onmessage=function(e){self.postMessage(e.data);};".to_owned(),
+                ),
+                "/child.html" => (
+                    "200 OK".to_owned(),
+                    "text/html".to_owned(),
+                    r#"<!doctype html><head><title>CT</title></head><body><div id="m"></div><div id="r"></div><script>
+var results = {};
+var diffs = [];
+var expected = ['mo','wk','mc','bc','idb','xhr','fr','io','ro','ric','ce','rs','ab','to'];
+function check(name) {
+  var titleOk = document.title === 'CT';
+  var secVarOk = typeof window.secretVar === 'undefined';
+  var secParOk = false;
+  try { var d = window.parent.document; } catch (e) { secParOk = !!(e && e.name === 'SecurityError'); }
+  if (!titleOk || !secVarOk || !secParOk) {
+    diffs.push('DIFF:' + name + ':t=' + document.title + ',sv=' + typeof window.secretVar + ',sp=' + secParOk);
+  }
+  results[name] = true;
+  if (Object.keys(results).length === expected.length) {
+    var msg = diffs.length === 0 ? 'OK:' + expected.length : diffs.join(';');
+    window.parent.postMessage(msg, '*');
+  }
+}
+var mEl = document.getElementById('m');
+new MutationObserver(function() { check('mo'); }).observe(mEl, { childList: true });
+mEl.appendChild(document.createElement('span'));
+try {
+  var w = new Worker('/w.js');
+  w.onmessage = function() { check('wk'); };
+  w.postMessage('ping');
+} catch (_) { check('wk'); }
+var ch = new MessageChannel();
+ch.port1.onmessage = function() { check('mc'); };
+ch.port2.postMessage('hi');
+var bc1 = new BroadcastChannel('axp-cb-test');
+var bc2 = new BroadcastChannel('axp-cb-test');
+bc1.onmessage = function() { check('bc'); };
+bc2.postMessage('bc');
+var req = indexedDB.open('axp_cb_db', 1);
+req.onsuccess = function() { check('idb'); };
+req.onerror = function() { check('idb'); };
+var xhr = new XMLHttpRequest();
+xhr.open('GET', '/x.json', true);
+xhr.onload = function() { check('xhr'); };
+xhr.send();
+var fr = new FileReader();
+fr.onload = function() { check('fr'); };
+fr.readAsText(new Blob(['hello']));
+var io = new IntersectionObserver(function() { check('io'); });
+io.observe(document.getElementById('r'));
+var ro = new ResizeObserver(function() { check('ro'); });
+ro.observe(document.getElementById('r'));
+requestIdleCallback(function() { check('ric'); });
+customElements.define('cb-el', class extends HTMLElement { connectedCallback() { check('ce'); } });
+document.body.appendChild(document.createElement('cb-el'));
+var rs = new ReadableStream({ start: function(c) { c.enqueue('v'); c.close(); } });
+rs.getReader().read().then(function() { check('rs'); });
+var ac = new AbortController();
+ac.signal.addEventListener('abort', function() { check('ab'); });
+ac.abort();
+setTimeout(function() { check('to'); }, 0);
+</script></body>"#
+                        .to_owned(),
+                ),
+                "/removed.html" => (
+                    "200 OK".to_owned(),
+                    "text/html".to_owned(),
+                    r#"<!doctype html><body><script>
+setTimeout(function() { window.parent.postMessage('LEAKED', '*'); }, 40);
+window.parent.postMessage('REM_ARMED', '*');
+</script></body>"#
+                        .to_owned(),
+                ),
+                _ => (
+                    "404 Not Found".to_owned(),
+                    "text/plain".to_owned(),
+                    "nf".to_owned(),
+                ),
+            }
+        })
+        .await;
+        let ob_for_a = ob.clone();
+        let (oa, _pa, srv_a) = spawn_http_router(move |path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            let body = match p {
+                "/main.html" => format!(
+                    r#"<!doctype html><head><title>PT</title></head><body>
+<iframe id="f1" src="{ob_for_a}/child.html"></iframe>
+<iframe id="f2" src="{ob_for_a}/removed.html"></iframe>
+<script>
+window.secretVar = 'TOP_SECRET';
+var childRes = null;
+var leaked = false;
+var remDone = false;
+function finish() {{
+  if (childRes !== null && remDone) {{
+    var d = document.createElement('div'); d.id = 'done';
+    d.textContent = childRes + '|leaked=' + leaked;
+    document.body.appendChild(d);
+  }}
+}}
+window.addEventListener('message', function(e) {{
+  if (e.data === 'REM_ARMED') {{
+    var f2 = document.getElementById('f2');
+    if (f2 && f2.parentNode) f2.parentNode.removeChild(f2);
+    setTimeout(function() {{ remDone = true; finish(); }}, 90);
+  }} else if (e.data === 'LEAKED') {{
+    leaked = true;
+  }} else if (typeof e.data === 'string' && (e.data.indexOf('OK:') === 0 || e.data.indexOf('DIFF:') === 0)) {{
+    childRes = e.data;
+    finish();
+  }}
+}});
+</script></body>"#
+                ),
+                _ => "nf".to_owned(),
+            };
+            ("200 OK".to_owned(), "text/html".to_owned(), body)
+        })
+        .await;
+        assert_both_modes(
+            &format!("{oa}/main.html"),
+            "OK:14|leaked=false",
+            "item1-callbacks",
+        )
+        .await;
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item2_structured_clone_edge_cases() {
+        let (origin, _port, srv) = spawn_http_router(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            if p == "/sc.html" {
+                let body = r#"<!doctype html><body><script>
+var fails = [];
+function ok(c, n) { if (!c) fails.push(n); }
+function deep(n) { var o = { leaf: 1 }; for (var i = 0; i < n; i++) o = { n: o }; return o; }
+function dl(o) { var d = 0; while (o && o.n) { d++; o = o.n; } return d; }
+ok(dl(structuredClone(deep(10000))) === 10000, 'depth10k');
+var ls = '\ud800x';
+var cls = structuredClone(ls);
+ok(cls.length === 2 && cls.charCodeAt(0) === 0xd800 && cls.charCodeAt(1) === 120, 'loneSurrStr');
+var ko = {}; ko['\ud800'] = 1;
+var cko = structuredClone(ko);
+ok(cko['\ud800'] === 1 && Object.keys(cko)[0].charCodeAt(0) === 0xd800, 'loneSurrKey');
+var nul = structuredClone('a\0b');
+ok(nul.length === 3 && nul.charCodeAt(1) === 0, 'nulStr');
+var a = [1, , 3]; a.x = 9;
+var qa = structuredClone(a);
+ok(qa.length === 3 && !(1 in qa) && qa.x === 9, 'sparseExtra');
+var po = JSON.parse('{"__proto__":{"z":1}}');
+var qp = structuredClone(po);
+ok(Object.getOwnPropertyNames(qp).indexOf('__proto__') !== -1 && qp.z === undefined, 'protoOwn');
+var symErr = '';
+try { structuredClone(Object(Symbol())); } catch (e) { symErr = e && e.name; }
+ok(symErr === 'DataCloneError', 'symObj');
+var buf = new ArrayBuffer(8);
+new Uint8Array(buf)[0] = 42;
+var cbuf = structuredClone(buf, { transfer: new Set([buf]) });
+ok(buf.byteLength === 0 && new Uint8Array(cbuf)[0] === 42, 'iterTransfer');
+var origMapSet = Map.prototype.set;
+Map.prototype.set = function() { throw new Error('POISON'); };
+var m = new Map();
+origMapSet.call(m, 'k', 7);
+delete window.Map;
+var cm = structuredClone(m);
+Map.prototype.set = origMapSet;
+ok(cm.get('k') === 7, 'patchedMap');
+ok(typeof __axp_clone_helpers === 'undefined', 'noGlobalHelpers');
+var mc1 = new MessageChannel();
+var scPort = structuredClone(mc1.port1, { transfer: [mc1.port1] });
+var portOk = false;
+var mc2 = new MessageChannel();
+function finishSc() {
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = fails.length === 0 && portOk && !!scPort ? 'OK' : fails.join(',') + '|port=' + portOk;
+  document.body.appendChild(d);
+}
+window.addEventListener('message', function(e) {
+  if (e.data === 'ports') {
+    var tp = e.ports && e.ports[0];
+    if (!tp) { finishSc(); return; }
+    tp.onmessage = function(ev) {
+      portOk = ev.data === 'go';
+      finishSc();
+    };
+    mc2.port2.postMessage('go');
+  }
+});
+window.postMessage('ports', '*', [mc2.port1]);
+</script></body>"#
+                    .to_owned();
+                ("200 OK".to_owned(), "text/html".to_owned(), body)
+            } else {
+                ("404 Not Found".to_owned(), "text/plain".to_owned(), "nf".to_owned())
+            }
+        })
+        .await;
+        assert_both_modes(&format!("{origin}/sc.html"), "OK", "item2-structured-clone").await;
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item3_cookie_jar_bidirectional_sync() {
+        let (ob, _pb, srv_b) = spawn_http_router_headers(|path, req| {
+            let p = path.split('?').next().unwrap_or("/");
+            let cookie_hdr = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .map(|l| l[7..].trim().to_owned())
+                .unwrap_or_default();
+            if p == "/cookie" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    cookie_hdr,
+                )
+            } else if p == "/pageb.html" {
+                let body = r#"<!doctype html><body><script>
+fetch('/cookie').then(function(r){return r.text();}).then(function(txt){
+  window.parent.postMessage('B:' + document.cookie + '|' + txt, '*');
+});
+</script></body>"#
+                    .to_owned();
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    body,
+                )
+            } else {
+                (
+                    "404 Not Found".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    "nf".to_owned(),
+                )
+            }
+        })
+        .await;
+        let ob_for_a = ob.clone();
+        let (oa, _pa, srv_a) = spawn_http_router_headers(move |path, req| {
+            let p = path.split('?').next().unwrap_or("/");
+            let cookie_hdr = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .map(|l| l[7..].trim().to_owned())
+                .unwrap_or_default();
+            match p {
+                "/setc" => (
+                    "200 OK".to_owned(),
+                    vec![
+                        ("Content-Type".to_owned(), "text/plain".to_owned()),
+                        ("Set-Cookie".to_owned(), "h1=a; Path=/".to_owned()),
+                        ("Set-Cookie".to_owned(), "h2=b; Path=/; HttpOnly".to_owned()),
+                    ],
+                    "ok".to_owned(),
+                ),
+                "/cookie" => (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    cookie_hdr,
+                ),
+                "/index.html" => {
+                    let body = format!(
+                        r#"<!doctype html><body><script>
+var fails = [];
+function ok(c, n) {{ if (!c) fails.push(n); }}
+ok(document.cookie.indexOf('doc=1') !== -1, 'pageSetCookie');
+document.cookie = 'js1=x; path=/';
+document.cookie = 'other=1; path=/other';
+document.cookie = 'ho=1; path=/; HttpOnly';
+document.cookie = 'fd=1; domain=example.com; path=/';
+ok(document.cookie.indexOf('other=1') === -1, 'pathOtherHidden');
+ok(document.cookie.indexOf('ho=1') === -1, 'scriptHttpOnlyIgnored');
+ok(document.cookie.indexOf('fd=1') === -1, 'foreignDomainRefused');
+fetch('/cookie').then(function(r){{return r.text();}}).then(function(c1){{
+  ok(c1.indexOf('js1=x') !== -1, 'js1SentInFetch');
+  return fetch('/setc');
+}}).then(function(){{
+  ok(document.cookie.indexOf('h1=a') !== -1, 'h1Visible');
+  ok(document.cookie.indexOf('h2=b') === -1, 'h2Hidden');
+  return fetch('/cookie');
+}}).then(function(r){{return r.text();}}).then(function(c2){{
+  ok(c2.indexOf('h2=b') !== -1, 'h2SentInFetch');
+  document.cookie = 'js1=; max-age=0; path=/';
+  ok(document.cookie.indexOf('js1=x') === -1, 'js1ExpiredDoc');
+  return fetch('/cookie');
+}}).then(function(r){{return r.text();}}).then(function(c3){{
+  ok(c3.indexOf('js1=x') === -1, 'js1ExpiredFetch');
+  window.addEventListener('message', function(e) {{
+    var s = String(e.data);
+    if (s.indexOf('B:') === 0) {{
+      var parts = s.slice(2).split('|');
+      ok(parts[0].indexOf('h1=a') !== -1 && parts[0].indexOf('doc=1') !== -1, 'portBDoc');
+      ok(parts[1].indexOf('h2=b') !== -1, 'portBFetch');
+      var d = document.createElement('div'); d.id = 'done';
+      d.textContent = fails.length === 0 ? 'OK' : fails.join(',');
+      document.body.appendChild(d);
+    }}
+  }});
+  var f = document.createElement('iframe');
+  f.src = '{ob_for_a}/pageb.html';
+  document.body.appendChild(f);
+}});
+</script></body>"#
+                    );
+                    (
+                        "200 OK".to_owned(),
+                        vec![
+                            ("Content-Type".to_owned(), "text/html".to_owned()),
+                            ("Set-Cookie".to_owned(), "doc=1; Path=/".to_owned()),
+                        ],
+                        body,
+                    )
+                }
+                _ => (
+                    "404 Not Found".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    "nf".to_owned(),
+                ),
+            }
+        })
+        .await;
+        assert_both_modes(&format!("{oa}/index.html"), "OK", "item3-cookies").await;
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item4_per_document_history_state() {
+        let (ob, _pb, srv_b) = spawn_http_router(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            if p == "/child.html" {
+                (
+                    "200 OK".to_owned(),
+                    "text/html".to_owned(),
+                    r#"<!doctype html><body><script>
+var initialNull = history.state === null;
+history.replaceState({ s: 'CSTATE' }, '');
+var childVal = history.state && history.state.s;
+window.parent.postMessage('H:' + initialNull + ':' + childVal, '*');
+</script></body>"#
+                        .to_owned(),
+                )
+            } else {
+                (
+                    "404 Not Found".to_owned(),
+                    "text/plain".to_owned(),
+                    "nf".to_owned(),
+                )
+            }
+        })
+        .await;
+        let ob_for_a = ob.clone();
+        let (oa, _pa, srv_a) = spawn_http_router(move |path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            if p == "/parent.html" {
+                let body = format!(
+                    r#"<!doctype html><body>
+<script>history.replaceState({{ s: 'PSTATE' }}, '');</script>
+<iframe src="{ob_for_a}/child.html"></iframe>
+<script>
+window.addEventListener('message', function(e) {{
+  var p = history.state && history.state.s;
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = String(e.data) + '|P:' + p;
+  document.body.appendChild(d);
+}});
+</script></body>"#
+                );
+                ("200 OK".to_owned(), "text/html".to_owned(), body)
+            } else {
+                (
+                    "404 Not Found".to_owned(),
+                    "text/plain".to_owned(),
+                    "nf".to_owned(),
+                )
+            }
+        })
+        .await;
+        assert_both_modes(
+            &format!("{oa}/parent.html"),
+            "H:true:CSTATE|P:PSTATE",
+            "item4-history-state",
+        )
+        .await;
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item5_fourteen_callback_events() {
+        let (origin, _port, srv) = spawn_http_router_headers(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            match p {
+                "/m.js" => (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/javascript".to_owned())],
+                    "window._hit('module');".to_owned(),
+                ),
+                "/es" => (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/event-stream".to_owned())],
+                    "data: ok\n\n".to_owned(),
+                ),
+                "/m_one.html" => (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    r#"<!doctype html><body><div id="io"></div><div id="sh"></div><script>
+var hits = {};
+var need = ['ric','io','inline-script','img-onerror','hashchange','window-error','onerror','rejection','attrChanged','slotchange','module','ws','es','reader'];
+var doneSent = false;
+function emitDone(txt) {
+  if (doneSent) return;
+  doneSent = true;
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = txt;
+  document.body.appendChild(d);
+}
+window._hit = function(n) {
+  hits[n] = (hits[n] || 0) + 1;
+  if (Object.keys(hits).length === need.length) {
+    emitDone('OK:' + Object.keys(hits).length);
+  }
+};
+setTimeout(function() {
+  var missing = [];
+  for (var i = 0; i < need.length; i++) if (!hits[need[i]]) missing.push(need[i]);
+  emitDone(missing.length === 0 ? 'OK:' + Object.keys(hits).length : 'MISS:' + missing.join(','));
+}, 1500);
+requestIdleCallback(function() { window._hit('ric'); });
+new IntersectionObserver(function() { window._hit('io'); }).observe(document.getElementById('io'));
+var s = document.createElement('script');
+s.textContent = "window._hit('inline-script');";
+document.body.appendChild(s);
+var img = document.createElement('img');
+img.onerror = function() { window._hit('img-onerror'); };
+img.src = '/missing.png';
+document.body.appendChild(img);
+window.addEventListener('hashchange', function() { window._hit('hashchange'); });
+location.hash = '#go';
+window.addEventListener('error', function() { window._hit('window-error'); });
+window.onerror = function() { window._hit('onerror'); };
+setTimeout(function() { throw new Error('boom'); }, 0);
+window.addEventListener('unhandledrejection', function() { window._hit('rejection'); });
+Promise.reject('rej');
+customElements.define('ev-ce', class extends HTMLElement {
+  static get observedAttributes() { return ['data-x']; }
+  attributeChangedCallback() { window._hit('attrChanged'); }
+});
+var ce = document.createElement('ev-ce');
+document.body.appendChild(ce);
+ce.setAttribute('data-x', '1');
+var sh = document.getElementById('sh');
+var sr = sh.attachShadow({ mode: 'open' });
+var sl = document.createElement('slot');
+sl.addEventListener('slotchange', function() { window._hit('slotchange'); });
+sr.appendChild(sl);
+sh.appendChild(document.createElement('span'));
+var m = document.createElement('script');
+m.type = 'module';
+m.src = '/m.js';
+document.body.appendChild(m);
+var ws = new WebSocket('ws://127.0.0.1:' + location.port + '/ws');
+ws.onerror = function() { window._hit('ws'); };
+ws.onopen = function() { window._hit('ws'); };
+var es = new EventSource('/es');
+es.onmessage = function() { window._hit('es'); };
+es.onerror = function() { window._hit('es'); };
+var rs = new ReadableStream({ start: function(c) { c.enqueue('r'); c.close(); } });
+rs.getReader().read().then(function() { window._hit('reader'); });
+</script></body>"#.to_owned(),
+                ),
+                _ => ("404 Not Found".to_owned(), vec![("Content-Type".to_owned(), "text/plain".to_owned())], "nf".to_owned()),
+            }
+        })
+        .await;
+        assert_both_modes(
+            &format!("{origin}/m_one.html"),
+            "OK:14",
+            "item5-fourteen-events",
+        )
+        .await;
+        srv.abort();
     }
 }

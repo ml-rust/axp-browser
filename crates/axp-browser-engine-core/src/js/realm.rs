@@ -667,6 +667,7 @@ impl FrameJsRealm {
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
             settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
             cancelled_fetch_ids: std::mem::take(&mut guard.cancelled_fetch_ids),
+            cookie_writes: std::mem::take(&mut guard.pending_cookie_writes),
             missing_module_urls,
             default_prevented,
             canvas_frames,

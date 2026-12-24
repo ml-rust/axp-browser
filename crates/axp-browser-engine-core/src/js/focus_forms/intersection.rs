@@ -37,6 +37,7 @@ pub(crate) fn install_intersection_observer(vm: &mut Vm, window: Handle) -> Ecma
 struct IntersectionObsState {
     callback: JsValue,
     root: JsValue,
+    doc_id: Option<u32>,
     targets: RefCell<Vec<ElementHandle>>,
     records: RefCell<Vec<JsValue>>,
 }
@@ -121,6 +122,7 @@ fn intersection_observer_ctor(
     let st = IntersectionObsState {
         callback: cb,
         root,
+        doc_id: crate::js::iframe_lifecycle::active_doc_id(vm),
         targets: RefCell::new(Vec::new()),
         records: RefCell::new(Vec::new()),
     };
@@ -163,12 +165,53 @@ fn io_observe(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     define_readonly_prop(vm, entry, "intersectionRatio", js_num(ratio))?;
     define_readonly_prop(vm, entry, "isIntersecting", js_bool(ratio > 0.0))?;
     define_readonly_prop(vm, entry, "time", js_num(time))?;
-    if let Some(st) = get_this_data::<IntersectionObsState>(vm, this) {
+    let delivery = if let Some(st) = get_this_data::<IntersectionObsState>(vm, this) {
         let mut targets = st.targets.borrow_mut();
         if !targets.contains(&target) {
             targets.push(target);
         }
         st.records.borrow_mut().push(JsValue::from_handle(entry));
+        Some((st.callback, st.doc_id))
+    } else {
+        None
+    };
+    if let Some((cb, doc_id)) = delivery
+        && let Ok((timer_id, max_timers)) = with_bridge(vm, |state| {
+            let next = state.next_timer_id;
+            state.next_timer_id = state.next_timer_id.saturating_add(1);
+            (next, state.limits.max_timers)
+        })
+    {
+        let obs_val = this;
+        let deliver_fn = vm.alloc_host_method(Box::new(move |vm, _, _| {
+            let taken = get_this_data::<IntersectionObsState>(vm, obs_val)
+                .map(|st| std::mem::take(&mut *st.records.borrow_mut()))
+                .unwrap_or_default();
+            if taken.is_empty() {
+                return Ok(js_undef());
+            }
+            let arr = alloc_array(vm, taken)?;
+            let _ = crate::js::iframe_lifecycle::call_in_doc(
+                vm,
+                doc_id,
+                cb,
+                obs_val,
+                &[JsValue::from_handle(arr), obs_val],
+            )?;
+            Ok(js_undef())
+        }))?;
+        let _ = crate::js::web_apis::push_host_timer(
+            vm,
+            crate::js::web_apis::TimerEntry {
+                id: timer_id,
+                delay_ms: 0,
+                interval_ms: None,
+                nesting_level: 0,
+                doc_id,
+                callback: deliver_fn,
+            },
+            max_timers,
+        );
     }
     Ok(js_undef())
 }

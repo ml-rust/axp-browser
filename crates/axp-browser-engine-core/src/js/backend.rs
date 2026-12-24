@@ -190,6 +190,8 @@ pub struct JsRunOutcome {
     pub canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     /// Recorded untrusted-web JS dialogs triggered during script or event execution.
     pub dialogs: Vec<WireDialogEvent>,
+    /// Pending `document.cookie` writes `(document_url, raw_assignment)` recorded during this turn.
+    pub cookie_writes: Vec<(String, String)>,
 }
 
 /// Scheduling mode for draining `requestAnimationFrame` callbacks.

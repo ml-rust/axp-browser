@@ -30,22 +30,6 @@ pub const MAX_LOCAL_STORAGE_WRITES: usize = 256;
 /// Maximum payload bytes permitted in a single `WireActionOp::UploadFile` operation (4 MiB).
 pub const MAX_UPLOAD_FILE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Compute a lowercase 16-hex-character 64-bit FNV-1a digest of `bytes`.
-///
-/// Returns an empty string when `bytes` is empty.
-#[must_use]
-pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}")
-}
-
 /// Hint for a subresource referenced by a navigated document.
 // SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
 // all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
@@ -717,6 +701,8 @@ pub enum RendererToHost {
         navigate_replace: bool,
         /// Unique request IDs of in-flight fetches or XHRs aborted during this tick.
         cancelled_fetch_ids: Vec<u64>,
+        /// Pending `document.cookie` writes `(document_url, raw_assignment)` recorded during this tick.
+        cookie_writes: Vec<(String, String)>,
     },
     /// Result of `ClickSelector`.
     ClickSelectorResult {
@@ -800,6 +786,7 @@ impl WireProjectionPatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fnv1a_64_hex;
 
     #[test]
     fn navigated_with_subresource_hints_round_trips() {

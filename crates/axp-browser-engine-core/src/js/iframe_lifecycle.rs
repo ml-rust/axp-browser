@@ -118,7 +118,7 @@ pub(crate) fn child_window_dispatch_event(
         })
         .unwrap_or_default();
     for cb in callbacks {
-        let _ = vm.call_value(cb, this, &[event_val])?;
+        let _ = call_in_doc(vm, Some(key.0), cb, this, &[event_val])?;
     }
     let prevented = get_prop(vm, event_obj, "defaultPrevented").is_ok_and(|v| vm.is_truthy(v));
     Ok(js_bool(!prevented))
@@ -412,7 +412,9 @@ pub(crate) fn report_child_script_error(vm: &mut Vm, doc_id: u32, generation: u3
             return;
         };
         let zero = js_num(0.0);
-        let _ = vm.call_value(
+        let _ = call_in_doc(
+            vm,
+            Some(doc_id),
             cb,
             JsValue::from_handle(child_win),
             &[msg, empty, zero, zero, msg],
@@ -484,6 +486,104 @@ pub(crate) fn child_window_eval(
     eval_child_script_in_context(vm, handle.doc_id, handle.generation, &code)
 }
 
+/// Return the currently active child-frame document id, or `None` for the top document.
+pub(crate) fn active_doc_id(vm: &Vm) -> Option<u32> {
+    with_bridge(vm, |s| s.active_doc).ok().flatten()
+}
+
+/// Invoke `callback(this, args)` inside `doc_id`'s browsing context.
+///
+/// Returns `Ok(None)` without calling `callback` when `doc_id` refers to a detached frame.
+pub(crate) fn call_in_doc(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    callback: JsValue,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<Option<JsValue>> {
+    with_child_frame_globals(vm, doc_id, |vm| vm.call_value(callback, this, args))
+}
+
+/// Drain unhandled promise rejections from `vm` and dispatch `unhandledrejection`
+/// events on `window` inside `doc_id`.
+pub(crate) fn drain_unhandled_rejections(vm: &mut Vm, doc_id: Option<u32>) {
+    let reasons = vm.take_unhandled_rejections();
+    if reasons.is_empty() {
+        return;
+    }
+    let _ = with_child_frame_globals(vm, doc_id, |vm| {
+        for reason_str in reasons {
+            let ev = alloc_object(vm)?;
+            let ev_type = js_str(vm, "unhandledrejection")?;
+            let reason_val = js_str(vm, &reason_str)?;
+            let win_val = vm.get_global("window").unwrap_or_else(js_undef);
+            define_readonly_prop(vm, ev, "type", ev_type)?;
+            define_readonly_prop(vm, ev, "target", win_val)?;
+            define_readonly_prop(vm, ev, "reason", reason_val)?;
+            define_readonly_prop(vm, ev, "promise", js_undef())?;
+            crate::js::ecmar_rt::set_prop(vm, ev, "defaultPrevented", js_bool(false))?;
+            let ev_ref = ev;
+            crate::js::ecmar_rt::define_method(
+                vm,
+                ev,
+                "preventDefault",
+                Box::new(move |vm, _this, _args| {
+                    let _ = crate::js::ecmar_rt::set_prop(
+                        vm,
+                        ev_ref,
+                        "defaultPrevented",
+                        js_bool(true),
+                    );
+                    Ok(js_undef())
+                }),
+            )?;
+            let ev_val = JsValue::from_handle(ev);
+            let _ = dispatch_window_event_for_doc(vm, doc_id, "unhandledrejection", ev_val);
+        }
+        Ok(())
+    });
+}
+
+/// Dispatch an explicit event object to `window` listeners for `doc_id` (both
+/// child-frame listeners and top-level lifecycle listeners) plus `window.on<event>`.
+pub(crate) fn dispatch_window_event_for_doc(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    event_type: &str,
+    event_val: JsValue,
+) -> EcmaResult<()> {
+    let normalized = event_type.to_ascii_lowercase();
+    if let Some(id) = doc_id {
+        let Some(frame_gen) = with_bridge(vm, |st| st.child_frames.get(&id).map(|c| c.generation))?
+        else {
+            return Ok(());
+        };
+        let child_win = get_or_create_child_window(vm, id, frame_gen)?;
+        let win_val = JsValue::from_handle(child_win);
+        let on_prop = format!("on{normalized}");
+        if let Ok(handler) = get_prop(vm, child_win, &on_prop)
+            && is_callable(handler)
+        {
+            let _ = call_in_doc(vm, Some(id), handler, win_val, &[event_val]);
+        }
+        let listeners: Vec<JsValue> = child_window_store(vm)
+            .and_then(|store| {
+                store.listeners.get(&(id, frame_gen)).map(|list| {
+                    list.iter()
+                        .filter(|e| !e.is_document && e.event_type == normalized)
+                        .map(|e| e.callback)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        for cb in listeners {
+            let _ = call_in_doc(vm, Some(id), cb, win_val, &[event_val]);
+        }
+        return Ok(());
+    }
+    crate::js::dom_bridge::dispatch_window_event_obj(vm, event_type, event_val)
+}
+
 /// Run `f` with `target_doc_id`'s child-frame globals swapped in when it differs
 /// from the active document, restoring the previous globals unconditionally afterward.
 ///
@@ -529,6 +629,7 @@ pub(crate) fn eval_child_script_in_context(
     record_added_child_globals(vm, iframe_slot, child_win, &globals_before);
     sync_window_globals_to_child(vm, &saved);
     let _ = vm.drain_microtasks();
+    drain_unhandled_rejections(vm, Some(iframe_slot));
     restore_window_globals(vm, saved);
     result
 }

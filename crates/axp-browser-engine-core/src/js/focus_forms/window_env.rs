@@ -20,7 +20,9 @@ use crate::js::ecmar_rt::{
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_dom_exception_obj,
     make_rejected_promise, make_resolved_promise, set_prop, set_vm_data, type_error,
 };
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::media_api::can_play_mime;
+use crate::js::web_apis::{TimerEntry, push_host_timer};
 
 const IDLE_ROOT_GLOBAL: &str = "__axp_idle_cb_root";
 
@@ -403,6 +405,34 @@ fn is_callable(val: JsValue) -> bool {
     })
 }
 
+fn make_idle_deadline(vm: &mut Vm) -> EcmaResult<JsValue> {
+    let deadline = alloc_object(vm)?;
+    define_readonly_prop(vm, deadline, "didTimeout", js_bool(false))?;
+    define_method(
+        vm,
+        deadline,
+        "timeRemaining",
+        Box::new(|_vm, _this, _args| Ok(js_num(50.0))),
+    )?;
+    Ok(JsValue::from_handle(deadline))
+}
+
+fn invoke_idle_callback(vm: &mut Vm, id: u64) -> EcmaResult<JsValue> {
+    let entry = get_vm_data::<IdleRoot>(vm)
+        .map(|r| r.0)
+        .and_then(|root| vm.host_data_mut::<IdleCallbackStore>(root))
+        .and_then(|store| {
+            let pos = store.entries.iter().position(|&(eid, _, _)| eid == id)?;
+            Some(store.entries.remove(pos))
+        });
+    let Some((_, doc_id, cb)) = entry else {
+        return Ok(js_undef());
+    };
+    let deadline = make_idle_deadline(vm)?;
+    let _ = call_in_doc(vm, doc_id, cb, js_undef(), &[deadline])?;
+    Ok(js_undef())
+}
+
 fn request_idle_callback(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cb = arg(args, 0);
     if !is_callable(cb) {
@@ -410,9 +440,7 @@ fn request_idle_callback(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
             "requestIdleCallback requires a callback function",
         ));
     }
-    let doc_id = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
-        .ok()
-        .flatten();
+    let doc_id = active_doc_id(vm);
     let root = ensure_idle_root(vm)?;
     let id = match vm.host_data_mut::<IdleCallbackStore>(root) {
         Some(store) => {
@@ -423,6 +451,25 @@ fn request_idle_callback(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
         }
         None => 1,
     };
+    if let Ok((timer_id, max_timers)) = crate::js::dom_bridge::with_bridge(vm, |state| {
+        let next = state.next_timer_id;
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (next, state.limits.max_timers)
+    }) {
+        let host_cb = vm.alloc_host_fn(Box::new(move |vm, _args| invoke_idle_callback(vm, id)))?;
+        let _ = push_host_timer(
+            vm,
+            TimerEntry {
+                id: timer_id,
+                delay_ms: 0,
+                interval_ms: None,
+                nesting_level: 0,
+                doc_id,
+                callback: host_cb,
+            },
+            max_timers,
+        );
+    }
     Ok(js_num(id as f64))
 }
 
@@ -450,8 +497,10 @@ fn scheduler_post_task(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
         let reason = make_dom_exception_obj(vm, "AbortError", "task aborted")?;
         return make_rejected_promise(vm, reason);
     }
-    match vm.call_value(cb, js_undef(), &[]) {
-        Ok(val) => make_resolved_promise(vm, val),
+    let doc_id = active_doc_id(vm);
+    match call_in_doc(vm, doc_id, cb, js_undef(), &[]) {
+        Ok(Some(val)) => make_resolved_promise(vm, val),
+        Ok(None) => make_resolved_promise(vm, js_undef()),
         Err(err) => {
             let msg = js_str(vm, &err.to_string())?;
             make_rejected_promise(vm, msg)

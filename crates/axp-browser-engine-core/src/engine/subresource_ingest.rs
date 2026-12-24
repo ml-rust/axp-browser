@@ -27,22 +27,53 @@ impl CoreRenderer {
         &mut self,
         completed: CompletedSubresource,
     ) -> Vec<(String, Option<String>)> {
+        let frame_id_opt = target_frame_id(&completed.headers, self.last_active_frame_id);
+        let has_cookie_sync = completed
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-axp-cookie-sync") && v.trim() == "1");
+        if has_cookie_sync
+            && let Some(fid) = frame_id_opt
+            && let Some(frame) = self.frames.get_mut(&fid)
+        {
+            let lines: Vec<String> = completed
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("x-axp-cookie"))
+                .map(|(_, v)| v.clone())
+                .collect();
+            frame.pending_cookie_sync = Some(lines);
+        }
         let kind = classify_subresource(&completed.headers);
-        match kind {
+        let mut writes = match kind {
             Some(SubresourceKind::Fetch) => self.ingest_fetch_subresource(&completed),
             Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
-            _ if !(200..300).contains(&completed.status) => Vec::new(),
             Some(SubresourceKind::Image) => {
                 self.ingest_image_subresource(&completed);
                 Vec::new()
             }
+            _ if !(200..300).contains(&completed.status) => Vec::new(),
             Some(SubresourceKind::Stylesheet) => {
                 self.ingest_stylesheet_subresource(&completed);
                 Vec::new()
             }
             Some(SubresourceKind::Document) => self.ingest_document_subresource(&completed),
             None => Vec::new(),
+        };
+        if let Some(fid) = frame_id_opt
+            && let Some(frame) = self.frames.get_mut(&fid)
+        {
+            for (idx, (doc_url, raw)) in std::mem::take(&mut frame.pending_cookie_writes)
+                .into_iter()
+                .enumerate()
+            {
+                writes.push((
+                    format!("\0axp_cookie_w:{idx}"),
+                    Some(format!("{doc_url}\t{raw}")),
+                ));
+            }
         }
+        writes
     }
 
     fn ingest_fetch_subresource(
@@ -164,7 +195,35 @@ impl CoreRenderer {
     fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
         let key = super::bench_subresources::subresource_url_header(&completed.headers)
             .unwrap_or_else(|| format!("stream:{}", completed.stream_id));
-        let _ = self.image_cache.insert_or_decode(key, &completed.body);
+        let decoded_ok = (200..300).contains(&completed.status)
+            && self
+                .image_cache
+                .insert_or_decode(key, &completed.body)
+                .is_ok();
+        if !decoded_ok {
+            let limits = self.active_js_limits();
+            if let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id)
+                && let Some(raw_url) =
+                    super::bench_subresources::subresource_url_header(&completed.headers)
+                && let Some(frame) = self.frames.get_mut(&frame_id)
+            {
+                let origin = normalized_origin(&frame.url);
+                let local_storage = self
+                    .local_storage_by_origin
+                    .entry(origin.clone())
+                    .or_default();
+                super::bench_subresources_dynamic::dispatch_dynamic_image_event_on_frame(
+                    frame,
+                    &raw_url,
+                    "error",
+                    limits,
+                    &self.fetch_cache,
+                    local_storage,
+                    &origin,
+                    &mut self.pending_fetch_meta,
+                );
+            }
+        }
     }
 
     fn ingest_stylesheet_subresource(&mut self, completed: &CompletedSubresource) {
@@ -252,48 +311,13 @@ impl CoreRenderer {
             name.eq_ignore_ascii_case("access-control-allow-origin")
                 .then(|| value.trim().to_owned())
         });
-        let (is_module_url, is_tracked) = if let Some(ref raw_url) = url_opt {
-            let resolved = resolve_url_against_base(&frame.url, raw_url);
-            let is_mod = is_module_script_url(&frame.dom, &frame.url, raw_url)
-                || is_module_script_url(&frame.dom, &frame.url, &resolved)
-                || frame.module_script_urls.contains(&resolved)
-                || (frame.pending_script_urls.contains(&resolved)
-                    && !is_tracked_script_url(frame, raw_url));
-            let module_sources = Arc::make_mut(&mut frame.module_sources);
-            module_sources.insert(
-                resolved.clone(),
-                ModuleFetchResponse {
-                    source: source.to_owned(),
-                    allow_origin: allow_origin.clone(),
-                },
-            );
-            module_sources.insert(
-                raw_url.clone(),
-                ModuleFetchResponse {
-                    source: source.to_owned(),
-                    allow_origin,
-                },
-            );
-            frame
-                .script_sources
-                .insert(resolved.clone(), source.to_owned());
-            frame
-                .script_sources
-                .insert(raw_url.clone(), source.to_owned());
-            let tracked = is_tracked_script_url(frame, raw_url)
-                || frame.pending_script_urls.contains(&resolved);
-            frame.pending_script_urls.remove(&resolved);
-            frame.pending_script_urls.remove(raw_url);
-            let iframe_tracked =
-                mark_iframe_script_completed(frame, &resolved, raw_url, source, max_hints);
-            if is_mod {
-                queue_module_static_imports(frame, &resolved, source, max_hints);
+        let (is_dom_module_script, is_module_url, is_tracked) = match url_opt.as_deref() {
+            Some(raw_url) => {
+                register_ingested_script_source(frame, raw_url, source, allow_origin, max_hints)
             }
-            (is_mod, tracked || iframe_tracked)
-        } else {
-            (false, false)
+            None => (false, false, false),
         };
-        if is_tracked || is_module_url {
+        if is_tracked || (is_module_url && !is_dom_module_script) {
             let mut writes = self.try_finalize_pending_scripts(frame_id);
             writes.extend(self.try_finalize_pending_iframes(frame_id));
             if let Some(ref raw_url) = url_opt {
@@ -304,10 +328,22 @@ impl CoreRenderer {
         let origin = normalized_origin(&frame.url);
         let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         let before_local_storage = local_storage.clone();
-        if !source.trim().is_empty()
-            && let Err(err) = apply_script_to_frame(frame, source, &self.fetch_cache, local_storage)
-        {
-            frame.last_script_error = Some(err.to_string());
+        if !source.trim().is_empty() {
+            let res = if is_dom_module_script {
+                eval_dynamic_module_script(
+                    frame,
+                    url_opt.as_deref(),
+                    source,
+                    limits,
+                    &self.fetch_cache,
+                    local_storage,
+                )
+            } else {
+                apply_script_to_frame(frame, source, &self.fetch_cache, local_storage).map(|_| ())
+            };
+            if let Err(err) = res {
+                frame.last_script_error = Some(err.to_string());
+            }
         }
         if let Some(ref raw_url) = url_opt {
             self.dispatch_dynamic_script_event(frame_id, raw_url, "load", limits);
@@ -335,7 +371,7 @@ impl CoreRenderer {
             .local_storage_by_origin
             .entry(origin.clone())
             .or_default();
-        super::bench_subresources::dispatch_dynamic_script_event_on_frame(
+        super::bench_subresources_dynamic::dispatch_dynamic_script_event_on_frame(
             frame,
             raw_url,
             event_type,
@@ -566,6 +602,94 @@ pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
 }
 
 pub(super) use crate::js::http_cache::strip_url_fragment;
+
+fn register_ingested_script_source(
+    frame: &mut super::frame_state::FrameState,
+    raw_url: &str,
+    source: &str,
+    allow_origin: Option<String>,
+    max_hints: usize,
+) -> (bool, bool, bool) {
+    let resolved = resolve_url_against_base(&frame.url, raw_url);
+    let is_dom_mod = is_module_script_url(&frame.dom, &frame.url, raw_url)
+        || is_module_script_url(&frame.dom, &frame.url, &resolved);
+    let is_mod = is_dom_mod
+        || frame.module_script_urls.contains(&resolved)
+        || (frame.pending_script_urls.contains(&resolved)
+            && !is_tracked_script_url(frame, raw_url));
+    let module_sources = Arc::make_mut(&mut frame.module_sources);
+    module_sources.insert(
+        resolved.clone(),
+        ModuleFetchResponse {
+            source: source.to_owned(),
+            allow_origin: allow_origin.clone(),
+        },
+    );
+    module_sources.insert(
+        raw_url.to_owned(),
+        ModuleFetchResponse {
+            source: source.to_owned(),
+            allow_origin,
+        },
+    );
+    frame
+        .script_sources
+        .insert(resolved.clone(), source.to_owned());
+    frame
+        .script_sources
+        .insert(raw_url.to_owned(), source.to_owned());
+    let tracked =
+        is_tracked_script_url(frame, raw_url) || frame.pending_script_urls.contains(&resolved);
+    frame.pending_script_urls.remove(&resolved);
+    frame.pending_script_urls.remove(raw_url);
+    let iframe_tracked = mark_iframe_script_completed(frame, &resolved, raw_url, source, max_hints);
+    if is_mod {
+        queue_module_static_imports(frame, &resolved, source, max_hints);
+    }
+    (is_dom_mod, is_mod, tracked || iframe_tracked)
+}
+
+fn eval_dynamic_module_script(
+    frame: &mut super::frame_state::FrameState,
+    url_opt: Option<&str>,
+    source: &str,
+    limits: crate::js::JsLimits,
+    fetch_cache: &Arc<crate::js::FetchCacheMap>,
+    local_storage: &mut std::collections::HashMap<String, String>,
+) -> Result<(), crate::error::CoreEngineError> {
+    let entry_url = url_opt
+        .map(|u| resolve_url_against_base(&frame.url, u))
+        .unwrap_or_else(|| frame.url.clone());
+    let epoch = frame.document_epoch;
+    let frame_url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let import_map = Arc::clone(&frame.import_map);
+    let turn_state = super::bench_subresources::take_turn_state(frame, local_storage);
+    let actor = frame
+        .js_actor
+        .get_or_insert_with(|| JsRealmActor::new(epoch));
+    let (returned, outcome, err) = actor.eval_module_graph(
+        turn_state,
+        entry_url,
+        source.to_owned(),
+        limits,
+        Some(frame_url),
+        Arc::clone(fetch_cache),
+        module_sources,
+        import_map,
+        raf_mode,
+        farbling_seed,
+    );
+    super::bench_subresources::restore_turn_state(frame, local_storage, returned);
+    apply_turn_side_effects(frame, &outcome);
+    append_pending_fetch_hints(
+        &mut frame.pending_tick_subresources,
+        &outcome.pending_fetches,
+    );
+    err.map_or(Ok(()), Err)
+}
 
 #[cfg(test)]
 mod tests {

@@ -12,7 +12,6 @@ use crate::css::StyleMap;
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 #[cfg(target_os = "linux")]
-use crate::fonts::canonical_generic_orlo_family;
 use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{JsFetchResponse, JsRunOutcome, RafMode};
@@ -379,6 +378,8 @@ impl CoreRenderer {
             completed_script_slots: std::collections::HashSet::new(),
             pending_tick_subresources: prep.overflow_subresources,
             pending_cancelled_fetch_ids: Vec::new(),
+            pending_cookie_writes: Vec::new(),
+            pending_cookie_sync: None,
             child_frames: prep.built.child_frames,
             pending_iframes: HashMap::new(),
             initial_html: prep.initial_html,
@@ -532,7 +533,13 @@ impl CoreRenderer {
         }
         let pending_script_order =
             filter_pending_script_order(manifest.entries, defer_scripts, skip_initial_modules);
-        let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
+        let mut local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
+        for (idx, (doc_url, raw)) in built.pending_cookie_writes.iter().enumerate() {
+            local_storage_writes.push((
+                format!("\0axp_cookie_w:{idx}"),
+                Some(format!("{doc_url}\t{raw}")),
+            ));
+        }
         let mut all_subresources = discover_subresource_hints(&built.dom, max_hints);
         append_module_url_hints(&mut all_subresources, url, &manifest.module_urls, max_hints);
         append_pending_fetch_hints(&mut all_subresources, &built.pending_fetches);
@@ -750,46 +757,7 @@ struct PreparedNavigation {
 }
 
 #[cfg(target_os = "linux")]
-fn find_font_in_slab<'a>(
-    slab: &'a axp_browser_ipc::SharedFontSlab,
-    family_list: &str,
-    weight: u16,
-    italic: bool,
-) -> Option<&'a [u8]> {
-    let normalized_weight = if weight >= 600 { 700 } else { 400 };
-    for raw_candidate in family_list.split(',') {
-        let trimmed = raw_candidate.trim();
-        let candidate = trimmed
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| {
-                trimmed
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-            })
-            .unwrap_or(trimmed)
-            .trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        if let Some(bytes) = slab.find_font(candidate, weight, italic) {
-            return Some(bytes);
-        }
-        if let Some(mapped) = canonical_generic_orlo_family(candidate)
-            && let Some(bytes) = slab
-                .find_font(mapped, weight, italic)
-                .or_else(|| slab.find_font(mapped, normalized_weight, italic))
-                .or_else(|| {
-                    italic
-                        .then(|| slab.find_font(mapped, normalized_weight, false))
-                        .flatten()
-                })
-        {
-            return Some(bytes);
-        }
-    }
-    None
-}
+use super::frame_font::find_font_in_slab;
 
 #[cfg(test)]
 fn primary_document_font_family(dom: &SlabDom) -> Option<String> {

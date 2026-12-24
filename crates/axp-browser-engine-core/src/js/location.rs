@@ -298,11 +298,37 @@ fn location_set_search(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     Ok(js_undef())
 }
 
+fn dispatch_hashchange(vm: &mut Vm, old_url: &str, new_url: &str) {
+    if old_url == new_url {
+        return;
+    }
+    let doc_id = crate::js::iframe_lifecycle::active_doc_id(vm);
+    if let Ok(ev) = alloc_object(vm)
+        && let Ok(ev_type) = js_str(vm, "hashchange")
+        && let Ok(old_v) = js_str(vm, old_url)
+        && let Ok(new_v) = js_str(vm, new_url)
+    {
+        let win_val = vm.get_global("window").unwrap_or_else(js_undef);
+        let _ = define_readonly_prop(vm, ev, "type", ev_type);
+        let _ = define_readonly_prop(vm, ev, "target", win_val);
+        let _ = define_readonly_prop(vm, ev, "oldURL", old_v);
+        let _ = define_readonly_prop(vm, ev, "newURL", new_v);
+        let _ = crate::js::iframe_lifecycle::dispatch_window_event_for_doc(
+            vm,
+            doc_id,
+            "hashchange",
+            JsValue::from_handle(ev),
+        );
+    }
+}
+
 fn location_set_hash(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let raw = arg_str(vm, args, 0);
     let current = current_url_string(vm)?;
     let next = compute_next_hash(&current, &raw);
-    let _ = update_document_url(vm, next)?;
+    if update_document_url(vm, next.clone())? {
+        dispatch_hashchange(vm, &current, &next);
+    }
     Ok(js_undef())
 }
 

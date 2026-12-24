@@ -15,8 +15,8 @@ use crate::adapter::ActionResult;
 use crate::error::HostError;
 pub(crate) use crate::socket_adapter::url_util::{
     FetchedSubresource, OriginTuple, build_subresource_headers, failed_fetch_subresource,
-    failed_script_subresource, format_origin, host_key_for_url, parse_origin,
-    resolve_subresource_url, should_fetch_url,
+    failed_image_subresource, failed_script_subresource, format_origin, host_key_for_url,
+    parse_origin, resolve_subresource_url, should_fetch_url,
 };
 use crate::socket_adapter::url_util::{
     MAX_FETCH_RESPONSE_HEADERS, TabFetchLimiter, acquire_fetch_permits, extract_raw_cache_headers,
@@ -89,10 +89,7 @@ pub(crate) fn build_network_client_with_options(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn build_default_network_client() -> Result<NetworkClient, String> {
-    build_network_client_with_options(false, None, false, Arc::new(Mutex::new(CookieJar::new())))
-}
-
+#[cfg(test)]
 pub(crate) fn build_loopback_network_client() -> Result<NetworkClient, String> {
     build_network_client_with_options(true, None, false, Arc::new(Mutex::new(CookieJar::new())))
 }
@@ -507,6 +504,7 @@ async fn fetch_single_subresource(
     let raw_url = std::mem::take(&mut hint.raw_url);
     let is_fetch = kind == WireSubresourceKind::Fetch;
     let is_script = kind == WireSubresourceKind::Script;
+    let is_image = kind == WireSubresourceKind::Image;
     let method_str = normalized_fetch_method(hint.method.as_deref());
     let body_hash = fetch_body_hash(kind, hint.body.as_deref());
     let fail = |to| {
@@ -581,7 +579,7 @@ async fn fetch_single_subresource(
         return fail(false);
     }
     if !is_fetch && !(200..300).contains(&status) {
-        return is_script.then(|| failed_script_subresource(raw_url, status));
+        return non_ok_subresource_outcome(is_script, is_image, raw_url, status);
     }
     Some(finish_fetched_subresource(
         request_id,
@@ -599,6 +597,21 @@ async fn fetch_single_subresource(
         is_cross_origin,
         include_credentials,
     ))
+}
+
+fn non_ok_subresource_outcome(
+    is_script: bool,
+    is_image: bool,
+    raw_url: String,
+    status: u16,
+) -> Option<FetchedSubresource> {
+    if is_script {
+        Some(failed_script_subresource(raw_url, status))
+    } else if is_image {
+        Some(failed_image_subresource(raw_url, status))
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -689,6 +702,7 @@ fn failed_non_fetchable_hint(hint: &WireSubresourceHint) -> Option<FetchedSubres
             false,
         )),
         WireSubresourceKind::Script => Some(failed_script_subresource(hint.raw_url.clone(), 0)),
+        WireSubresourceKind::Image => Some(failed_image_subresource(hint.raw_url.clone(), 0)),
         _ => None,
     }
 }
@@ -725,7 +739,9 @@ pub(crate) async fn fetch_page_subresources_streaming(
 
     for (idx, hint) in hints.into_iter().enumerate() {
         if is_data_url(&hint.raw_url) {
-            if let Some(failed) = failed_non_fetchable_hint(&hint) {
+            if hint.kind == WireSubresourceKind::Fetch
+                && let Some(failed) = failed_non_fetchable_hint(&hint)
+            {
                 failures = failures.saturating_add(1);
                 let _ = tx.send((idx, failed));
             }
@@ -1190,13 +1206,15 @@ mod tests {
         let (fetched, failures) =
             fetch_page_subresources(&client, &base_url, hints, false, "default").await;
 
-        assert_eq!(fetched.len(), 3);
+        assert_eq!(fetched.len(), 4);
         assert_eq!(fetched[0].raw_url, "/ok");
         assert_eq!(fetched[0].status, 200);
-        assert_eq!(fetched[1].raw_url, "/boom");
-        assert_eq!(fetched[1].status, 500);
-        assert_eq!(fetched[2].raw_url, "javascript:void(0)");
-        assert_eq!(fetched[2].status, 0);
+        assert_eq!(fetched[1].raw_url, "/missing");
+        assert_eq!(fetched[1].status, 404);
+        assert_eq!(fetched[2].raw_url, "/boom");
+        assert_eq!(fetched[2].status, 500);
+        assert_eq!(fetched[3].raw_url, "javascript:void(0)");
+        assert_eq!(fetched[3].status, 0);
         assert_eq!(failures, 3);
 
         let data_only = vec![
@@ -1469,7 +1487,7 @@ mod tests {
             fetch_page_subresources(&client, &base_url, hints, false, "default").await;
 
         assert_eq!(failures, 3);
-        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched.len(), 3);
 
         assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
         assert_eq!(fetched[0].raw_url, "/api/submit");
@@ -1479,13 +1497,17 @@ mod tests {
         assert_eq!(fetched[0].method.as_deref(), Some("POST"));
         assert_eq!(fetched[0].body_hash, fnv1a_64_hex(br#"{"a":1}"#));
 
-        assert_eq!(fetched[1].kind, WireSubresourceKind::Fetch);
-        assert_eq!(fetched[1].raw_url, "javascript:void(0)");
+        assert_eq!(fetched[1].kind, WireSubresourceKind::Image);
+        assert_eq!(fetched[1].raw_url, "/logo.png");
         assert_eq!(fetched[1].status, 0);
-        assert!(fetched[1].content_type.is_none());
-        assert!(fetched[1].body.is_empty());
-        assert_eq!(fetched[1].method.as_deref(), Some("GET"));
-        assert!(fetched[1].body_hash.is_none());
+
+        assert_eq!(fetched[2].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[2].raw_url, "javascript:void(0)");
+        assert_eq!(fetched[2].status, 0);
+        assert!(fetched[2].content_type.is_none());
+        assert!(fetched[2].body.is_empty());
+        assert_eq!(fetched[2].method.as_deref(), Some("GET"));
+        assert!(fetched[2].body_hash.is_none());
     }
 
     #[tokio::test]
@@ -1512,8 +1534,8 @@ mod tests {
         let (fetched, failures) =
             fetch_page_subresources(&client, base_url, hints, false, "default").await;
 
-        assert_eq!(failures, 2);
-        assert_eq!(fetched.len(), 2);
+        assert_eq!(failures, 3);
+        assert_eq!(fetched.len(), 3);
 
         assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
         assert_eq!(fetched[0].raw_url, "https://example.com/api");

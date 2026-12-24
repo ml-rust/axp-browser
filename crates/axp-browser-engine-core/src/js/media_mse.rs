@@ -14,6 +14,7 @@ use crate::js::ecmar_rt::{
     dom_exception, get_prop, get_this_data, get_vm_data_mut, install_host_data_object, js_bool,
     js_num, js_str, js_undef, set_prop, type_error,
 };
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::media_api::{MediaStore, can_play_mime};
 
 /// Aggregate byte quota for all `SourceBuffer` appends within one `MediaSource` (`16 MiB`).
@@ -137,6 +138,7 @@ pub(crate) fn take_mse_appended_chunks(vm: &mut Vm) -> Vec<MseAppendedChunk> {
 /// Internal state for a single `SourceBuffer`.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceBufferState {
+    pub(crate) doc_id: Option<u32>,
     pub(crate) _mime: String,
     pub(crate) byte_len: usize,
     pub(crate) buffered: Vec<(f64, f64)>,
@@ -435,6 +437,7 @@ fn ms_add_source_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     }
     let rc = ms_handle(vm, this)?;
     let sb = Rc::new(RefCell::new(SourceBufferState {
+        doc_id: active_doc_id(vm),
         _mime: mime,
         byte_len: 0,
         buffered: Vec::new(),
@@ -547,15 +550,15 @@ fn sb_fire_event(
     event_type: &str,
     vm: &mut Vm,
 ) -> EcmaResult<()> {
-    let depth_exceeded = {
+    let (doc_id, depth_exceeded) = {
         let mut sb = sb_rc
             .try_borrow_mut()
             .map_err(|_| type_error("SourceBuffer re-entrancy error"))?;
         if sb.event_depth >= MAX_SB_EVENT_DEPTH {
-            true
+            (sb.doc_id, true)
         } else {
             sb.event_depth = sb.event_depth.saturating_add(1);
-            false
+            (sb.doc_id, false)
         }
     };
     if depth_exceeded {
@@ -580,7 +583,7 @@ fn sb_fire_event(
     let this_val = JsValue::from_handle(this_obj);
     for cb in callbacks {
         if is_callable(vm, cb) {
-            let _ = vm.call_value(cb, this_val, &[event_val])?;
+            let _ = call_in_doc(vm, doc_id, cb, this_val, &[event_val])?;
         }
     }
     Ok(())

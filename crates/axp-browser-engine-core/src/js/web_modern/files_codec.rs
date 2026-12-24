@@ -10,6 +10,7 @@ use crate::js::ecmar_rt::{
     make_resolved_promise, range_error, set_prop, type_error,
 };
 use crate::js::fetch_response::{alloc_array_buffer, alloc_uint8_array};
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::streams::make_byte_readable_stream;
 
 use super::install::{extract_bytes_from_val, is_callable};
@@ -157,12 +158,26 @@ fn file_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     )?))
 }
 
+struct FileReaderData {
+    doc_id: Option<u32>,
+}
+
+impl HostData for FileReaderData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 pub(super) fn file_reader_ctor(
     vm: &mut Vm,
     _this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let obj = alloc_object(vm)?;
+    let doc_id = active_doc_id(vm);
+    let obj = install_host_data_object(vm, vm.object_proto(), FileReaderData { doc_id })?;
     set_prop(vm, obj, "readyState", js_num(0.0))?;
     for k in ["result", "onload", "onerror", "onloadend"] {
         set_prop(vm, obj, k, js_null())?;
@@ -219,9 +234,16 @@ pub(super) fn file_reader_ctor(
 fn fire_fr_event(vm: &mut Vm, obj: Handle, prop: &str) -> EcmaResult<()> {
     let cb = get_prop(vm, obj, prop)?;
     if is_callable(cb) {
+        let doc_id = vm.host_data::<FileReaderData>(obj).and_then(|d| d.doc_id);
         let ev = alloc_object(vm)?;
         set_prop(vm, ev, "target", JsValue::from_handle(obj))?;
-        let _ = vm.call_value(cb, JsValue::from_handle(obj), &[JsValue::from_handle(ev)])?;
+        let _ = call_in_doc(
+            vm,
+            doc_id,
+            cb,
+            JsValue::from_handle(obj),
+            &[JsValue::from_handle(ev)],
+        )?;
     }
     Ok(())
 }

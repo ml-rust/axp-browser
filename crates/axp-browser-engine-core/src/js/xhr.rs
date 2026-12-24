@@ -19,6 +19,7 @@ use crate::js::ecmar_rt::{
 use crate::js::fetch_api::{decode_data_url, parse_fetch_method, validate_fetch_header_name};
 use crate::js::fetch_response::{alloc_array_buffer, json_value_to_js};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 const MAX_XHR_HEADERS: usize = 64;
 const MAX_XHR_LISTENERS: usize = 64;
@@ -39,6 +40,7 @@ pub(crate) struct XhrInner {
 
 #[derive(Default)]
 struct XhrData {
+    doc_id: Option<u32>,
     inner: Rc<RefCell<XhrInner>>,
     listeners: RefCell<Vec<(String, JsValue)>>,
 }
@@ -134,7 +136,15 @@ fn xhr_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
     let proto = get_vm_data::<XhrProto>(vm)
         .map(|p| p.0)
         .or_else(|| vm.object_proto());
-    let obj = install_host_data_object(vm, proto, XhrData::default())?;
+    let doc_id = active_doc_id(vm);
+    let obj = install_host_data_object(
+        vm,
+        proto,
+        XhrData {
+            doc_id,
+            ..XhrData::default()
+        },
+    )?;
     let mark = save_gc_roots(vm);
     push_gc_root(vm, JsValue::from_handle(obj));
     let res = (|| -> EcmaResult<()> {
@@ -301,18 +311,21 @@ fn dispatch_xhr_event(
 ) -> EcmaResult<()> {
     let handler = get_prop(vm, this_handle, prop_name)?;
     let prop_cb = is_callable(vm, handler).then_some(handler);
-    let listeners: Vec<JsValue> = {
+    let (doc_id, listeners): (Option<u32>, Vec<JsValue>) = {
         let data = get_this_data::<XhrData>(vm, JsValue::from_handle(this_handle))
             .ok_or_else(|| type_error("invalid XMLHttpRequest receiver"))?;
         let guard = data
             .listeners
             .try_borrow()
             .map_err(|_| type_error("XMLHttpRequest re-entrancy error"))?;
-        guard
-            .iter()
-            .filter(|(kind, _)| kind == event_type)
-            .map(|(_, cb)| *cb)
-            .collect()
+        (
+            data.doc_id,
+            guard
+                .iter()
+                .filter(|(kind, _)| kind == event_type)
+                .map(|(_, cb)| *cb)
+                .collect(),
+        )
     };
     if prop_cb.is_none() && listeners.is_empty() {
         return Ok(());
@@ -325,10 +338,10 @@ fn dispatch_xhr_event(
     define_readonly_prop(vm, event_obj, "currentTarget", receiver)?;
     let ev_val = JsValue::from_handle(event_obj);
     if let Some(callback) = prop_cb {
-        let _ = vm.call_value(callback, receiver, &[ev_val])?;
+        let _ = call_in_doc(vm, doc_id, callback, receiver, &[ev_val])?;
     }
     for callback in listeners {
-        let _ = vm.call_value(callback, receiver, &[ev_val])?;
+        let _ = call_in_doc(vm, doc_id, callback, receiver, &[ev_val])?;
     }
     Ok(())
 }

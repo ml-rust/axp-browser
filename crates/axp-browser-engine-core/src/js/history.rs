@@ -1,5 +1,7 @@
 //! `window.history` API with bounded entries, state serialization, and `popstate` dispatch.
 
+use std::collections::HashMap;
+
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
@@ -20,11 +22,16 @@ struct HistoryEntry {
     state: SerializedValue,
 }
 
-/// Bounded in-realm history stack stored inside [`Vm`] host state.
 #[derive(Default)]
-pub(crate) struct HistoryStore {
+struct DocHistory {
     entries: Vec<HistoryEntry>,
     index: usize,
+}
+
+/// Bounded per-document history stacks stored inside [`Vm`] host state.
+#[derive(Default)]
+pub(crate) struct HistoryStore {
+    by_doc: HashMap<Option<u32>, DocHistory>,
 }
 
 /// Install `window.history` and global `history` onto `vm` and `window_obj`.
@@ -63,40 +70,46 @@ pub(crate) fn install_history_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult
     Ok(())
 }
 
-fn ensure_seeded(vm: &mut Vm) -> EcmaResult<()> {
-    let initial_url = with_bridge(vm, |state| {
-        state
-            .document_base_url_for(state.active_doc)
-            .unwrap_or("/")
-            .to_owned()
+fn ensure_seeded(vm: &mut Vm) -> EcmaResult<Option<u32>> {
+    let (doc_id, initial_url) = with_bridge(vm, |state| {
+        (
+            state.active_doc,
+            state
+                .document_base_url_for(state.active_doc)
+                .unwrap_or("/")
+                .to_owned(),
+        )
     })?;
     let store = get_vm_data_mut::<HistoryStore>(vm)
         .ok_or_else(|| type_error("history store not initialized"))?;
-    if store.entries.is_empty() {
-        store.entries.push(HistoryEntry {
+    let doc = store.by_doc.entry(doc_id).or_default();
+    if doc.entries.is_empty() {
+        doc.entries.push(HistoryEntry {
             url: initial_url,
             state: SerializedValue::null(),
         });
-        store.index = 0;
+        doc.index = 0;
     }
-    Ok(())
+    Ok(doc_id)
 }
 
 fn history_get_length(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_seeded(vm)?;
+    let doc_id = ensure_seeded(vm)?;
     let store = get_vm_data_mut::<HistoryStore>(vm)
         .ok_or_else(|| type_error("history store not initialized"))?;
-    Ok(js_num(store.entries.len() as f64))
+    let len = store.by_doc.get(&doc_id).map_or(0, |d| d.entries.len());
+    Ok(js_num(len as f64))
 }
 
 fn history_get_state(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    ensure_seeded(vm)?;
+    let doc_id = ensure_seeded(vm)?;
     let serialized = {
         let store = get_vm_data_mut::<HistoryStore>(vm)
             .ok_or_else(|| type_error("history store not initialized"))?;
         store
-            .entries
-            .get(store.index)
+            .by_doc
+            .get(&doc_id)
+            .and_then(|d| d.entries.get(d.index))
             .map_or_else(SerializedValue::null, |entry| entry.state.clone())
     };
     deserialize_value(vm, &serialized)
@@ -188,7 +201,7 @@ fn resolve_same_origin_url(
 }
 
 fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaResult<JsValue> {
-    ensure_seeded(vm)?;
+    let doc_id = ensure_seeded(vm)?;
     let state = serialize_for_transfer(vm, arg(args, 0), js_undef())?;
     let (base_url, max_entries, max_bytes) = with_bridge(vm, |st| {
         (
@@ -216,31 +229,32 @@ fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaRes
     {
         let store = get_vm_data_mut::<HistoryStore>(vm)
             .ok_or_else(|| type_error("history store not initialized"))?;
+        let doc = store.by_doc.entry(doc_id).or_default();
         if replace {
-            let idx = store.index;
-            if let Some(slot) = store.entries.get_mut(idx) {
+            let idx = doc.index;
+            if let Some(slot) = doc.entries.get_mut(idx) {
                 slot.url = resolved.clone();
                 slot.state = state;
-            } else if store.entries.len() < max_entries {
-                store.entries.push(HistoryEntry {
+            } else if doc.entries.len() < max_entries {
+                doc.entries.push(HistoryEntry {
                     url: resolved.clone(),
                     state,
                 });
-                store.index = store.entries.len().saturating_sub(1);
+                doc.index = doc.entries.len().saturating_sub(1);
             } else {
                 return Err(range_error("history entry limit exceeded"));
             }
         } else {
-            let keep = store.index.saturating_add(1);
-            store.entries.truncate(keep);
-            if store.entries.len() >= max_entries {
+            let keep = doc.index.saturating_add(1);
+            doc.entries.truncate(keep);
+            if doc.entries.len() >= max_entries {
                 return Err(range_error("history entry limit exceeded"));
             }
-            store.entries.push(HistoryEntry {
+            doc.entries.push(HistoryEntry {
                 url: resolved.clone(),
                 state,
             });
-            store.index = store.entries.len().saturating_sub(1);
+            doc.index = doc.entries.len().saturating_sub(1);
         }
     }
 
@@ -266,21 +280,24 @@ fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaRes
 }
 
 fn navigate_history_delta(vm: &mut Vm, delta: isize) -> EcmaResult<JsValue> {
-    ensure_seeded(vm)?;
+    let doc_id = ensure_seeded(vm)?;
     if delta == 0 {
         return Ok(js_undef());
     }
     let target = {
         let store = get_vm_data_mut::<HistoryStore>(vm)
             .ok_or_else(|| type_error("history store not initialized"))?;
-        let cur = store.index as isize;
+        let Some(doc) = store.by_doc.get_mut(&doc_id) else {
+            return Ok(js_undef());
+        };
+        let cur = doc.index as isize;
         let next = cur.saturating_add(delta);
-        if next < 0 || (next as usize) >= store.entries.len() {
+        if next < 0 || (next as usize) >= doc.entries.len() {
             return Ok(js_undef());
         }
         let next_idx = next as usize;
-        store.index = next_idx;
-        store.entries.get(next_idx).cloned()
+        doc.index = next_idx;
+        doc.entries.get(next_idx).cloned()
     };
     let Some(entry) = target else {
         return Ok(js_undef());

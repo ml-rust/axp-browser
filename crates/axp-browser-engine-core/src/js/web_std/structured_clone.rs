@@ -1,27 +1,103 @@
 //! Spec-compliant HTML structured clone (`StructuredSerializeWithTransfer` /
-//! `StructuredDeserialize`) with a realm-independent graph IR for `Worker`,
+//! `StructuredDeserialize`) with a realm-independent iterative graph IR for `Worker`,
 //! `history.state`, `structuredClone`, `window.postMessage`, and `MessagePort`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use ecmar::heap::TypedArrayKind;
-use ecmar::{EcmaError, EcmaResult, Handle, HeapKind, JsValue, Vm};
+use ecmar::heap::{TypedArrayKind, decode_utf16_key, encode_utf16_key};
+use ecmar::{EcmaError, EcmaResult, Handle, JsValue, PropertyDescriptor, PropertyKey, Vm};
 
-use crate::js::blob::BlobData;
 use crate::js::ecmar_rt::{
-    arg, get_prop, get_vm_data, js_str, js_undef, set_vm_data, throw_dom_exception, type_error,
+    get_prop, get_vm_data, js_str, js_undef, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 
-use super::structured_clone_de::structured_clone_with_transfer;
+use super::channel::{is_message_port, is_port_detached, root_clone_helpers};
 
-const MAX_CLONE_DEPTH: usize = 64;
-const CLONE_HELPERS_GLOBAL: &str = "__axp_clone_helpers";
+const SPARSE_LEN_KEY: &str = "\u{0001}__sym_sparse_len";
+pub(super) const MAX_DENSE_SPARSE_ALLOC: usize = 1_000_000;
 
-const CLONE_HELPERS_SRC: &str = "(function(){var dt=Date.prototype.getTime,bv=Boolean.prototype.valueOf,nv=Number.prototype.valueOf,sv=String.prototype.valueOf,iv=BigInt.prototype.valueOf,keys=Object.keys,hasOwn=Object.prototype.hasOwnProperty,def=Object.defineProperty,desc=Object.getOwnPropertyDescriptor,tag=Symbol.toStringTag,Big=BigInt;return{date:function(m){return new Date(m);},map:function(){return new Map();},set:function(){return new Set();},re:function(s,f){return new RegExp(s,f);},bool:function(b){return new Boolean(b);},num:function(n){return new Number(n);},str:function(s){return new String(s);},big:function(s){return Object(Big(s));},bigPrim:function(s){return Big(s);},dv:function(b,o,l){return new DataView(b,o,l);},ta:function(n,b,o,l){return new globalThis[n](b,o,l);},err:function(n,m){var C=globalThis[n]||Error;return new C(m);},brand:function(v){try{return[1,dt.call(v)];}catch(_){}try{return[2,bv.call(v)];}catch(_){}try{return[3,nv.call(v)];}catch(_){}try{return[4,sv.call(v)];}catch(_){}try{return[5,iv.call(v)];}catch(_){}return null;},keys:function(v){return keys(v);},hasOwn:function(v,k){return hasOwn.call(v,k);},getTag:function(v){try{var d=desc(v,tag);return d?d.value:undefined;}catch(_){return undefined;}},setTag:function(o,t){def(o,tag,{value:t,writable:false,enumerable:false,configurable:true});}};})()";
+const CLONE_HELPERS_SRC: &str = "(function(){\
+var dt=Date.prototype.getTime,bv=Boolean.prototype.valueOf,nv=Number.prototype.valueOf,\
+sv=String.prototype.valueOf,iv=BigInt.prototype.valueOf,yv=Symbol.prototype.valueOf,\
+hasOwn=Object.prototype.hasOwnProperty,def=Object.defineProperty,\
+desc=Object.getOwnPropertyDescriptor,tag=Symbol.toStringTag,iter=Symbol.iterator,\
+Big=BigInt,M=Map,mSet=Map.prototype.set,S=Set,sAdd=Set.prototype.add,\
+D=Date,R=RegExp,Bo=Boolean,Nu=Number,St=String,DV=DataView,Obj=Object,\
+tas={Int8Array:Int8Array,Uint8Array:Uint8Array,Uint8ClampedArray:Uint8ClampedArray,\
+Int16Array:Int16Array,Uint16Array:Uint16Array,Int32Array:Int32Array,Uint32Array:Uint32Array,\
+Float16Array:typeof Float16Array==='function'?Float16Array:Uint16Array,\
+Float32Array:Float32Array,Float64Array:Float64Array,\
+BigInt64Array:BigInt64Array,BigUint64Array:BigUint64Array},\
+errs={Error:Error,TypeError:TypeError,RangeError:RangeError,SyntaxError:SyntaxError,\
+ReferenceError:ReferenceError,URIError:URIError,EvalError:EvalError};\
+return{date:function(m){return new D(m);},map:function(){return new M();},\
+mapSet:function(m,k,v){return mSet.call(m,k,v);},set:function(){return new S();},\
+setAdd:function(s,v){return sAdd.call(s,v);},re:function(s,f){return new R(s,f);},\
+bool:function(b){return new Bo(b);},num:function(n){return new Nu(n);},\
+str:function(s){return new St(s);},big:function(s){return Obj(Big(s));},\
+bigPrim:function(s){return Big(s);},dv:function(b,o,l){return new DV(b,o,l);},\
+ta:function(n,b,o,l){var C=tas[n];return new C(b,o,l);},\
+err:function(n,m){var C=errs[n]||errs.Error;return new C(m);},\
+brand:function(v){try{return[1,dt.call(v)];}catch(_){}\
+try{return[2,bv.call(v)];}catch(_){}try{return[3,nv.call(v)];}catch(_){}\
+try{return[4,sv.call(v)];}catch(_){}try{return[5,iv.call(v)];}catch(_){}\
+try{yv.call(v);return[6];}catch(_){}return null;},\
+hasOwn:function(v,k){return hasOwn.call(v,k);},\
+getTag:function(v){try{var d=desc(v,tag);return d?d.value:undefined;}catch(_){return undefined;}},\
+setTag:function(o,t){def(o,tag,{value:t,writable:false,enumerable:false,configurable:true});},\
+getIter:function(v){var fn=v[iter];return typeof fn==='function'?fn.call(v):null;}};})()";
 
 #[derive(Clone, Copy)]
 struct CloneHelpersRoot(Handle);
+
+#[derive(Clone, Debug)]
+pub(super) enum SStr {
+    Utf8(String),
+    Utf16(Vec<u16>),
+}
+
+impl SStr {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Utf8(s) => s.len(),
+            Self::Utf16(u) => u.len().saturating_mul(2),
+        }
+    }
+
+    pub(super) fn to_js(&self, vm: &mut Vm) -> EcmaResult<JsValue> {
+        match self {
+            Self::Utf8(s) => js_str(vm, s),
+            Self::Utf16(u) => vm.heap.alloc_utf16_string(u).map(JsValue::from_handle),
+        }
+    }
+
+    pub(super) fn to_property_key(&self, vm: &mut Vm) -> PropertyKey {
+        match self {
+            Self::Utf8(s) => vm.shapes.atoms.key(s),
+            Self::Utf16(u) => {
+                let enc = encode_utf16_key(u);
+                vm.shapes.atoms.key(&enc)
+            }
+        }
+    }
+}
+
+pub(super) fn sstr_from_handle(vm: &Vm, h: Handle) -> SStr {
+    if vm.heap.string_has_lone_surrogate(h) {
+        SStr::Utf16(vm.heap.collect_utf16_units(h))
+    } else {
+        SStr::Utf8(vm.heap.get_string_lossy(h).unwrap_or_default().into_owned())
+    }
+}
+
+pub(super) fn sstr_from_key(vm: &Vm, key: PropertyKey) -> SStr {
+    let raw = vm.shapes.key_name(key);
+    match decode_utf16_key(&raw) {
+        Some(units) => SStr::Utf16(units),
+        None => SStr::Utf8(raw.into_owned()),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum SVal {
@@ -29,7 +105,7 @@ pub(super) enum SVal {
     Null,
     Bool(bool),
     Num(f64),
-    Str(String),
+    Str(SStr),
     BigInt(String),
     Node(usize),
 }
@@ -37,7 +113,8 @@ pub(super) enum SVal {
 impl SVal {
     fn byte_len(&self) -> usize {
         match self {
-            Self::Str(s) | Self::BigInt(s) => s.len(),
+            Self::Str(s) => s.byte_len(),
+            Self::BigInt(s) => s.len(),
             _ => 0,
         }
     }
@@ -49,7 +126,7 @@ pub(super) enum SNode {
     RegExp(String, String),
     BoxBool(bool),
     BoxNum(f64),
-    BoxStr(String),
+    BoxStr(SStr),
     BoxBigInt(String),
     ArrayBuffer(Vec<u8>),
     TypedArray(TypedArrayKind, usize, usize, usize),
@@ -58,10 +135,14 @@ pub(super) enum SNode {
     File(Vec<u8>, String, String, f64),
     ImageData(f64, f64, SVal),
     Error(&'static str, String, String, Option<String>, Option<SVal>),
-    Array(usize, Vec<(usize, SVal)>),
+    Array {
+        len: usize,
+        dense: Vec<(usize, SVal)>,
+        extra: Vec<(SStr, SVal)>,
+    },
     Map(Vec<(SVal, SVal)>),
     Set(Vec<SVal>),
-    Object(Vec<(String, SVal)>),
+    Object(Vec<(SStr, SVal)>),
 }
 
 impl SNode {
@@ -73,7 +154,8 @@ impl SNode {
             | Self::TypedArray(..)
             | Self::DataView(..) => 0,
             Self::RegExp(s, f) => s.len().saturating_add(f.len()),
-            Self::BoxStr(s) | Self::BoxBigInt(s) => s.len(),
+            Self::BoxStr(s) => s.byte_len(),
+            Self::BoxBigInt(s) => s.len(),
             Self::ArrayBuffer(b) => b.len(),
             Self::Blob(b, m) => b.len().saturating_add(m.len()),
             Self::File(b, m, n, _) => b.len().saturating_add(m.len()).saturating_add(n.len()),
@@ -83,15 +165,18 @@ impl SNode {
                 .saturating_add(m.len())
                 .saturating_add(st.as_ref().map_or(0, String::len))
                 .saturating_add(c.as_ref().map_or(0, SVal::byte_len)),
-            Self::Array(_, es) => es
+            Self::Array { dense, extra, .. } => dense
                 .iter()
-                .fold(0, |a, (_, v)| a.saturating_add(v.byte_len())),
+                .fold(0usize, |a, (_, v)| a.saturating_add(v.byte_len()))
+                .saturating_add(extra.iter().fold(0usize, |a, (k, v)| {
+                    a.saturating_add(k.byte_len()).saturating_add(v.byte_len())
+                })),
             Self::Map(es) => es.iter().fold(0, |a, (k, v)| {
                 a.saturating_add(k.byte_len()).saturating_add(v.byte_len())
             }),
             Self::Set(es) => es.iter().fold(0, |a, v| a.saturating_add(v.byte_len())),
             Self::Object(es) => es.iter().fold(0, |a, (k, v)| {
-                a.saturating_add(k.len()).saturating_add(v.byte_len())
+                a.saturating_add(k.byte_len()).saturating_add(v.byte_len())
             }),
         }
     }
@@ -121,80 +206,121 @@ impl SerializedValue {
     }
 }
 
-fn clone_err(vm: &mut Vm, msg: &str) -> EcmaError {
+pub(super) fn clone_err(vm: &mut Vm, msg: &str) -> EcmaError {
     throw_dom_exception(vm, "DataCloneError", msg)
 }
 
+/// Ensure pristine internal structured-clone helpers exist without adding any global property.
 pub(super) fn ensure_helpers(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<CloneHelpersRoot>(vm).copied() {
         return Ok(root.0);
-    }
-    if let Some(h) = vm
-        .get_global(CLONE_HELPERS_GLOBAL)
-        .and_then(|v| v.as_handle())
-    {
-        set_vm_data(vm, CloneHelpersRoot(h));
-        return Ok(h);
     }
     let val = vm.eval_source(CLONE_HELPERS_SRC)?;
     let handle = val
         .as_handle()
         .ok_or_else(|| type_error("failed to initialize structured clone helpers"))?;
-    vm.set_global(CLONE_HELPERS_GLOBAL, val);
-    set_vm_data(vm, CloneHelpersRoot(handle));
+    if root_clone_helpers(vm, handle) {
+        set_vm_data(vm, CloneHelpersRoot(handle));
+    }
     Ok(handle)
 }
 
-pub(super) fn call_h(
-    vm: &mut Vm,
-    helpers: Handle,
-    name: &str,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let f = get_prop(vm, helpers, name)?;
-    vm.call_value(f, JsValue::from_handle(helpers), args)
+pub(super) fn call_h(vm: &mut Vm, h: Handle, name: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let f = get_prop(vm, h, name)?;
+    vm.call_value(f, JsValue::from_handle(h), args)
 }
 
-fn parse_transfer_list(vm: &mut Vm, transfer_val: JsValue) -> EcmaResult<Vec<Handle>> {
+pub(super) struct TransferList {
+    pub(super) buffers: Vec<Handle>,
+    pub(super) ports: Vec<Handle>,
+}
+
+pub(super) fn parse_transfer_list(
+    vm: &mut Vm,
+    helpers: Handle,
+    transfer_val: JsValue,
+    allow_ports: bool,
+) -> EcmaResult<TransferList> {
     if transfer_val.is_nullish() {
-        return Ok(Vec::new());
+        return Ok(TransferList {
+            buffers: Vec::new(),
+            ports: Vec::new(),
+        });
     }
-    let Some(items) = transfer_val
-        .as_handle()
-        .and_then(|h| vm.heap.array(h))
-        .map(|a| a.to_vec())
-    else {
-        return Err(type_error(
-            "Transfer list must be an array of transferables.",
-        ));
-    };
+    let items = collect_iterable(vm, helpers, transfer_val)?;
     let mut seen = HashSet::with_capacity(items.len());
-    let mut out = Vec::with_capacity(items.len());
+    let (mut buffers, mut ports) = (Vec::new(), Vec::new());
     for item in items {
         let Some(th) = item.as_handle() else {
             return Err(clone_err(vm, "Value could not be transferred."));
         };
-        let Some(ab) = vm.heap.array_buffer(th) else {
-            return Err(clone_err(
-                vm,
-                "Object in transfer list is not transferable.",
-            ));
-        };
-        if ab.detached {
-            return Err(clone_err(
-                vm,
-                "ArrayBuffer in transfer list is already detached.",
-            ));
+        if let Some(ab) = vm.heap.array_buffer(th) {
+            if ab.detached {
+                return Err(clone_err(vm, "ArrayBuffer in transfer list is detached."));
+            }
+            if !seen.insert(th) {
+                return Err(clone_err(vm, "Duplicate transferable in transfer list."));
+            }
+            buffers.push(th);
+        } else if is_message_port(vm, th) {
+            if !allow_ports {
+                return Err(clone_err(vm, "MessagePort cannot be serialized here."));
+            }
+            if is_port_detached(vm, th) {
+                return Err(clone_err(vm, "MessagePort in transfer list is detached."));
+            }
+            if !seen.insert(th) {
+                return Err(clone_err(vm, "Duplicate transferable in transfer list."));
+            }
+            ports.push(th);
+        } else {
+            return Err(clone_err(vm, "Object is not transferable."));
         }
-        if !seen.insert(th) {
-            return Err(clone_err(vm, "Duplicate transferable in transfer list."));
-        }
-        out.push(th);
     }
-    Ok(out)
+    Ok(TransferList { buffers, ports })
 }
 
-fn is_non_cloneable_global(vm: &Vm, h: Handle) -> bool {
+fn collect_iterable(vm: &mut Vm, helpers: Handle, iterable: JsValue) -> EcmaResult<Vec<JsValue>> {
+    let Some(ih) = iterable.as_handle() else {
+        return Err(type_error("Transfer list must be iterable."));
+    };
+    let iter = call_h(vm, helpers, "getIter", &[iterable])?;
+    if iter.is_nullish() {
+        return vm
+            .heap
+            .array(ih)
+            .map(|a| a.to_vec())
+            .ok_or_else(|| type_error("Transfer list must be iterable."));
+    }
+    let Some(iter_h) = iter.as_handle() else {
+        return Err(type_error("Transfer list iterator must be an object."));
+    };
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, iter);
+    let mut out = Vec::new();
+    let res = (|| -> EcmaResult<()> {
+        let next_fn = get_prop(vm, iter_h, "next")?;
+        push_gc_root(vm, next_fn);
+        loop {
+            let step = vm.call_value(next_fn, iter, &[])?;
+            let Some(step_h) = step.as_handle() else {
+                return Err(type_error("Iterator result is not an object."));
+            };
+            let done_v = get_prop(vm, step_h, "done")?;
+            if vm.is_truthy(done_v) {
+                break;
+            }
+            let val = get_prop(vm, step_h, "value")?;
+            push_gc_root(vm, val);
+            out.push(val);
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res.map(|()| out)
+}
+
+pub(super) fn is_non_cloneable_global(vm: &Vm, h: Handle) -> bool {
     vm.host_data::<crate::js::element::ElementHandle>(h)
         .is_some()
         || vm
@@ -204,7 +330,7 @@ fn is_non_cloneable_global(vm: &Vm, h: Handle) -> bool {
         || vm.get_global("document").and_then(|v| v.as_handle()) == Some(h)
 }
 
-fn detect_error_kind(vm: &mut Vm, handle: Handle) -> Option<&'static str> {
+pub(super) fn detect_error_kind(vm: &mut Vm, handle: Handle) -> Option<&'static str> {
     let mut chain = Vec::new();
     let mut cur = vm.heap.proto_of(handle);
     for _ in 0..32 {
@@ -241,401 +367,166 @@ fn detect_error_kind(vm: &mut Vm, handle: Handle) -> Option<&'static str> {
     None
 }
 
-pub(super) fn ta_ctor_name(kind: TypedArrayKind) -> &'static str {
-    match kind {
-        TypedArrayKind::Int8 => "Int8Array",
-        TypedArrayKind::Uint8 => "Uint8Array",
-        TypedArrayKind::Uint8Clamped => "Uint8ClampedArray",
-        TypedArrayKind::Int16 => "Int16Array",
-        TypedArrayKind::Uint16 => "Uint16Array",
-        TypedArrayKind::Int32 => "Int32Array",
-        TypedArrayKind::Uint32 => "Uint32Array",
-        TypedArrayKind::Float16 => "Float16Array",
-        TypedArrayKind::Float32 => "Float32Array",
-        TypedArrayKind::Float64 => "Float64Array",
-        TypedArrayKind::BigInt64 => "BigInt64Array",
-        TypedArrayKind::BigUint64 => "BigUint64Array",
-    }
+pub(super) enum BrandKind {
+    Date(f64),
+    Bool(bool),
+    Num(f64),
+    Str(Handle),
+    BigInt(Handle),
+    Symbol,
 }
 
-struct Ser {
-    helpers: Handle,
-    nodes: Vec<SNode>,
-    memo: HashMap<Handle, usize>,
-}
-
-impl Ser {
-    fn push(&mut self, handle: Handle, node: SNode) -> SVal {
-        let id = self.nodes.len();
-        self.nodes.push(node);
-        self.memo.insert(handle, id);
-        SVal::Node(id)
-    }
-
-    fn reserve(&mut self, handle: Handle) -> usize {
-        let id = self.nodes.len();
-        self.nodes.push(SNode::Object(Vec::new()));
-        self.memo.insert(handle, id);
-        id
-    }
-
-    fn ser_ab(&mut self, vm: &mut Vm, h: Handle) -> EcmaResult<usize> {
-        if let Some(&id) = self.memo.get(&h) {
-            return Ok(id);
-        }
-        let Some(ab) = vm.heap.array_buffer(h) else {
-            return Err(clone_err(vm, "Value could not be cloned."));
-        };
-        if ab.detached {
-            return Err(clone_err(vm, "Cannot clone a detached ArrayBuffer."));
-        }
-        let id = self.nodes.len();
-        self.nodes.push(SNode::ArrayBuffer(ab.data.clone()));
-        self.memo.insert(h, id);
-        Ok(id)
-    }
-
-    fn ser_val(&mut self, vm: &mut Vm, val: JsValue, depth: usize) -> EcmaResult<SVal> {
-        if depth > MAX_CLONE_DEPTH {
-            return Err(clone_err(vm, "Maximum structured clone depth exceeded."));
-        }
-        if val.is_undefined() {
-            return Ok(SVal::Undef);
-        }
-        if val.is_null() {
-            return Ok(SVal::Null);
-        }
-        if let Some(b) = val.as_bool() {
-            return Ok(SVal::Bool(b));
-        }
-        if let Some(n) = val.as_number() {
-            return Ok(SVal::Num(n));
-        }
-        let Some(h) = val.as_handle() else {
-            return Ok(SVal::Undef);
-        };
-        if let Some(&id) = self.memo.get(&h) {
-            return Ok(SVal::Node(id));
-        }
-        match h.kind() {
-            HeapKind::String => Ok(SVal::Str(vm.format_value(val))),
-            HeapKind::BigInt => {
-                let s = vm
-                    .heap
-                    .js_bigint(h)
-                    .map_or_else(|| "0".to_owned(), |b| b.to_string());
-                Ok(SVal::BigInt(s))
-            }
-            HeapKind::ArrayBuffer => self.ser_ab(vm, h).map(SVal::Node),
-            HeapKind::TypedArray => self.ser_ta(vm, h),
-            HeapKind::DataView => self.ser_dv(vm, h),
-            HeapKind::RegExp => match vm
-                .heap
-                .regexp(h)
-                .map(|r| (r.source.clone(), r.flags.clone()))
-            {
-                Some((s, f)) => Ok(self.push(h, SNode::RegExp(s, f))),
-                None => Err(clone_err(vm, "Value could not be cloned.")),
-            },
-            HeapKind::Map => self.ser_map(vm, h, depth),
-            HeapKind::Set => self.ser_set(vm, h, depth),
-            HeapKind::Array => self.ser_array(vm, h, depth),
-            HeapKind::Object => self.ser_obj(vm, h, val, depth),
-            HeapKind::Symbol => Err(clone_err(vm, "Symbol could not be cloned.")),
-            _ => Err(clone_err(vm, "Value could not be cloned.")),
-        }
-    }
-
-    fn ser_ta(&mut self, vm: &mut Vm, h: Handle) -> EcmaResult<SVal> {
-        let Some((kind, buf, off, len, auto)) = vm
-            .heap
-            .typed_array(h)
-            .map(|t| (t.kind, t.buffer, t.byte_offset, t.length, t.auto_length))
-        else {
-            return Err(clone_err(vm, "Value could not be cloned."));
-        };
-        let bnode = self.ser_ab(vm, buf)?;
-        let rlen = if auto {
-            vm.heap
-                .buffer_bytes(buf)
-                .map_or(0, <[u8]>::len)
-                .saturating_sub(off)
-                / kind.byte_width()
-        } else {
-            len
-        };
-        Ok(self.push(h, SNode::TypedArray(kind, bnode, off, rlen)))
-    }
-
-    fn ser_dv(&mut self, vm: &mut Vm, h: Handle) -> EcmaResult<SVal> {
-        let Some((buf, off, blen, auto)) = vm
-            .heap
-            .data_view(h)
-            .map(|d| (d.buffer, d.byte_offset, d.byte_length, d.auto_length))
-        else {
-            return Err(clone_err(vm, "Value could not be cloned."));
-        };
-        let bnode = self.ser_ab(vm, buf)?;
-        let rlen = if auto {
-            vm.heap
-                .buffer_bytes(buf)
-                .map_or(0, <[u8]>::len)
-                .saturating_sub(off)
-        } else {
-            blen
-        };
-        Ok(self.push(h, SNode::DataView(bnode, off, rlen)))
-    }
-
-    fn ser_map(&mut self, vm: &mut Vm, h: Handle, depth: usize) -> EcmaResult<SVal> {
-        let raw: Vec<(JsValue, JsValue)> = vm
-            .heap
-            .map(h)
-            .map(|m| m.entries.iter().copied().collect())
-            .unwrap_or_default();
-        let id = self.reserve(h);
-        let mark = save_gc_roots(vm);
-        for &(k, v) in &raw {
-            push_gc_root(vm, k);
-            push_gc_root(vm, v);
-        }
-        let mut out = Vec::with_capacity(raw.len());
-        let res: EcmaResult<()> = raw.into_iter().try_for_each(|(k, v)| {
-            let sk = self.ser_val(vm, k, depth + 1)?;
-            let sv = self.ser_val(vm, v, depth + 1)?;
-            out.push((sk, sv));
-            Ok(())
-        });
-        restore_gc_roots(vm, mark);
-        res?;
-        self.nodes[id] = SNode::Map(out);
-        Ok(SVal::Node(id))
-    }
-
-    fn ser_set(&mut self, vm: &mut Vm, h: Handle, depth: usize) -> EcmaResult<SVal> {
-        let raw: Vec<JsValue> = match vm.heap.cell(h) {
-            Some(ecmar::heap::CellRef::Set(s)) => s.entries.iter().copied().collect(),
-            _ => Vec::new(),
-        };
-        let id = self.reserve(h);
-        let mark = save_gc_roots(vm);
-        for &v in &raw {
-            push_gc_root(vm, v);
-        }
-        let mut out = Vec::with_capacity(raw.len());
-        let res: EcmaResult<()> = raw.into_iter().try_for_each(|v| {
-            out.push(self.ser_val(vm, v, depth + 1)?);
-            Ok(())
-        });
-        restore_gc_roots(vm, mark);
-        res?;
-        self.nodes[id] = SNode::Set(out);
-        Ok(SVal::Node(id))
-    }
-
-    fn ser_array(&mut self, vm: &mut Vm, h: Handle, depth: usize) -> EcmaResult<SVal> {
-        let items: Vec<JsValue> = vm.heap.array(h).map(|a| a.to_vec()).unwrap_or_default();
-        let len = items.len();
-        let id = self.reserve(h);
-        let mark = save_gc_roots(vm);
-        for &it in &items {
-            if !it.is_empty() {
-                push_gc_root(vm, it);
-            }
-        }
-        let mut entries = Vec::new();
-        let res: EcmaResult<()> = items.into_iter().enumerate().try_for_each(|(i, it)| {
-            if !it.is_empty() {
-                entries.push((i, self.ser_val(vm, it, depth + 1)?));
-            }
-            Ok(())
-        });
-        restore_gc_roots(vm, mark);
-        res?;
-        self.nodes[id] = SNode::Array(len, entries);
-        Ok(SVal::Node(id))
-    }
-
-    fn ser_obj(&mut self, vm: &mut Vm, h: Handle, val: JsValue, depth: usize) -> EcmaResult<SVal> {
-        if is_non_cloneable_global(vm, h) {
-            return Err(clone_err(vm, "Value could not be cloned."));
-        }
-        if let Some(blob) = vm.host_data::<BlobData>(h).cloned() {
-            return self.ser_blob_or_file(vm, h, val, blob);
-        }
-        if let Some(kind) = detect_error_kind(vm, h) {
-            return self.ser_error(vm, h, val, kind, depth);
-        }
-        if let Some(node) = self.ser_brand(vm, val)? {
-            return Ok(self.push(h, node));
-        }
-        let tag = call_h(vm, self.helpers, "getTag", &[val])?;
-        if tag.is_string() && vm.format_value(tag) == "ImageData" {
-            let wv = get_prop(vm, h, "width")?;
-            let w = vm.to_number(wv);
-            let hv = get_prop(vm, h, "height")?;
-            let ht = vm.to_number(hv);
-            let data_v = get_prop(vm, h, "data")?;
-            let id = self.reserve(h);
-            let data = self.ser_val(vm, data_v, depth + 1)?;
-            self.nodes[id] = SNode::ImageData(w, ht, data);
-            return Ok(SVal::Node(id));
-        }
-        let keys_v = call_h(vm, self.helpers, "keys", &[val])?;
-        let keys: Vec<String> = keys_v
-            .as_handle()
-            .and_then(|kh| vm.heap.array(kh))
-            .map(|a| a.iter().copied().map(|v| vm.format_value(v)).collect())
-            .unwrap_or_default();
-        let id = self.reserve(h);
-        let mark = save_gc_roots(vm);
-        push_gc_root(vm, val);
-        let mut entries = Vec::with_capacity(keys.len());
-        let res: EcmaResult<()> = keys.into_iter().try_for_each(|k| {
-            let v = get_prop(vm, h, &k)?;
-            entries.push((k, self.ser_val(vm, v, depth + 1)?));
-            Ok(())
-        });
-        restore_gc_roots(vm, mark);
-        res?;
-        self.nodes[id] = SNode::Object(entries);
-        Ok(SVal::Node(id))
-    }
-
-    fn ser_blob_or_file(
-        &mut self,
-        vm: &mut Vm,
-        h: Handle,
-        val: JsValue,
-        b: BlobData,
-    ) -> EcmaResult<SVal> {
-        let (nk, lk) = (js_str(vm, "name")?, js_str(vm, "lastModified")?);
-        let has_n = call_h(vm, self.helpers, "hasOwn", &[val, nk])?
-            .as_bool()
-            .unwrap_or(false);
-        let has_l = call_h(vm, self.helpers, "hasOwn", &[val, lk])?
-            .as_bool()
-            .unwrap_or(false);
-        let node = if has_n && has_l {
-            let nv = get_prop(vm, h, "name")?;
-            let name = vm.format_value(nv);
-            let lmv = get_prop(vm, h, "lastModified")?;
-            let lm = vm.to_number(lmv);
-            SNode::File(b.bytes.as_ref().clone(), b.mime_type, name, lm)
-        } else {
-            SNode::Blob(b.bytes.as_ref().clone(), b.mime_type)
-        };
-        Ok(self.push(h, node))
-    }
-
-    fn ser_error(
-        &mut self,
-        vm: &mut Vm,
-        h: Handle,
-        val: JsValue,
-        ctor: &'static str,
-        depth: usize,
-    ) -> EcmaResult<SVal> {
-        let id = self.reserve(h);
-        let nv = get_prop(vm, h, "name")?;
-        let name = if nv.is_undefined() {
-            ctor.to_owned()
-        } else {
-            vm.format_value(nv)
-        };
-        let mv = get_prop(vm, h, "message")?;
-        let msg = if mv.is_undefined() {
-            String::new()
-        } else {
-            vm.format_value(mv)
-        };
-        let sv = get_prop(vm, h, "stack")?;
-        let stack = sv.is_string().then(|| vm.format_value(sv));
-        let ck = js_str(vm, "cause")?;
-        let cause = if call_h(vm, self.helpers, "hasOwn", &[val, ck])?
-            .as_bool()
-            .unwrap_or(false)
-        {
-            let cv = get_prop(vm, h, "cause")?;
-            Some(self.ser_val(vm, cv, depth + 1)?)
-        } else {
-            None
-        };
-        self.nodes[id] = SNode::Error(ctor, name, msg, stack, cause);
-        Ok(SVal::Node(id))
-    }
-
-    fn ser_brand(&mut self, vm: &mut Vm, val: JsValue) -> EcmaResult<Option<SNode>> {
-        let res = call_h(vm, self.helpers, "brand", &[val])?;
-        let Some(items) = res
-            .as_handle()
-            .and_then(|h| vm.heap.array(h))
-            .map(|a| a.to_vec())
-        else {
-            return Ok(None);
-        };
-        if items.len() < 2 {
-            return Ok(None);
-        }
-        let inner = items[1];
-        Ok(match items[0].as_number().unwrap_or(0.0) as i32 {
-            1 => Some(SNode::Date(vm.to_number(inner))),
-            2 => Some(SNode::BoxBool(inner.as_bool().unwrap_or(false))),
-            3 => Some(SNode::BoxNum(vm.to_number(inner))),
-            4 => Some(SNode::BoxStr(vm.format_value(inner))),
-            5 => Some(SNode::BoxBigInt(
-                inner
-                    .as_handle()
-                    .and_then(|h| vm.heap.js_bigint(h))
-                    .map_or_else(|| "0".to_owned(), |b| b.to_string()),
-            )),
-            _ => None,
-        })
-    }
-}
-
-/// Serialize `val` into a realm-independent graph, validating and detaching `transfer_val`.
-pub(crate) fn serialize_for_transfer(
+pub(super) fn inspect_brand(
     vm: &mut Vm,
+    helpers: Handle,
     val: JsValue,
-    transfer_val: JsValue,
-) -> EcmaResult<SerializedValue> {
-    let transfers = parse_transfer_list(vm, transfer_val)?;
-    let helpers = ensure_helpers(vm)?;
-    let mark = save_gc_roots(vm);
-    push_gc_root(vm, val);
-    push_gc_root(vm, JsValue::from_handle(helpers));
-    for &th in &transfers {
-        push_gc_root(vm, JsValue::from_handle(th));
-    }
-    let mut ser = Ser {
-        helpers,
-        nodes: Vec::new(),
-        memo: HashMap::new(),
+) -> EcmaResult<Option<BrandKind>> {
+    let res = call_h(vm, helpers, "brand", &[val])?;
+    let Some(items) = res
+        .as_handle()
+        .and_then(|h| vm.heap.array(h))
+        .map(|a| a.to_vec())
+    else {
+        return Ok(None);
     };
-    let root = ser.ser_val(vm, val, 0);
-    restore_gc_roots(vm, mark);
-    let root = root?;
-    for th in transfers {
-        vm.detach_array_buffer(JsValue::from_handle(th))?;
+    let tag = items
+        .first()
+        .copied()
+        .and_then(JsValue::as_number)
+        .unwrap_or(0.0) as i32;
+    if tag == 6 {
+        return Ok(Some(BrandKind::Symbol));
     }
-    Ok(SerializedValue {
-        root,
-        nodes: ser.nodes,
+    let Some(&inner) = items.get(1) else {
+        return Ok(None);
+    };
+    Ok(match tag {
+        1 => Some(BrandKind::Date(vm.to_number(inner))),
+        2 => Some(BrandKind::Bool(inner.as_bool().unwrap_or(false))),
+        3 => Some(BrandKind::Num(vm.to_number(inner))),
+        4 => inner.as_handle().map(BrandKind::Str),
+        5 => inner.as_handle().map(BrandKind::BigInt),
+        _ => None,
     })
 }
 
-pub(super) fn global_structured_clone(
+type RawProp = (PropertyKey, Option<JsValue>, Option<JsValue>);
+
+fn resolve_raw_props(
     vm: &mut Vm,
-    _this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let transfer = if let Some(opt_h) = arg(args, 1).as_handle()
-        && matches!(opt_h.kind(), HeapKind::Object | HeapKind::Proxy)
-    {
-        get_prop(vm, opt_h, "transfer")?
-    } else {
-        js_undef()
+    h: Handle,
+    raw: Vec<RawProp>,
+) -> EcmaResult<Vec<(PropertyKey, JsValue)>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let receiver = JsValue::from_handle(h);
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, receiver);
+    let mut out = Vec::with_capacity(raw.len());
+    let res = (|| -> EcmaResult<()> {
+        for (k, data_v, getter) in raw {
+            let v = if let Some(val) = data_v {
+                val
+            } else if let Some(g) = getter {
+                let gv = vm.call_value(g, receiver, &[])?;
+                push_gc_root(vm, gv);
+                gv
+            } else {
+                js_undef()
+            };
+            out.push((k, v));
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res.map(|()| out)
+}
+
+/// Read own enumerable non-symbol, non-private properties of `h`, invoking getters.
+pub(super) fn read_own_enumerable_props(
+    vm: &mut Vm,
+    h: Handle,
+) -> EcmaResult<Vec<(PropertyKey, JsValue)>> {
+    let raw: Vec<RawProp> = {
+        let Some(obj) = vm.heap.obj(h) else {
+            return Ok(Vec::new());
+        };
+        if let Some(dict) = obj.dict() {
+            dict.entries
+                .iter()
+                .filter_map(|(k, v, d)| {
+                    if k.is_private() || k.is_symbol() {
+                        return None;
+                    }
+                    let desc = d.unwrap_or_else(PropertyDescriptor::data_default);
+                    if !desc.attrs.enumerable {
+                        return None;
+                    }
+                    match desc.kind {
+                        ecmar::PropertyKind::Data => Some((*k, Some(*v), None)),
+                        ecmar::PropertyKind::Accessor { getter, .. } => Some((*k, None, getter)),
+                    }
+                })
+                .collect()
+        } else {
+            let shape = obj.shape();
+            vm.shapes
+                .keys(shape)
+                .iter()
+                .enumerate()
+                .filter_map(|(i, k)| {
+                    if k.is_private() || k.is_symbol() {
+                        return None;
+                    }
+                    let slot = i as u32;
+                    let attrs = vm.shapes.slot_attrs(shape, slot);
+                    if !attrs.enumerable() {
+                        return None;
+                    }
+                    if attrs.is_accessor() {
+                        Some((*k, None, obj.accessor(slot).and_then(|p| p.getter)))
+                    } else {
+                        Some((*k, obj.slot(slot), None))
+                    }
+                })
+                .collect()
+        }
     };
-    structured_clone_with_transfer(vm, arg(args, 0), transfer)
+    resolve_raw_props(vm, h, raw)
+}
+
+/// Read logical length and extra own enumerable non-index properties of an Array.
+pub(super) fn read_array_extras(
+    vm: &mut Vm,
+    h: Handle,
+    dense_len: usize,
+) -> EcmaResult<(usize, Vec<(PropertyKey, JsValue)>)> {
+    let Ok(snap) = vm.own_property_snapshot(h) else {
+        return Ok((dense_len, Vec::new()));
+    };
+    let mut logical_len = dense_len;
+    let mut raw = Vec::new();
+    for &(k, v, desc) in snap.entries() {
+        if k.is_private() {
+            continue;
+        }
+        if k.is_symbol() {
+            if vm.shapes.key_name(k) == SPARSE_LEN_KEY
+                && let Some(n) = v.as_number()
+                && n >= 0.0
+            {
+                logical_len = n as usize;
+            }
+            continue;
+        }
+        if k.is_index() || !desc.attrs.enumerable {
+            continue;
+        }
+        match desc.kind {
+            ecmar::PropertyKind::Data => raw.push((k, Some(v), None)),
+            ecmar::PropertyKind::Accessor { getter, .. } => raw.push((k, None, getter)),
+        }
+    }
+    Ok((logical_len, resolve_raw_props(vm, h, raw)?))
 }

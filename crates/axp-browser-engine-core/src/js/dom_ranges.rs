@@ -306,6 +306,10 @@ pub(crate) fn element_append_child_impl(
     let moved = outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
     if !moved.as_slice().is_empty() {
         notify_custom_elements_connected(vm, parent.clone(), moved.as_slice())?;
+        for h in moved.as_slice() {
+            crate::js::dom_extras::maybe_exec_inline_script(vm, h);
+        }
+        crate::js::dom_extras::notify_slotchange(vm, &parent);
         if crate::js::observer::has_active_child_list_observer(vm) {
             record_child_list_mutation(vm, parent, moved.as_slice().to_vec(), Vec::new());
         }

@@ -74,6 +74,8 @@ pub(super) struct FrameState {
     pub(super) completed_script_slots: HashSet<(u32, u32)>,
     pub(super) pending_tick_subresources: Vec<WireSubresourceHint>,
     pub(super) pending_cancelled_fetch_ids: Vec<u64>,
+    pub(super) pending_cookie_writes: Vec<(String, String)>,
+    pub(super) pending_cookie_sync: Option<Vec<String>>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) pending_iframes: HashMap<u32, PendingIframeLoad>,
     pub(super) initial_html: Option<String>,
@@ -101,6 +103,8 @@ impl FrameState {
         self.pending_navigation = None;
         self.completed_script_slots.clear();
         self.pending_cancelled_fetch_ids.clear();
+        self.pending_cookie_writes.clear();
+        self.pending_cookie_sync = None;
     }
 
     pub(super) fn interaction_state(&self) -> InteractionState {
@@ -143,8 +147,11 @@ pub(super) fn merge_local_storage_seed(
     seed: Vec<(String, String)>,
 ) {
     for (key, value) in seed {
-        if map.len() >= MAX_LOCAL_STORAGE_WRITES && !map.contains_key(&key) {
-            break;
+        if !key.starts_with("\0axp_cookie")
+            && map.len() >= MAX_LOCAL_STORAGE_WRITES
+            && !map.contains_key(&key)
+        {
+            continue;
         }
         map.insert(key, value);
     }
@@ -156,12 +163,12 @@ pub(super) fn diff_local_storage(
 ) -> Vec<(String, Option<String>)> {
     let mut writes = Vec::new();
     for (key, val) in after {
-        if before.get(key) != Some(val) {
+        if !key.starts_with("\0axp_cookie") && before.get(key) != Some(val) {
             writes.push((key.clone(), Some(val.clone())));
         }
     }
     for key in before.keys() {
-        if !after.contains_key(key) {
+        if !key.starts_with("\0axp_cookie") && !after.contains_key(key) {
             writes.push((key.clone(), None));
         }
     }
@@ -200,6 +207,7 @@ pub(super) struct BuiltDocumentState {
     pub(super) pending_navigation: Option<(String, bool)>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) js_actor: Option<JsRealmActor>,
+    pub(super) pending_cookie_writes: Vec<(String, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,6 +286,7 @@ pub(super) fn build_document_state(
             .map(|u| (u, outcome.pending_navigation_replace)),
         child_frames,
         js_actor,
+        pending_cookie_writes: outcome.cookie_writes,
     }
 }
 
@@ -758,6 +767,9 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
         (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
     }
     apply_nav_outcome(frame, outcome);
+    frame
+        .pending_cookie_writes
+        .extend(outcome.cookie_writes.iter().cloned());
     for &id in &outcome.cancelled_fetch_ids {
         if !frame.pending_cancelled_fetch_ids.contains(&id) {
             frame.pending_cancelled_fetch_ids.push(id);

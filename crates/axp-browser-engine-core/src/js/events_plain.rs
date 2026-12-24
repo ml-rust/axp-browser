@@ -15,11 +15,12 @@ use crate::js::events::{
     parse_dispatch_event_args, parse_listener_options,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::web_apis::arg_str_cow;
 
 #[derive(Default)]
 struct PlainEventTargetListeners {
-    entries: Vec<(String, bool, bool, JsValue)>,
+    entries: Vec<(String, bool, bool, Option<u32>, JsValue)>,
 }
 
 impl HostData for PlainEventTargetListeners {
@@ -32,7 +33,7 @@ impl HostData for PlainEventTargetListeners {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &(_, _, _, cb) in &self.entries {
+        for &(_, _, _, _, cb) in &self.entries {
             visitor(cb);
         }
     }
@@ -44,8 +45,8 @@ fn plain_target_handle(this: JsValue) -> Option<Handle> {
 
 enum PlainListenerSnapshot {
     Empty,
-    One((bool, bool, JsValue)),
-    Many(Vec<(bool, bool, JsValue)>),
+    One((bool, bool, Option<u32>, JsValue)),
+    Many(Vec<(bool, bool, Option<u32>, JsValue)>),
 }
 
 fn snapshot_plain_listeners(vm: &Vm, target: Handle, event_type: &str) -> PlainListenerSnapshot {
@@ -53,11 +54,11 @@ fn snapshot_plain_listeners(vm: &Vm, target: Handle, event_type: &str) -> PlainL
         return PlainListenerSnapshot::Empty;
     };
     let mut out = PlainListenerSnapshot::Empty;
-    for (t, capture, once, cb) in &data.entries {
+    for (t, capture, once, doc_id, cb) in &data.entries {
         if t != event_type {
             continue;
         }
-        let item = (*capture, *once, *cb);
+        let item = (*capture, *once, *doc_id, *cb);
         out = match out {
             PlainListenerSnapshot::Empty => PlainListenerSnapshot::One(item),
             PlainListenerSnapshot::One(first) => PlainListenerSnapshot::Many(vec![first, item]),
@@ -100,13 +101,15 @@ pub(crate) fn plain_add_event_listener(
     {
         vm.set_host_data(target, Box::new(PlainEventTargetListeners::default()))?;
     }
+    let doc_id = active_doc_id(vm);
     let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target) else {
         return Err(type_error("invalid EventTarget listener store"));
     };
     if data.entries.len() >= max_per_el {
         return Err(range_error("maximum event listeners per element exceeded"));
     }
-    data.entries.push((event_type, capture, once, callback));
+    data.entries
+        .push((event_type, capture, once, doc_id, callback));
     Ok(js_undef())
 }
 
@@ -126,7 +129,7 @@ pub(crate) fn plain_remove_event_listener(
         let event_type = arg_str_cow(vm, args, 0);
         vm.host_data::<PlainEventTargetListeners>(target)
             .and_then(|data| {
-                data.entries.iter().position(|(t, c, _, cb)| {
+                data.entries.iter().position(|(t, c, _, _, cb)| {
                     t == event_type.as_ref() && *c == capture && *cb == callback
                 })
             })
@@ -147,22 +150,22 @@ fn invoke_plain_entry(
     event_type: &str,
     event_obj: Handle,
     event_val: JsValue,
-    entry: (bool, bool, JsValue),
+    entry: (bool, bool, Option<u32>, JsValue),
 ) -> EcmaResult<bool> {
     if event_flags(vm, event_obj).1 {
         return Ok(false);
     }
-    let (capture, once, callback) = entry;
+    let (capture, once, doc_id, callback) = entry;
     if once
         && let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target)
         && let Some(pos) = data
             .entries
             .iter()
-            .position(|(t, c, o, cb)| *t == event_type && *c == capture && *o && *cb == callback)
+            .position(|(t, c, o, _, cb)| *t == event_type && *c == capture && *o && *cb == callback)
     {
         data.entries.remove(pos);
     }
-    vm.call_value(callback, this, &[event_val])?;
+    let _ = call_in_doc(vm, doc_id, callback, this, &[event_val])?;
     Ok(true)
 }
 
@@ -183,9 +186,9 @@ pub(crate) fn plain_dispatch_event(
     }
     match &listeners {
         PlainListenerSnapshot::Empty => {}
-        PlainListenerSnapshot::One((_, _, cb)) => push_gc_root(vm, *cb),
+        PlainListenerSnapshot::One((_, _, _, cb)) => push_gc_root(vm, *cb),
         PlainListenerSnapshot::Many(list) => {
-            for &(_, _, cb) in list {
+            for &(_, _, _, cb) in list {
                 push_gc_root(vm, cb);
             }
         }

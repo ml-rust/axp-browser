@@ -10,9 +10,12 @@ use crate::js::ecmar_rt::{
     make_resolved_promise, type_error,
 };
 
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
+
 use super::helpers::{read_hwm, read_opt_fn};
 
 pub(super) struct WritableInner {
+    pub(super) doc_id: Option<u32>,
     pub(super) locked: bool,
     pub(super) closed: bool,
     pub(super) aborted: bool,
@@ -131,9 +134,11 @@ pub(super) fn writable_stream_ctor(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    let doc_id = active_doc_id(vm);
     let sink_val = arg(args, 0);
     let sink = sink_val.as_handle();
     let state = Rc::new(RefCell::new(WritableInner {
+        doc_id,
         locked: false,
         closed: false,
         aborted: false,
@@ -153,7 +158,13 @@ pub(super) fn writable_stream_ctor(
     }
     let obj = build_writable_obj(vm, state)?;
     if let Some(start_fn) = read_opt_fn(vm, sink, "start") {
-        let _ = vm.call_value(start_fn, arg(args, 0), &[JsValue::from_handle(ctrl)])?;
+        let _ = call_in_doc(
+            vm,
+            doc_id,
+            start_fn,
+            arg(args, 0),
+            &[JsValue::from_handle(ctrl)],
+        )?;
     }
     Ok(JsValue::from_handle(obj))
 }
@@ -163,17 +174,26 @@ pub(super) fn write_into_writable(
     state: &Rc<RefCell<WritableInner>>,
     chunk: JsValue,
 ) -> EcmaResult<()> {
-    let (sink, write_fn, ctrl, closed, aborted) = {
+    let (doc_id, sink, write_fn, ctrl, closed, aborted) = {
         let s = state
             .try_borrow()
             .map_err(|_| type_error("WritableStream busy"))?;
-        (s.sink, s.write_fn, s.controller_handle, s.closed, s.aborted)
+        (
+            s.doc_id,
+            s.sink,
+            s.write_fn,
+            s.controller_handle,
+            s.closed,
+            s.aborted,
+        )
     };
     if closed || aborted {
         return Err(type_error("Cannot write to closed or aborted stream"));
     }
     if let Some(f) = write_fn {
-        let _ = vm.call_value(
+        let _ = call_in_doc(
+            vm,
+            doc_id,
             f,
             sink,
             &[chunk, ctrl.map_or_else(js_undef, JsValue::from_handle)],
@@ -183,19 +203,25 @@ pub(super) fn write_into_writable(
 }
 
 pub(super) fn close_writable(vm: &mut Vm, state: &Rc<RefCell<WritableInner>>) -> EcmaResult<()> {
-    let (sink, close_fn, closed_res, already) = {
+    let (doc_id, sink, close_fn, closed_res, already) = {
         let mut s = state
             .try_borrow_mut()
             .map_err(|_| type_error("WritableStream busy"))?;
         let already = s.closed || s.aborted;
         s.closed = true;
-        (s.sink, s.close_fn, s.closed_resolve.take(), already)
+        (
+            s.doc_id,
+            s.sink,
+            s.close_fn,
+            s.closed_resolve.take(),
+            already,
+        )
     };
     if already {
         return Ok(());
     }
     if let Some(f) = close_fn {
-        let _ = vm.call_value(f, sink, &[])?;
+        let _ = call_in_doc(vm, doc_id, f, sink, &[])?;
     }
     if let Some(res) = closed_res {
         let _ = vm.call_value(res, js_undef(), &[js_undef()])?;
@@ -208,15 +234,15 @@ fn abort_writable(
     state: &Rc<RefCell<WritableInner>>,
     reason: JsValue,
 ) -> EcmaResult<JsValue> {
-    let (sink, abort_fn) = {
+    let (doc_id, sink, abort_fn) = {
         let mut s = state
             .try_borrow_mut()
             .map_err(|_| type_error("WritableStream busy"))?;
         s.aborted = true;
-        (s.sink, s.abort_fn)
+        (s.doc_id, s.sink, s.abort_fn)
     };
     if let Some(f) = abort_fn {
-        let _ = vm.call_value(f, sink, &[reason])?;
+        let _ = call_in_doc(vm, doc_id, f, sink, &[reason])?;
     }
     make_resolved_promise(vm, js_undef())
 }

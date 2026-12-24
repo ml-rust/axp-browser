@@ -44,10 +44,8 @@ fn normalize_partition_component(raw: &str) -> String {
     {
         let scheme = url.scheme().to_ascii_lowercase();
         let host_lower = host.to_ascii_lowercase();
-        return match url.port() {
-            Some(port) => format!("{scheme}://{host_lower}:{port}"),
-            None => format!("{scheme}://{host_lower}"),
-        };
+        // RFC 6265 §8.5: cookies are scoped by scheme/domain/path, never port.
+        return format!("{scheme}://{host_lower}");
     }
     raw.to_ascii_lowercase()
 }
@@ -296,6 +294,64 @@ impl CookieJar {
         if bucket.is_empty() {
             self.buckets.remove(key);
         }
+    }
+
+    /// Validate and store a cookie written via `document.cookie`, rejecting `HttpOnly`
+    /// attributes and refusing to overwrite an existing `HttpOnly` cookie (RFC 6265 §5.3).
+    pub fn set_cookie_from_script(
+        &mut self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+        cookie: Cookie,
+    ) -> Result<(), NetError> {
+        if cookie.http_only {
+            return Err(invalid_cookie("HttpOnly cookies cannot be set by script"));
+        }
+        let key = PartitionKey::new(profile_id, top_site, origin);
+        let new_domain = normalized_opt_domain(cookie.domain.as_deref());
+        let blocks_existing_http_only = self.buckets.get(&key).is_some_and(|bucket| {
+            bucket.iter().any(|item| {
+                item.http_only
+                    && item.name == cookie.name
+                    && normalized_opt_domain(item.domain.as_deref()) == new_domain
+                    && item.path == cookie.path
+            })
+        });
+        if blocks_existing_http_only {
+            return Err(invalid_cookie("script cannot overwrite an HttpOnly cookie"));
+        }
+        self.set_cookie(profile_id, top_site, origin, cookie)
+    }
+
+    /// Return all non-expired, non-`HttpOnly` cookies visible to `document.cookie`
+    /// for `(profile_id, top_site, origin)` as serialized attribute lines.
+    #[must_use]
+    pub fn document_cookie_snapshot(
+        &self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+    ) -> Vec<String> {
+        self.cookies_for(profile_id, top_site, origin)
+            .into_iter()
+            .filter(|c| !c.http_only)
+            .map(|c| {
+                let mut line = format!("{}={}; Path={}", c.name, c.value, c.path);
+                if let Some(ref d) = c.domain {
+                    line.push_str("; Domain=");
+                    line.push_str(d);
+                }
+                if c.secure {
+                    line.push_str("; Secure");
+                }
+                if let Some(ts) = c.expires_at_unix {
+                    line.push_str("; ExpiresUnix=");
+                    line.push_str(&ts.to_string());
+                }
+                line
+            })
+            .collect()
     }
 
     /// Return all non-expired cookies stored for `(profile_id, top_site, origin)`.

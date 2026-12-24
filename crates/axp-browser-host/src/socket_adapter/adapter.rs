@@ -12,8 +12,7 @@ use axp_browser_net::{CookieJar, NetworkClient, PartitionedStorage};
 use tokio::sync::{Mutex, oneshot};
 
 use super::net_bridge::{
-    OriginTuple, build_default_network_client, build_loopback_network_client,
-    build_network_client_with_options, check_same_origin_post, execute_host_post,
+    OriginTuple, build_network_client_with_options, check_same_origin_post, execute_host_post,
     fetch_document_html, parse_origin, require_network_client, should_fetch_url,
 };
 use super::wire_codec::{check_subresource_ack, expect_navigated, map_ipc, unexpected_or_error};
@@ -86,6 +85,7 @@ pub struct SocketPairAdapter {
     pending: Arc<Mutex<PendingState>>,
     pub(super) state: Arc<Mutex<AdapterState>>,
     pub(super) net_client: Result<NetworkClient, String>,
+    pub(super) cookie_jar: Option<Arc<std::sync::Mutex<CookieJar>>>,
     pub(super) fetch_https: bool,
     pub(super) profile_id: String,
     pub(super) web_storage: Option<Arc<PartitionedStorage>>,
@@ -101,7 +101,9 @@ impl SocketPairAdapter {
     /// Fetches both `http://` and `https://` document URLs through the strict SSRF-filtered client.
     #[must_use]
     pub fn new(transport: FramedTransport) -> Self {
-        Self::build_with_net_client(transport, build_default_network_client(), true)
+        let jar = Arc::new(std::sync::Mutex::new(CookieJar::new()));
+        let client = build_network_client_with_options(false, None, false, Arc::clone(&jar));
+        Self::build_with_net_client(transport, client, Some(jar), true)
     }
 
     /// Construct a `SocketPairAdapter` allowing loopback HTTP for local fixtures and tests.
@@ -110,7 +112,9 @@ impl SocketPairAdapter {
     /// for `https://` URLs so synthetic test domains do not trigger DNS lookups.
     #[must_use]
     pub fn for_loopback(transport: FramedTransport) -> Self {
-        Self::build_with_net_client(transport, build_loopback_network_client(), false)
+        let jar = Arc::new(std::sync::Mutex::new(CookieJar::new()));
+        let client = build_network_client_with_options(true, None, false, Arc::clone(&jar));
+        Self::build_with_net_client(transport, client, Some(jar), false)
     }
 
     /// Construct a `SocketPairAdapter` with an explicit caller-supplied `NetworkClient`.
@@ -118,7 +122,7 @@ impl SocketPairAdapter {
     /// Fetches both `http://` and `https://` document URLs through `net_client`.
     #[must_use]
     pub fn with_network_client(transport: FramedTransport, net_client: NetworkClient) -> Self {
-        Self::build_with_net_client(transport, Ok(net_client), true)
+        Self::build_with_net_client(transport, Ok(net_client), None, true)
     }
 
     /// Construct a `SocketPairAdapter` sharing a caller-owned `CookieJar`.
@@ -144,9 +148,9 @@ impl SocketPairAdapter {
             allow_loopback,
             proxy_url,
             browser_headers,
-            cookie_jar,
+            Arc::clone(&cookie_jar),
         );
-        Self::build_with_net_client(transport, client, true)
+        Self::build_with_net_client(transport, client, Some(cookie_jar), true)
     }
 
     /// Set the ephemeral profile ID used for cookie partitioning when no persistent
@@ -167,6 +171,7 @@ impl SocketPairAdapter {
     fn build_with_net_client(
         transport: FramedTransport,
         net_client: Result<NetworkClient, String>,
+        cookie_jar: Option<Arc<std::sync::Mutex<CookieJar>>>,
         fetch_https: bool,
     ) -> Self {
         let (reader, writer) = transport.into_split();
@@ -186,6 +191,7 @@ impl SocketPairAdapter {
             pending,
             state: Arc::new(Mutex::new(AdapterState::default())),
             net_client,
+            cookie_jar,
             fetch_https,
             profile_id: "default".to_owned(),
             web_storage: None,
@@ -982,7 +988,7 @@ mod tests {
         drop(adapter);
         let pushed_streams = child_task.await.expect("child task joins");
         server.abort();
-        assert_eq!(pushed_streams, 1);
+        assert_eq!(pushed_streams, 3);
     }
 
     #[tokio::test]

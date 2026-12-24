@@ -15,6 +15,7 @@ use crate::js::ecmar_rt::{
     install_host_data_object, js_null, js_num, js_str, js_undef, range_error, set_prop,
     set_vm_data, throw_dom_exception, type_error,
 };
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 const MAX_DATABASES: usize = 32;
 const MAX_STORES_PER_DB: usize = 64;
@@ -57,6 +58,7 @@ fn require_idb_origin(vm: &mut Vm) -> EcmaResult<String> {
 
 #[derive(Clone)]
 struct PendingIdbResolution {
+    doc_id: Option<u32>,
     request: Handle,
     result: JsValue,
     error: JsValue,
@@ -182,6 +184,7 @@ fn build_request_object(vm: &mut Vm) -> EcmaResult<Handle> {
 
 fn invoke_handler(
     vm: &mut Vm,
+    doc_id: Option<u32>,
     request: Handle,
     handler_prop: &str,
     event_type: &str,
@@ -194,7 +197,9 @@ fn invoke_handler(
     let ev_type = js_str(vm, event_type)?;
     define_readonly_prop(vm, ev, "type", ev_type)?;
     define_readonly_prop(vm, ev, "target", JsValue::from_handle(request))?;
-    let _ = vm.call_value(
+    let _ = call_in_doc(
+        vm,
+        doc_id,
         handler,
         JsValue::from_handle(request),
         &[JsValue::from_handle(ev)],
@@ -210,9 +215,11 @@ fn schedule_request_resolution(
     is_upgrade: bool,
     is_error: bool,
 ) -> EcmaResult<()> {
+    let doc_id = active_doc_id(vm);
     let root = ensure_idb_queue(vm)?;
     if let Some(queue) = vm.host_data_mut::<IdbCallbackQueue>(root) {
         queue.entries.push(PendingIdbResolution {
+            doc_id,
             request,
             result,
             error,
@@ -245,13 +252,19 @@ fn fire_next_idb_callback(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> Ecm
     set_prop(vm, item.request, "error", item.error)?;
     set_prop(vm, item.request, "readyState", done)?;
     if item.is_error {
-        invoke_handler(vm, item.request, "onerror", "error")?;
+        invoke_handler(vm, item.doc_id, item.request, "onerror", "error")?;
         return Ok(js_undef());
     }
     if item.is_upgrade {
-        invoke_handler(vm, item.request, "onupgradeneeded", "upgradeneeded")?;
+        invoke_handler(
+            vm,
+            item.doc_id,
+            item.request,
+            "onupgradeneeded",
+            "upgradeneeded",
+        )?;
     }
-    invoke_handler(vm, item.request, "onsuccess", "success")?;
+    invoke_handler(vm, item.doc_id, item.request, "onsuccess", "success")?;
     Ok(js_undef())
 }
 

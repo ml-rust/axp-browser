@@ -222,6 +222,7 @@ impl CoreRenderer {
         };
         let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
         let cancelled_fetch_ids = std::mem::take(&mut frame.pending_cancelled_fetch_ids);
+        let cookie_writes = std::mem::take(&mut frame.pending_cookie_writes);
         let mutation_seq = frame.mutation_seq;
         let last_script_error = frame.last_script_error.clone();
         let default_origin = normalized_origin(&frame.url);
@@ -237,6 +238,7 @@ impl CoreRenderer {
             navigate_url,
             navigate_replace,
             cancelled_fetch_ids,
+            cookie_writes,
         })
     }
 
