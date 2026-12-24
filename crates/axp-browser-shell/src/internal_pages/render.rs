@@ -1,7 +1,7 @@
 //! Vector scene builders and painters for `browsr://welcome` and `browsr://settings`.
 
 use axp_browser_proto::{
-    FilterListKind, SETTINGS_URL, SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL,
+    FilterListKind, SETTINGS_URL, SettingsCategory, ShieldMode, ThemePreference,
 };
 
 use crate::chrome::PixelRect;
@@ -11,6 +11,7 @@ use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{
     VectorPainter, clamp_scale_factor, fill_rect, lerp_rgba, scale_rect, scale_u32,
 };
+use crate::exceptions::{exception_spec, paint_exception_page};
 use crate::model::ShellState;
 
 use super::actions::InternalHitTarget;
@@ -21,7 +22,6 @@ use super::privacy_panel::build_privacy_panel;
 use super::settings_pages::build_settings_route_scene;
 use super::settings_specs::SETTINGS_ROUTES;
 use super::sync_settings::{SYNC_SETTINGS_URL, build_downloads_panel, build_sync_panel};
-use super::welcome::build_welcome_scene;
 use super::widgets::{
     PageScene, build_accent_swatches, build_layout_cards, build_search_grid, build_toggle_row,
     paint_option_card,
@@ -52,16 +52,7 @@ pub(crate) fn render_internal_page(
     painter.set_scale(s);
     let mut scene = PageScene::new();
 
-    if url == WELCOME_URL {
-        build_welcome_scene(
-            Some(&mut painter),
-            &mut scene,
-            state,
-            content_rect,
-            palette,
-            accent,
-        );
-    } else if url == SETTINGS_URL || url == SYNC_SETTINGS_URL {
+    if url == SETTINGS_URL || url == SYNC_SETTINGS_URL {
         build_settings_scene(
             Some(&mut painter),
             &mut scene,
@@ -70,22 +61,10 @@ pub(crate) fn render_internal_page(
             palette,
             accent,
         );
-    } else if !build_manager_scene(
-        url,
-        Some(&mut painter),
-        &mut scene,
-        state,
-        content_rect,
-        palette,
-        accent,
-    ) {
-        let Some(route_id) = url.strip_prefix("browsr://") else {
+    } else if let Some(route_id) = url.strip_prefix("browsr://") {
+        if let Some(spec) = exception_spec(route_id) {
+            paint_exception_page(buf, cw, ch, content_rect, s, spec, palette, accent);
             return;
-        };
-        if SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id) {
-            scene = build_settings_route_scene(route_id, state, "", 0, content_rect, palette);
-        } else if LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id) {
-            scene = build_library_page_scene(route_id, state, "", 0, content_rect, palette);
         } else if ONBOARDING_ROUTES.contains(&route_id) {
             paint_onboarding_card(
                 &mut painter,
@@ -96,9 +75,41 @@ pub(crate) fn render_internal_page(
                 accent,
             );
             scene = build_onboarding_scene(route_id, &state.onboarding, content_rect, palette);
-        } else {
+        } else if SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id) {
+            scene = build_settings_route_scene(
+                route_id,
+                state,
+                "",
+                0,
+                content_rect,
+                palette,
+                Some(&mut painter),
+                accent,
+            );
+        } else if LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id) {
+            scene = build_library_page_scene(
+                route_id,
+                state,
+                "",
+                0,
+                content_rect,
+                palette,
+                Some(&mut painter),
+                accent,
+            );
+        } else if !build_manager_scene(
+            url,
+            Some(&mut painter),
+            &mut scene,
+            state,
+            content_rect,
+            palette,
+            accent,
+        ) {
             return;
         }
+    } else {
+        return;
     }
 
     painter.render_into_rgba(buf, cw, ch);
@@ -494,7 +505,7 @@ fn build_blocking_filter_lists(
                     f64::from(check.y + 9),
                     11.0,
                     1.8,
-                    [255, 255, 255, 255],
+                    palette.on_accent,
                 );
             } else {
                 p.fill_rounded_rect(check, 5.0, palette.input_bg);
@@ -578,7 +589,7 @@ fn build_blocking_custom_rules(
         text_col,
         display,
     );
-    scene.text_centered(add_rect, 1, [255, 255, 255, 255], "Add");
+    scene.text_centered(add_rect, 1, palette.on_accent, "Add");
     scene.hit(input_rect, InternalHitTarget::FocusCustomRuleInput);
     scene.hit(add_rect, InternalHitTarget::AddCustomRule);
     y = y.saturating_add(40);

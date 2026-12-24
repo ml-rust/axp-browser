@@ -12,14 +12,18 @@ use super::actions::InternalHitTarget;
 use super::widgets::PageScene;
 
 const CARD_MAX_W_PX: u32 = 475;
-const CARD_PAD_MIN_PX: u32 = 20;
-const CARD_PAD_MAX_PX: u32 = 46;
-const CARD_MIN_H_PX: u32 = 340;
+const CARD_PAD_V_PX: u32 = 32;
+const CARD_PAD_H_PX: u32 = 36;
+const TITLE_H_PX: u32 = 24;
+const TITLE_TO_BODY_GAP_PX: u32 = 16;
+const BODY_H_PX: u32 = 18;
+const DETAIL_TOP_GAP_PX: u32 = 12;
+const DETAIL_H_PX: u32 = 16;
 const DOT_COUNT: usize = 8;
 const DOT_GAP_PX: u32 = 5;
 const DOT_H_PX: u32 = 3;
-const DOTS_TOP_GAP_PX: u32 = 30;
-const DOTS_BOTTOM_GAP_PX: u32 = 20;
+const DOTS_TOP_GAP_PX: u32 = 28;
+const DOTS_BOTTOM_GAP_PX: u32 = 28;
 const CTA_H_PX: u32 = 40;
 const CTA_MIN_W_PX: u32 = 160;
 const PILL_RADIUS: f64 = 999.0;
@@ -221,15 +225,30 @@ struct CardLayout {
     cta: PixelRect,
 }
 
-fn compute_card_layout(rect: PixelRect, cta_label: &str) -> CardLayout {
+fn compute_card_layout(rect: PixelRect, cta_label: &str, has_detail: bool) -> CardLayout {
     let margin = 16u32;
     let max_avail = rect.width.saturating_sub(margin.saturating_mul(2));
     let card_w = CARD_MAX_W_PX.min(max_avail);
-    let pad = (rect.width / 25).clamp(CARD_PAD_MIN_PX, CARD_PAD_MAX_PX);
-    let card_h = CARD_MIN_H_PX.min(
+    let pad_h = CARD_PAD_H_PX.min(card_w / 6);
+    let detail_extra = if has_detail {
+        DETAIL_TOP_GAP_PX.saturating_add(DETAIL_H_PX)
+    } else {
+        0
+    };
+    let content_h = CARD_PAD_V_PX
+        .saturating_add(TITLE_H_PX)
+        .saturating_add(TITLE_TO_BODY_GAP_PX)
+        .saturating_add(BODY_H_PX)
+        .saturating_add(detail_extra)
+        .saturating_add(DOTS_TOP_GAP_PX)
+        .saturating_add(DOT_H_PX)
+        .saturating_add(DOTS_BOTTOM_GAP_PX)
+        .saturating_add(CTA_H_PX)
+        .saturating_add(CARD_PAD_V_PX);
+    let card_h = content_h.min(
         rect.height
             .saturating_sub(margin.saturating_mul(2))
-            .max(220),
+            .max(180),
     );
     let card_x = rect.x.saturating_add(rect.width.saturating_sub(card_w) / 2);
     let card_y = rect
@@ -241,12 +260,19 @@ fn compute_card_layout(rect: PixelRect, cta_label: &str) -> CardLayout {
         width: card_w,
         height: card_h,
     };
-    let inner_x = card_x.saturating_add(pad);
-    let inner_w = card_w.saturating_sub(pad.saturating_mul(2));
-    let title_y = card_y.saturating_add(pad);
-    let body_y = title_y.saturating_add(44);
-    let detail_y = body_y.saturating_add(40);
-    let dots_y = detail_y.saturating_add(DOTS_TOP_GAP_PX);
+    let inner_x = card_x.saturating_add(pad_h);
+    let inner_w = card_w.saturating_sub(pad_h.saturating_mul(2));
+    let title_y = card_y.saturating_add(CARD_PAD_V_PX);
+    let body_y = title_y
+        .saturating_add(TITLE_H_PX)
+        .saturating_add(TITLE_TO_BODY_GAP_PX);
+    let detail_y = body_y
+        .saturating_add(BODY_H_PX)
+        .saturating_add(DETAIL_TOP_GAP_PX);
+    let dots_y = body_y
+        .saturating_add(BODY_H_PX)
+        .saturating_add(detail_extra)
+        .saturating_add(DOTS_TOP_GAP_PX);
     let cta_y = dots_y
         .saturating_add(DOT_H_PX)
         .saturating_add(DOTS_BOTTOM_GAP_PX);
@@ -340,7 +366,8 @@ pub(super) fn paint_onboarding_card(
     let spec = onboarding_step(route_id)
         .or_else(|| onboarding_step(fallback_id))
         .unwrap_or(ONBOARDING_SPECS[0]);
-    let layout = compute_card_layout(rect, spec.cta_label);
+    let has_detail = step_detail_summary(spec.id, ob).is_some();
+    let layout = compute_card_layout(rect, spec.cta_label, has_detail);
 
     painter.draw_backdrop_veil(rect.width, rect.height, 0.35);
     painter.draw_shadow_stack(layout.card, CARD_RADIUS_PX, 0.85);
@@ -377,35 +404,34 @@ pub(super) fn build_onboarding_scene(
     let spec = onboarding_step(route_id)
         .or_else(|| onboarding_step(fallback_id))
         .unwrap_or(ONBOARDING_SPECS[0]);
-    let layout = compute_card_layout(rect, spec.cta_label);
+    let detail = step_detail_summary(spec.id, ob);
+    let layout = compute_card_layout(rect, spec.cta_label, detail.is_some());
     let mut scene = PageScene::new();
 
-    scene.text(
-        layout.inner_x,
-        layout.title_y,
-        layout.inner_w,
-        2,
-        palette.text,
-        spec.title,
-    );
-    scene.text(
-        layout.inner_x,
-        layout.body_y,
-        layout.inner_w,
-        1,
-        palette.text_muted,
-        spec.body,
-    );
+    let title_rect = PixelRect {
+        x: layout.inner_x,
+        y: layout.title_y,
+        width: layout.inner_w,
+        height: TITLE_H_PX,
+    };
+    scene.text_centered(title_rect, 2, palette.text, spec.title);
 
-    if let Some(detail) = step_detail_summary(spec.id, ob) {
-        scene.text(
-            layout.inner_x,
-            layout.detail_y,
-            layout.inner_w,
-            1,
-            palette.text,
-            detail,
-        );
+    let body_rect = PixelRect {
+        x: layout.inner_x,
+        y: layout.body_y,
+        width: layout.inner_w,
+        height: BODY_H_PX,
+    };
+    scene.text_centered(body_rect, 1, palette.text_muted, spec.body);
+
+    if let Some(detail) = detail {
+        let detail_rect = PixelRect {
+            x: layout.inner_x,
+            y: layout.detail_y,
+            width: layout.inner_w,
+            height: DETAIL_H_PX,
+        };
+        scene.text_centered(detail_rect, 1, palette.text, detail);
     }
 
     scene.text_centered(layout.cta, 1, palette.on_accent, spec.cta_label);
@@ -525,7 +551,8 @@ mod tests {
 
             let mut painter = VectorPainter::new(rect.width, rect.height);
             paint_onboarding_card(&mut painter, route, &ob, rect, &palette, accent);
-            let layout = compute_card_layout(rect, spec.cta_label);
+            let has_detail = step_detail_summary(spec.id, &ob).is_some();
+            let layout = compute_card_layout(rect, spec.cta_label, has_detail);
             assert_eq!(layout.card.width, CARD_MAX_W_PX);
             assert_eq!(dot_segment_rects(&layout).len(), DOT_COUNT);
         }

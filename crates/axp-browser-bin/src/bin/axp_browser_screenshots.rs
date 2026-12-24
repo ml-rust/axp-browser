@@ -16,10 +16,17 @@ use axp_browser_engine_core::{
 use axp_browser_net::sha256_hex;
 use axp_browser_shell::{
     ChromeLayout, FixtureKind, RenderedShot, ShowcaseShot, ThemeMode, compute_chrome_layout,
-    render_shot_scaled, showcase_shots, verify_dual_theme_pair,
+    extended_page_shots, render_shot_scaled, showcase_shots, verify_dual_theme_pair,
 };
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Suite {
+    Showcase,
+    Extended,
+    All,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -42,6 +49,10 @@ struct Cli {
     /// HiDPI display scale factor (must be finite and > 0.0).
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
+
+    /// Screenshot suite to render (defaults to `showcase`).
+    #[arg(long, value_enum, default_value_t = Suite::Showcase)]
+    suite: Suite,
 
     /// Optional slug filter; only matching showcase shots are rendered.
     #[arg(long = "filter", alias = "only")]
@@ -302,7 +313,16 @@ fn run(cli: &Cli) -> Result<(), String> {
     fs::create_dir_all(&light_dir).map_err(|e| format!("create light dir: {e}"))?;
 
     let font_bytes = resolve_bundled_orlo_font(None, 400, false);
-    let shots: Vec<ShowcaseShot> = showcase_shots()
+    let all_shots = match cli.suite {
+        Suite::Showcase => showcase_shots(),
+        Suite::Extended => extended_page_shots(),
+        Suite::All => {
+            let mut shots = showcase_shots();
+            shots.extend(extended_page_shots());
+            shots
+        }
+    };
+    let shots: Vec<ShowcaseShot> = all_shots
         .into_iter()
         .filter(|shot| match &cli.filter {
             Some(filter) => shot.slug.contains(filter.as_str()),
@@ -311,7 +331,7 @@ fn run(cli: &Cli) -> Result<(), String> {
         .collect();
 
     if shots.is_empty() {
-        return Err("no showcase shots matched filter".to_owned());
+        return Err("no screenshot shots matched filter".to_owned());
     }
 
     let mut manifest_shots = Vec::with_capacity(shots.len());

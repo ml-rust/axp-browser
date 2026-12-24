@@ -10,14 +10,13 @@ use crate::chrome_paint::render_browser_frame_scaled;
 use crate::chrome_vector::{clamp_scale_factor, scale_rect, scale_u32};
 use crate::error::ShellError;
 use crate::model::ThemeMode;
-use crate::screenshots::spec::{RenderedShot, ShotMetrics, ShowcaseShot};
+use crate::screenshots::spec::{FixtureKind, RenderedShot, ShotMetrics, ShowcaseShot};
 use crate::tokens::{tokens_for_theme, wcag_contrast_ratio};
 
 const MAX_TOP_BAR_PX: u32 = 96;
 const MIN_CANVAS_INSET_PX: u32 = 8;
 const MAX_SHOT_PNG_BYTES: usize = 64 * 1024 * 1024;
 const REDACT_PIXEL: [u8; 4] = [0x18, 0x18, 0x18, 0xFF];
-const MIN_CONTENT_MATCH_RATIO: f64 = 0.90;
 const SPLIT_DIVIDER_MARGIN_PX: u32 = 2;
 const MIN_WCAG_CONTRAST: f64 = 4.5;
 const MAX_DARK_LUMA: f64 = 80.0;
@@ -79,9 +78,12 @@ pub fn render_shot_scaled(
     }
 
     let content_phys = scale_rect(layout.content, s);
-    if let Some((pw, ph, pixels)) = web_pane {
+    if shot.fixture != FixtureKind::None
+        && let Some((pw, ph, pixels)) = web_pane
+    {
         check_web_pane_fidelity(
             shot.slug,
+            shot.min_web_pane_fidelity,
             &layout,
             content_phys,
             phys_w,
@@ -285,6 +287,7 @@ fn verify_redacted_pixels(
 #[allow(clippy::too_many_arguments)]
 fn check_web_pane_fidelity(
     slug: &str,
+    min_fidelity: f64,
     layout: &ChromeLayout,
     content: PixelRect,
     frame_w: u32,
@@ -344,9 +347,9 @@ fn check_web_pane_fidelity(
         )));
     }
     let ratio = matched as f64 / checked as f64;
-    if ratio < MIN_CONTENT_MATCH_RATIO {
+    if ratio < min_fidelity {
         return Err(ShellError::InvalidState(format!(
-            "shot '{slug}' web pane fidelity {ratio:.3} below min {MIN_CONTENT_MATCH_RATIO:.2}"
+            "shot '{slug}' web pane fidelity {ratio:.3} below min {min_fidelity:.2}"
         )));
     }
     Ok(())

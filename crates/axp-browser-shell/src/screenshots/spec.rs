@@ -28,6 +28,8 @@ pub struct ShowcaseShot {
     pub fixture: FixtureKind,
     /// Minimum fraction of total window area that must belong to `layout.content`.
     pub min_viewport_area_ratio: f64,
+    /// Minimum fraction of unoccluded web-pane pixels that must match the fixture buffer.
+    pub min_web_pane_fidelity: f64,
     /// Whether sensitive chrome controls must be masked and verified at `0x181818FF`.
     pub audit_redaction: bool,
     /// Pure builder producing a deterministic `(ShellState, UiInteractionState)` for `theme`.

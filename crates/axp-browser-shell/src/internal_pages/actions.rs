@@ -13,8 +13,13 @@ use crate::chrome::PixelRect;
 use crate::model::{ShellState, SidebarMode, ThemeMode};
 use crate::tokens::derive_tint_rgb;
 
+use crate::exceptions::exception_spec;
+
+use super::library_pages::LIBRARY_ROUTES;
 use super::managers::build_manager_scene;
+use super::onboarding::ONBOARDING_ROUTES;
 use super::render::build_settings_scene;
+use super::settings_specs::SETTINGS_ROUTES;
 use super::sync_settings::{SYNC_SETTINGS_URL, SyncBackendOption};
 use super::welcome::build_welcome_scene;
 use super::widgets::{PageScene, dummy_palette};
@@ -186,7 +191,7 @@ pub fn control_command_for_internal_target(
 /// Return `true` when `url` is a built-in `browsr://` screen rendered by the shell.
 #[must_use]
 pub fn is_internal_url(url: &str) -> bool {
-    matches!(
+    if matches!(
         url,
         WELCOME_URL
             | SETTINGS_URL
@@ -198,7 +203,16 @@ pub fn is_internal_url(url: &str) -> bool {
             | EXTENSIONS_URL
             | CRASHES_URL
             | REPORT_SITE_URL
-    )
+    ) {
+        return true;
+    }
+    let Some(route_id) = url.strip_prefix("browsr://") else {
+        return false;
+    };
+    LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id)
+        || SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id)
+        || exception_spec(route_id).is_some()
+        || ONBOARDING_ROUTES.contains(&route_id)
 }
 
 /// Hit-test a window coordinate `(x, y)` inside an active `browsr://` screen.

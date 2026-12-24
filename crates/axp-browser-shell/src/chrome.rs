@@ -63,12 +63,22 @@ pub fn layout_input_from_shell(state: &ShellState) -> LayoutInput {
 pub fn compute_chrome_layout(state: &ShellState, width: u32, height: u32) -> ChromeLayout {
     let input = layout_input_from_shell(state);
     let mut layout = axp_browser_ui::compute_chrome_layout(&input, width, height);
-    if layout.content.is_non_empty()
+    let pane_bounds = if let Some(dock) = layout.devtools_dock {
+        PixelRect {
+            x: layout.content.x,
+            y: layout.content.y,
+            width: layout.content.width,
+            height: layout.content.height.saturating_sub(dock.height),
+        }
+    } else {
+        layout.content
+    };
+    if pane_bounds.is_non_empty()
         && let Some(tree) = state
             .active_workspace()
             .and_then(|ws| ws.split_layout.as_ref())
     {
-        layout.panes = layout_split_panes(tree, layout.content);
+        layout.panes = layout_split_panes(tree, pane_bounds);
     }
     layout
 }

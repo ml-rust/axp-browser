@@ -438,6 +438,233 @@ pub(crate) fn paint_toast(
     );
 }
 
+const EXC_CARD_MAX_W: u32 = 480;
+const EXC_CARD_MAX_H: u32 = 280;
+const EXC_CARD_PAD_X: u32 = 36;
+const EXC_CARD_PAD_Y: u32 = 32;
+const EXC_BADGE_SIZE: u32 = 48;
+const EXC_ICON_SIZE: f64 = 22.0;
+const EXC_BTN_H: u32 = 38;
+const EXC_BTN_PAD_X: u32 = 20;
+const EXC_BTN_GAP: u32 = 12;
+const EXC_PILL_RADIUS: f64 = 999.0;
+
+struct ExceptionCardLayout {
+    card: PixelRect,
+    badge: PixelRect,
+    inner_x: u32,
+    inner_w: u32,
+    title_y: u32,
+    body_y: u32,
+    primary_btn: PixelRect,
+    secondary_btn: PixelRect,
+}
+
+fn compute_exception_layout(
+    viewport: PixelRect,
+    cta_label: &str,
+    secondary_label: &str,
+) -> ExceptionCardLayout {
+    let card_w = viewport.width.saturating_sub(48).clamp(240, EXC_CARD_MAX_W);
+    let card_h = viewport
+        .height
+        .saturating_sub(48)
+        .clamp(200, EXC_CARD_MAX_H);
+    let card = PixelRect {
+        x: viewport
+            .x
+            .saturating_add(viewport.width.saturating_sub(card_w) / 2),
+        y: viewport
+            .y
+            .saturating_add(viewport.height.saturating_sub(card_h) / 2),
+        width: card_w,
+        height: card_h,
+    };
+    let inner_x = card.x.saturating_add(EXC_CARD_PAD_X);
+    let inner_w = card.width.saturating_sub(EXC_CARD_PAD_X.saturating_mul(2));
+    let badge = PixelRect {
+        x: card
+            .x
+            .saturating_add(card.width.saturating_sub(EXC_BADGE_SIZE) / 2),
+        y: card.y.saturating_add(EXC_CARD_PAD_Y),
+        width: EXC_BADGE_SIZE,
+        height: EXC_BADGE_SIZE,
+    };
+    let title_y = badge.y.saturating_add(EXC_BADGE_SIZE).saturating_add(20);
+    let body_y = title_y
+        .saturating_add(GLYPH_H.saturating_mul(2))
+        .saturating_add(14);
+    let btn_y = card
+        .y
+        .saturating_add(card.height)
+        .saturating_sub(EXC_CARD_PAD_Y.saturating_add(EXC_BTN_H));
+    let primary_w = (measure_text_width(cta_label, 1.0).ceil().max(0.0) as u32)
+        .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
+        .clamp(96, inner_w);
+    let secondary_w = (measure_text_width(secondary_label, 1.0).ceil().max(0.0) as u32)
+        .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
+        .clamp(96, inner_w);
+    let total_btn_w = primary_w
+        .saturating_add(EXC_BTN_GAP)
+        .saturating_add(secondary_w);
+    let start_x = card
+        .x
+        .saturating_add(card.width.saturating_sub(total_btn_w) / 2);
+    let primary_btn = PixelRect {
+        x: start_x,
+        y: btn_y,
+        width: primary_w,
+        height: EXC_BTN_H,
+    };
+    let secondary_btn = PixelRect {
+        x: start_x
+            .saturating_add(primary_w)
+            .saturating_add(EXC_BTN_GAP),
+        y: btn_y,
+        width: secondary_w,
+        height: EXC_BTN_H,
+    };
+    ExceptionCardLayout {
+        card,
+        badge,
+        inner_x,
+        inner_w,
+        title_y,
+        body_y,
+        primary_btn,
+        secondary_btn,
+    }
+}
+
+/// Paint a full centered exception page (icon badge, title, detail copy, and primary/secondary
+/// action buttons) for any [`ExceptionSpec`] route inside `viewport`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_exception_page(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    viewport: PixelRect,
+    scale: f32,
+    spec: ExceptionSpec,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    if phys_w == 0 || phys_h == 0 || buf.is_empty() {
+        return;
+    }
+    let secondary_label = "Go back";
+    let layout = compute_exception_layout(viewport, spec.cta_label, secondary_label);
+    let s = clamp_scale_factor(scale);
+    let radius = f64::from(RADIUS_PANEL_PX);
+
+    let mut painter = VectorPainter::new(phys_w, phys_h);
+    painter.set_scale(s);
+    painter.draw_shadow_stack(layout.card, radius, 0.75);
+    painter.fill_rounded_rect(layout.card, radius, palette.tab_active_bg);
+    painter.stroke_rounded_rect(layout.card, radius, 1.0, palette.divider);
+
+    let badge_tint = [accent[0], accent[1], accent[2], 36];
+    painter.fill_rounded_rect(layout.badge, EXC_PILL_RADIUS, badge_tint);
+    painter.stroke_rounded_rect(layout.badge, EXC_PILL_RADIUS, 1.0, accent);
+    let icon_cx = f64::from(layout.badge.x) + f64::from(layout.badge.width) * 0.5;
+    let icon_cy = f64::from(layout.badge.y) + f64::from(layout.badge.height) * 0.5;
+    draw_icon(
+        &mut painter,
+        spec.icon,
+        icon_cx,
+        icon_cy,
+        EXC_ICON_SIZE,
+        f64::from(ICON_STROKE_PX),
+        accent,
+    );
+
+    painter.fill_rounded_rect(layout.primary_btn, EXC_PILL_RADIUS, accent);
+    painter.fill_rounded_rect(layout.secondary_btn, EXC_PILL_RADIUS, palette.omnibox_bg);
+    painter.stroke_rounded_rect(layout.secondary_btn, EXC_PILL_RADIUS, 1.0, palette.divider);
+    painter.render_into_rgba(buf, phys_w, phys_h);
+
+    let title_args = ToastTextArgs {
+        x: layout.inner_x,
+        y: layout.title_y,
+        max_w: layout.inner_w,
+        scale: s,
+        color: palette.text,
+    };
+    draw_text_rgba_scaled(
+        buf,
+        phys_w,
+        phys_h,
+        scale_u32(title_args.x, s),
+        scale_u32(title_args.y, s),
+        scale_u32(title_args.max_w, s),
+        2.0 * s,
+        title_args.color,
+        spec.title,
+    );
+    draw_toast_text(
+        buf,
+        phys_w,
+        phys_h,
+        ToastTextArgs {
+            x: layout.inner_x,
+            y: layout.body_y,
+            max_w: layout.inner_w,
+            scale: s,
+            color: palette.text_muted,
+        },
+        spec.body,
+    );
+
+    draw_centered_button_label(
+        buf,
+        phys_w,
+        phys_h,
+        layout.primary_btn,
+        s,
+        palette.on_accent,
+        spec.cta_label,
+    );
+    draw_centered_button_label(
+        buf,
+        phys_w,
+        phys_h,
+        layout.secondary_btn,
+        s,
+        palette.text,
+        secondary_label,
+    );
+}
+
+fn draw_centered_button_label(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    rect: PixelRect,
+    scale: f32,
+    color: [u8; 4],
+    label: &str,
+) {
+    let text_w =
+        (measure_text_width(label, 1.0).ceil().max(0.0) as u32).min(rect.width.saturating_sub(8));
+    let x = rect.x.saturating_add(rect.width.saturating_sub(text_w) / 2);
+    let y = rect
+        .y
+        .saturating_add(rect.height.saturating_sub(GLYPH_H) / 2);
+    draw_toast_text(
+        buf,
+        phys_w,
+        phys_h,
+        ToastTextArgs {
+            x,
+            y,
+            max_w: text_w,
+            scale,
+            color,
+        },
+        label,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

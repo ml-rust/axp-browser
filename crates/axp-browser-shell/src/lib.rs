@@ -147,8 +147,8 @@ pub use popovers::{
 pub use rendr_bridge::{ROOT_LAYER_ID, RendrShellCompositor, TOOLBAR_LAYER_ID, WEB_PANE_LAYER_ID};
 pub use route_nav::{RouteNavState, Scope};
 pub use screenshots::{
-    FixtureKind, RenderedShot, ShotMetrics, ShowcaseShot, render_shot, render_shot_scaled,
-    showcase_shots, verify_dual_theme_pair,
+    FixtureKind, RenderedShot, ShotMetrics, ShowcaseShot, extended_page_shots, render_shot,
+    render_shot_scaled, showcase_shots, verify_dual_theme_pair,
 };
 pub use session_journal::{JournalSnapshot, JournalTab, JournalWorkspace, SessionJournal};
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};

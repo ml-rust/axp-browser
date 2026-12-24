@@ -12,7 +12,9 @@ use crate::tokens::{DARK_TOKENS, LIGHT_TOKENS, RADIUS_CONTROL_PX, RADIUS_PANEL_P
 const DIALOG_WIDTH_PX: u32 = 440;
 const DIALOG_MARGIN_PX: u32 = 16;
 const DIALOG_PAD_PX: u32 = 24;
-const TITLE_LINE_H_PX: u32 = 20;
+const TITLE_FONT_PX: f32 = 18.0;
+const BASE_FONT_PX: f32 = 11.0;
+const TITLE_LINE_H_PX: u32 = 26;
 const BODY_LINE_H_PX: u32 = 16;
 const SECTION_GAP_PX: u32 = 12;
 const FIELD_LABEL_H_PX: u32 = 14;
@@ -20,7 +22,8 @@ const FIELD_INPUT_H_PX: u32 = 34;
 const FIELD_ROW_GAP_PX: u32 = 10;
 const BUTTON_H_PX: u32 = 36;
 const BUTTON_GAP_PX: u32 = 10;
-const BUTTON_PAD_X_PX: u32 = 16;
+const BUTTON_PAD_X_PX: u32 = 18;
+const BUTTON_TEXT_VISUAL_H_PX: u32 = 10;
 const CANCEL_LABEL: &str = "Cancel";
 const FOCUS_STROKE_PX: f64 = 2.0;
 
@@ -236,8 +239,8 @@ fn measure_card_height(body_line_count: usize, field_count: usize) -> u32 {
 }
 
 fn button_width(label: &str) -> u32 {
-    (label.chars().count() as u32)
-        .saturating_mul(GLYPH_ADVANCE)
+    let text_w = crate::chrome_font_vector::measure_text_width(label, 1.0).ceil() as u32;
+    text_w
         .saturating_add(BUTTON_PAD_X_PX.saturating_mul(2))
         .max(84)
 }
@@ -525,6 +528,51 @@ impl PaintBuf<'_> {
             text,
         );
     }
+
+    fn label_scaled(
+        &mut self,
+        x: u32,
+        y: u32,
+        max_w: u32,
+        text_scale: f32,
+        color: [u8; 4],
+        text: &str,
+    ) {
+        draw_text_rgba_scaled(
+            self.buf,
+            self.phys_w,
+            self.phys_h,
+            scale_u32(x, self.s),
+            scale_u32(y, self.s),
+            scale_u32(max_w, self.s),
+            self.s * text_scale,
+            color,
+            text,
+        );
+    }
+
+    fn label_centered(&mut self, rect: PixelRect, color: [u8; 4], text: &str) {
+        let text_w = crate::chrome_font_vector::measure_text_width(text, self.s);
+        let rect_x = rect.x as f32 * self.s;
+        let rect_w = rect.width as f32 * self.s;
+        let tx = (rect_x + (rect_w - text_w).max(0.0) * 0.5).round().max(0.0) as u32;
+        let ty = scale_u32(
+            rect.y
+                .saturating_add(rect.height.saturating_sub(BUTTON_TEXT_VISUAL_H_PX) / 2),
+            self.s,
+        );
+        draw_text_rgba_scaled(
+            self.buf,
+            self.phys_w,
+            self.phys_h,
+            tx,
+            ty,
+            rect_w.ceil().max(1.0) as u32,
+            self.s,
+            color,
+            text,
+        );
+    }
 }
 
 fn paint_dialog_text(
@@ -540,10 +588,12 @@ fn paint_dialog_text(
     } else {
         palette.text
     };
-    pb.label(
+    let title_scale = TITLE_FONT_PX / BASE_FONT_PX;
+    pb.label_scaled(
         layout.inner_x,
         layout.title_y,
         layout.inner_w,
+        title_scale,
         title_color,
         spec.title,
     );
@@ -555,28 +605,8 @@ fn paint_dialog_text(
     }
     paint_field_labels(pb, layout, spec.fields, palette);
 
-    let cancel_ty = layout
-        .cancel_btn
-        .y
-        .saturating_add((BUTTON_H_PX.saturating_sub(GLYPH_H)) / 2);
-    pb.label(
-        layout.cancel_btn.x.saturating_add(BUTTON_PAD_X_PX),
-        cancel_ty,
-        layout.cancel_btn.width.saturating_sub(BUTTON_PAD_X_PX),
-        palette.text,
-        CANCEL_LABEL,
-    );
-    let primary_ty = layout
-        .primary_btn
-        .y
-        .saturating_add((BUTTON_H_PX.saturating_sub(GLYPH_H)) / 2);
-    pb.label(
-        layout.primary_btn.x.saturating_add(BUTTON_PAD_X_PX),
-        primary_ty,
-        layout.primary_btn.width.saturating_sub(BUTTON_PAD_X_PX),
-        tokens.on_accent,
-        spec.primary_label,
-    );
+    pb.label_centered(layout.cancel_btn, palette.text, CANCEL_LABEL);
+    pb.label_centered(layout.primary_btn, tokens.on_accent, spec.primary_label);
 }
 
 fn paint_field_labels(

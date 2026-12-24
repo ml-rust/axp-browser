@@ -534,52 +534,6 @@ pub(crate) fn paint_takeover_pill_vector(
     );
 }
 
-pub(crate) fn draw_takeover_labels(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    banner: PixelRect,
-    palette: &ChromePalette,
-    s: f32,
-) {
-    let text_y = banner
-        .y
-        .saturating_add(banner.height.saturating_sub(GLYPH_H) / 2);
-    let max_w = if banner.width >= 120 {
-        banner.width.saturating_sub(116)
-    } else {
-        banner.width.saturating_sub(24)
-    };
-    draw_text_rgba_scaled(
-        buf,
-        cw,
-        ch,
-        scale_u32(banner.x.saturating_add(12), s),
-        scale_u32(text_y, s),
-        scale_u32(max_w, s),
-        s,
-        palette.banner_text,
-        "AGENT ACTIVE",
-    );
-    if banner.width >= 120 && banner.height >= 16 {
-        let pill = takeover_pill_rect(banner);
-        let py = pill
-            .y
-            .saturating_add(pill.height.saturating_sub(GLYPH_H) / 2);
-        draw_text_rgba_scaled(
-            buf,
-            cw,
-            ch,
-            scale_u32(pill.x.saturating_add(12), s),
-            scale_u32(py, s),
-            scale_u32(pill.width.saturating_sub(20), s),
-            s,
-            palette.text,
-            "Take over",
-        );
-    }
-}
-
 fn takeover_pill_rect(banner: PixelRect) -> PixelRect {
     let pill_w = 88u32.min(banner.width.saturating_sub(16));
     let pill_h = banner.height.saturating_sub(6).max(12);

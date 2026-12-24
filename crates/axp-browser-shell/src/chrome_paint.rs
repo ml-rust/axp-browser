@@ -5,10 +5,9 @@ use axp_browser_present::validate_canvas_budget;
 use crate::ai_drawer::draw_ai_drawer;
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout};
 use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
+use crate::chrome_font_vector::measure_text_width;
 use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_overlays::{
-    OverlayPaintCtx, draw_overlays, draw_takeover_labels, paint_takeover_pill_vector,
-};
+use crate::chrome_overlays::{OverlayPaintCtx, draw_overlays, paint_takeover_pill_vector};
 use crate::chrome_overlays_extra::draw_profile_switcher_popover;
 use crate::chrome_sidebar::{draw_sidebar_chrome_labels, paint_sidebar_chrome_vector};
 use crate::chrome_toolbar::{draw_omnibox_labels, paint_omnibox_vector, paint_split_handle_vector};
@@ -256,7 +255,7 @@ fn paint_chrome_vector_pass(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &Over
         s,
     );
     if let Some(banner) = ctx.layout.takeover_banner {
-        draw_takeover_labels(buf, phys_w, phys_h, banner, ctx.palette, s);
+        draw_takeover_banner_labels(buf, phys_w, phys_h, banner, ctx.palette, s);
     }
 }
 
@@ -341,17 +340,76 @@ fn paint_content_and_overlays(
     paint_modal_and_toast(buf, phys_w, phys_h, ctx);
 }
 
+fn popover_anchor_for_menu(active_id: &str, layout: &ChromeLayout) -> (PixelRect, bool, bool) {
+    let non_empty = |r: PixelRect| r.width > 0 && r.height > 0;
+    let right_toolbar_btn = if non_empty(layout.omnibox) {
+        PixelRect {
+            x: layout.window_w.saturating_sub(42),
+            y: layout.omnibox.y.saturating_add(8),
+            width: 30,
+            height: layout.omnibox.height.saturating_sub(16).max(20),
+        }
+    } else if non_empty(layout.settings_button) {
+        layout.settings_button
+    } else {
+        layout.content
+    };
+    let sidebar_header = layout.sidebar.map(|sb| PixelRect {
+        x: sb.x.saturating_add(8),
+        y: sb.y.saturating_add(8),
+        width: sb.width.saturating_sub(16).max(1),
+        height: 32,
+    });
+    match active_id {
+        "profile" | "profilekey" | "routing" => {
+            let anchor = if non_empty(layout.profile_button) {
+                layout.profile_button
+            } else {
+                right_toolbar_btn
+            };
+            (anchor, layout.sidebar.is_some(), false)
+        }
+        "space" | "move" | "folder-menu" | "tab-menu" | "tab-hover" => {
+            let anchor = sidebar_header
+                .or_else(|| non_empty(layout.new_tab_button).then_some(layout.new_tab_button))
+                .unwrap_or(right_toolbar_btn);
+            (anchor, false, false)
+        }
+        "extensions-pop" => {
+            let anchor = if non_empty(layout.layout_toggle_button) {
+                layout.layout_toggle_button
+            } else {
+                right_toolbar_btn
+            };
+            (anchor, false, true)
+        }
+        "identity" | "permission" | "autofill" | "search-options" | "tooltip" => {
+            let anchor = layout
+                .home_button
+                .filter(|&r| non_empty(r))
+                .unwrap_or_else(|| PixelRect {
+                    x: layout.omnibox.x.saturating_add(12),
+                    y: layout.omnibox.y.saturating_add(8),
+                    width: 28,
+                    height: layout.omnibox.height.saturating_sub(16).max(20),
+                });
+            (anchor, false, false)
+        }
+        "menu" | "window-menu" | "submenu" | "page-menu" | "history-pop" | "downloads-pop"
+        | "bookmark-menu" | "zoom" | "share" | "translate" | "agent-pop" => {
+            (right_toolbar_btn, false, true)
+        }
+        _ => (right_toolbar_btn, false, true),
+    }
+}
+
 fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayPaintCtx<'_>) {
     let layout = ctx.layout;
     if ctx.state.popovers.is_open()
         && let Some(active_id) = ctx.state.popovers.active_id()
         && let Some(spec) = crate::popovers::menu_spec(active_id)
     {
-        let anchor_rect = if layout.omnibox.width > 0 && layout.omnibox.height > 0 {
-            layout.omnibox
-        } else {
-            layout.content
-        };
+        let (anchor_rect, open_upward, align_right) = popover_anchor_for_menu(active_id, layout);
         let anchor = crate::popovers::PopoverAnchor {
             x: anchor_rect.x,
             y: anchor_rect.y,
@@ -359,13 +417,14 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
             h: anchor_rect.height,
         };
         let (pop_w, pop_h) = crate::popovers::measure_menu(&spec);
-        let rect = crate::popovers::position_popover(
+        let rect = crate::popovers::position_popover_aligned(
             anchor,
             pop_w,
             pop_h,
             layout.window_w,
             layout.window_h,
-            false,
+            open_upward,
+            align_right,
         );
         crate::popovers::paint_popover_menu(
             buf,
@@ -376,6 +435,71 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
             &spec,
             ctx.state.popovers.selected_idx(),
             ctx.palette,
+        );
+    }
+}
+
+fn draw_takeover_banner_labels(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    banner: PixelRect,
+    palette: &ChromePalette,
+    s: f32,
+) {
+    let font_phys = 11.0 * s;
+    let baseline_y =
+        |r: PixelRect| (r.y as f32 * s) + ((r.height as f32 * s) + font_phys * 0.72) * 0.5;
+    let text_top_y = |r: PixelRect| (baseline_y(r) - font_phys * 0.82).round().max(0.0) as u32;
+
+    let max_w = if banner.width >= 120 {
+        banner.width.saturating_sub(116)
+    } else {
+        banner.width.saturating_sub(24)
+    };
+    draw_text_rgba_scaled(
+        buf,
+        cw,
+        ch,
+        scale_u32(banner.x.saturating_add(12), s),
+        text_top_y(banner),
+        scale_u32(max_w, s),
+        s,
+        palette.banner_text,
+        "AGENT ACTIVE",
+    );
+
+    if banner.width >= 120 && banner.height >= 16 {
+        let pill_w = 88u32.min(banner.width.saturating_sub(16));
+        let pill_h = banner.height.saturating_sub(6).max(12);
+        let pill = PixelRect {
+            x: banner
+                .x
+                .saturating_add(banner.width)
+                .saturating_sub(pill_w.saturating_add(10)),
+            y: banner
+                .y
+                .saturating_add(banner.height.saturating_sub(pill_h) / 2),
+            width: pill_w,
+            height: pill_h,
+        };
+        let label = "Take over";
+        let pill_phys_x = pill.x as f32 * s;
+        let pill_phys_w = pill.width as f32 * s;
+        let label_w = measure_text_width(label, s);
+        let label_x = (pill_phys_x + (pill_phys_w - label_w).max(0.0) * 0.5)
+            .round()
+            .max(0.0) as u32;
+        draw_text_rgba_scaled(
+            buf,
+            cw,
+            ch,
+            label_x,
+            text_top_y(pill),
+            pill_phys_w.ceil().max(1.0) as u32,
+            s,
+            palette.text,
+            label,
         );
     }
 }

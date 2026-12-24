@@ -694,10 +694,23 @@ fn layout_content_panes(input: &LayoutInput, content: PixelRect) -> Vec<(u64, Pi
         return Vec::new();
     }
     if let Some(split) = input.split_panes.as_ref() {
+        let max_x = content.x.saturating_add(content.width);
+        let max_y = content.y.saturating_add(content.height);
         return split
             .iter()
-            .filter(|(_, rect)| rect.is_non_empty())
-            .copied()
+            .filter_map(|(tab_id, rect)| {
+                let x = rect.x.max(content.x);
+                let y = rect.y.max(content.y);
+                let right = rect.x.saturating_add(rect.width).min(max_x);
+                let bottom = rect.y.saturating_add(rect.height).min(max_y);
+                let clamped = PixelRect {
+                    x,
+                    y,
+                    width: right.saturating_sub(x),
+                    height: bottom.saturating_sub(y),
+                };
+                clamped.is_non_empty().then_some((*tab_id, clamped))
+            })
             .collect();
     }
     input

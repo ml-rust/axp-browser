@@ -1,7 +1,7 @@
 //! Popover menu positioning, declarative `map.js` specs, nested stack state, and painting.
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
+use crate::chrome_font::draw_text_rgba_scaled;
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
@@ -25,6 +25,7 @@ pub const POPOVER_MAX_W_PX: u32 = 296;
 const MENU_PAD_PX: u32 = 6;
 const MENU_ROW_H_PX: u32 = 34;
 const MENU_SEP_H_PX: u32 = 9;
+const MENU_TEXT_VISUAL_H_PX: u32 = 10;
 const MENU_ICON_SIZE: f64 = 15.0;
 const MENU_CHEVRON_SIZE: f64 = 14.0;
 const MENU_ICON_OFFSET_X: u32 = 18;
@@ -58,6 +59,19 @@ pub fn position_popover(
     win_h: u32,
     open_upward: bool,
 ) -> PixelRect {
+    position_popover_aligned(anchor, pop_w, pop_h, win_w, win_h, open_upward, false)
+}
+
+/// Position a popover relative to `anchor` with optional right-edge alignment.
+pub(crate) fn position_popover_aligned(
+    anchor: PopoverAnchor,
+    pop_w: u32,
+    pop_h: u32,
+    win_w: u32,
+    win_h: u32,
+    open_upward: bool,
+    align_right: bool,
+) -> PixelRect {
     let margin_x = POPOVER_MARGIN_PX.min(win_w / 2);
     let margin_y = POPOVER_MARGIN_PX.min(win_h / 2);
     let usable_w = win_w.saturating_sub(margin_x.saturating_mul(2));
@@ -68,15 +82,15 @@ pub fn position_popover(
     let max_x = win_w.saturating_sub(margin_x).saturating_sub(w);
     let max_y = win_h.saturating_sub(margin_y).saturating_sub(h);
 
-    let x = if anchor.x.saturating_add(w) <= win_w.saturating_sub(margin_x) {
-        anchor.x.max(margin_x).min(max_x)
-    } else {
+    let x = if align_right || anchor.x.saturating_add(w) > win_w.saturating_sub(margin_x) {
         anchor
             .x
             .saturating_add(anchor.w)
             .saturating_sub(w)
             .max(margin_x)
             .min(max_x)
+    } else {
+        anchor.x.max(margin_x).min(max_x)
     };
 
     let below_y = anchor
@@ -388,7 +402,7 @@ fn draw_popover_labels(
     let inner_x = rect.x.saturating_add(MENU_PAD_PX);
     let inner_w = rect.width.saturating_sub(MENU_PAD_PX.saturating_mul(2));
     let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
-    let text_offset_y = (MENU_ROW_H_PX.saturating_sub(GLYPH_H)) / 2;
+    let text_offset_y = (MENU_ROW_H_PX.saturating_sub(MENU_TEXT_VISUAL_H_PX)) / 2;
 
     for (idx, row) in spec.rows.iter().enumerate() {
         if cursor_y >= rect.y.saturating_add(rect.height) {
