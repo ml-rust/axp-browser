@@ -1758,3 +1758,71 @@ parent.postMessage('childport','*',[C_c.port2]);
     srv_a.abort();
     srv_b.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_cross_origin_parent_javascript_nav_blocked_postmessage_ok() {
+    let (_origin_b, port_b, srv_b) = spawn_http_router_headers(|path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/js_nav_child.html" {
+            let body = r#"<!doctype html><body><script>
+try { parent.location = 'javascript:parent.__pwned=1'; } catch (e) {}
+try { parent.location.href = 'javascript:parent.__pwned=2'; } catch (e) {}
+setTimeout(function() { parent.postMessage('valid-cross-process-msg', '*'); }, 60);
+</script></body>"#;
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body.to_owned(),
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+    let (origin_a, _port_a, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/js_nav_top.html" {
+            let body = format!(
+                r#"<!doctype html><body><script>
+window.__pwned = 0;
+var f = document.createElement('iframe');
+f.src = 'http://localhost:{port_b}/js_nav_child.html';
+document.body.appendChild(f);
+window.addEventListener('message', function(e) {{
+  if (document.getElementById('done')) return;
+  var d = document.createElement('div');
+  d.id = 'done';
+  d.textContent = 'pwned=' + window.__pwned + '|msg=' + e.data;
+  document.body.appendChild(d);
+}});
+setTimeout(function() {{
+  if (document.getElementById('done')) return;
+  var d = document.createElement('div');
+  d.id = 'done';
+  d.textContent = 'TIMEOUT pwned=' + window.__pwned;
+  document.body.appendChild(d);
+}}, 2500);
+</script></body>"#
+            );
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin_a}/js_nav_top.html"), 8, |mode, text| {
+        assert_eq!(
+            text, "pwned=0|msg=valid-cross-process-msg",
+            "{mode}: cross-origin javascript: nav was not blocked or postMessage failed"
+        );
+    })
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}

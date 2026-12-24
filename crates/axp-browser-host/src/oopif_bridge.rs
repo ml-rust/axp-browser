@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
+use crate::oopif_bridge_security::FrameSandboxFlags;
 use crate::process_pool::{
     ProcessSlotId, SiteInstanceKey, SiteProcessPool, normalize_site_origin, origin_from_url,
     schemeful_site,
@@ -122,6 +123,15 @@ pub(super) struct LiveSiteProcess {
     pub(super) child: ChildRendererHandle,
 }
 
+pub(super) struct QueuedPortMessage {
+    pub(super) sender_slot: ProcessSlotId,
+    pub(super) sender_fid: u64,
+    pub(super) sender_port_id: u64,
+    pub(super) payload_json: String,
+    pub(super) transferred_port_ids: Vec<u64>,
+    pub(super) transferred_port_peers: Vec<u64>,
+}
+
 pub(super) struct BridgeState {
     pub(super) profile_id: String,
     pub(super) pool: SiteProcessPool,
@@ -136,10 +146,12 @@ pub(super) struct BridgeState {
     pub(super) parent_origins: HashMap<u64, String>,
     pub(super) parent_urls: HashMap<u64, String>,
     pub(super) parent_pids: HashMap<u64, u32>,
+    pub(super) frame_sandbox_flags: HashMap<u64, FrameSandboxFlags>,
     pub(super) port_owners: HashMap<u64, u64>,
     pub(super) port_peers: HashMap<u64, u64>,
     pub(super) port_in_transit: HashSet<u64>,
-    pub(super) port_queues: HashMap<u64, VecDeque<(String, Vec<u64>, Vec<u64>)>>,
+    pub(super) port_queues: HashMap<u64, VecDeque<QueuedPortMessage>>,
+    pub(super) process_queued_counts: HashMap<ProcessSlotId, usize>,
     next_child_frame_id: u64,
     next_synthetic_pid: u32,
 }
@@ -160,10 +172,12 @@ impl BridgeState {
             parent_origins: HashMap::new(),
             parent_urls: HashMap::new(),
             parent_pids: HashMap::new(),
+            frame_sandbox_flags: HashMap::new(),
             port_owners: HashMap::new(),
             port_peers: HashMap::new(),
             port_in_transit: HashSet::new(),
             port_queues: HashMap::new(),
+            process_queued_counts: HashMap::new(),
             next_child_frame_id: FIRST_OOPIF_FRAME_ID,
             next_synthetic_pid: 50_000,
         }
@@ -377,6 +391,22 @@ impl OopifProcessPoolBridge {
             web_storage: None,
             state: Mutex::new(BridgeState::new(profile_id.into())),
         }
+    }
+
+    /// Record host-authoritative iframe sandbox navigation permissions for `frame_id`.
+    pub async fn set_frame_sandbox(
+        &self,
+        frame_id: u64,
+        sandboxed: bool,
+        allow_top_navigation: bool,
+    ) {
+        self.state.lock().await.frame_sandbox_flags.insert(
+            frame_id,
+            FrameSandboxFlags {
+                sandboxed,
+                allow_top_navigation,
+            },
+        );
     }
 
     /// Ensure the parent main frame is registered in the host [`FrameTree`] and [`SiteProcessPool`].
@@ -598,14 +628,17 @@ impl OopifProcessPoolBridge {
                 )
                 .await;
         }
-        let mut to_route = sibling_updates;
-        to_route.extend(child_outbound);
-        to_route.push(WireCrossProcessMessage::FrameLoaded {
+        let mut host_msgs = sibling_updates;
+        host_msgs.push(WireCrossProcessMessage::FrameLoaded {
             parent_frame_id,
             child_frame_id,
             iframe_slot,
         });
-        self.route_cross_process_messages(child_frame_id, to_route)
+        if !child_outbound.is_empty() {
+            self.route_cross_process_messages_from_slot(slot_id, child_frame_id, child_outbound)
+                .await;
+        }
+        self.route_host_synthesized_messages(child_frame_id, host_msgs)
             .await;
         Ok(Some(binding))
     }
@@ -767,9 +800,12 @@ impl OopifProcessPoolBridge {
             state.parent_origins.clear();
             state.parent_urls.clear();
             state.parent_pids.clear();
+            state.frame_sandbox_flags.clear();
             state.port_owners.clear();
+            state.port_peers.clear();
             state.port_in_transit.clear();
             state.port_queues.clear();
+            state.process_queued_counts.clear();
             state.pool = SiteProcessPool::new();
             state.frame_tree = FrameTree::default();
             state.policy = ChildProcessSecurityPolicy::new();

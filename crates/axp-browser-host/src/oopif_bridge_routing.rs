@@ -9,13 +9,17 @@ use axp_browser_ipc::{
 
 use crate::adapter::{CaptureResult, InputResult};
 use crate::error::HostError;
-use crate::process_pool::{SiteInstanceKey, origin_from_url, schemeful_site};
+use crate::process_pool::{ProcessSlotId, SiteInstanceKey, origin_from_url, schemeful_site};
 use crate::socket_adapter::SocketPairAdapter;
 use crate::spawn::spawn_renderer_child_with_profile_and_storage;
 
 use super::oopif_bridge::{
     BridgeState, LiveSiteProcess, OopifFrameBinding, OopifProcessPoolBridge, build_frame_entry,
     filter_cross_site_referrer,
+};
+use super::oopif_bridge_security::{
+    MAX_QUEUED_MESSAGES_PER_PROCESS, PreparedDelivery, process_slot_for_frame,
+    release_queued_for_slot, validate_and_prepare_delivery,
 };
 
 struct ChildPlacementCtx {
@@ -104,15 +108,74 @@ impl OopifProcessPoolBridge {
         if messages.is_empty() {
             return;
         }
-        let mut queue: VecDeque<(u64, WireCrossProcessMessage)> =
-            messages.into_iter().map(|m| (source_frame_id, m)).collect();
+        let sender_slot = {
+            let state = self.state.lock().await;
+            process_slot_for_frame(&state, source_frame_id)
+        };
+        let Some(sender_slot) = sender_slot else {
+            return;
+        };
+        self.route_cross_process_messages_from_slot(sender_slot, source_frame_id, messages)
+            .await;
+    }
+
+    /// Route outbound [`WireCrossProcessMessage`]s received from `sender_slot`,
+    /// enforcing that `source_frame_id` is hosted in `sender_slot` and applying all
+    /// host security and quota checks.
+    pub async fn route_cross_process_messages_from_slot(
+        &self,
+        sender_slot: ProcessSlotId,
+        source_frame_id: u64,
+        messages: Vec<WireCrossProcessMessage>,
+    ) {
+        if messages.is_empty() {
+            return;
+        }
+        let mut queue: VecDeque<(ProcessSlotId, u64, WireCrossProcessMessage)> = messages
+            .into_iter()
+            .take(MAX_QUEUED_MESSAGES_PER_PROCESS)
+            .map(|m| (sender_slot, source_frame_id, m))
+            .collect();
+        self.drain_cross_process_queue(&mut queue, false).await;
+    }
+
+    /// Deliver host-synthesized control messages (`FrameLoaded`, `TreeChanged`, `Resize`).
+    pub(super) async fn route_host_synthesized_messages(
+        &self,
+        source_frame_id: u64,
+        messages: Vec<WireCrossProcessMessage>,
+    ) {
+        if messages.is_empty() {
+            return;
+        }
+        let sender_slot = {
+            let state = self.state.lock().await;
+            process_slot_for_frame(&state, source_frame_id)
+        };
+        let Some(sender_slot) = sender_slot else {
+            return;
+        };
+        let mut queue: VecDeque<(ProcessSlotId, u64, WireCrossProcessMessage)> = messages
+            .into_iter()
+            .map(|m| (sender_slot, source_frame_id, m))
+            .collect();
+        self.drain_cross_process_queue(&mut queue, true).await;
+    }
+
+    async fn drain_cross_process_queue(
+        &self,
+        queue: &mut VecDeque<(ProcessSlotId, u64, WireCrossProcessMessage)>,
+        is_host_synthesized: bool,
+    ) {
         let mut hops = 0usize;
-        while let Some((sender_fid, msg)) = queue.pop_front() {
-            if hops >= 1024 {
+        while let Some((sender_slot, sender_fid, msg)) = queue.pop_front() {
+            if hops >= MAX_QUEUED_MESSAGES_PER_PROCESS {
                 break;
             }
             hops = hops.saturating_add(1);
-            let delivery = self.prepare_cross_process_delivery(sender_fid, msg).await;
+            let delivery = self
+                .prepare_cross_process_delivery(sender_slot, sender_fid, msg, is_host_synthesized)
+                .await;
             let Some((adapter, target_fid, stamped, follow_up_ports)) = delivery else {
                 continue;
             };
@@ -123,128 +186,38 @@ impl OopifProcessPoolBridge {
                 let drained = self
                     .complete_transferred_ports(target_fid, &follow_up_ports)
                     .await;
-                for (q_fid, q_msg) in drained {
-                    queue.push_back((q_fid, q_msg));
+                for item in drained {
+                    if queue.len() >= MAX_QUEUED_MESSAGES_PER_PROCESS {
+                        break;
+                    }
+                    queue.push_back(item);
                 }
             }
         }
     }
 
-    async fn prepare_cross_process_delivery(
+    pub(super) async fn prepare_cross_process_delivery(
         &self,
+        sender_slot: ProcessSlotId,
         sender_fid: u64,
         msg: WireCrossProcessMessage,
-    ) -> Option<(SocketPairAdapter, u64, WireCrossProcessMessage, Vec<u64>)> {
+        is_host_synthesized: bool,
+    ) -> Option<PreparedDelivery> {
         let mut state = self.state.lock().await;
-        let auth_origin = state
-            .bindings
-            .get(&sender_fid)
-            .map(|b| b.origin.clone())
-            .or_else(|| state.parent_origins.get(&sender_fid).cloned())
-            .unwrap_or_else(|| "null".to_owned());
-        match msg {
-            WireCrossProcessMessage::PostMessage {
-                target_frame_id,
-                source_frame_id: _,
-                target_origin,
-                payload_json,
-                port_ids,
-                port_peers,
-                ..
-            } => {
-                for (idx, &pid) in port_ids.iter().enumerate() {
-                    let peer_id = port_peers.get(idx).copied().unwrap_or(0);
-                    mark_port_in_transit(&mut state, pid, peer_id, sender_fid);
-                }
-                let (adapter, remote_fid) = state.adapter_for_frame(target_frame_id)?;
-                Some((
-                    adapter,
-                    remote_fid,
-                    WireCrossProcessMessage::PostMessage {
-                        target_frame_id,
-                        source_frame_id: sender_fid,
-                        source_origin: auth_origin,
-                        target_origin,
-                        payload_json,
-                        port_ids: port_ids.clone(),
-                        port_peers,
-                    },
-                    port_ids,
-                ))
-            }
-            WireCrossProcessMessage::PortMessage {
-                port_id,
-                peer_id,
-                payload_json,
-                transferred_port_ids,
-                transferred_port_peers,
-            } => {
-                register_port_pair(&mut state, port_id, peer_id);
-                let resolved_peer = state
-                    .port_peers
-                    .get(&port_id)
-                    .copied()
-                    .filter(|&p| p != 0)
-                    .unwrap_or(peer_id);
-                if resolved_peer == 0 {
-                    return None;
-                }
-                for (idx, &pid) in transferred_port_ids.iter().enumerate() {
-                    let t_peer = transferred_port_peers.get(idx).copied().unwrap_or(0);
-                    mark_port_in_transit(&mut state, pid, t_peer, sender_fid);
-                }
-                if state.port_in_transit.contains(&resolved_peer) {
-                    state
-                        .port_queues
-                        .entry(resolved_peer)
-                        .or_default()
-                        .push_back((payload_json, transferred_port_ids, transferred_port_peers));
-                    return None;
-                }
-                let owner_fid = state.port_owners.get(&resolved_peer).copied()?;
-                let (adapter, remote_fid) = state.adapter_for_frame(owner_fid)?;
-                Some((
-                    adapter,
-                    remote_fid,
-                    WireCrossProcessMessage::PortMessage {
-                        port_id: resolved_peer,
-                        peer_id: port_id,
-                        payload_json,
-                        transferred_port_ids: transferred_port_ids.clone(),
-                        transferred_port_peers,
-                    },
-                    transferred_port_ids,
-                ))
-            }
-            WireCrossProcessMessage::FrameLoaded {
-                parent_frame_id, ..
-            } => {
-                let (adapter, remote_fid) = state.adapter_for_frame(parent_frame_id)?;
-                Some((adapter, remote_fid, msg, Vec::new()))
-            }
-            WireCrossProcessMessage::Navigate {
-                target_frame_id, ..
-            }
-            | WireCrossProcessMessage::Focus { target_frame_id }
-            | WireCrossProcessMessage::Blur { target_frame_id }
-            | WireCrossProcessMessage::Close { target_frame_id }
-            | WireCrossProcessMessage::TreeChanged {
-                target_frame_id, ..
-            }
-            | WireCrossProcessMessage::Resize {
-                target_frame_id, ..
-            } => {
-                let (adapter, remote_fid) = state.adapter_for_frame(target_frame_id)?;
-                Some((adapter, remote_fid, msg, Vec::new()))
-            }
-        }
+        validate_and_prepare_delivery(
+            &mut state,
+            sender_slot,
+            sender_fid,
+            msg,
+            is_host_synthesized,
+        )
     }
 
     async fn complete_transferred_ports(
         &self,
         new_owner_fid: u64,
         port_ids: &[u64],
-    ) -> Vec<(u64, WireCrossProcessMessage)> {
+    ) -> Vec<(ProcessSlotId, u64, WireCrossProcessMessage)> {
         let mut state = self.state.lock().await;
         let mut out = Vec::new();
         for &pid in port_ids {
@@ -254,16 +227,17 @@ impl OopifProcessPoolBridge {
             state.port_in_transit.remove(&pid);
             state.port_owners.insert(pid, new_owner_fid);
             if let Some(q) = state.port_queues.remove(&pid) {
-                let sender_peer_id = state.port_peers.get(&pid).copied().unwrap_or(0);
-                for (payload_json, transferred_port_ids, transferred_port_peers) in q {
+                for queued in q {
+                    release_queued_for_slot(&mut state, queued.sender_slot);
                     out.push((
-                        new_owner_fid,
+                        queued.sender_slot,
+                        queued.sender_fid,
                         WireCrossProcessMessage::PortMessage {
-                            port_id: sender_peer_id,
+                            port_id: queued.sender_port_id,
                             peer_id: pid,
-                            payload_json,
-                            transferred_port_ids,
-                            transferred_port_peers,
+                            payload_json: queued.payload_json,
+                            transferred_port_ids: queued.transferred_port_ids,
+                            transferred_port_peers: queued.transferred_port_peers,
                         },
                     ));
                 }
@@ -280,7 +254,7 @@ impl OopifProcessPoolBridge {
         advance_ms: u64,
         run_raf: bool,
     ) {
-        let children: Vec<(u64, u64, SocketPairAdapter)> = {
+        let children: Vec<(ProcessSlotId, u64, u64, SocketPairAdapter)> = {
             let state = self.state.lock().await;
             state
                 .bindings
@@ -293,11 +267,11 @@ impl OopifProcessPoolBridge {
                 })
                 .filter_map(|b| {
                     let (adapter, target_fid) = state.adapter_and_target_for_binding(b)?;
-                    Some((b.child_frame_id, target_fid, adapter))
+                    Some((b.slot_id, b.child_frame_id, target_fid, adapter))
                 })
                 .collect()
         };
-        for (child_fid, target_fid, adapter) in children {
+        for (slot_id, child_fid, target_fid, adapter) in children {
             if let Ok(tick) = adapter
                 .tick_frame_single_process(target_fid, advance_ms, run_raf)
                 .await
@@ -320,7 +294,8 @@ impl OopifProcessPoolBridge {
                     }
                 }
                 if !tick.outbound_cross_process_messages.is_empty() {
-                    self.route_cross_process_messages(
+                    self.route_cross_process_messages_from_slot(
+                        slot_id,
                         child_fid,
                         tick.outbound_cross_process_messages,
                     )
@@ -533,13 +508,19 @@ impl OopifProcessPoolBridge {
                 },
             );
         }
-        let mut to_route = child_outbound;
-        to_route.push(WireCrossProcessMessage::FrameLoaded {
-            parent_frame_id: parent_child_fid,
-            child_frame_id: gc_fid,
-            iframe_slot,
-        });
-        self.route_cross_process_messages(gc_fid, to_route).await;
+        if !child_outbound.is_empty() {
+            self.route_cross_process_messages_from_slot(slot_id, gc_fid, child_outbound)
+                .await;
+        }
+        self.route_host_synthesized_messages(
+            gc_fid,
+            vec![WireCrossProcessMessage::FrameLoaded {
+                parent_frame_id: parent_child_fid,
+                child_frame_id: gc_fid,
+                iframe_slot,
+            }],
+        )
+        .await;
     }
 
     async fn resolve_grandchild_target(
@@ -670,24 +651,5 @@ impl OopifProcessPoolBridge {
             .send_input_single_process(target.1, event)
             .await
             .map(Some)
-    }
-}
-
-fn register_port_pair(state: &mut BridgeState, pid: u64, peer_id: u64) {
-    if pid != 0 && peer_id != 0 {
-        state.port_peers.entry(pid).or_insert(peer_id);
-        state.port_peers.entry(peer_id).or_insert(pid);
-    }
-}
-
-fn mark_port_in_transit(state: &mut BridgeState, pid: u64, peer_id: u64, sender_fid: u64) {
-    if pid != 0 {
-        register_port_pair(state, pid, peer_id);
-        state.port_owners.entry(pid).or_insert(sender_fid);
-        let resolved_peer = state.port_peers.get(&pid).copied().unwrap_or(peer_id);
-        if resolved_peer != 0 {
-            state.port_owners.entry(resolved_peer).or_insert(sender_fid);
-        }
-        state.port_in_transit.insert(pid);
     }
 }

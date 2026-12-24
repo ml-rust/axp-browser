@@ -26,6 +26,7 @@ mod multi_process_adapter;
 mod oopif;
 mod oopif_bridge;
 mod oopif_bridge_routing;
+mod oopif_bridge_security;
 mod os_keyring;
 mod permissions;
 mod process_pool;
@@ -129,6 +130,10 @@ pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
 pub use oopif_bridge::{
     CRASHED_SITE_ERROR_HTML, CrashedOopifSlot, OopifFrameBinding, OopifProcessPoolBridge,
     OopifRouteDecision, classify_child_frame_site,
+};
+pub use oopif_bridge_security::{
+    MAX_CROSS_PROCESS_PAYLOAD_BYTES, MAX_PORTS_PER_MESSAGE, MAX_PORTS_PER_PROCESS,
+    MAX_QUEUED_MESSAGES_PER_PROCESS,
 };
 pub use os_keyring::{FallbackVaultKeyring, KeyringBackend, KeyringManager, OsKeyringBackend};
 pub use permissions::{AgentGrantBroker, SitePermissionBroker, StoredPermission};
