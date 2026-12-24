@@ -102,6 +102,21 @@ fn ensure_remote_window_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
+/// Remove cached `RemoteWindow` proxy entries for torn-down `frame_ids` so GC can reclaim them.
+pub(crate) fn evict_remote_windows(vm: &mut Vm, frame_ids: &[u64]) {
+    if frame_ids.is_empty() {
+        return;
+    }
+    let Some(root) = get_vm_data::<RemoteWindowCacheRoot>(vm).map(|r| r.0) else {
+        return;
+    };
+    if let Some(cache) = vm.host_data_mut::<RemoteWindowCache>(root) {
+        for fid in frame_ids {
+            cache.proxies.remove(fid);
+        }
+    }
+}
+
 /// Return the canonical `WindowProxy` for `frame_id` in this agent.
 ///
 /// Guarantees `===` identity across navigations because the proxy is keyed only by `frame_id`
@@ -696,6 +711,15 @@ mod tests {
         )));
         install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
         (realm, state)
+    }
+
+    #[test]
+    fn remote_window_eviction_clears_cache_entries() {
+        let (mut realm, _state) = test_realm();
+        let p1 = get_or_create_remote_window(realm.vm_mut(), 42).unwrap();
+        evict_remote_windows(realm.vm_mut(), &[42]);
+        let p2 = get_or_create_remote_window(realm.vm_mut(), 42).unwrap();
+        assert_ne!(p1, p2);
     }
 
     #[test]

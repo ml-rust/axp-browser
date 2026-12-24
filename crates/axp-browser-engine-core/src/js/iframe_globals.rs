@@ -127,21 +127,34 @@ fn cleanup_child_frame_state_inner(vm: &mut Vm, doc_id: u32, keep_window_proxy: 
     clear_doc_custom_elements(vm, doc_id);
     crate::js::history::evict_doc_history(vm, doc_id);
     crate::js::dom_extras::evict_doc_inline_scripts(vm, doc_id);
-    let _ = with_bridge(vm, |state| {
+    let removed_fids = with_bridge(vm, |state| {
         state.dom_indices.remove(&Some(doc_id));
         state
             .element_namespaces
             .retain(|(d, _, _), _| *d != Some(doc_id));
         if !keep_window_proxy {
             let removed = state.frame_tree.remove_doc(doc_id);
-            state.removed_frame_ids.extend(removed);
+            state.removed_frame_ids.extend(removed.iter().copied());
+            removed
+        } else {
+            Vec::new()
         }
-    });
+    })
+    .unwrap_or_default();
+    if !removed_fids.is_empty() {
+        crate::js::remote_window::evict_remote_windows(vm, &removed_fids);
+    }
     let removed_window = if let Some(store) = child_window_store_mut(vm) {
         let win = store.windows.remove(&doc_id).map(|(_, h)| h);
         let proxy = if keep_window_proxy {
             None
         } else {
+            store.onload_handlers.remove(&doc_id);
+            store.onerror_handlers.remove(&doc_id);
+            store.listeners.retain(|&(d, _), _| d != doc_id);
+            store
+                .executed_script_counts
+                .retain(|&(d, _), _| d != doc_id);
             store.window_proxies.remove(&doc_id).map(|(_, h)| h)
         };
         store.documents.remove(&doc_id);
