@@ -2343,3 +2343,51 @@ window.addEventListener('message', function(e) {{
     srv_b.abort();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[ignore = "ecmar plan 15 replaces extract_top_level_decls for top-level let bindings across sibling iframes"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_u_g_second_top_level_let_sibling_iframes() {
+    let u_g_html = r#"<!doctype html><title>PT</title><body><script>
+var P_o=[];function D(x){if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}
+var a=location.search.slice(1),n=0;window.addEventListener('message',function(e){if(typeof e.data!='string'||e.data[0]!='R')return;P_o.push(e.data);if(++n==2)setTimeout(function(){D(P_o.join('\n')+'\nPARENT '+['g_var','g_impl','g_win','g_des','g_arr','g_fn','g_asi','g_ev','g_blk','g_for','g_let'].map(k=>k+':'+(0,eval)('typeof '+k)).join(' ')+' push='+[].zz+' onmsg='+typeof window.onmessage)},100)});
+['A','B'].forEach(function(i){var f=document.createElement('iframe');f.src='http://'+a+'/u_c.html?'+i;document.body.appendChild(f)});setTimeout(()=>D('TIMEOUT '+P_o.join()),6000);
+</script>"#;
+    let u_c_html = r#"<!doctype html><body><script>
+var g_id=location.search.slice(1);
+var g_var=g_id;g_impl=g_id;window.g_win=g_id;var {g_des}={g_des:g_id};var [g_arr]=[g_id];function g_fn(){return g_id}
+var g_r=/[{]/, g_asi=g_id
+g_impl2=g_id
+;(0,eval)('var g_ev="'+g_id+'"');if(true){var g_blk=g_id}for(var g_for=g_id;false;);let g_let=g_id;Array.prototype.zz=g_id;Object.prototype.toString.call(1);
+onmessage=function(){};
+setTimeout(function(){var bad=[];['g_id','g_var','g_impl','g_win','g_des','g_arr','g_asi','g_impl2','g_ev','g_blk','g_for'].forEach(function(k){var v;try{v=(0,eval)(k)}catch(e){v=e.name}if(v!==location.search.slice(1))bad.push(k+'='+v)});if(g_fn()!=location.search.slice(1))bad.push('fn');if(g_let!=location.search.slice(1))bad.push('let='+g_let);if([].zz!=location.search.slice(1))bad.push('proto='+[].zz);
+parent.postMessage('R '+location.search.slice(1)+' wrong: '+(bad.join(' ')||'none'),'*')},300);
+</script>"#;
+    let (origin, port, srv) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        let body = match p {
+            "/u_g.html" => u_g_html.to_owned(),
+            "/u_c.html" => u_c_html.to_owned(),
+            _ => return ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        };
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            body,
+        )
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin}/u_g.html?127.0.0.1:{port}"), 12, |mode, out| {
+        assert!(
+            out.contains("R A wrong: none") && out.contains("R B wrong: none"),
+            "{mode}: expected both sibling iframes to isolate globals including let, got:\n{out}"
+        );
+        assert!(
+            out.contains("PARENT g_var:undefined g_impl:undefined g_win:undefined g_des:undefined g_arr:undefined g_fn:undefined g_asi:undefined g_ev:undefined g_blk:undefined g_for:undefined g_let:undefined"),
+            "{mode}: expected parent globals unaffected, got:\n{out}"
+        );
+    })
+    .await;
+
+    srv.abort();
+}
