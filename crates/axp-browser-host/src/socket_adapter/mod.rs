@@ -5,6 +5,7 @@ mod bench;
 mod input;
 mod net_bridge;
 mod observe;
+mod oopif;
 mod storage;
 mod url_util;
 mod wire_codec;

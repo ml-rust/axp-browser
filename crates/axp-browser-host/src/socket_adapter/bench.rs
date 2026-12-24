@@ -130,6 +130,7 @@ impl SocketPairAdapter {
         advance_ms: u64,
         run_raf: bool,
     ) -> Result<TickFrameOutcome, HostError> {
+        self.reap_crashed_oopif_children(frame_id).await;
         let reply = self
             .call(HostToRenderer::TickFrame {
                 frame_id,
@@ -510,6 +511,28 @@ impl SocketPairAdapter {
                 .map(str::to_owned)
                 .or_else(|| super::net_bridge::resolve_subresource_url(base_url, &item.raw_url));
             if let Some(child_url) = effective {
+                if let Some(bridge) = self.oopif_bridge.as_ref() {
+                    let tab_id = self.frame_tab_id(frame_id).await;
+                    let html = std::str::from_utf8(&item.body).unwrap_or("");
+                    if Box::pin(bridge.route_and_commit_child(
+                        tab_id,
+                        frame_id,
+                        base_url,
+                        &item.raw_url,
+                        &child_url,
+                        html,
+                    ))
+                    .await
+                    .is_err()
+                    {
+                        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                        let mut h = build_subresource_headers(item, frame_id);
+                        h.push(("content-type".to_owned(), "text/html".to_owned()));
+                        let body = crate::oopif_bridge::CRASHED_SITE_ERROR_HTML.as_bytes();
+                        let _ = self.push_subresource_with_headers(sid, 200, h, body).await;
+                        return true;
+                    }
+                }
                 let child_seed = self.load_child_local_storage_seed(base_url, &child_url);
                 if !child_seed.is_empty()
                     && let Ok(encoded) = serde_json::to_string(&child_seed)

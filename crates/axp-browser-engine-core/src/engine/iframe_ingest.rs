@@ -11,6 +11,35 @@ use super::bench::PendingScriptEntry;
 use super::frame_state::FrameState;
 use super::subresource_ingest::{resolve_url_against_base, strip_url_fragment};
 
+/// Replace matching iframe slots with a static, sandboxed crashed-site error document.
+pub(super) fn replace_crashed_iframe_slots(
+    frame: &mut FrameState,
+    matching_slots: &[(u32, u32, String, Option<String>)],
+    effective_base_url: &str,
+    html: &str,
+) {
+    let dom = crate::dom::parse_html_chunked(html);
+    for &(iframe_slot, generation, _, _) in matching_slots {
+        for (_, agent) in frame.agent_pool.iter_mut() {
+            agent.docs.retain(|_, doc| doc.iframe_slot != iframe_slot);
+        }
+        frame.child_frames.insert(
+            iframe_slot,
+            crate::js::ChildFrameDoc {
+                dom: dom.clone(),
+                url: effective_base_url.to_owned(),
+                generation,
+                loaded: true,
+                write_buf: String::new(),
+                opaque_origin: true,
+                allow_scripts: false,
+                inherited_origin_url: None,
+            },
+        );
+        frame.pending_iframes.remove(&iframe_slot);
+    }
+}
+
 /// Collect connected `<iframe src>` slots in `frame` matching `resolved_no_frag` or `raw_no_frag`.
 pub(super) fn collect_matching_iframe_slots(
     frame: &FrameState,

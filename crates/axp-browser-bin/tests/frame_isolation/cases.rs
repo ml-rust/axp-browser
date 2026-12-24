@@ -759,3 +759,134 @@ window.addEventListener('message', function(e) {{
         q.text
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_kill_child_process_shows_error_doc_and_parent_survives() {
+    use std::path::PathBuf;
+
+    use axp_browser_host::{ChildRendererConfig, OopifProcessPoolBridge, spawn_renderer_child};
+    use axp_browser_net::CookieJar;
+
+    let (_child_origin_ip, child_port, srv_child) = spawn_http_router_headers(|_path, _req| {
+        (
+            "200 OK".to_owned(),
+            vec![("Content-Type".to_owned(), "text/html".to_owned())],
+            "<!doctype html><body><div id='child-ok'>CHILD_LOADED</div></body>".to_owned(),
+        )
+    })
+    .await;
+    let child_url = format!("http://localhost:{child_port}/child.html");
+    let child_url_for_parent = child_url.clone();
+    let (parent_origin, _parent_port, srv_parent) =
+        spawn_http_router_headers(move |_path, _req| {
+            let body = format!(
+                "<!doctype html><body><div id='alive'>PARENT_ALIVE</div><iframe id='ch' src='{child_url_for_parent}'></iframe><script>setTimeout(function(){{document.getElementById('alive').textContent='PARENT_TICKED';}},20);</script></body>"
+            );
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        })
+        .await;
+
+    let config = ChildRendererConfig {
+        binary: PathBuf::from(env!("CARGO_BIN_EXE_axp-browser")),
+        sandbox: false,
+        allow_degraded_sandbox: false,
+        allow_jit: false,
+        open_timeout: Duration::from_secs(10),
+        allow_loopback: true,
+        proxy_url: None,
+        browser_headers: false,
+    };
+    let cookie_jar = Arc::new(std::sync::Mutex::new(CookieJar::new()));
+    let bridge = Arc::new(OopifProcessPoolBridge::new(
+        "default",
+        config.clone(),
+        cookie_jar,
+        None,
+    ));
+    let (adapter, mut parent_child) = spawn_renderer_child(&config)
+        .await
+        .expect("spawn parent renderer-child");
+    let adapter = adapter.with_oopif_bridge(Arc::clone(&bridge));
+    let parent_pid = parent_child.pid();
+
+    let nav = adapter
+        .open_url(1, &format!("{parent_origin}/parent.html"))
+        .await
+        .expect("open parent");
+    let parent_fid = nav.frame_id;
+    let _ = adapter.drain_subresources(parent_fid, Vec::new()).await;
+
+    let bindings = bridge.child_bindings_for_parent(parent_fid).await;
+    assert_eq!(bindings.len(), 1, "expected one cross-site OOPIF binding");
+    let binding = &bindings[0];
+    assert_ne!(
+        binding.renderer_pid, parent_pid,
+        "cross-site child iframe must run in a distinct OS PID"
+    );
+    assert!(
+        bridge
+            .slot_for_oopif_frame(binding.child_frame_id)
+            .await
+            .is_some(),
+        "OOPIF frame must be tracked in SiteProcessPool"
+    );
+
+    let kill_status = std::process::Command::new("kill")
+        .arg("-9")
+        .arg(binding.renderer_pid.to_string())
+        .status()
+        .expect("send SIGKILL to child renderer");
+    assert!(kill_status.success(), "kill -9 failed on child renderer");
+
+    // Wait briefly for the kernel to reap/mark exit status, then tick the parent frame.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = adapter
+        .tick_frame(parent_fid, 50)
+        .await
+        .expect("parent tick_frame after child SIGKILL");
+
+    assert!(
+        parent_child
+            .try_exited_status()
+            .expect("check parent exit")
+            .is_none(),
+        "parent renderer PID must remain alive after child crash"
+    );
+    let alive = adapter
+        .query_selector_text(parent_fid, "#alive")
+        .await
+        .expect("parent query after child crash");
+    assert!(
+        alive.found && alive.text.as_deref() == Some("PARENT_TICKED"),
+        "parent page must keep running and ticking timers, got {alive:?}"
+    );
+    let after_bindings = bridge.child_bindings_for_parent(parent_fid).await;
+    assert!(
+        after_bindings[0].crashed,
+        "killed child binding must be marked crashed"
+    );
+    assert!(
+        bridge
+            .slot_for_oopif_frame(binding.child_frame_id)
+            .await
+            .is_none(),
+        "crashed child slot must be removed from SiteProcessPool"
+    );
+    let crashed_matches = adapter
+        .find(parent_fid, "Site process crashed", 10)
+        .await
+        .expect("find crashed error doc in parent");
+    assert!(
+        !crashed_matches.is_empty(),
+        "parent iframe slot must render Site process crashed error document"
+    );
+
+    bridge.terminate_all().await;
+    let _ = parent_child.kill_now();
+    srv_parent.abort();
+    srv_child.abort();
+}

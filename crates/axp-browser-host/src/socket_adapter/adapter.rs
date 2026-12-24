@@ -89,6 +89,7 @@ pub struct SocketPairAdapter {
     pub(super) fetch_https: bool,
     pub(super) profile_id: String,
     pub(super) web_storage: Option<Arc<PartitionedStorage>>,
+    pub(crate) oopif_bridge: Option<Arc<crate::oopif_bridge::OopifProcessPoolBridge>>,
     pub(super) in_flight_fetches:
         Arc<std::sync::Mutex<HashMap<(u64, u64), tokio::task::AbortHandle>>>,
     pub(super) frame_fetch_limiters:
@@ -195,6 +196,7 @@ impl SocketPairAdapter {
             fetch_https,
             profile_id: "default".to_owned(),
             web_storage: None,
+            oopif_bridge: None,
             in_flight_fetches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             frame_fetch_limiters: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
@@ -458,7 +460,7 @@ impl SocketPairAdapter {
         }
     }
 
-    async fn record_frame_nav(&self, nav: &NavigatedState) {
+    pub(super) async fn record_frame_nav(&self, nav: &NavigatedState) {
         self.cancel_all_fetches_sync(nav.frame_id);
         let origin = parse_origin(&nav.url);
         let mut committed_origins = std::collections::HashSet::new();

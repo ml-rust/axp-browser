@@ -8,37 +8,7 @@ use axp_browser_net::PartitionedStorage;
 
 use super::adapter::{LOCAL_STORAGE_KEY, SocketPairAdapter};
 use super::net_bridge::{format_origin, parse_origin};
-
-/// Derive the schemeful site (`<scheme>://<eTLD+1>`) used to partition disk storage.
-pub(super) fn schemeful_site(raw: &str) -> String {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return "null".to_owned();
-    };
-    let Some(host_str) = parsed.host_str() else {
-        return "null".to_owned();
-    };
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    let host = host_str.trim_end_matches('.').to_ascii_lowercase();
-    let is_ip = matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)));
-    if is_ip || host == "localhost" || !host.contains('.') {
-        return format!("{scheme}://{host}");
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 {
-        return format!("{scheme}://{host}");
-    }
-    let mut suffix_start = labels.len() - 1;
-    for idx in (1..labels.len()).rev() {
-        let candidate = labels[idx..].join(".");
-        if axp_browser_net::is_public_suffix(&candidate) {
-            suffix_start = idx;
-        } else {
-            break;
-        }
-    }
-    let start = suffix_start.saturating_sub(1);
-    format!("{scheme}://{}", labels[start..].join("."))
-}
+pub(super) use crate::process_pool::schemeful_site;
 
 impl SocketPairAdapter {
     fn partition_key(&self, top_url: &str) -> String {

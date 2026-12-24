@@ -446,6 +446,19 @@ impl CoreRenderer {
             raw_no_frag,
         );
 
+        if completed
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-axp-replace-crashed") && v.trim() == "1")
+        {
+            super::iframe_ingest::replace_crashed_iframe_slots(
+                frame,
+                &matching_slots,
+                &effective_base_url,
+                html,
+            );
+            return Vec::new();
+        }
         let effective_no_frag = strip_url_fragment(&effective_base_url);
         for (iframe_slot, generation, slot_resolved, sandbox_attr) in matching_slots {
             let loaded =

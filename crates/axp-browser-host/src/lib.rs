@@ -24,6 +24,7 @@ mod live_loop;
 #[cfg(unix)]
 mod multi_process_adapter;
 mod oopif;
+mod oopif_bridge;
 mod os_keyring;
 mod permissions;
 mod process_pool;
@@ -124,6 +125,10 @@ pub use live_loop::{
 #[cfg(unix)]
 pub use multi_process_adapter::MultiProcessEngine;
 pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
+pub use oopif_bridge::{
+    CRASHED_SITE_ERROR_HTML, CrashedOopifSlot, OopifFrameBinding, OopifProcessPoolBridge,
+    OopifRouteDecision, classify_child_frame_site,
+};
 pub use os_keyring::{FallbackVaultKeyring, KeyringBackend, KeyringManager, OsKeyringBackend};
 pub use permissions::{AgentGrantBroker, SitePermissionBroker, StoredPermission};
 pub use process_pool::{
