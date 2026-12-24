@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axp_browser_ipc::WireDialogEvent;
@@ -135,8 +136,8 @@ pub struct JsFetchResponse {
     pub url: String,
     /// Response headers as `(name, value)` pairs.
     pub headers: Vec<(String, String)>,
-    /// Exact raw response body bytes without UTF-8 loss.
-    pub body_bytes: Vec<u8>,
+    /// Exact raw response body bytes shared across cache clones without UTF-8 loss.
+    pub body_bytes: Arc<Vec<u8>>,
     /// Whether the underlying request timed out before completing.
     pub timed_out: bool,
 }
@@ -146,6 +147,11 @@ impl JsFetchResponse {
     #[must_use]
     pub fn body_text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.body_bytes)
+    }
+
+    /// Replace `body_bytes` with an empty shared buffer (e.g. for `HEAD` responses).
+    pub fn clear_body(&mut self) {
+        self.body_bytes = Arc::new(Vec::new());
     }
 }
 
@@ -170,8 +176,10 @@ pub struct JsRunOutcome {
     pub history_entries: Vec<String>,
     /// Form ids (or `slot:<n>`) submitted via `form.submit()`.
     pub submitted_forms: Vec<String>,
-    /// Requests emitted via `fetch(...)` that were not present in the prefetched response cache.
+    /// Requests emitted via `fetch(...)` or `XMLHttpRequest` awaiting host fulfillment.
     pub pending_fetches: Vec<JsPendingFetch>,
+    /// Unique `request_id`s settled during this turn whose cached responses should be dropped.
+    pub settled_fetch_ids: Vec<u64>,
     /// Resolved ES module URLs requested at runtime (e.g. dynamic `import()`) absent from cache.
     pub missing_module_urls: Vec<String>,
     /// Whether a dispatched DOM event called `preventDefault()`.

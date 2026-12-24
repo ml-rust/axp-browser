@@ -26,6 +26,7 @@ use crate::app_input::{
     apply_profile_switcher_key, is_new_window_shortcut, save_page_dialog_request,
     translate_page_key,
 };
+pub use crate::app_windows::ShellLaunchConfig;
 use crate::app_windows::{
     MAX_SECONDARY_WINDOWS, close_secondary_window, content_damage_rect, create_secondary_window,
     resolved_control_endpoint, resolved_sideband_endpoint,
@@ -34,7 +35,7 @@ use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
 use crate::chrome_icons::build_browsr_window_icon;
 use crate::chrome_paint::render_browser_frame_with_interaction;
 use crate::chrome_vector::blit_web_pane;
-use crate::control::{ControlEndpoint, ControlSender};
+use crate::control::ControlSender;
 use crate::error::ShellError;
 use crate::file_dialog::{
     FileDialogBackend, OsFileDialogBackend, build_fallback_page_html, write_saved_page_atomic,
@@ -45,34 +46,9 @@ use crate::internal_pages::is_internal_url;
 use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, handle_omnibox_key};
 use crate::rendr_bridge::RendrShellCompositor;
-use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
+use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
 use crate::tokens::tokens_for_theme;
 use crate::window_manager::{ShellWindowId, WindowManager};
-
-/// Startup configuration for launching the desktop shell window.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ShellLaunchConfig {
-    /// Profile identifier to activate on startup.
-    pub profile: String,
-    /// Optional initial URL to load in the first tab.
-    pub initial_url: Option<String>,
-    /// Initial logical window width in CSS pixels.
-    pub width: u32,
-    /// Initial logical window height in CSS pixels.
-    pub height: u32,
-    /// Optional host presentation sideband Unix socket path.
-    pub sideband_socket: Option<PathBuf>,
-    /// Optional cross-OS sideband endpoint (Unix on Linux or loopback TCP on all OSes).
-    pub sideband_endpoint: Option<SidebandEndpoint>,
-    /// Optional per-surface bearer token for authenticating with the sideband endpoint.
-    pub surface_token: Option<String>,
-    /// Optional host shell control Unix socket path (`control.sock`).
-    pub control_socket: Option<PathBuf>,
-    /// Optional cross-OS control endpoint (Unix or loopback TCP on all OSes).
-    pub control_endpoint: Option<ControlEndpoint>,
-    /// Optional privileged bearer token for authenticating with the control endpoint.
-    pub control_token: Option<String>,
-}
 
 /// Cross-OS `winit` `ApplicationHandler` owning shell state, window, and GPU compositor.
 pub struct ShellApp {
@@ -661,7 +637,11 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             &mut self.interaction.active_dialog_request,
         ) {
             UserEventOutcome::None => {}
-            UserEventOutcome::CompositeAndRedraw => self.redraw_or_exit(event_loop),
+            UserEventOutcome::CompositeAndRedraw => {
+                if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
+            }
             UserEventOutcome::SettingsChangedAndRedraw => {
                 if let Some(dir) = self.state.data_dir.as_deref() {
                     let _ = save_settings(dir, &self.state.settings);
@@ -748,7 +728,8 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 if animating {
                     self.chrome_dirty = true;
                 }
-                if (self.last_layout.is_none() || animating)
+                let frame_dirty = self.last_uploaded_generation != Some(self.web_pane_generation);
+                if (self.last_layout.is_none() || animating || self.chrome_dirty || frame_dirty)
                     && let Err(err) = self.composite_and_upload()
                 {
                     self.init_error = Some(err);

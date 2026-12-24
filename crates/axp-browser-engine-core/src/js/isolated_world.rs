@@ -132,7 +132,7 @@ pub fn execute_isolated_content_scripts(
         std::mem::take(dom),
         limits,
         base_url.map(str::to_owned),
-        HashMap::new(),
+        crate::js::FetchCacheMap::default(),
         HashMap::new(),
         HashMap::new(),
     )));

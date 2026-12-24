@@ -51,7 +51,7 @@ struct FetchResponseData {
     status: u16,
     url: String,
     headers: Vec<(String, String)>,
-    body_bytes: Vec<u8>,
+    body_bytes: std::sync::Arc<Vec<u8>>,
     body_used: Cell<bool>,
 }
 
@@ -248,7 +248,7 @@ fn consume_response_body(vm: &Vm, this: JsValue) -> EcmaResult<Option<Vec<u8>>> 
         return Ok(None);
     }
     data.body_used.set(true);
-    Ok(Some(data.body_bytes.clone()))
+    Ok(Some((*data.body_bytes).clone()))
 }
 
 fn fetch_response_body_used(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

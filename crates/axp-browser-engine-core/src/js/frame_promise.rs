@@ -138,7 +138,6 @@ fn frame_aware_promise_then(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -150,7 +149,7 @@ mod tests {
             r#"<html><body><iframe id="f"></iframe><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var log = [];
             var frame = document.getElementById('f');
@@ -197,7 +196,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var log = [];
             var host = document.getElementById('host');
@@ -244,7 +243,7 @@ mod tests {
             r#"<html><body><input id="cb" class="a b" data-k="v" checked /></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,

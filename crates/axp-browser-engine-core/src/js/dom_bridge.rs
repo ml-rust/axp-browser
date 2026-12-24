@@ -5,10 +5,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axp_browser_ipc::{WireCredentialsMode, fnv1a_64_hex};
+use axp_browser_ipc::WireCredentialsMode;
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
-use url::Url;
 
 use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
@@ -58,7 +57,6 @@ use crate::js::web_std::install_web_std_apis;
 use crate::js::web_storage::install_web_storage;
 
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
-const MAX_PENDING_FETCHES: usize = 16;
 
 /// Look up a cached JS element wrapper by `(doc_id, slot, generation)`.
 #[must_use]
@@ -87,25 +85,11 @@ pub(crate) fn evict_element_wrappers(vm: &mut Vm, doc_id: Option<u32>, nodes: &[
     evict_wrappers(vm, doc_id, nodes);
 }
 
-/// Cache key `(method, url, body_hash, credentials)` for `fetch()` / `XMLHttpRequest`.
-pub(crate) type FetchCacheKey = (String, String, String, String);
+pub use crate::js::http_cache::JsPendingFetch;
+use crate::js::http_cache::{FetchCacheMode, FetchCacheStore};
 
-/// Pending in-page `fetch(url, init)` request awaiting host subresource fulfillment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsPendingFetch {
-    /// Resolved request URL.
-    pub url: String,
-    /// Normalized uppercase HTTP method (e.g. `GET`, `POST`).
-    pub method: String,
-    /// Request headers as `(name, value)` pairs.
-    pub headers: Vec<(String, String)>,
-    /// Optional raw request body bytes.
-    pub body: Option<Vec<u8>>,
-    /// Fetch credentials mode (`omit`, `same-origin`, or `include`).
-    pub credentials: WireCredentialsMode,
-    /// Optional request timeout in milliseconds.
-    pub timeout_ms: Option<u32>,
-}
+/// Per-renderer fetch response delivery and HTTP cache store.
+pub(crate) type FetchCacheMap = FetchCacheStore;
 
 /// Mutable DOM and side-effect state shared across JS host callbacks.
 #[derive(Debug)]
@@ -123,8 +107,9 @@ pub(crate) struct DomBridgeState {
     pub(crate) created_elements: usize,
     pub(crate) event_dispatch_depth: usize,
     pub(crate) submitted_forms: Vec<String>,
-    pub(crate) fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+    pub(crate) fetch_cache: FetchCacheMap,
     pub(crate) pending_fetches: Vec<JsPendingFetch>,
+    pub(crate) settled_fetch_ids: Vec<u64>,
     pub(crate) local_storage: HashMap<String, String>,
     pub(crate) session_storage: HashMap<String, String>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
@@ -140,7 +125,7 @@ impl DomBridgeState {
         dom: SlabDom,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: FetchCacheMap,
         local_storage: HashMap<String, String>,
         session_storage: HashMap<String, String>,
     ) -> Self {
@@ -163,6 +148,7 @@ impl DomBridgeState {
             submitted_forms: Vec::new(),
             fetch_cache,
             pending_fetches: Vec::new(),
+            settled_fetch_ids: Vec::new(),
             local_storage,
             session_storage,
             child_frames: HashMap::new(),
@@ -218,6 +204,21 @@ impl DomBridgeState {
             .then(|| f(&self.dom, index))
     }
 
+    /// Return the active document's URL (child iframe URL when executing in a child frame, else `base_url`).
+    pub(crate) fn active_document_url(&self) -> Option<&str> {
+        if let Some(doc_id) = self.active_doc
+            && let Some(child) = self.child_frames.get(&doc_id)
+            && !child.url.is_empty()
+            && child.url != "about:blank"
+        {
+            return Some(child.url.as_str());
+        }
+        self.base_url.as_deref()
+    }
+
+    /// Check the RFC 9111 GET HTTP cache for this request; on miss, allocate a unique
+    /// `request_id` and push an un-deduplicated [`JsPendingFetch`] for host fulfillment.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lookup_or_record_fetch(
         &mut self,
         raw_url: &str,
@@ -226,45 +227,33 @@ impl DomBridgeState {
         body: Option<Vec<u8>>,
         credentials: WireCredentialsMode,
         timeout_ms: Option<u32>,
-    ) -> Option<JsFetchResponse> {
-        let normalized_method = method.to_ascii_uppercase();
-        let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
-        let credentials_str = credentials.as_header_str().to_owned();
-        let resolved = self
-            .base_url
-            .as_deref()
-            .and_then(|base| Url::parse(base).ok())
-            .and_then(|base| base.join(raw_url).ok())
-            .map(|u| u.to_string());
-        for candidate in std::iter::once(raw_url).chain(resolved.as_deref()) {
-            if let Some(resp) = self.fetch_cache.get(&(
-                normalized_method.clone(),
-                candidate.to_owned(),
-                body_hash.clone(),
-                credentials_str.clone(),
-            )) {
-                return Some(resp.clone());
+        cache_mode: FetchCacheMode,
+    ) -> Result<JsFetchResponse, u64> {
+        let active_url = self.active_document_url();
+        match self.fetch_cache.resolve_or_build_pending(
+            active_url,
+            raw_url,
+            method,
+            headers,
+            body,
+            credentials,
+            timeout_ms,
+            cache_mode,
+        ) {
+            Ok(resp) => Ok(resp),
+            Err(pending) => {
+                let id = pending.request_id;
+                self.pending_fetches.push(*pending);
+                Err(id)
             }
         }
-        let recorded = resolved.unwrap_or_else(|| raw_url.to_owned());
-        if self.pending_fetches.len() < MAX_PENDING_FETCHES
-            && !self.pending_fetches.iter().any(|pf| {
-                pf.url == recorded
-                    && pf.method == normalized_method
-                    && pf.body == body
-                    && pf.credentials == credentials
-            })
-        {
-            self.pending_fetches.push(JsPendingFetch {
-                url: recorded,
-                method: normalized_method,
-                headers,
-                body,
-                credentials,
-                timeout_ms,
-            });
-        }
-        None
+    }
+
+    /// Consume a delivered response by its unique `request_id` and mark it for eviction.
+    pub(crate) fn take_fetch_response_by_id(&mut self, request_id: u64) -> Option<JsFetchResponse> {
+        let resp = self.fetch_cache.take_by_id(request_id)?;
+        self.settled_fetch_ids.push(request_id);
+        Some(resp)
     }
 }
 

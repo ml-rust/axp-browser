@@ -1,6 +1,7 @@
 //! Multi-window lifecycle and dirty-rect upload helpers for [`crate::ShellApp`].
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axp_browser_present::DamageRect;
@@ -8,7 +9,6 @@ use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
-use crate::app::ShellLaunchConfig;
 use crate::chrome::ChromeLayout;
 use crate::chrome_icons::build_browsr_window_icon;
 use crate::control::ControlEndpoint;
@@ -18,6 +18,31 @@ use crate::window_manager::{ShellWindowId, WindowManager};
 
 /// Maximum number of concurrent secondary OS windows permitted.
 pub(super) const MAX_SECONDARY_WINDOWS: usize = 16;
+
+/// Startup configuration for launching the desktop shell window.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShellLaunchConfig {
+    /// Profile identifier to activate on startup.
+    pub profile: String,
+    /// Optional initial URL to load in the first tab.
+    pub initial_url: Option<String>,
+    /// Initial logical window width in CSS pixels.
+    pub width: u32,
+    /// Initial logical window height in CSS pixels.
+    pub height: u32,
+    /// Optional host presentation sideband Unix socket path.
+    pub sideband_socket: Option<PathBuf>,
+    /// Optional cross-OS sideband endpoint (Unix on Linux or loopback TCP on all OSes).
+    pub sideband_endpoint: Option<SidebandEndpoint>,
+    /// Optional per-surface bearer token for authenticating with the sideband endpoint.
+    pub surface_token: Option<String>,
+    /// Optional host shell control Unix socket path (`control.sock`).
+    pub control_socket: Option<PathBuf>,
+    /// Optional cross-OS control endpoint (Unix or loopback TCP on all OSes).
+    pub control_endpoint: Option<ControlEndpoint>,
+    /// Optional privileged bearer token for authenticating with the control endpoint.
+    pub control_token: Option<String>,
+}
 
 /// Spawn a secondary OS window and register it in `secondary_windows`.
 pub(super) fn create_secondary_window(

@@ -167,6 +167,29 @@ impl BenchState {
     }
 }
 
+async fn drain_all_subresources(
+    adapter: &SocketPairAdapter,
+    frame_id: &mut u64,
+    current_url: &mut String,
+    initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    st: &mut BenchState,
+) -> Result<bool, String> {
+    let mut queue = initial_hints;
+    loop {
+        let (_, nav, remaining) = adapter
+            .drain_subresources_step(*frame_id, queue)
+            .await
+            .map_err(|err| err.to_string())?;
+        if let Some((target_url, _)) = nav {
+            return follow_script_navigation(adapter, frame_id, current_url, &target_url, st).await;
+        }
+        if remaining.is_empty() || Instant::now() >= st.deadline {
+            return Ok(false);
+        }
+        queue = remaining;
+    }
+}
+
 async fn follow_script_navigation(
     adapter: &SocketPairAdapter,
     frame_id: &mut u64,
@@ -195,12 +218,20 @@ async fn follow_script_navigation(
                 *frame_id = nav.frame_id;
                 *current_url = nav.url;
                 navigated = true;
-                let (_, chained_nav) = adapter
-                    .drain_subresources_or_nav(*frame_id, Vec::new())
-                    .await
-                    .map_err(|err| err.to_string())?;
-                if let Some((chained_url, _)) = chained_nav {
-                    next_url = Some(chained_url);
+                let mut queue = Vec::new();
+                loop {
+                    let (_, chained_nav, remaining) = adapter
+                        .drain_subresources_step(*frame_id, queue)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    if let Some((chained_url, _)) = chained_nav {
+                        next_url = Some(chained_url);
+                        break;
+                    }
+                    if remaining.is_empty() || Instant::now() >= st.deadline {
+                        break;
+                    }
+                    queue = remaining;
                 }
             }
             Err(_) => break,
@@ -231,14 +262,14 @@ async fn step_tick(
         return Ok(());
     }
     if !tick.pending_subresources.is_empty() {
-        let (_, nav) = adapter
-            .drain_subresources_or_nav(*frame_id, tick.pending_subresources)
-            .await
-            .map_err(|err| err.to_string())?;
-        if let Some((target_url, _)) = nav {
-            let _ =
-                follow_script_navigation(adapter, frame_id, current_url, &target_url, st).await?;
-        }
+        let _ = drain_all_subresources(
+            adapter,
+            frame_id,
+            current_url,
+            tick.pending_subresources,
+            st,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -260,20 +291,14 @@ async fn drive_bench_session(
     let mut frame_id = nav.frame_id;
     let mut current_url = nav.url;
     let mut st = BenchState::new(started, deadline);
-    let (_, load_nav) = adapter
-        .drain_subresources_or_nav(frame_id, Vec::new())
-        .await
-        .map_err(|err| err.to_string())?;
-    if let Some((target_url, _)) = load_nav {
-        let _ = follow_script_navigation(
-            adapter,
-            &mut frame_id,
-            &mut current_url,
-            &target_url,
-            &mut st,
-        )
-        .await?;
-    }
+    let _ = drain_all_subresources(
+        adapter,
+        &mut frame_id,
+        &mut current_url,
+        Vec::new(),
+        &mut st,
+    )
+    .await?;
 
     step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
     if let Some(ref click_sel) = opts.click

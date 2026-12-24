@@ -37,6 +37,7 @@ pub(super) struct NavigationCommit<'a> {
     pub(super) import_map: Arc<ImportMap>,
     pub(super) lifecycle_dispatched: bool,
     pub(super) seen_subresource_urls: HashSet<String>,
+    pub(super) overflow_subresources: Vec<WireSubresourceHint>,
     pub(super) initial_html: Option<String>,
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
     pub(super) replay_session_storage: Option<HashMap<String, String>>,
@@ -85,7 +86,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.import_map = commit.import_map;
     frame.lifecycle_dispatched = commit.lifecycle_dispatched;
     frame.seen_subresource_urls = commit.seen_subresource_urls;
-    frame.pending_tick_subresources.clear();
+    frame.pending_tick_subresources = commit.overflow_subresources;
     frame.child_frames.clear();
     frame.pending_iframes.clear();
     frame.initial_html = commit.initial_html;

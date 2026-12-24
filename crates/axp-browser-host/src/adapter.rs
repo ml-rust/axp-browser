@@ -246,6 +246,28 @@ pub trait EngineAdapter: Send + Sync {
     /// Close `tab_id` and drop its associated frames.
     fn close(&self, tab_id: u64) -> impl Future<Output = Result<(), HostError>> + Send;
 
+    /// Navigate `tab_id` to `url` while allowing cancellation ONLY during the network fetch.
+    ///
+    /// Once the fetched document is handed to the renderer IPC, that IPC step runs to completion
+    /// uncancellably. Returns `Ok(None)` when cancelled before IPC submission.
+    fn navigate_cancellable_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        profile_id: &str,
+        url: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> impl Future<Output = Result<Option<NavigatedState>, HostError>> + Send {
+        async move {
+            if *cancel.borrow() {
+                return Ok(None);
+            }
+            self.navigate_in_profile(tab_id, frame_id, profile_id, url)
+                .await
+                .map(Some)
+        }
+    }
+
     /// Advance `frame_id`'s event loop by `advance_ms`, optionally draining one `rAF` wave when `run_raf` is `true`.
     fn tick_frame(
         &self,

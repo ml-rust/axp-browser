@@ -8,11 +8,11 @@ use ecmar::{Realm, Vm};
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
-pub use crate::js::backend::{JsFetchResponse, JsLimits, JsRunOutcome, StoragePair};
+pub use crate::js::backend::{JsLimits, JsRunOutcome, StoragePair};
 use crate::js::backend::{WatchdogTimer, configure_realm_limits};
 use crate::js::data_url::decode_data_url_script;
 use crate::js::dom_bridge::{
-    DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
+    DomBridgeState, FetchCacheMap, dispatch_lifecycle_event, install_dom_globals,
 };
 use crate::js::ecmar_rt::make_vm_config;
 use crate::js::modules::{
@@ -72,7 +72,7 @@ pub fn execute_document_scripts_with_modules(
 pub(crate) fn execute_document_scripts_with_partial(
     dom: &mut SlabDom,
     base_url: Option<&str>,
-    fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Option<&FetchCacheMap>,
     limits: JsLimits,
     max_timer_delay_ms: Option<u64>,
     storage: Option<StoragePair<'_>>,
@@ -92,7 +92,7 @@ pub(crate) fn execute_document_scripts_with_partial(
 pub(crate) fn execute_document_scripts_with_modules_partial(
     dom: &mut SlabDom,
     base_url: Option<&str>,
-    fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Option<&FetchCacheMap>,
     module_sources: Option<&HashMap<String, ModuleFetchResponse>>,
     limits: JsLimits,
     max_timer_delay_ms: Option<u64>,
@@ -121,7 +121,7 @@ pub(crate) fn eval_script_on_dom_with_fetch(
     source: &str,
     base_url: Option<&str>,
     limits: JsLimits,
-    fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+    fetch_cache: &FetchCacheMap,
     storage: Option<StoragePair<'_>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let item = ScriptItem::Classic(source.to_owned());
@@ -254,7 +254,7 @@ fn run_script_items_with_partial(
     scripts: &[ScriptItem],
     (base_url, dispatch_dom_content_loaded, max_timer_delay_ms): (Option<&str>, bool, Option<u64>),
     limits: JsLimits,
-    fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Option<&FetchCacheMap>,
     mut storage: Option<StoragePair<'_>>,
     module_sources: Option<&HashMap<String, ModuleFetchResponse>>,
     fetcher: Option<Rc<dyn ModuleFetcher>>,
@@ -385,6 +385,7 @@ fn extract_script_outcome(
                 history_entries: std::mem::take(&mut guard.history_entries),
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),
+                settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
                 missing_module_urls,
                 default_prevented: false,
                 canvas_frames,

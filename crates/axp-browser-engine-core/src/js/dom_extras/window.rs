@@ -478,7 +478,6 @@ pub(crate) fn document_set_title(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -489,7 +488,7 @@ mod tests {
         let mut dom =
             parse_html_chunked(r#"<!doctype html><html><body><p id="old">old</p></body></html>"#);
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let logs = realm
             .eval_script(
                 &mut dom,

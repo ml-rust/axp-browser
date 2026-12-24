@@ -1128,7 +1128,7 @@ mod tests {
         let mut dom =
             crate::dom::parse_html_chunked(r#"<html><body><div id="t"></div></body></html>"#);
         let mut realm = crate::js::FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -1159,7 +1159,7 @@ mod tests {
             r#"<html><head></head><body><div id="t"></div></body></html>"#,
         );
         let mut realm = crate::js::FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,

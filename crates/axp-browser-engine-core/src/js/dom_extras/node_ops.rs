@@ -756,7 +756,6 @@ pub(crate) fn node_normalize(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -768,7 +767,7 @@ mod tests {
             r#"<!doctype html><html><head><title>T</title></head><body><div id="a" class="x y"><span id="b" class="x">hi</span></div><p id="c"></p><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -820,7 +819,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="root"><span id="nested"></span></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,

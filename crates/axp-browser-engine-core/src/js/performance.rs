@@ -215,8 +215,6 @@ fn perf_get_entries_by_type(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use crate::dom::{SlabDom, parse_html_chunked};
     use crate::js::backend::{JsLimits, RafMode};
     use crate::js::runtime::{eval_script_on_dom_with_fetch, execute_document_scripts};
@@ -263,7 +261,7 @@ mod tests {
             script,
             Some("https://example.test/"),
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected error: {err:?}");
@@ -290,7 +288,7 @@ mod tests {
             script,
             None,
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected error: {err:?}");
@@ -313,7 +311,7 @@ mod tests {
             script,
             None,
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected error: {err:?}");
@@ -344,7 +342,7 @@ mod tests {
             script,
             Some("https://bench.example.test:8443/suite/run?test=motion#top"),
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected error: {err:?}");
@@ -415,7 +413,7 @@ mod tests {
             script,
             None,
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected error: {err:?}");
@@ -439,7 +437,7 @@ mod tests {
             script,
             None,
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(default_err.is_some(), "default limits must cap >100k loops");
@@ -452,7 +450,7 @@ mod tests {
             script,
             None,
             JsLimits::benchmark(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(

@@ -170,25 +170,41 @@ fn handle_navigation_control<A: EngineAdapter + 'static>(
             ctx.state.prompt_coordinator().cancel_tab(tab_id, None);
             let state = Arc::clone(ctx.state);
             let probe = ctx.downloads.probe_handle();
-            ctx.scheduler.spawn_navigation_future(tab_id, async move {
-                if desktop_downloads::check_http_download_intercept_probe(&probe, &url)
-                    .await
-                    .is_some()
-                {
-                    return None;
-                }
-                match state
-                    .commands()
-                    .navigate(&ActorContext::Human, tab_id, &url, &ExecOptions::default())
-                    .await
-                {
-                    Ok(nav) => Some(nav),
-                    Err(err) => {
-                        eprintln!("axp-browser desktop: navigate({url}) failed: {err}");
-                        None
+            ctx.scheduler
+                .spawn_navigation_future(tab_id, move |mut cancel| async move {
+                    let intercepted = tokio::select! {
+                        biased;
+                        () = async {
+                            while !*cancel.borrow() {
+                                if cancel.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => return None,
+                        res = desktop_downloads::check_http_download_intercept_probe(&probe, &url) => res,
+                    };
+                    if intercepted.is_some() || *cancel.borrow() {
+                        return None;
                     }
-                }
-            });
+                    match state
+                        .commands()
+                        .navigate_cancellable(
+                            &ActorContext::Human,
+                            tab_id,
+                            &url,
+                            false,
+                            &ExecOptions::default(),
+                            cancel,
+                        )
+                        .await
+                    {
+                        Ok(nav) => nav,
+                        Err(err) => {
+                            eprintln!("axp-browser desktop: navigate({url}) failed: {err}");
+                            None
+                        }
+                    }
+                });
         }
         ShellControlCommand::Back { tab_id } => {
             ctx.state.prompt_coordinator().cancel_tab(tab_id, None);

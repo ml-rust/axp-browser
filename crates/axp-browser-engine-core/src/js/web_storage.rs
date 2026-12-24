@@ -211,7 +211,6 @@ fn storage_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::{JsLimits, eval_script_on_dom_with_fetch};
@@ -241,7 +240,7 @@ mod tests {
             script,
             Some("https://example.test/"),
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected script error: {err:?}");

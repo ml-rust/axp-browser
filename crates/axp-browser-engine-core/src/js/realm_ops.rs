@@ -2,7 +2,6 @@
 //! for [`FrameJsRealm`].
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use ecmar::Vm;
@@ -10,8 +9,8 @@ use ecmar::Vm;
 use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
-use crate::js::backend::{JsFetchResponse, JsLimits, JsRunOutcome, StoragePair, WatchdogTimer};
-use crate::js::dom_bridge::{DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, with_bridge};
+use crate::js::backend::{JsLimits, JsRunOutcome, StoragePair, WatchdogTimer};
+use crate::js::dom_bridge::{DomBridgeState, FetchCacheMap, dispatch_lifecycle_event, with_bridge};
 use crate::js::ecmar_rt::rejected_promise_reason;
 use crate::js::events::dispatch_event_with_key;
 use crate::js::iframe::{dispatch_iframe_lifecycle_and_load, eval_child_script_in_context};
@@ -47,7 +46,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> (TickOutcome, Option<CoreEngineError>) {
         self.tick_frame_with_raf(
             dom,
@@ -71,7 +70,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> (TickOutcome, Option<CoreEngineError>) {
         if self.realm.is_none() {
             return (TickOutcome::default(), None);
@@ -96,9 +95,17 @@ impl FrameJsRealm {
         let turn_res = (|| -> Result<(), CoreEngineError> {
             let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            let _ = crate::js::xhr_pending::resolve_pending_xhr_requests(vm)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            let _ = crate::js::worker::resolve_pending_worker_fetches(vm)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             drain_due_timers(vm, advance_ms, Some(&watchdog))?;
             let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            let _ = crate::js::xhr_pending::resolve_pending_xhr_requests(vm)
+                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            let _ = crate::js::worker::resolve_pending_worker_fetches(vm)
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             drain_mutation_observers(vm, Some(&watchdog))?;
@@ -151,7 +158,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> (JsRunOutcome, bool, Option<CoreEngineError>) {
         let Ok(list) = parse_selector_list_strict(selector) else {
             return (
@@ -254,7 +261,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> (JsRunOutcome, Option<CoreEngineError>) {
         let watchdog = WatchdogTimer::new(limits);
         if let Err(err) = watchdog.check() {
@@ -303,7 +310,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> (JsRunOutcome, Option<CoreEngineError>) {
         if self.realm.is_none() {
             return (JsRunOutcome::default(), None);
@@ -359,7 +366,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> (JsRunOutcome, Option<CoreEngineError>) {
         let watchdog = WatchdogTimer::new(limits);
         if let Err(err) = watchdog.check() {

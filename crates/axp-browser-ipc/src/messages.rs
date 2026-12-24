@@ -66,6 +66,16 @@ pub struct WireSubresourceHint {
     pub credentials: WireCredentialsMode,
     /// Optional request timeout in milliseconds for `Fetch` hints.
     pub timeout_ms: Option<u32>,
+    /// Unique per-call request identifier for `Fetch` hints (`None` for static subresources).
+    pub request_id: Option<u64>,
+    /// Optional browser-attached `If-None-Match` ETag for conditional revalidation.
+    ///
+    /// Carried separately from `headers` so browser-initiated revalidation never triggers
+    /// a CORS preflight `OPTIONS` request.
+    pub revalidation_etag: Option<String>,
+    /// Optional requesting document origin (e.g. for cross-origin iframes) used for CORS
+    /// `Origin` header and `Access-Control-Allow-Origin` checks.
+    pub request_origin: Option<String>,
 }
 
 impl WireSubresourceHint {
@@ -80,6 +90,9 @@ impl WireSubresourceHint {
             body: None,
             credentials: WireCredentialsMode::SameOrigin,
             timeout_ms: None,
+            request_id: None,
+            revalidation_etag: None,
+            request_origin: None,
         }
     }
 }
@@ -889,6 +902,9 @@ mod tests {
                     body: Some(br#"{"item":"widget","qty":2}"#.to_vec()),
                     credentials: WireCredentialsMode::SameOrigin,
                     timeout_ms: None,
+                    request_id: Some(1),
+                    revalidation_etag: None,
+                    request_origin: None,
                 }],
                 local_storage_writes: Vec::new(),
             },
@@ -921,6 +937,9 @@ mod tests {
                         body: None,
                         credentials: WireCredentialsMode::Omit,
                         timeout_ms: Some(100),
+                        request_id: Some(2),
+                        revalidation_etag: None,
+                        request_origin: None,
                     },
                     WireSubresourceHint {
                         kind: WireSubresourceKind::Fetch,
@@ -930,6 +949,9 @@ mod tests {
                         body: None,
                         credentials: WireCredentialsMode::SameOrigin,
                         timeout_ms: None,
+                        request_id: Some(3),
+                        revalidation_etag: None,
+                        request_origin: None,
                     },
                     WireSubresourceHint {
                         kind: WireSubresourceKind::Fetch,
@@ -939,6 +961,9 @@ mod tests {
                         body: None,
                         credentials: WireCredentialsMode::Include,
                         timeout_ms: Some(150),
+                        request_id: Some(4),
+                        revalidation_etag: None,
+                        request_origin: None,
                     },
                 ],
                 local_storage_writes: Vec::new(),

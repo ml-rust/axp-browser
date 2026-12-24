@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::CoreEngineError;
-use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
-use crate::js::dom_bridge::FetchCacheKey;
+use crate::js::backend::{FarblingSeed, JsLimits, JsRunOutcome, RafMode};
+use crate::js::dom_bridge::FetchCacheMap;
 use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
 
@@ -88,7 +88,7 @@ fn run_eval_document_scripts(
     base_url: Option<String>,
     max_timer_delay_ms: Option<u64>,
     skip_modules: bool,
-    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Arc<FetchCacheMap>,
     module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
@@ -116,7 +116,7 @@ fn run_eval_script(
     script: String,
     limits: JsLimits,
     base_url: Option<String>,
-    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Arc<FetchCacheMap>,
     module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     import_map: Arc<ImportMap>,
     raf_mode: RafMode,
@@ -155,7 +155,7 @@ fn run_dispatch_dom_event(
     key: Option<String>,
     limits: JsLimits,
     base_url: Option<String>,
-    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Arc<FetchCacheMap>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {

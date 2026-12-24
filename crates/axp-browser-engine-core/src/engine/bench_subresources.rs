@@ -10,14 +10,44 @@ use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 
 use crate::dom::NodeKind;
 use crate::js::{
-    decode_data_url_script, parse_dynamic_module_imports, parse_static_module_imports,
+    TurnState, decode_data_url_script, parse_dynamic_module_imports, parse_static_module_imports,
 };
 
 use super::bench::{
     MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, collect_inline_module_deps,
 };
 use super::frame_state::FrameState;
-use super::subresource_ingest::{has_document_hint, resolve_url_against_base, strip_url_fragment};
+use super::subresource_ingest::{resolve_url_against_base, strip_url_fragment};
+
+pub(super) fn take_turn_state(
+    frame: &mut FrameState,
+    local_storage: &mut HashMap<String, String>,
+) -> TurnState {
+    TurnState {
+        dom: std::mem::take(&mut frame.dom),
+        local_storage: std::mem::take(local_storage),
+        session_storage: std::mem::take(&mut frame.session_storage),
+        child_frames: std::mem::take(&mut frame.child_frames),
+    }
+}
+
+pub(super) fn restore_turn_state(
+    frame: &mut FrameState,
+    local_storage: &mut HashMap<String, String>,
+    returned: TurnState,
+) {
+    (
+        frame.dom,
+        *local_storage,
+        frame.session_storage,
+        frame.child_frames,
+    ) = (
+        returned.dom,
+        returned.local_storage,
+        returned.session_storage,
+        returned.child_frames,
+    );
+}
 
 pub(super) fn push_inline_data_script(
     manifest: &mut ScriptManifest,
@@ -454,6 +484,128 @@ pub(super) fn find_selector_text(
     (false, None)
 }
 
+pub(super) struct FetchSubresourceMeta {
+    pub(super) request_id: Option<u64>,
+    pub(super) url: String,
+    pub(super) method: String,
+    pub(super) body_hash: String,
+    pub(super) credentials: String,
+    pub(super) timed_out: bool,
+    pub(super) cache_headers: Vec<(String, String)>,
+}
+
+pub(super) fn parse_fetch_subresource_meta(
+    headers: &[(String, String)],
+) -> Option<FetchSubresourceMeta> {
+    let request_id = headers.iter().find_map(|(name, value)| {
+        name.eq_ignore_ascii_case("x-axp-request-id")
+            .then(|| value.trim().parse::<u64>().ok())
+            .flatten()
+    });
+    let url = headers.iter().find_map(|(name, value)| {
+        let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+            || name.eq_ignore_ascii_case("content-location")
+            || name.eq_ignore_ascii_case("location");
+        let trimmed = value.trim();
+        (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+    })?;
+    let method = headers
+        .iter()
+        .find_map(|(name, value)| {
+            let trimmed = value.trim();
+            (name.eq_ignore_ascii_case("x-axp-method") && !trimmed.is_empty())
+                .then(|| trimmed.to_ascii_uppercase())
+        })
+        .unwrap_or_else(|| "GET".to_owned());
+    let body_hash = headers
+        .iter()
+        .find_map(|(name, value)| {
+            let trimmed = value.trim();
+            (name.eq_ignore_ascii_case("x-axp-body-hash") && !trimmed.is_empty())
+                .then(|| trimmed.to_owned())
+        })
+        .unwrap_or_default();
+    let credentials = headers
+        .iter()
+        .find_map(|(name, value)| {
+            let trimmed = value.trim();
+            (name.eq_ignore_ascii_case("x-axp-credentials") && !trimmed.is_empty())
+                .then(|| axp_browser_ipc::WireCredentialsMode::from_header_str(trimmed))
+        })
+        .unwrap_or(axp_browser_ipc::WireCredentialsMode::SameOrigin)
+        .as_header_str()
+        .to_owned();
+    let timed_out = headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("x-axp-timeout") && value.trim() == "1");
+    let cache_headers = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            lower
+                .strip_prefix("x-axp-cache-")
+                .map(|stripped| (stripped.to_owned(), value.clone()))
+        })
+        .collect();
+    Some(FetchSubresourceMeta {
+        request_id,
+        url,
+        method,
+        body_hash,
+        credentials,
+        timed_out,
+        cache_headers,
+    })
+}
+
+pub(super) fn subresource_url_header(headers: &[(String, String)]) -> Option<String> {
+    headers.iter().find_map(|(name, value)| {
+        let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
+            || name.eq_ignore_ascii_case("content-location")
+            || name.eq_ignore_ascii_case("location");
+        let trimmed = value.trim();
+        (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+pub(super) fn find_matching_dynamic_script_slots(
+    frame: &FrameState,
+    raw_url: &str,
+) -> Vec<(u32, u32)> {
+    let resolved = super::subresource_ingest::resolve_url_against_base(&frame.url, raw_url);
+    frame
+        .dom
+        .iter_slots()
+        .filter_map(|slot| {
+            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+                || !frame.dom.is_connected(slot.slot_index)
+            {
+                return None;
+            }
+            let src = slot.attr("src")?.trim();
+            let slot_resolved =
+                super::subresource_ingest::resolve_url_against_base(&frame.url, src);
+            (slot_resolved == resolved || src == raw_url)
+                .then_some((slot.slot_index, slot.generation))
+        })
+        .collect()
+}
+
+fn has_document_hint(
+    hints: &[WireSubresourceHint],
+    base_url: &str,
+    src: &str,
+    resolved: &str,
+) -> bool {
+    let target = strip_url_fragment(resolved);
+    let src_no_frag = strip_url_fragment(src);
+    hints.iter().any(|h| {
+        h.kind == WireSubresourceKind::Document
+            && (strip_url_fragment(&h.raw_url) == src_no_frag
+                || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target)
+    })
+}
+
 pub(super) fn record_turn_subresource_hints(
     frame: &mut FrameState,
     outcome: &crate::js::JsRunOutcome,
@@ -463,7 +615,6 @@ pub(super) fn record_turn_subresource_hints(
     super::frame_state::append_pending_fetch_hints(
         &mut frame.pending_tick_subresources,
         &outcome.pending_fetches,
-        max_hints,
     );
 }
 

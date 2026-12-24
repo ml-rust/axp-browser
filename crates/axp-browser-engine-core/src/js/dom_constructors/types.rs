@@ -555,7 +555,27 @@ fn dispatch_to_target(
             .map(|entry| entry.callback)
             .collect()
     };
-    if listeners.is_empty() {
+    let prop_name = match target {
+        LifecycleTarget::Document => "document",
+        LifecycleTarget::Window => "window",
+    };
+    let target_obj = vm.get_global(prop_name).unwrap_or_else(js_undef);
+    let on_handler = if normalized != "load" {
+        target_obj.as_handle().and_then(|h| {
+            let on_prop = format!("on{normalized}");
+            let val = vm.get_property(JsValue::from_handle(h), &on_prop).ok()?;
+            let callable = val.as_handle().is_some_and(|ch| {
+                matches!(
+                    vm.heap.cell(ch),
+                    Some(ecmar::heap::CellRef::Function(_) | ecmar::heap::CellRef::NativeFn(_))
+                )
+            });
+            callable.then_some(val)
+        })
+    } else {
+        None
+    };
+    if listeners.is_empty() && on_handler.is_none() {
         return Ok(());
     }
     let entered = with_bridge(vm, |state| {
@@ -569,11 +589,6 @@ fn dispatch_to_target(
         return Err(range_error("event dispatch re-entrancy depth exceeded"));
     }
 
-    let prop_name = match target {
-        LifecycleTarget::Document => "document",
-        LifecycleTarget::Window => "window",
-    };
-    let target_obj = vm.get_global(prop_name).unwrap_or_else(js_undef);
     let event_obj = match custom_event {
         Some(ev) => ev,
         None => {
@@ -586,10 +601,17 @@ fn dispatch_to_target(
     };
 
     let mut call_result = Ok(());
-    for listener in listeners {
-        if let Err(err) = vm.call_value(listener, target_obj, &[event_obj]) {
-            call_result = Err(err);
-            break;
+    if let Some(handler) = on_handler
+        && let Err(err) = vm.call_value(handler, target_obj, &[event_obj])
+    {
+        call_result = Err(err);
+    }
+    if call_result.is_ok() {
+        for listener in listeners {
+            if let Err(err) = vm.call_value(listener, target_obj, &[event_obj]) {
+                call_result = Err(err);
+                break;
+            }
         }
     }
     let _ = with_bridge(vm, |state| {

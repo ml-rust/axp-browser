@@ -52,7 +52,7 @@ pub(crate) fn decode_data_url(raw_url: &str, max_bytes: usize) -> Option<JsFetch
         status: 200,
         url: raw_url.to_owned(),
         headers: vec![("content-type".to_owned(), content_type)],
-        body_bytes: bytes,
+        body_bytes: std::sync::Arc::new(bytes),
         timed_out: false,
     })
 }

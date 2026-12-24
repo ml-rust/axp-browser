@@ -25,13 +25,15 @@ use super::bench::collect_ordered_scripts;
 use super::frame_state::{
     FrameState, ImeTraceEvent, append_pending_fetch_hints, apply_script_to_frame,
     build_document_state, collect_pending_fetch_keys, diff_local_storage,
-    discover_subresource_hints, merge_local_storage_seed, normalized_origin,
-    primary_document_font_style, record_ime_cancel, seed_seen_subresources,
+    discover_subresource_hints, drain_subresource_hints, merge_local_storage_seed,
+    normalized_origin, primary_document_font_style, record_ime_cancel, seed_seen_subresources,
 };
 use super::navigation::{
     NavigationCommit, append_module_url_hints, commit_navigation_frame,
     filter_pending_script_order, resolve_navigation_html,
 };
+
+pub(super) type PendingFetchMeta = (crate::js::FetchCacheMode, Vec<(String, String)>, String);
 
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
 pub struct CoreRenderer {
@@ -45,7 +47,8 @@ pub struct CoreRenderer {
     #[cfg(target_os = "linux")]
     font_slab: Option<axp_browser_ipc::SharedFontSlab>,
     pub(super) image_cache: DecodedImageCache,
-    pub(super) fetch_cache: Arc<HashMap<(String, String, String, String), JsFetchResponse>>,
+    pub(super) fetch_cache: Arc<crate::js::FetchCacheMap>,
+    pub(super) pending_fetch_meta: HashMap<u64, PendingFetchMeta>,
     pub(super) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
     pub(super) bench_mode: bool,
     pub(super) allow_jit: bool,
@@ -74,7 +77,8 @@ impl CoreRenderer {
             #[cfg(target_os = "linux")]
             font_slab: None,
             image_cache: DecodedImageCache::default(),
-            fetch_cache: Arc::new(HashMap::new()),
+            fetch_cache: Arc::new(crate::js::FetchCacheMap::default()),
+            pending_fetch_meta: HashMap::new(),
             local_storage_by_origin: HashMap::new(),
             bench_mode: false,
             allow_jit: true,
@@ -100,27 +104,40 @@ impl CoreRenderer {
         method: impl Into<String>,
         url: impl Into<String>,
         status: u16,
-        headers: Vec<(String, String)>,
+        mut headers: Vec<(String, String)>,
         body: impl Into<String>,
     ) {
         let method = method.into().to_ascii_uppercase();
         let url = url.into();
         let body_bytes = body.into().into_bytes();
-        Arc::make_mut(&mut self.fetch_cache).insert(
-            (
-                method,
-                url.clone(),
-                String::new(),
-                WireCredentialsMode::SameOrigin.as_header_str().to_owned(),
-            ),
-            JsFetchResponse {
-                status,
-                url,
-                headers,
-                body_bytes,
-                timed_out: false,
-            },
-        );
+        let has_freshness = headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("cache-control") || k.eq_ignore_ascii_case("expires")
+        });
+        if method == "GET" && !has_freshness {
+            headers.push(("Cache-Control".to_owned(), "max-age=3600".to_owned()));
+        }
+        let resp = JsFetchResponse {
+            status,
+            url: url.clone(),
+            headers,
+            body_bytes: Arc::new(body_bytes),
+            timed_out: false,
+        };
+        let store = Arc::make_mut(&mut self.fetch_cache);
+        if method == "GET" {
+            let req_origin = crate::js::http_cache::origin_key_from_url(Some(&url));
+            store.insert_prefetched(url.clone(), resp.clone());
+            let _ = store.apply_http_response(
+                &req_origin,
+                &method,
+                &url,
+                WireCredentialsMode::SameOrigin.as_header_str(),
+                crate::js::FetchCacheMode::Default,
+                Vec::new(),
+                &[],
+                resp,
+            );
+        }
     }
 
     /// Attach raw TrueType/OpenType font bytes used by software rasterization during capture.
@@ -359,7 +376,7 @@ impl CoreRenderer {
             import_map: Arc::new(prep.manifest.import_map),
             lifecycle_dispatched: !prep.manifest.has_external,
             seen_subresource_urls: prep.seen_subresource_urls,
-            pending_tick_subresources: Vec::new(),
+            pending_tick_subresources: prep.overflow_subresources,
             child_frames: HashMap::new(),
             pending_iframes: HashMap::new(),
             initial_html: prep.initial_html,
@@ -444,6 +461,7 @@ impl CoreRenderer {
                 import_map: Arc::new(prep.manifest.import_map),
                 lifecycle_dispatched: !prep.manifest.has_external,
                 seen_subresource_urls: prep.seen_subresource_urls,
+                overflow_subresources: prep.overflow_subresources,
                 initial_html: prep.initial_html,
                 replay_local_storage: prep.replay_local_storage,
                 replay_session_storage: prep.replay_session_storage,
@@ -481,6 +499,7 @@ impl CoreRenderer {
         self.subresources.clear();
         self.image_cache.evict_all();
         Arc::make_mut(&mut self.fetch_cache).clear();
+        self.pending_fetch_meta.clear();
         let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
         let local_storage = self
@@ -512,11 +531,24 @@ impl CoreRenderer {
         let pending_script_order =
             filter_pending_script_order(manifest.entries, defer_scripts, skip_initial_modules);
         let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
-        let mut subresources = discover_subresource_hints(&built.dom, max_hints);
-        append_module_url_hints(&mut subresources, url, &manifest.module_urls, max_hints);
-        append_pending_fetch_hints(&mut subresources, &built.pending_fetches, max_hints);
-        let seen_subresource_urls = seed_seen_subresources(url, &subresources);
-        let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
+        let mut all_subresources = discover_subresource_hints(&built.dom, max_hints);
+        append_module_url_hints(&mut all_subresources, url, &manifest.module_urls, max_hints);
+        append_pending_fetch_hints(&mut all_subresources, &built.pending_fetches);
+        let default_origin = normalized_origin(url);
+        for pf in &built.pending_fetches {
+            let req_origin = pf
+                .request_origin
+                .clone()
+                .unwrap_or_else(|| default_origin.clone());
+            self.pending_fetch_meta.insert(
+                pf.request_id,
+                (pf.cache_mode, pf.headers.clone(), req_origin),
+            );
+        }
+        let seen_subresource_urls = seed_seen_subresources(url, &all_subresources);
+        let pending_fetch_urls = collect_pending_fetch_keys(&all_subresources);
+        let subresources = drain_subresource_hints(&mut all_subresources, max_hints);
+        let overflow_subresources = all_subresources;
         let has_pending = !pending_fetch_urls.is_empty();
         Ok(PreparedNavigation {
             built,
@@ -528,6 +560,7 @@ impl CoreRenderer {
             },
             pending_script_order,
             subresources,
+            overflow_subresources,
             local_storage_writes,
             seen_subresource_urls,
             pending_fetch_urls,
@@ -705,6 +738,7 @@ struct PreparedNavigation {
     manifest: PreparedScriptManifest,
     pending_script_order: Vec<super::bench::PendingScriptEntry>,
     subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
+    overflow_subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
     local_storage_writes: Vec<(String, Option<String>)>,
     seen_subresource_urls: std::collections::HashSet<String>,
     pending_fetch_urls: std::collections::HashSet<(String, String, String, String)>,
@@ -1514,6 +1548,7 @@ mod tests {
                     "https://example.test/api/sub".to_owned(),
                 ),
                 ("content-type".to_owned(), "application/json".to_owned()),
+                ("cache-control".to_owned(), "max-age=3600".to_owned()),
             ],
             total_len: Some(sub_body.len() as u64),
         });
@@ -1552,16 +1587,16 @@ mod tests {
         let after_nav = renderer
             .eval_script(frame_id, r#"fetch('/api/sub').catch(function() {});"#)
             .expect("eval after navigate");
+        assert_eq!(after_nav.pending_fetches.len(), 1);
+        assert!(after_nav.pending_fetches[0].request_id > 0);
         assert_eq!(
-            after_nav.pending_fetches,
-            vec![crate::js::JsPendingFetch {
-                url: "https://example.test/api/sub".to_owned(),
-                method: "GET".to_owned(),
-                headers: Vec::new(),
-                body: None,
-                credentials: WireCredentialsMode::SameOrigin,
-                timeout_ms: None,
-            }]
+            after_nav.pending_fetches[0].url,
+            "https://example.test/api/sub"
+        );
+        assert_eq!(after_nav.pending_fetches[0].method, "GET");
+        assert_eq!(
+            after_nav.pending_fetches[0].credentials,
+            WireCredentialsMode::SameOrigin
         );
     }
 
@@ -1592,9 +1627,11 @@ mod tests {
             panic!("expected Navigated");
         };
 
+        assert_eq!(subresources.len(), 1);
+        assert!(subresources[0].request_id.is_some());
         assert_eq!(
-            subresources,
-            vec![WireSubresourceHint {
+            subresources[0],
+            WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
                 raw_url: "https://example.test/api/items".to_owned(),
                 method: Some("GET".to_owned()),
@@ -1602,7 +1639,10 @@ mod tests {
                 body: None,
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
-            }]
+                request_id: subresources[0].request_id,
+                revalidation_etag: None,
+                request_origin: subresources[0].request_origin.clone(),
+            }
         );
         let status_slot = renderer
             .dom(frame_id)
@@ -1620,11 +1660,13 @@ mod tests {
         );
 
         let body = br#"{"label":"loaded"}"#.to_vec();
+        let req_id = subresources[0].request_id.expect("request_id").to_string();
         let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
             stream_id: 31,
             status: 200,
             headers: vec![
                 ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-request-id".to_owned(), req_id),
                 (
                     "x-axp-url".to_owned(),
                     "https://example.test/api/items".to_owned(),
@@ -1756,9 +1798,11 @@ mod tests {
             panic!("expected Navigated");
         };
 
+        assert_eq!(subresources.len(), 1);
+        assert!(subresources[0].request_id.is_some());
         assert_eq!(
-            subresources,
-            vec![WireSubresourceHint {
+            subresources[0],
+            WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
                 raw_url: "https://example.test/api/submit".to_owned(),
                 method: Some("POST".to_owned()),
@@ -1769,7 +1813,10 @@ mod tests {
                 body: Some(br#"{"ok":true}"#.to_vec()),
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
-            }]
+                request_id: subresources[0].request_id,
+                revalidation_etag: None,
+                request_origin: subresources[0].request_origin.clone(),
+            }
         );
     }
 
@@ -1791,7 +1838,11 @@ mod tests {
                     .catch(function() {});
             </script>
         </body></html>"#;
-        let RendererToHost::Navigated { frame_id, .. } = renderer
+        let RendererToHost::Navigated {
+            frame_id,
+            subresources,
+            ..
+        } = renderer
             .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open doc with missing fetch")
         else {
@@ -1799,11 +1850,13 @@ mod tests {
         };
 
         let body = b"not found".to_vec();
+        let req_id = subresources[0].request_id.expect("request_id").to_string();
         let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
             stream_id: 41,
             status: 404,
             headers: vec![
                 ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-request-id".to_owned(), req_id),
                 (
                     "x-axp-url".to_owned(),
                     "https://example.test/api/missing".to_owned(),
@@ -1872,8 +1925,6 @@ mod tests {
 
     #[test]
     fn fetch_cache_separates_get_and_post_for_same_url() {
-        use axp_browser_ipc::HostToRenderer;
-
         let mut renderer = CoreRenderer::new();
         let html = r#"<!doctype html><html><body>
             <div id="get-out">init</div>
@@ -1892,6 +1943,7 @@ mod tests {
             Vec::new(),
             "get-body",
         );
+        // POST responses are never cached in http_cache.
         renderer.register_fetch_response_for_method(
             "post",
             "https://example.test/api/resource",
@@ -1900,7 +1952,7 @@ mod tests {
             "post-body",
         );
 
-        let _ = renderer
+        let first = renderer
             .eval_script(
                 frame_id,
                 r#"
@@ -1913,63 +1965,67 @@ mod tests {
                 "#,
             )
             .expect("eval separated GET and POST");
+        assert_eq!(first.pending_fetches.len(), 1);
+        assert_eq!(first.pending_fetches[0].method, "POST");
+        let post_req_id = first.pending_fetches[0].request_id.to_string();
+
+        deliver_fetch_subresource(
+            &mut renderer,
+            50,
+            201,
+            "https://example.test/api/resource",
+            &[("x-axp-request-id", &post_req_id), ("x-axp-method", "POST")],
+            b"post-body".to_vec(),
+        );
+        let _ = renderer.tick_frame(frame_id, 0).expect("tick after POST");
 
         let dom = renderer.dom(frame_id).expect("dom");
-        let get_slot = dom
-            .iter_slots()
-            .find(|slot| slot.attr("id") == Some("get-out"))
-            .expect("get-out slot")
-            .slot_index;
-        let post_slot = dom
-            .iter_slots()
-            .find(|slot| slot.attr("id") == Some("post-out"))
-            .expect("post-out slot")
-            .slot_index;
+        let slot_by_id = |d: &crate::dom::SlabDom, id: &str| {
+            d.iter_slots()
+                .find(|s| s.attr("id") == Some(id))
+                .expect("slot")
+                .slot_index
+        };
+        let (get_slot, post_slot) = (slot_by_id(dom, "get-out"), slot_by_id(dom, "post-out"));
         assert_eq!(dom.text_content(get_slot), "get-body");
         assert_eq!(dom.text_content(post_slot), "post-body");
 
-        let sub_body = b"updated-post".to_vec();
-        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
-            stream_id: 51,
-            status: 200,
-            headers: vec![
-                ("x-axp-kind".to_owned(), "fetch".to_owned()),
-                ("x-axp-method".to_owned(), "POST".to_owned()),
-                (
-                    "x-axp-url".to_owned(),
-                    "https://example.test/api/resource".to_owned(),
-                ),
-            ],
-            total_len: Some(sub_body.len() as u64),
-        });
-        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
-            stream_id: 51,
-            seq: 0,
-            bytes: sub_body,
-            eof: true,
-        });
-
-        let _ = renderer
+        // The POST invalidated the cached GET entry (RFC 9111 §4.4), so both issue new requests.
+        let second = renderer
             .eval_script(
                 frame_id,
-                r#"
-                fetch('/api/resource')
-                    .then(function(r) { return r.text(); })
-                    .then(function(t) { document.getElementById('get-out').textContent = t; });
-                fetch('/api/resource', { method: 'POST' })
-                    .then(function(r) { return r.text(); })
-                    .then(function(t) { document.getElementById('post-out').textContent = t; });
-                "#,
+                "fetch('/api/resource').then(r=>r.text()).then(t=>{document.getElementById('get-out').textContent=t;});\
+                 fetch('/api/resource',{method:'POST'}).then(r=>r.text()).then(t=>{document.getElementById('post-out').textContent=t;});",
             )
-            .expect("eval after POST subresource ingest");
-        assert_eq!(
-            renderer.dom(frame_id).expect("dom").text_content(get_slot),
-            "get-body"
+            .expect("eval after POST invalidated GET");
+        assert_eq!(second.pending_fetches.len(), 2);
+        let get2_req_id = second.pending_fetches[0].request_id.to_string();
+        let post2_req_id = second.pending_fetches[1].request_id.to_string();
+        assert_ne!(get2_req_id, post2_req_id);
+
+        deliver_fetch_subresource(
+            &mut renderer,
+            51,
+            200,
+            "https://example.test/api/resource",
+            &[("x-axp-request-id", &get2_req_id), ("x-axp-method", "GET")],
+            b"updated-get".to_vec(),
         );
-        assert_eq!(
-            renderer.dom(frame_id).expect("dom").text_content(post_slot),
-            "updated-post"
+        deliver_fetch_subresource(
+            &mut renderer,
+            52,
+            200,
+            "https://example.test/api/resource",
+            &[
+                ("x-axp-request-id", &post2_req_id),
+                ("x-axp-method", "POST"),
+            ],
+            b"updated-post".to_vec(),
         );
+        let _ = renderer.tick_frame(frame_id, 0).expect("tick after second");
+        let dom2 = renderer.dom(frame_id).expect("dom");
+        assert_eq!(dom2.text_content(get_slot), "updated-get");
+        assert_eq!(dom2.text_content(post_slot), "updated-post");
     }
 
     #[test]
@@ -1989,18 +2045,24 @@ mod tests {
                     });
             </script>
         </body></html>"#;
-        let RendererToHost::Navigated { frame_id, .. } = renderer
+        let RendererToHost::Navigated {
+            frame_id,
+            subresources,
+            ..
+        } = renderer
             .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open doc with offline fetch")
         else {
             panic!("expected Navigated");
         };
 
+        let req_id = subresources[0].request_id.expect("request_id").to_string();
         let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
             stream_id: 61,
             status: 0,
             headers: vec![
                 ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-request-id".to_owned(), req_id),
                 ("x-axp-method".to_owned(), "POST".to_owned()),
                 (
                     "x-axp-url".to_owned(),
@@ -2087,15 +2149,27 @@ mod tests {
         };
         assert_eq!(subresources.len(), 2);
 
-        for (stream_id, req_body, resp_body) in [
-            (71u64, b"alpha".as_slice(), b"resp-alpha".as_slice()),
-            (72u64, b"beta".as_slice(), b"resp-beta".as_slice()),
+        for (stream_id, req_body, resp_body, hint) in [
+            (
+                71u64,
+                b"alpha".as_slice(),
+                b"resp-alpha".as_slice(),
+                &subresources[0],
+            ),
+            (
+                72u64,
+                b"beta".as_slice(),
+                b"resp-beta".as_slice(),
+                &subresources[1],
+            ),
         ] {
+            let req_id = hint.request_id.expect("request_id").to_string();
             let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
                 stream_id,
                 status: 200,
                 headers: vec![
                     ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                    ("x-axp-request-id".to_owned(), req_id),
                     ("x-axp-method".to_owned(), "POST".to_owned()),
                     (
                         "x-axp-url".to_owned(),
@@ -2345,6 +2419,7 @@ mod tests {
         </body></html>"#;
         let RendererToHost::Navigated {
             frame_id,
+            subresources,
             local_storage_writes,
             ..
         } = renderer
@@ -2361,11 +2436,13 @@ mod tests {
         assert!(local_storage_writes.is_empty());
 
         let body = b"TOK-W15".to_vec();
+        let req_id = subresources[0].request_id.expect("request_id").to_string();
         let hdr_reply = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
             stream_id: 77,
             status: 200,
             headers: vec![
                 ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-request-id".to_owned(), req_id),
                 (
                     "x-axp-url".to_owned(),
                     "https://replay.example.test/api/token".to_owned(),
@@ -2446,8 +2523,6 @@ mod tests {
 
     #[test]
     fn ingest_fetch_subresource_preserves_binary_bytes_and_timeout_header() {
-        use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
-
         let mut renderer = CoreRenderer::new();
         let html = r#"<!doctype html><html><body>
             <div id="bin">init</div>
@@ -2480,36 +2555,27 @@ mod tests {
         else {
             panic!("expected Navigated");
         };
-        assert_eq!(
-            subresources,
-            vec![
-                WireSubresourceHint {
-                    kind: WireSubresourceKind::Fetch,
-                    raw_url: "https://example.test/api/bin".to_owned(),
-                    method: Some("GET".to_owned()),
-                    headers: Vec::new(),
-                    body: None,
-                    credentials: WireCredentialsMode::Include,
-                    timeout_ms: None,
-                },
-                WireSubresourceHint {
-                    kind: WireSubresourceKind::Fetch,
-                    raw_url: "https://example.test/api/slow".to_owned(),
-                    method: Some("GET".to_owned()),
-                    headers: Vec::new(),
-                    body: None,
-                    credentials: WireCredentialsMode::Include,
-                    timeout_ms: Some(250),
-                },
-            ]
-        );
+        assert_eq!(subresources.len(), 2);
+        assert!(subresources[0].request_id.is_some() && subresources[1].request_id.is_some());
+        assert_eq!(subresources.len(), 2);
+        assert_eq!(subresources[0].raw_url, "https://example.test/api/bin");
+        assert_eq!(subresources[0].credentials, WireCredentialsMode::Include);
+        assert_eq!(subresources[0].timeout_ms, None);
+        assert_eq!(subresources[1].raw_url, "https://example.test/api/slow");
+        assert_eq!(subresources[1].credentials, WireCredentialsMode::Include);
+        assert_eq!(subresources[1].timeout_ms, Some(250));
 
+        let bin_req_id = subresources[0].request_id.expect("request_id").to_string();
+        let slow_req_id = subresources[1].request_id.expect("request_id").to_string();
         deliver_fetch_subresource(
             &mut renderer,
             91,
             200,
             "https://example.test/api/bin",
-            &[("x-axp-credentials", "include")],
+            &[
+                ("x-axp-request-id", &bin_req_id),
+                ("x-axp-credentials", "include"),
+            ],
             vec![0xFFu8, 0x00, 0xFE, 0x01],
         );
         deliver_fetch_subresource(
@@ -2517,7 +2583,11 @@ mod tests {
             92,
             0,
             "https://example.test/api/slow",
-            &[("x-axp-credentials", "include"), ("x-axp-timeout", "1")],
+            &[
+                ("x-axp-request-id", &slow_req_id),
+                ("x-axp-credentials", "include"),
+                ("x-axp-timeout", "1"),
+            ],
             Vec::new(),
         );
 
@@ -2565,12 +2635,17 @@ mod tests {
         assert_eq!(subresources[0].credentials, WireCredentialsMode::Omit);
         assert_eq!(subresources[1].credentials, WireCredentialsMode::Include);
 
+        let omit_req_id = subresources[0].request_id.expect("request_id").to_string();
+        let inc_req_id = subresources[1].request_id.expect("request_id").to_string();
         deliver_fetch_subresource(
             &mut renderer,
             101,
             200,
             "https://example.test/api/whoami",
-            &[("x-axp-credentials", "omit")],
+            &[
+                ("x-axp-request-id", &omit_req_id),
+                ("x-axp-credentials", "omit"),
+            ],
             b"guest".to_vec(),
         );
         deliver_fetch_subresource(
@@ -2578,7 +2653,10 @@ mod tests {
             102,
             200,
             "https://example.test/api/whoami",
-            &[("x-axp-credentials", "include")],
+            &[
+                ("x-axp-request-id", &inc_req_id),
+                ("x-axp-credentials", "include"),
+            ],
             b"alice".to_vec(),
         );
 

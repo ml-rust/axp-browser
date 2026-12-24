@@ -543,6 +543,34 @@ impl EngineAdapter for MultiProcessEngine {
         renderer.query_devtools(route.child_frame_id).await
     }
 
+    async fn navigate_cancellable_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        profile_id: &str,
+        url: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<NavigatedState>, HostError> {
+        if *cancel.borrow() {
+            return Ok(None);
+        }
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        let Some(mut nav) = EngineAdapter::navigate_cancellable_in_profile(
+            renderer.as_ref(),
+            tab_id,
+            route.child_frame_id,
+            profile_id,
+            url,
+            cancel,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        nav.frame_id = frame_id;
+        Ok(Some(nav))
+    }
+
     async fn tick_frame(
         &self,
         frame_id: u64,

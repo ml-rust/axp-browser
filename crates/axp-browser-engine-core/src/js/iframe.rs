@@ -15,10 +15,12 @@ use crate::dom::{SlabDom, parse_html_chunked};
 use crate::js::backend::JsLimits;
 use crate::js::dom_bridge::{DomBridgeState, build_document_object_for, with_bridge};
 use crate::js::ecmar_rt::{
-    arg_str, define_accessor, define_method, define_stateless_method, get_prop, get_this_data,
-    get_vm_data, install_host_data_object, js_str, set_prop, set_vm_data, type_error,
+    arg_str, define_accessor, define_method, define_stateless_accessor, define_stateless_method,
+    get_prop, get_this_data, get_vm_data, install_host_data_object, js_str, js_undef, set_prop,
+    set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::{
     child_doc_close, child_doc_open, child_doc_write, child_doc_writeln,
     child_window_add_event_listener, child_window_dispatch_event, child_window_eval,
@@ -99,6 +101,8 @@ pub(crate) struct ChildWindowHandle {
     pub(crate) generation: u32,
     pub(crate) doc_id: u32,
     pub(crate) parent_doc_id: Option<u32>,
+    /// GC-traced child `location` object owned by this child `window` (`None` on `location` itself).
+    pub(crate) location: Option<Handle>,
 }
 
 impl HostData for ChildWindowHandle {
@@ -108,6 +112,12 @@ impl HostData for ChildWindowHandle {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(loc) = self.location {
+            visitor(JsValue::from_handle(loc));
+        }
     }
 }
 
@@ -502,79 +512,103 @@ pub(crate) fn get_or_create_child_window(
     } else {
         root_window
     };
-    let frame_el = make_element_object(
-        ElementHandle {
-            slot: iframe_slot,
-            generation,
-            doc_id: parent_doc_id,
-        },
-        vm,
-    )?;
-    let location_obj = build_child_location(vm, doc_id, iframe_slot, generation, parent_doc_id)?;
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, JsValue::from_handle(doc_obj));
+    push_gc_root(vm, JsValue::from_handle(parent_window));
+    let build_res = (|| -> EcmaResult<Handle> {
+        let frame_el = make_element_object(
+            ElementHandle {
+                slot: iframe_slot,
+                generation,
+                doc_id: parent_doc_id,
+            },
+            vm,
+        )?;
+        push_gc_root(vm, JsValue::from_handle(frame_el));
+        let location_obj =
+            build_child_location(vm, doc_id, iframe_slot, generation, parent_doc_id)?;
+        push_gc_root(vm, JsValue::from_handle(location_obj));
 
-    let win_obj = install_host_data_object(
-        vm,
-        vm.object_proto(),
-        ChildWindowHandle {
-            iframe_slot,
-            generation,
-            doc_id,
-            parent_doc_id,
-        },
-    )?;
-    define_method(vm, win_obj, "eval", Box::new(child_window_eval))?;
-    define_method(
-        vm,
-        win_obj,
-        "addEventListener",
-        Box::new(child_window_add_event_listener),
-    )?;
-    define_method(
-        vm,
-        win_obj,
-        "removeEventListener",
-        Box::new(child_window_remove_event_listener),
-    )?;
-    define_method(
-        vm,
-        win_obj,
-        "dispatchEvent",
-        Box::new(child_window_dispatch_event),
-    )?;
+        let win_obj = install_host_data_object(
+            vm,
+            vm.object_proto(),
+            ChildWindowHandle {
+                iframe_slot,
+                generation,
+                doc_id,
+                parent_doc_id,
+                location: Some(location_obj),
+            },
+        )?;
+        push_gc_root(vm, JsValue::from_handle(win_obj));
+        define_method(vm, win_obj, "eval", Box::new(child_window_eval))?;
+        define_method(
+            vm,
+            win_obj,
+            "addEventListener",
+            Box::new(child_window_add_event_listener),
+        )?;
+        define_method(
+            vm,
+            win_obj,
+            "removeEventListener",
+            Box::new(child_window_remove_event_listener),
+        )?;
+        define_method(
+            vm,
+            win_obj,
+            "dispatchEvent",
+            Box::new(child_window_dispatch_event),
+        )?;
 
-    for name in SHARED_WINDOW_PROPS.split_ascii_whitespace() {
-        if let Ok(val) = get_prop(vm, root_window, name)
-            && !val.is_undefined()
-        {
-            let _ = set_prop(vm, win_obj, name, val);
+        for name in SHARED_WINDOW_PROPS.split_ascii_whitespace() {
+            if let Ok(val) = get_prop(vm, root_window, name)
+                && !val.is_undefined()
+            {
+                let _ = set_prop(vm, win_obj, name, val);
+            }
         }
-    }
 
-    let win_val = JsValue::from_handle(win_obj);
-    let parent_proxy = wrap_frame_window_proxy(vm, parent_window, parent_doc_id)?;
-    let top_proxy = wrap_frame_window_proxy(vm, root_window, None)?;
-    set_prop(vm, win_obj, "window", win_val)?;
-    set_prop(vm, win_obj, "self", win_val)?;
-    set_prop(vm, win_obj, "globalThis", win_val)?;
-    set_prop(vm, win_obj, "parent", parent_proxy)?;
-    set_prop(vm, win_obj, "top", top_proxy)?;
-    set_prop(vm, win_obj, "document", JsValue::from_handle(doc_obj))?;
-    let loc_val = JsValue::from_handle(location_obj);
-    define_accessor(
-        vm,
-        win_obj,
-        "location",
-        Some(Box::new(move |_vm, _this, _args| Ok(loc_val))),
-        Some(Box::new(move |vm, _this, args| {
-            crate::js::iframe_nav::child_loc_set_href(vm, loc_val, args)
-        })),
-    )?;
-    set_prop(vm, win_obj, "frameElement", JsValue::from_handle(frame_el))?;
+        let win_val = JsValue::from_handle(win_obj);
+        let parent_proxy = wrap_frame_window_proxy(vm, parent_window, parent_doc_id)?;
+        push_gc_root(vm, parent_proxy);
+        let top_proxy = wrap_frame_window_proxy(vm, root_window, None)?;
+        push_gc_root(vm, top_proxy);
+        set_prop(vm, win_obj, "window", win_val)?;
+        set_prop(vm, win_obj, "self", win_val)?;
+        set_prop(vm, win_obj, "globalThis", win_val)?;
+        set_prop(vm, win_obj, "parent", parent_proxy)?;
+        set_prop(vm, win_obj, "top", top_proxy)?;
+        set_prop(vm, win_obj, "document", JsValue::from_handle(doc_obj))?;
+        define_stateless_accessor(
+            vm,
+            win_obj,
+            "location",
+            Some(child_window_get_location),
+            Some(child_window_set_location),
+        )?;
+        set_prop(vm, win_obj, "frameElement", JsValue::from_handle(frame_el))?;
 
-    if let Some(store) = child_window_store_mut(vm) {
-        store.windows.insert(doc_id, (generation, win_obj));
+        if let Some(store) = child_window_store_mut(vm) {
+            store.windows.insert(doc_id, (generation, win_obj));
+        }
+        Ok(win_obj)
+    })();
+    restore_gc_roots(vm, mark);
+    build_res
+}
+
+fn child_window_get_location(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(get_this_data::<ChildWindowHandle>(vm, this)
+        .and_then(|h| h.location)
+        .map_or_else(js_undef, JsValue::from_handle))
+}
+
+fn child_window_set_location(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(loc) = get_this_data::<ChildWindowHandle>(vm, this).and_then(|h| h.location) {
+        return crate::js::iframe_nav::child_loc_set_href(vm, JsValue::from_handle(loc), args);
     }
-    Ok(win_obj)
+    Ok(js_undef())
 }
 
 /// Property getter for `iframe.contentWindow`.

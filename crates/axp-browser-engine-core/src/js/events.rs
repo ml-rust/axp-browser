@@ -793,7 +793,6 @@ pub(crate) use crate::js::dom_extras::{
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::{SlabDom, parse_html_chunked};
     use crate::js::backend::JsLimits;
@@ -809,7 +808,7 @@ mod tests {
 
     fn run_script(dom: &mut SlabDom, script: &str) {
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(dom, script, JsLimits::default(), None, None, &cache)
             .expect("eval script");

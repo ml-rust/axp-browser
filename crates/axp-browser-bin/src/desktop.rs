@@ -1537,6 +1537,7 @@ mod tests {
         fail_next_capture: Arc<std::sync::atomic::AtomicBool>,
         fail_next_ticks: Arc<std::sync::atomic::AtomicUsize>,
         tick_handler_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+        nav_commit_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl axp_browser_host::EngineAdapter for CountingAdapter {
@@ -1554,6 +1555,33 @@ mod tests {
             url: &str,
         ) -> Result<axp_browser_host::NavigatedState, axp_browser_host::HostError> {
             self.inner.navigate(tab_id, frame_id, url).await
+        }
+        async fn navigate_cancellable_in_profile(
+            &self,
+            tab_id: u64,
+            frame_id: u64,
+            profile_id: &str,
+            url: &str,
+            cancel: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<Option<axp_browser_host::NavigatedState>, axp_browser_host::HostError> {
+            let res = axp_browser_host::EngineAdapter::navigate_cancellable_in_profile(
+                &self.inner,
+                tab_id,
+                frame_id,
+                profile_id,
+                url,
+                cancel,
+            )
+            .await?;
+            if res.is_some() {
+                let delay = self
+                    .nav_commit_delay_ms
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+            }
+            Ok(res)
         }
         async fn watermark(
             &self,
@@ -1744,6 +1772,7 @@ mod tests {
         fail_next_capture: Arc<std::sync::atomic::AtomicBool>,
         fail_next_ticks: Arc<std::sync::atomic::AtomicUsize>,
         tick_handler_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+        nav_commit_delay_ms: Arc<std::sync::atomic::AtomicU64>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
         loop_task: tokio::task::JoinHandle<Result<(), String>>,
     }
@@ -1762,6 +1791,7 @@ mod tests {
         let fail_next_capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail_next_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let tick_handler_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let nav_commit_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let adapter = Arc::new(CountingAdapter {
             inner,
             tick_count: Arc::clone(&tick_count),
@@ -1769,6 +1799,7 @@ mod tests {
             fail_next_capture: Arc::clone(&fail_next_capture),
             fail_next_ticks: Arc::clone(&fail_next_ticks),
             tick_handler_delay_ms: Arc::clone(&tick_handler_delay_ms),
+            nav_commit_delay_ms: Arc::clone(&nav_commit_delay_ms),
         });
         let state = Arc::new(
             BrowserServerState::with_options(adapter, BrowserServerOptions::default())
@@ -1837,6 +1868,7 @@ mod tests {
             fail_next_capture,
             fail_next_ticks,
             tick_handler_delay_ms,
+            nav_commit_delay_ms,
             shutdown_tx,
             loop_task,
         }
@@ -2512,6 +2544,744 @@ mod tests {
         let _ = h.shutdown_tx.send(true);
         drop(h.client);
         let _ = h.loop_task.await;
+        srv.abort();
+    }
+
+    fn fetch_test_page_html(path: &str) -> Option<&'static str> {
+        match path {
+            "/f.html" => Some(
+                r#"<!doctype html><html><body><script>
+var o=[]; function g(n,p){ return p.then(function(r){return r.text()}).then(function(t){o.push(n+"="+t)},function(e){o.push(n+" ERR "+e)}); }
+setTimeout(function(){
+ Promise.all([ g("same1",fetch("/p",{method:"POST",body:"x"})), g("same2",fetch("/p",{method:"POST",body:"x"})) ])
+ .then(function(){ return g("again",fetch("/p",{method:"POST",body:"x"})); })
+ .then(function(){ return g("poll1",fetch("/g")); }).then(function(){ return g("poll2",fetch("/g")); }).then(function(){ return g("nostore",fetch("/g",{cache:"no-store"})); })
+ .then(function(){ return new Promise(function(r){ var x=new XMLHttpRequest(); x.open("GET","/g"); x.onload=function(){o.push("xhr="+x.responseText); r();}; x.onerror=r; x.send(); }); })
+ .then(function(){ return g("log",fetch("/log")); }).then(function(){ var d=document.createElement("div"); d.id="done"; d.textContent=o.join(" ; "); document.body.appendChild(d); });
+},20);
+</script></body></html>"#,
+            ),
+            "/cache.html" => Some(
+                r#"<!doctype html><html><body><script>
+setTimeout(function(){
+  fetch("/cached").then(function(r){return r.text()}).then(function(a){
+    return fetch("/cached").then(function(r){return r.text()}).then(function(b){
+      return fetch("/cached",{cache:"no-store"}).then(function(r){return r.text()}).then(function(c){
+        var d=document.createElement("div"); d.id="done"; d.textContent=a+"|"+b+"|"+c; document.body.appendChild(d);
+      });
+    });
+  });
+},20);
+</script></body></html>"#,
+            ),
+            "/worker.html" => Some(
+                r#"<!doctype html><html><body><script>
+setTimeout(function(){
+  var code = 'fetch("/wapi",{method:"POST",body:"w1"}).then(function(r){return r.text()}).then(function(a){ return fetch("/wapi",{method:"POST",body:"w1"}).then(function(r){return r.text()}).then(function(b){ postMessage(a+"|"+b); }); });';
+  var w = new Worker(URL.createObjectURL(new Blob([code])));
+  w.onmessage = function(e){ var d=document.createElement("div"); d.id="done"; d.textContent=e.data; document.body.appendChild(d); };
+  w.onerror = function(e){ var d=document.createElement("div"); d.id="done"; d.textContent="WERR:"+(e && e.message); document.body.appendChild(d); };
+},20);
+</script></body></html>"#,
+            ),
+            _ => None,
+        }
+    }
+
+    async fn spawn_fetch_test_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hits_ret = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let (status, extra_hdr, resp_body) = if method == "GET"
+                        && let Some(html) = fetch_test_page_html(path)
+                    {
+                        ("200 OK", "Content-Type: text/html\r\n", html.to_owned())
+                    } else {
+                        match (method, path) {
+                            ("GET", "/log") => (
+                                "200 OK",
+                                "Content-Type: text/plain\r\n",
+                                hits.lock().expect("lock").join("|"),
+                            ),
+                            ("GET", "/cached") => {
+                                let mut g = hits.lock().expect("lock");
+                                g.push("GET /cached".to_owned());
+                                (
+                                    "200 OK",
+                                    "Content-Type: text/plain\r\nCache-Control: max-age=60\r\n",
+                                    format!("C{}", g.len()),
+                                )
+                            }
+                            ("GET", "/g") => {
+                                let n = {
+                                    let mut g = hits.lock().expect("lock");
+                                    g.push("GET /g".to_owned());
+                                    g.len()
+                                };
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                ("200 OK", "Content-Type: text/plain\r\n", format!("G{n}"))
+                            }
+                            ("POST", "/p") => {
+                                hits.lock().expect("lock").push(format!("POST /p {body}"));
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                (
+                                    "200 OK",
+                                    "Content-Type: text/plain\r\n",
+                                    format!("echo:{body}"),
+                                )
+                            }
+                            ("POST", "/wapi") => {
+                                let mut g = hits.lock().expect("lock");
+                                g.push(format!("POST /wapi {body}"));
+                                (
+                                    "200 OK",
+                                    "Content-Type: text/plain\r\n",
+                                    format!("W{}:{body}", g.len()),
+                                )
+                            }
+                            _ => (
+                                "404 Not Found",
+                                "Content-Type: text/plain\r\n",
+                                "404".to_owned(),
+                            ),
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), hits_ret, task)
+    }
+
+    async fn run_live_loop_until_done(url: &str) -> String {
+        let mut h = spawn_live_desktop_harness(url).await;
+        let _ = h.client.recv_frame().await.expect("initial frame");
+        let (_, fid, _) = active_tab_frame(&h._state).await.expect("active frame");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut result = None;
+        while tokio::time::Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(40), h.client.recv_frame()).await;
+            let q = h
+                ._state
+                .adapter()
+                .inner
+                .query_selector_text(fid, "#done")
+                .await
+                .expect("query #done");
+            if q.found {
+                result = q.text;
+                break;
+            }
+        }
+        let err = h
+            ._state
+            .adapter()
+            .inner
+            .tick_frame(fid, 0)
+            .await
+            .ok()
+            .and_then(|t| t.last_script_error);
+        let _ = h.shutdown_tx.send(true);
+        drop(h.client);
+        let _ = h.loop_task.await;
+        result.unwrap_or_else(|| {
+            panic!("#done must appear in live loop for {url} (last_script_error={err:?})")
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_request_id_http_cache_xhr_and_worker_through_live_loop() {
+        let (base, hits, srv) = spawn_fetch_test_server().await;
+
+        // 1. Identical POSTs (concurrent + sequential), GET polling, no-store, XHR
+        let f_out = run_live_loop_until_done(&format!("{base}/f.html")).await;
+        assert!(
+            f_out.contains("log=POST /p x|POST /p x|POST /p x|GET /g|GET /g|GET /g|GET /g"),
+            "f.html must record 3 POST and 4 GET requests, got: {f_out}"
+        );
+        assert!(f_out.contains("xhr=G7"), "XHR must get fresh G7: {f_out}");
+
+        // 2. Cache-Control: max-age=60 reuse + no-store bypass
+        let _ = run_live_loop_until_done(&format!("{base}/cache.html")).await;
+        let c_out = run_live_loop_until_done(&format!("{base}/cache.html")).await;
+        let parts: Vec<&str> = c_out.split('|').collect();
+        assert_eq!(parts.len(), 3, "cache.html output: {c_out}");
+        assert_eq!(
+            parts[0], parts[1],
+            "max-age=60 GET must reuse cached answer: {c_out}"
+        );
+        assert_ne!(
+            parts[1], parts[2],
+            "no-store GET must bypass cache: {c_out}"
+        );
+
+        // 3. Worker fetch() with identical POSTs sends two distinct requests
+        hits.lock().expect("lock").clear();
+        let w_out = run_live_loop_until_done(&format!("{base}/worker.html")).await;
+        let w_hits = hits.lock().expect("lock").clone();
+        assert_eq!(w_hits, vec!["POST /wapi w1", "POST /wapi w1"]);
+        let w_parts: Vec<&str> = w_out.split('|').collect();
+        assert_eq!(w_parts.len(), 2, "worker.html output: {w_out}");
+        assert_ne!(
+            w_parts[0], w_parts[1],
+            "worker identical POSTs must not reuse answers: {w_out}"
+        );
+
+        srv.abort();
+    }
+
+    async fn run_bench_url_until_done(url: String) -> String {
+        let rep = crate::bench_url::bench_url_async(crate::bench_url::BenchUrlOptions {
+            url,
+            click: None,
+            wait_for: Some("#done".to_owned()),
+            numeric: false,
+            timeout_secs: 6,
+            allow_loopback: true,
+            proxy: None,
+            browser_headers: false,
+        })
+        .await
+        .expect("bench_url_async");
+        assert_eq!(rep.status, "ok", "bench_url failed: {rep:?}");
+        rep.result.expect("#done result")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_request_id_http_cache_xhr_and_worker_through_bench_url() {
+        let (base, hits, srv) = spawn_fetch_test_server().await;
+
+        let f_out = run_bench_url_until_done(format!("{base}/f.html")).await;
+        assert!(
+            f_out.contains("log=POST /p x|POST /p x|POST /p x|GET /g|GET /g|GET /g|GET /g"),
+            "bench-url f.html must record 3 POST and 4 GET requests, got: {f_out}"
+        );
+        assert!(
+            f_out.contains("xhr=G7"),
+            "bench-url XHR must get G7: {f_out}"
+        );
+
+        let c_out = run_bench_url_until_done(format!("{base}/cache.html")).await;
+        let c_parts: Vec<&str> = c_out.split('|').collect();
+        assert_eq!(c_parts.len(), 3, "bench-url cache.html output: {c_out}");
+        assert_eq!(
+            c_parts[0], c_parts[1],
+            "bench-url max-age=60 reuse: {c_out}"
+        );
+        assert_ne!(c_parts[1], c_parts[2], "bench-url no-store bypass: {c_out}");
+
+        hits.lock().expect("lock").clear();
+        let w_out = run_bench_url_until_done(format!("{base}/worker.html")).await;
+        let w_hits = hits.lock().expect("lock").clone();
+        assert_eq!(w_hits, vec!["POST /wapi w1", "POST /wapi w1"]);
+        let w_parts: Vec<&str> = w_out.split('|').collect();
+        assert_eq!(w_parts.len(), 2, "bench-url worker.html output: {w_out}");
+        assert_ne!(w_parts[0], w_parts[1], "bench-url worker POSTs: {w_out}");
+
+        srv.abort();
+    }
+
+    async fn spawn_nav_cancel_server() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, delay_ms, body) = match path {
+                        "/start" => (
+                            "200 OK",
+                            0,
+                            "<html><body><div id='p'>START</div></body></html>",
+                        ),
+                        "/slow1" => (
+                            "200 OK",
+                            2_000,
+                            "<html><body><div id='p'>SLOW1</div></body></html>",
+                        ),
+                        "/fast1" => (
+                            "200 OK",
+                            0,
+                            "<html><body><div id='p'>FAST1</div></body></html>",
+                        ),
+                        "/fail500" => ("500 Internal Server Error", 0, "boom"),
+                        _ => ("404 Not Found", 0, "404"),
+                    };
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), srv)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nav_cancel_replaced_during_network_and_commit_when_second_fails() {
+        let (base, srv) = spawn_nav_cancel_server().await;
+
+        let mut h = spawn_live_desktop_harness(&format!("{base}/start")).await;
+        let _ = h.client.recv_frame().await.expect("start frame");
+        let tab_id = h._state.active_tab_id(DESKTOP_WINDOW_ID).expect("tab");
+
+        // Case 1: Replaced during network fetch; second navigation fails (500).
+        h.ctrl_tx
+            .send(ShellControlCommand::Navigate {
+                tab_id,
+                url: format!("{base}/slow1"),
+            })
+            .await
+            .expect("nav slow1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h.ctrl_tx
+            .send(ShellControlCommand::Navigate {
+                tab_id,
+                url: format!("{base}/fail500"),
+            })
+            .await
+            .expect("nav fail500");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let tab = h._state.get_tab(tab_id).await.expect("tab");
+        assert!(
+            tab.url.ends_with("/start"),
+            "tab must remain on /start: {}",
+            tab.url
+        );
+        let dom_p = h
+            ._state
+            .adapter()
+            .inner
+            .query_selector_text(tab.root_frame_id, "#p")
+            .await
+            .expect("query #p")
+            .text
+            .unwrap_or_default();
+        assert_eq!(dom_p.trim(), "START", "renderer must remain on START");
+
+        // Case 2: Replaced after network fetch during IPC/host commit; second fails (500).
+        h.nav_commit_delay_ms
+            .store(150, std::sync::atomic::Ordering::Release);
+        h.ctrl_tx
+            .send(ShellControlCommand::Navigate {
+                tab_id,
+                url: format!("{base}/fast1"),
+            })
+            .await
+            .expect("nav fast1");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.ctrl_tx
+            .send(ShellControlCommand::Navigate {
+                tab_id,
+                url: format!("{base}/fail500"),
+            })
+            .await
+            .expect("nav fail500 during commit");
+        // /fast1 must finish IPC + host commit atomically and deliver its frame.
+        let _ = tokio::time::timeout(Duration::from_secs(2), h.client.recv_frame())
+            .await
+            .expect("committed /fast1 frame")
+            .expect("frame ok");
+        let tab2 = h._state.get_tab(tab_id).await.expect("tab2");
+        assert!(
+            tab2.url.ends_with("/fast1"),
+            "tab must match /fast1: {}",
+            tab2.url
+        );
+        let dom_p2 = h
+            ._state
+            .adapter()
+            .inner
+            .query_selector_text(tab2.root_frame_id, "#p")
+            .await
+            .expect("query #p")
+            .text
+            .unwrap_or_default();
+        assert_eq!(dom_p2.trim(), "FAST1", "renderer must match FAST1");
+
+        let _ = h.shutdown_tx.send(true);
+        drop(h.client);
+        let _ = h.loop_task.await;
+        srv.abort();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cache_test_route_response(
+        path: &str,
+        raw_path: &str,
+        port: u16,
+        p1: u16,
+        p2: u16,
+        cookie: &str,
+        inm: &str,
+        hits: &std::sync::Mutex<Vec<String>>,
+        seq: &std::sync::atomic::AtomicUsize,
+    ) -> (&'static str, &'static str, String, String) {
+        use std::sync::atomic::Ordering;
+        match path {
+            "/p_300.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                r#"<!doctype html><body><script>setTimeout(function(){var a=[],ok=0;function fin(m){if(fin.d)return;fin.d=1;var p=document.createElement('div');p.id='done';p.textContent=m+ok+' of 300';document.body.appendChild(p);}for(var i=0;i<300;i++)a.push(fetch('/par?'+i).then(function(r){return r.text();}).then(function(){ok++;}));Promise.all(a).then(function(){fin('all ');});setTimeout(function(){fin('LOST, got ');},4000);},20);</script></body>"#.to_owned(),
+            ),
+            "/g_small.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                r#"<!doctype html><body><script>var n=0,i=0;function go(){if(i>=150){var p=document.createElement('div');p.id='done';p.textContent='bytes '+n;document.body.appendChild(p);return;}fetch('/g1?'+i++).then(function(r){return r.text();}).then(function(t){n+=t.length;setTimeout(go,0);});}setTimeout(go,20);</script></body>"#.to_owned(),
+            ),
+            "/s_then.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                r#"<!doctype html><body><script>var out=[];fetch('/s1').then(function(r){return r.text();}).then(function(t){out.push(t);return fetch('/s2');}).then(function(r){return r.text();}).then(function(t){out.push(t);var p=document.createElement('div');p.id='done';p.textContent=out.join('|');document.body.appendChild(p);});</script></body>"#.to_owned(),
+            ),
+            "/n_load.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                r#"<!doctype html><body><script>fetch('/n1').then(function(r){return r.text();}).then(function(){location.href='/x_done.html';});</script></body>"#.to_owned(),
+            ),
+            "/x_done.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                r#"<!doctype html><body><div id="done">navigated</div></body>"#.to_owned(),
+            ),
+            "/s_xhr.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                r#"<!doctype html><body><script>var out=[];function x(u,f){var q=new XMLHttpRequest();q.onload=function(){out.push(q.responseText);f();};q.open('GET',u);q.send();}x('/x1',function(){x('/x2',function(){var p=document.createElement('div');p.id='done';p.textContent=out.join('|');document.body.appendChild(p);});});</script></body>"#.to_owned(),
+            ),
+            "/s_script.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                r#"<!doctype html><body><script>var out=[];fetch('/c1').then(function(r){return r.text();}).then(function(t){out.push(t);var s=document.createElement('script');s.src='/dyn.js?1';s.onload=s.onerror=function(){out.push('script');var p=document.createElement('div');p.id='done';p.textContent=out.join('|');document.body.appendChild(p);};document.body.appendChild(s);});</script></body>"#.to_owned(),
+            ),
+            "/err.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                r#"<!doctype html><body><script>var out=[];function fin(){if(out.length<2)return;var p=document.createElement('div');p.id='done';p.textContent=out.sort().join('|');document.body.appendChild(p);}fetch('file:///etc/passwd').then(function(){out.push('f:ok');fin();},function(){out.push('f:err');fin();});var q=new XMLHttpRequest();q.onerror=function(){out.push('x:err');fin();};q.onload=function(){out.push('x:ok');fin();};q.open('GET','file:///etc/passwd');q.send();</script></body>"#.to_owned(),
+            ),
+            "/frame.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                format!(
+                    r#"<!doctype html><script>fetch('http://127.0.0.1:{p2}/only-a').then(function(r){{return r.text();}}).then(function(t){{parent.postMessage(location.origin+' READ '+t,'*');}},function(){{parent.postMessage(location.origin+' blocked','*');}});</script>"#
+                ),
+            ),
+            "/cache_all.html" => (
+                "200 OK",
+                "text/html",
+                String::new(),
+                format!(
+                    r#"<!doctype html><body><script>var out=[],B='http://127.0.0.1:{p2}';async function g(n,u,o){{var r;try{{var x=await fetch(u,o);r=x.status+':'+(await x.text());}}catch(e){{r='ERR';}}out.push(n+'='+r);}}(async function(){{await g('ec1',B+'/etag-cors');await g('ec2',B+'/etag-cors');await g('e1','/etag');await g('e2','/etag');await g('own','/etag',{{headers:{{'If-None-Match':'"e1"'}}}});await g('vo','/vary-cookie');await g('li','/login');await g('vi','/vary-cookie');await g('a1','/aged');await g('a2','/aged');await g('oa',B+'/only-a');var f=document.createElement('iframe');await new Promise(function(r){{window.onmessage=function(e){{out.push('fr='+e.data);r();}};f.src='http://localhost:{p1}/frame.html';document.body.appendChild(f);setTimeout(function(){{out.push('fr=timeout');r();}},4000);}});var p=document.createElement('div');p.id='done';p.textContent=out.join(';');document.body.appendChild(p);}})();</script></body>"#
+                ),
+            ),
+            "/etag-cors" => {
+                let n = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let suffix = if inm.is_empty() { "" } else { " INM" };
+                hits.lock().expect("lock").push(format!("GET {port}{raw_path}{suffix}"));
+                let hdr = "ETag: \"e1\"\r\nAccess-Control-Allow-Origin: *\r\n".to_owned();
+                if inm == "\"e1\"" { ("304 Not Modified", "text/plain", hdr, String::new()) } else { ("200 OK", "text/plain", hdr, format!("ec{n}")) }
+            }
+            "/etag" => {
+                let n = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let hdr = "ETag: \"e1\"\r\n".to_owned();
+                if inm == "\"e1\"" { ("304 Not Modified", "text/plain", hdr, String::new()) } else { ("200 OK", "text/plain", hdr, format!("et{n}")) }
+            }
+            "/vary-cookie" => ("200 OK", "text/plain", "Cache-Control: max-age=60\r\nVary: Cookie\r\n".to_owned(), if cookie.contains("login=1") { "in" } else { "out" }.to_owned()),
+            "/login" => ("200 OK", "text/plain", "Set-Cookie: login=1; Path=/\r\n".to_owned(), "ok".to_owned()),
+            "/aged" => ("200 OK", "text/plain", "Cache-Control: max-age=60\r\nAge: 3600\r\n".to_owned(), format!("A{}", seq.fetch_add(1, Ordering::Relaxed) + 1)),
+            "/only-a" => ("200 OK", "text/plain", format!("Cache-Control: max-age=60\r\nAccess-Control-Allow-Origin: http://127.0.0.1:{p1}\r\n"), "secret".to_owned()),
+            "/dyn.js" => ("200 OK", "application/javascript", String::new(), "window.__dyn_ok = 1;".to_owned()),
+            _ => ("200 OK", "text/plain", String::new(), format!("G{:03}", seq.fetch_add(1, Ordering::Relaxed) + 1)),
+        }
+    }
+
+    async fn spawn_http_cache_and_loss_servers() -> (
+        u16,
+        u16,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind p1");
+        let p1 = l1.local_addr().expect("p1 addr").port();
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind p2");
+        let p2 = l2.local_addr().expect("p2 addr").port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seq = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let spawn_srv = |listener: tokio::net::TcpListener,
+                         port: u16,
+                         hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+                         seq: std::sync::Arc<AtomicUsize>| {
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let (hits, seq) = (std::sync::Arc::clone(&hits), std::sync::Arc::clone(&seq));
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = req.lines();
+                        let mut parts = lines.next().unwrap_or("").split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let raw_path = parts.next().unwrap_or("/");
+                        let path = raw_path.split('?').next().unwrap_or("/");
+                        let (mut cookie, mut inm) = (String::new(), String::new());
+                        for l in lines {
+                            if let Some((k, v)) = l.split_once(':') {
+                                if k.eq_ignore_ascii_case("cookie") {
+                                    cookie = v.trim().to_owned();
+                                } else if k.eq_ignore_ascii_case("if-none-match") {
+                                    inm = v.trim().to_owned();
+                                }
+                            }
+                        }
+                        if method == "OPTIONS" {
+                            hits.lock()
+                                .expect("lock")
+                                .push(format!("OPTIONS {port}{raw_path}"));
+                            let _ = s
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        let (status, ct, extra, body) = cache_test_route_response(
+                            path, raw_path, port, p1, p2, &cookie, &inm, &hits, &seq,
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let s1 = spawn_srv(
+            l1,
+            p1,
+            std::sync::Arc::clone(&hits),
+            std::sync::Arc::clone(&seq),
+        );
+        let s2 = spawn_srv(l2, p2, std::sync::Arc::clone(&hits), seq);
+        (p1, p2, hits, s1, s2)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lost_requests_regressions_bench_url_and_live_loop() {
+        let (p1, _p2, _hits, s1, s2) = spawn_http_cache_and_loss_servers().await;
+        let base = format!("http://127.0.0.1:{p1}");
+        let pages = [
+            "/p_300.html",
+            "/g_small.html",
+            "/s_then.html",
+            "/n_load.html",
+            "/s_xhr.html",
+            "/s_script.html",
+            "/err.html",
+        ];
+
+        for mode in ["bench-url", "live-loop"] {
+            for path in pages {
+                let url = format!("{base}{path}");
+                let out = if mode == "bench-url" {
+                    Box::pin(run_bench_url_until_done(url)).await
+                } else {
+                    Box::pin(run_live_loop_until_done(&url)).await
+                };
+                match path {
+                    "/p_300.html" => assert_eq!(out, "all 300 of 300", "{mode} p_300"),
+                    "/g_small.html" => assert_eq!(out, "bytes 600", "{mode} g_small"),
+                    "/s_then.html" => {
+                        assert_eq!(out.split('|').count(), 2, "{mode} s_then: {out}");
+                    }
+                    "/n_load.html" => assert_eq!(out, "navigated", "{mode} n_load"),
+                    "/s_xhr.html" => assert_eq!(out.split('|').count(), 2, "{mode} s_xhr: {out}"),
+                    "/s_script.html" => {
+                        assert!(out.ends_with("|script"), "{mode} s_script: {out}");
+                    }
+                    "/err.html" => assert_eq!(out, "f:err|x:err", "{mode} err"),
+                    _ => panic!("unexpected path: {path}"),
+                }
+            }
+        }
+
+        s1.abort();
+        s2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_cache_regressions_bench_url_and_live_loop() {
+        let (p1, _p2, hits, s1, s2) = spawn_http_cache_and_loss_servers().await;
+        let base = format!("http://127.0.0.1:{p1}");
+
+        // B1-B5 through bench-url
+        hits.lock().expect("lock").clear();
+        let cache_b = run_bench_url_until_done(format!("{base}/cache_all.html")).await;
+        assert!(cache_b.contains("own=304:"), "B2 own INM 304: {cache_b}");
+        assert!(
+            cache_b.contains("vo=200:out;li=200:ok;vi=200:in"),
+            "B1 Vary Cookie: {cache_b}"
+        );
+        assert!(
+            cache_b.contains(&format!("fr=http://localhost:{p1} blocked")),
+            "B5 origin isolation: {cache_b}"
+        );
+        let map: std::collections::HashMap<&str, &str> = cache_b
+            .split(';')
+            .filter_map(|kv| kv.split_once('='))
+            .collect();
+        assert_eq!(map.get("ec1"), map.get("ec2"), "B4 CORS ETag: {cache_b}");
+        assert_eq!(map.get("e1"), map.get("e2"), "ETag reuse: {cache_b}");
+        assert_ne!(map.get("a1"), map.get("a2"), "B3 Age header: {cache_b}");
+        let recorded = hits.lock().expect("lock").clone();
+        assert!(
+            !recorded.iter().any(|h| h.starts_with("OPTIONS ")),
+            "B4 browser If-None-Match must not preflight: {recorded:?}"
+        );
+
+        // B1-B5 through the real live loop
+        let cache_l = Box::pin(run_live_loop_until_done(&format!("{base}/cache_all.html"))).await;
+        assert!(cache_l.contains("own=304:"), "live loop B2: {cache_l}");
+        assert!(
+            cache_l.contains("vo=200:out;li=200:ok;vi=200:in"),
+            "live loop B1: {cache_l}"
+        );
+        assert!(
+            cache_l.contains(&format!("fr=http://localhost:{p1} blocked")),
+            "live loop B5: {cache_l}"
+        );
+
+        s1.abort();
+        s2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_message_cross_origin_iframe_bench_url_and_live_loop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let parent_html = format!(
+            r#"<!doctype html><body><script>var out=[];function done(){{if(done.d)return;done.d=1;var p=document.createElement("div");p.id="done";p.textContent=out.join(" ; ");document.body.appendChild(p);}}window.onmessage=function(e){{out.push(e.data+"@"+e.origin+(e.source===f.contentWindow?" src":" NOSRC"));}};var f=document.createElement("iframe");f.src="http://localhost:{port}/e_pmc.html";document.body.appendChild(f);f.onload=function(){{f.contentWindow.postMessage("wrong","http://evil.test");f.contentWindow.postMessage("right","http://localhost:{port}");f.contentWindow.postMessage("star","*");setTimeout(done,250);}};</script></body>"#
+        );
+        let child_html = format!(
+            r#"<!doctype html><script>parent.postMessage("to-wrong","http://evil.test");parent.postMessage("to-star","*");parent.postMessage("to-parent","http://127.0.0.1:{port}");window.addEventListener("message",function(e){{parent.postMessage("child got "+e.data+" from "+e.origin,"*");}});</script>"#
+        );
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = parent_html.clone();
+                let c = child_html.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/e_pmc.html" { c } else { p };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/e_pm.html");
+        for mode in ["bench-url", "live-loop"] {
+            let out = if mode == "bench-url" {
+                Box::pin(run_bench_url_until_done(url.clone())).await
+            } else {
+                Box::pin(run_live_loop_until_done(&url)).await
+            };
+            let parts: Vec<&str> = out.split(" ; ").collect();
+            for expected in [
+                format!("to-star@http://localhost:{port} src"),
+                format!("to-parent@http://localhost:{port} src"),
+                format!("child got right from http://127.0.0.1:{port}@http://localhost:{port} src"),
+                format!("child got star from http://127.0.0.1:{port}@http://localhost:{port} src"),
+            ] {
+                assert!(
+                    parts.contains(&expected.as_str()),
+                    "{mode} missing '{expected}' in: {out}"
+                );
+            }
+            assert!(
+                !out.contains("wrong") && !out.contains("to-wrong"),
+                "{mode} delivered blocked message: {out}"
+            );
+        }
         srv.abort();
     }
 }

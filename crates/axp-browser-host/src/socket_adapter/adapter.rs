@@ -1,6 +1,6 @@
 //! `SocketPairAdapter` multiplexing `EngineAdapter` calls over framed Unix IPC.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
@@ -13,9 +13,8 @@ use tokio::sync::{Mutex, oneshot};
 
 use super::net_bridge::{
     OriginTuple, build_default_network_client, build_loopback_network_client,
-    build_network_client_with_options, build_subresource_headers, check_same_origin_post,
-    execute_host_post, fetch_document_html, fetch_page_subresources_with_limit, parse_origin,
-    require_network_client, should_fetch_url,
+    build_network_client_with_options, check_same_origin_post, execute_host_post,
+    fetch_document_html, parse_origin, require_network_client, should_fetch_url,
 };
 use super::wire_codec::{check_subresource_ack, expect_navigated, map_ipc, unexpected_or_error};
 use crate::adapter::{
@@ -62,6 +61,7 @@ struct FrameMeta {
     document_epoch: u64,
     url: String,
     origin: Option<OriginTuple>,
+    committed_origins: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -264,6 +264,7 @@ impl SocketPairAdapter {
                 document_epoch,
                 url: String::new(),
                 origin: None,
+                committed_origins: HashSet::new(),
             },
         );
     }
@@ -319,6 +320,31 @@ impl SocketPairAdapter {
             .map(|m| m.url.clone())
     }
 
+    pub(super) async fn frame_committed_origins(
+        &self,
+        frame_id: u64,
+    ) -> std::collections::HashSet<String> {
+        self.state
+            .lock()
+            .await
+            .frames
+            .get(&frame_id)
+            .map(|m| m.committed_origins.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn record_committed_frame_origin(&self, frame_id: u64, url: &str) {
+        let Some(origin) = parse_origin(url)
+            .as_ref()
+            .map(super::net_bridge::format_origin)
+        else {
+            return;
+        };
+        if let Some(meta) = self.state.lock().await.frames.get_mut(&frame_id) {
+            meta.committed_origins.insert(origin);
+        }
+    }
+
     pub(super) async fn push_subresource_with_headers(
         &self,
         stream_id: u64,
@@ -369,7 +395,10 @@ impl SocketPairAdapter {
         Ok(writes)
     }
 
-    async fn fetch_html_for_url(&self, url: &str) -> Result<(String, Option<String>), HostError> {
+    pub(super) async fn fetch_html_for_url(
+        &self,
+        url: &str,
+    ) -> Result<(String, Option<String>), HostError> {
         if !url.eq_ignore_ascii_case("about:blank")
             && !super::url_util::is_data_html_url(url)
             && !should_fetch_url(url, self.fetch_https)
@@ -438,6 +467,11 @@ impl SocketPairAdapter {
     }
 
     async fn record_frame_nav(&self, nav: &NavigatedState) {
+        let origin = parse_origin(&nav.url);
+        let mut committed_origins = std::collections::HashSet::new();
+        if let Some(ref o) = origin {
+            committed_origins.insert(super::net_bridge::format_origin(o));
+        }
         let mut state = self.state.lock().await;
         state.frames.insert(
             nav.frame_id,
@@ -446,7 +480,8 @@ impl SocketPairAdapter {
                 origin_id: nav.origin_id,
                 document_epoch: nav.document_epoch,
                 url: nav.url.clone(),
-                origin: parse_origin(&nav.url),
+                origin,
+                committed_origins,
             },
         );
         state.cache.invalidate_frame(nav.frame_id);
@@ -497,33 +532,9 @@ impl SocketPairAdapter {
             return Ok(nav);
         }
         subresources.truncate(self.max_subresource_hints());
-        if let Ok(client) = &self.net_client {
-            let max_bytes = self.max_subresource_bytes();
-            let (fetched, fetch_failures) = fetch_page_subresources_with_limit(
-                client,
-                &nav.url,
-                subresources,
-                self.fetch_https,
-                &self.profile_id,
-                max_bytes,
-            )
+        let _ = self
+            .fetch_and_push_subresources_batch(nav.frame_id, subresources)
             .await;
-            self.subresource_errors
-                .fetch_add(fetch_failures, Ordering::Relaxed);
-            for item in fetched {
-                let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-                let headers = build_subresource_headers(&item, nav.frame_id);
-                match self
-                    .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
-                    .await
-                {
-                    Ok(writes) => self.persist_local_storage_writes(&nav.url, writes),
-                    Err(_) => {
-                        self.subresource_errors.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
         Ok(nav)
     }
 }
@@ -561,6 +572,18 @@ impl EngineAdapter for SocketPairAdapter {
             })
             .await?;
         self.finish_navigation(reply).await
+    }
+
+    async fn navigate_cancellable_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        _profile_id: &str,
+        url: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<NavigatedState>, HostError> {
+        self.navigate_cancellable_impl(tab_id, frame_id, url, cancel)
+            .await
     }
 
     async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
@@ -722,14 +745,12 @@ impl EngineAdapter for SocketPairAdapter {
     ) -> Result<crate::adapter::InputResult, HostError> {
         self.send_input_rpc(frame_id, event).await
     }
-
     async fn query_devtools(
         &self,
         frame_id: u64,
     ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
         self.query_devtools_rpc(frame_id).await
     }
-
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let reply = match self.call(HostToRenderer::Close { tab_id }).await {
             Ok(reply) => reply,
@@ -747,7 +768,6 @@ impl EngineAdapter for SocketPairAdapter {
             other => Err(unexpected_or_error(other, "Closed")),
         }
     }
-
     async fn tick_frame(
         &self,
         frame_id: u64,
@@ -757,7 +777,6 @@ impl EngineAdapter for SocketPairAdapter {
         self.tick_frame_adapter_result(frame_id, advance_ms, run_raf)
             .await
     }
-
     async fn fetch_and_push_subresources(
         &self,
         frame_id: u64,
@@ -766,7 +785,6 @@ impl EngineAdapter for SocketPairAdapter {
         self.fetch_and_push_subresources_batch(frame_id, hints)
             .await
     }
-
     async fn drain_frame_subresources(
         &self,
         frame_id: u64,
@@ -1492,6 +1510,216 @@ mod tests {
             .await
             .expect("403 HTML passthrough");
         assert_eq!(adapter.last_http_status(), Some(403));
+
+        drop(adapter);
+        let _ = child_task.await;
+        server.abort();
+    }
+
+    type PushedStatuses = Arc<Mutex<Vec<(u16, Option<String>)>>>;
+
+    async fn spawn_origin_test_server()
+    -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let api_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let api_requests_srv = Arc::clone(&api_requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let api_requests_srv = Arc::clone(&api_requests_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/top" => {
+                            let body = "<!doctype html><html><body>top</body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=top123; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/child" => {
+                            let body = "<!doctype html><html><body>child</body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => {
+                            api_requests_srv.lock().expect("lock").push(req);
+                            let body = "secret";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: http://localhost:{port}\r\nAccess-Control-Allow-Credentials: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, api_requests, server)
+    }
+
+    fn spawn_recording_child(
+        mut child_transport: FramedTransport,
+        pushed_statuses: PushedStatuses,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok(req) = child_transport.recv_request().await {
+                let reply = match req.command {
+                    HostToRenderer::OpenUrl { tab_id, url, .. } => RendererToHost::Navigated {
+                        tab_id,
+                        frame_id: 1,
+                        origin_id: 1,
+                        document_epoch: 1,
+                        url,
+                        subresources: Vec::new(),
+                        local_storage_writes: Vec::new(),
+                    },
+                    HostToRenderer::SubresourceHeaders {
+                        stream_id,
+                        status,
+                        headers,
+                        ..
+                    } => {
+                        let req_id = headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-axp-request-id"))
+                            .map(|(_, v)| v.clone());
+                        pushed_statuses.lock().expect("lock").push((status, req_id));
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 4,
+                            local_storage_writes: Vec::new(),
+                        }
+                    }
+                    HostToRenderer::SubresourceChunk { stream_id, .. } => {
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 4,
+                            local_storage_writes: Vec::new(),
+                        }
+                    }
+                    _ => RendererToHost::Error {
+                        code: 4,
+                        message: "unexpected".to_owned(),
+                    },
+                };
+                if child_transport
+                    .send_response(&WireResponse {
+                        request_id: req.request_id,
+                        reply,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn make_origin_hint(
+        kind: WireSubresourceKind,
+        raw_url: String,
+        request_id: Option<u64>,
+        credentials: axp_browser_ipc::WireCredentialsMode,
+        request_origin: Option<String>,
+    ) -> WireSubresourceHint {
+        WireSubresourceHint {
+            kind,
+            raw_url,
+            request_id,
+            method: Some("GET".to_owned()),
+            body: None,
+            headers: Vec::new(),
+            credentials,
+            timeout_ms: None,
+            revalidation_etag: None,
+            request_origin,
+        }
+    }
+
+    #[tokio::test]
+    async fn forged_request_origin_over_ipc_is_rejected_and_cookie_origin_stays_top_level() {
+        let (port, api_requests, server) = spawn_origin_test_server().await;
+        let jar = Arc::new(Mutex::new(CookieJar::new()));
+        let (host_transport, child_transport) = FramedTransport::pair().expect("pair");
+        let adapter =
+            SocketPairAdapter::with_cookie_jar_and_options(host_transport, true, jar, None, false);
+        let pushed_statuses: PushedStatuses = Arc::new(Mutex::new(Vec::new()));
+        let child_task = spawn_recording_child(child_transport, Arc::clone(&pushed_statuses));
+
+        let top_url = format!("http://127.0.0.1:{port}/top");
+        let child_url = format!("http://localhost:{port}/child");
+        let api_url = format!("http://127.0.0.1:{port}/api");
+        let nav = adapter.open_url(1, &top_url).await.expect("open top");
+        assert_eq!(nav.frame_id, 1);
+
+        // 1. Forged request_origin over IPC must be rejected with status 0 and 0 network hits.
+        let forged_hint = make_origin_hint(
+            WireSubresourceKind::Fetch,
+            api_url.clone(),
+            Some(101),
+            axp_browser_ipc::WireCredentialsMode::Include,
+            Some("https://evil.example".to_owned()),
+        );
+        let _ = adapter
+            .fetch_and_push_subresources_batch(1, vec![forged_hint])
+            .await
+            .expect("forged batch");
+        assert!(api_requests.lock().expect("lock").is_empty());
+        assert!(
+            pushed_statuses
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|(st, id)| *st == 0 && id.as_deref() == Some("101"))
+        );
+
+        // 2. Commit a cross-origin iframe document on http://localhost:{port}, then fetch from it.
+        let iframe_doc_hint = make_origin_hint(
+            WireSubresourceKind::Document,
+            child_url,
+            None,
+            axp_browser_ipc::WireCredentialsMode::SameOrigin,
+            None,
+        );
+        let _ = adapter
+            .fetch_and_push_subresources_batch(1, vec![iframe_doc_hint])
+            .await
+            .expect("iframe doc batch");
+
+        let child_fetch_hint = make_origin_hint(
+            WireSubresourceKind::Fetch,
+            api_url,
+            Some(102),
+            axp_browser_ipc::WireCredentialsMode::Include,
+            Some(format!("http://localhost:{port}")),
+        );
+        let _ = adapter
+            .fetch_and_push_subresources_batch(1, vec![child_fetch_hint])
+            .await
+            .expect("committed child fetch batch");
+
+        let reqs = api_requests.lock().expect("lock").clone();
+        assert_eq!(reqs.len(), 1, "committed child origin must be allowed");
+        let lower = reqs[0].to_ascii_lowercase();
+        assert!(lower.contains(&format!("origin: http://localhost:{port}")));
+        assert!(lower.contains("cookie: sid=top123"));
 
         drop(adapter);
         let _ = child_task.await;

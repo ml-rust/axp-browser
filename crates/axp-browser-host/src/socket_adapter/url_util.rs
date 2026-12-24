@@ -128,6 +128,58 @@ pub(crate) fn format_origin(origin: &OriginTuple) -> String {
     }
 }
 
+const MAX_CHALLENGE_SNIFF_BYTES: usize = 4096;
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn body_looks_like_challenge_or_html(body: &[u8]) -> bool {
+    const MARKERS: &[&[u8]] = &[
+        b"<html",
+        b"<!doctype html",
+        b"cf-turnstile",
+        b"just a moment",
+        b"challenges.cloudflare.com",
+        b"g-recaptcha",
+        b"hcaptcha",
+        b"px-captcha",
+        b"datadome",
+    ];
+    let prefix = &body[..body.len().min(MAX_CHALLENGE_SNIFF_BYTES)];
+    MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(prefix, marker))
+}
+
+pub(crate) fn is_passthrough_challenge_response(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> bool {
+    if !matches!(status, 403 | 429 | 503) || body.is_empty() {
+        return false;
+    }
+    let has_html_ct = response_content_type(headers).is_some_and(|ct| {
+        let bytes = ct.as_bytes();
+        contains_ascii_ignore_case(bytes, b"text/html")
+            || contains_ascii_ignore_case(bytes, b"application/xhtml+xml")
+    });
+    let has_cf_mitigated = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cf-mitigated"));
+    (has_html_ct || has_cf_mitigated) && body_looks_like_challenge_or_html(body)
+}
+
+pub(crate) fn response_content_type(headers: &[(String, String)]) -> Option<&str> {
+    headers.iter().find_map(|(name, value)| {
+        let trimmed = value.trim();
+        (name.eq_ignore_ascii_case("content-type") && !trimmed.is_empty()).then_some(trimmed)
+    })
+}
+
 pub(crate) fn resolve_subresource_url(base_url: &str, raw_src: &str) -> Option<String> {
     let trimmed = raw_src.trim();
     if trimmed.is_empty() {
@@ -193,4 +245,44 @@ fn normalize_url_path(path: &str) -> String {
         return "/".to_owned();
     }
     format!("/{}{}", segs.join("/"), if trailing { "/" } else { "" })
+}
+
+pub(crate) fn extract_raw_cache_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "etag" | "cache-control" | "expires" | "age" | "vary"
+            )
+            .then(|| (lower, v.clone()))
+        })
+        .collect()
+}
+
+pub(crate) fn prepare_subresource_request_headers(
+    mut req_headers: Vec<(String, String)>,
+    revalidation_etag: Option<String>,
+    is_fetch: bool,
+    is_cross_origin: bool,
+    effective_origin: Option<&str>,
+) -> Vec<(String, String)> {
+    if let Some(etag) = revalidation_etag
+        && !req_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+    {
+        req_headers.push(("If-None-Match".to_owned(), etag));
+    }
+    if is_fetch
+        && is_cross_origin
+        && let Some(origin) = effective_origin
+        && !req_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
+    {
+        req_headers.push(("origin".to_owned(), origin.to_owned()));
+    }
+    req_headers
 }

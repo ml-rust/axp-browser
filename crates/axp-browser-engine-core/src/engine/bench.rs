@@ -14,8 +14,7 @@ use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::parse_selector_cached;
 use crate::js::{
-    ImportMap, JsLimits, JsRealmActor, TurnState, parse_dynamic_module_imports,
-    parse_static_module_imports,
+    ImportMap, JsLimits, JsRealmActor, parse_dynamic_module_imports, parse_static_module_imports,
 };
 
 /// Maximum total external module scripts queued while expanding an ES module graph.
@@ -23,7 +22,7 @@ pub(super) const MAX_MODULE_GRAPH_SCRIPTS: usize = 256;
 
 use super::bench_subresources::{
     discover_dynamic_dom_subresources, find_selector_text, is_modulepreload_rel,
-    push_inline_data_script, record_turn_subresource_hints,
+    push_inline_data_script, record_turn_subresource_hints, restore_turn_state, take_turn_state,
 };
 use super::frame_state::{
     FetchCacheMap, FrameState, apply_turn_side_effects, diff_local_storage, normalized_origin,
@@ -339,64 +338,93 @@ impl CoreRenderer {
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
 
-        let (pending_timers, pending_raf, next_due_ms, pending_fetches, missing_modules) =
-            if frame.js_actor.is_some() {
-                let origin = normalized_origin(&frame.url);
-                let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-                let turn_state = take_turn_state(frame, local_storage);
-                let url = frame.url.clone();
-                let raf_mode = frame.js_raf_mode;
-                let farbling_seed = frame.js_farbling_seed;
-                let module_sources = Arc::clone(&frame.module_sources);
-                let fetch_cache = Arc::clone(&self.fetch_cache);
-                let (returned, tick, err) = match frame.js_actor.as_mut() {
-                    Some(actor) => actor.tick_frame(
-                        turn_state,
-                        advance_ms,
-                        run_raf,
-                        limits,
-                        Some(url),
-                        fetch_cache,
-                        module_sources,
-                        raf_mode,
-                        farbling_seed,
-                    ),
-                    None => (turn_state, Default::default(), None),
-                };
-                restore_turn_state(frame, local_storage, returned);
-                if let Some(error) = err {
-                    frame.last_script_error = Some(error.to_string());
-                }
-                apply_turn_side_effects(frame, &tick.outcome);
-                (
-                    tick.pending_timers,
-                    tick.pending_raf,
-                    tick.next_due_ms,
-                    tick.outcome.pending_fetches,
-                    tick.outcome.missing_module_urls,
-                )
-            } else {
-                (0, 0, None, Vec::new(), Vec::new())
+        let (
+            pending_timers,
+            pending_raf,
+            next_due_ms,
+            pending_fetches,
+            settled_fetch_ids,
+            missing_modules,
+        ) = if frame.js_actor.is_some() {
+            let origin = normalized_origin(&frame.url);
+            let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+            let turn_state = take_turn_state(frame, local_storage);
+            let url = frame.url.clone();
+            let raf_mode = frame.js_raf_mode;
+            let farbling_seed = frame.js_farbling_seed;
+            let module_sources = Arc::clone(&frame.module_sources);
+            let fetch_cache = Arc::clone(&self.fetch_cache);
+            let (returned, tick, err) = match frame.js_actor.as_mut() {
+                Some(actor) => actor.tick_frame(
+                    turn_state,
+                    advance_ms,
+                    run_raf,
+                    limits,
+                    Some(url),
+                    fetch_cache,
+                    module_sources,
+                    raf_mode,
+                    farbling_seed,
+                ),
+                None => (turn_state, Default::default(), None),
             };
+            restore_turn_state(frame, local_storage, returned);
+            if let Some(error) = err {
+                frame.last_script_error = Some(error.to_string());
+            }
+            apply_turn_side_effects(frame, &tick.outcome);
+            (
+                tick.pending_timers,
+                tick.pending_raf,
+                tick.next_due_ms,
+                tick.outcome.pending_fetches,
+                tick.outcome.settled_fetch_ids,
+                tick.outcome.missing_module_urls,
+            )
+        } else {
+            (0, 0, None, Vec::new(), Vec::new(), Vec::new())
+        };
 
         super::bench_subresources::append_missing_module_hints(frame, &missing_modules, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);
-        let mut pending_subresources = std::mem::take(&mut frame.pending_tick_subresources);
-        pending_subresources.truncate(max_hints);
         super::frame_state::append_pending_fetch_hints(
-            &mut pending_subresources,
+            &mut frame.pending_tick_subresources,
             &pending_fetches,
+        );
+        let pending_subresources = super::frame_state::drain_subresource_hints(
+            &mut frame.pending_tick_subresources,
             max_hints,
         );
+        let next_due_ms = if !frame.pending_tick_subresources.is_empty() {
+            Some(0)
+        } else {
+            next_due_ms
+        };
         let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
+        let mutation_seq = frame.mutation_seq;
+        let last_script_error = frame.last_script_error.clone();
+        let default_origin = normalized_origin(&frame.url);
+        if !settled_fetch_ids.is_empty() {
+            Arc::make_mut(&mut self.fetch_cache).drop_settled_ids(&settled_fetch_ids);
+        }
+        for pf in &pending_fetches {
+            let req_origin = pf
+                .request_origin
+                .clone()
+                .unwrap_or_else(|| default_origin.clone());
+            self.pending_fetch_meta.insert(
+                pf.request_id,
+                (pf.cache_mode, pf.headers.clone(), req_origin),
+            );
+        }
         Ok(RendererToHost::TickFrameResult {
             frame_id,
             pending_subresources,
             pending_timers,
             pending_raf,
-            mutation_seq: frame.mutation_seq,
+            mutation_seq,
             next_due_ms,
-            last_script_error: frame.last_script_error.clone(),
+            last_script_error,
             navigate_url,
             navigate_replace,
         })
@@ -473,6 +501,7 @@ impl CoreRenderer {
                     entry.frame_addr == frame_addr
                         && entry.document_epoch == doc_epoch
                         && entry.root_epoch == root_epoch
+                        && entry.url == frame.url
                 })
                 .map(|entry| (entry.found, entry.text.clone()))
         }) {
@@ -500,6 +529,7 @@ impl CoreRenderer {
                     frame_addr,
                     document_epoch: doc_epoch,
                     root_epoch,
+                    url: frame.url.clone(),
                     found,
                     text: text.clone(),
                 },
@@ -747,41 +777,12 @@ fn take_pending_nav(frame: &mut FrameState, consume: bool) -> (Option<String>, b
     nav.map_or((None, false), |(u, r)| (Some(u), r))
 }
 
-fn take_turn_state(
-    frame: &mut FrameState,
-    local_storage: &mut HashMap<String, String>,
-) -> TurnState {
-    TurnState {
-        dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
-        session_storage: std::mem::take(&mut frame.session_storage),
-        child_frames: std::mem::take(&mut frame.child_frames),
-    }
-}
-
-fn restore_turn_state(
-    frame: &mut FrameState,
-    local_storage: &mut HashMap<String, String>,
-    returned: TurnState,
-) {
-    (
-        frame.dom,
-        *local_storage,
-        frame.session_storage,
-        frame.child_frames,
-    ) = (
-        returned.dom,
-        returned.local_storage,
-        returned.session_storage,
-        returned.child_frames,
-    );
-}
-
 const MAX_QUERY_TEXT_CACHE_ENTRIES: usize = 64;
 struct QueryTextCacheEntry {
     frame_addr: usize,
     document_epoch: u64,
     root_epoch: u64,
+    url: String,
     found: bool,
     text: Option<String>,
 }

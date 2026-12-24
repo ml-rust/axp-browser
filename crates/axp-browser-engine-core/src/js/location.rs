@@ -1,19 +1,17 @@
 //! Full `window.location` object backed by `url::Url` parsing over frame URL state.
 
-use std::any::Any;
-
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
 use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
-use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
+    alloc_object, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
     get_vm_data, get_vm_data_mut, js_str, js_undef, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object};
-use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{child_window_store, read_doc_id, with_doc_dom};
+pub(crate) use crate::js::post_message::{install_post_message_queue, window_post_message};
 
 /// Register `location` on `window` and global scope.
 pub(crate) fn install_location_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
@@ -465,105 +463,6 @@ fn dom_parser_parse_from_string(
     Ok(JsValue::from_handle(doc_obj))
 }
 
-const POST_MESSAGE_QUEUE_GLOBAL: &str = "__axp_post_message_queue";
-
-#[derive(Default)]
-struct PostMessageQueue {
-    entries: Vec<(JsValue, String)>,
-}
-
-impl HostData for PostMessageQueue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &(data, _) in &self.entries {
-            visitor(data);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PostMessageQueueRoot(Handle);
-
-fn ensure_post_message_queue(vm: &mut Vm) -> EcmaResult<Handle> {
-    if let Some(root) = get_vm_data::<PostMessageQueueRoot>(vm).copied() {
-        return Ok(root.0);
-    }
-    let holder = vm.heap.alloc_object(None)?;
-    vm.set_host_data(holder, Box::new(PostMessageQueue::default()))?;
-    vm.set_global(POST_MESSAGE_QUEUE_GLOBAL, JsValue::from_handle(holder));
-    set_vm_data(vm, PostMessageQueueRoot(holder));
-    Ok(holder)
-}
-
-/// Install the realm-scoped `window.postMessage` queue.
-pub(crate) fn install_post_message_queue(vm: &mut Vm) {
-    let _ = ensure_post_message_queue(vm);
-}
-
-fn deliver_next_post_message(
-    vm: &mut Vm,
-    _this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let next = get_vm_data::<PostMessageQueueRoot>(vm)
-        .copied()
-        .and_then(|root| vm.host_data_mut::<PostMessageQueue>(root.0))
-        .and_then(|store| {
-            if store.entries.is_empty() {
-                None
-            } else {
-                Some(store.entries.remove(0))
-            }
-        });
-    let Some((data, origin)) = next else {
-        return Ok(js_undef());
-    };
-    let mark = save_gc_roots(vm);
-    push_gc_root(vm, data);
-    let res = (|| -> EcmaResult<JsValue> {
-        let source = vm.get_global("window").unwrap_or_else(JsValue::undefined);
-        let ev = alloc_object(vm)?;
-        let ev_val = JsValue::from_handle(ev);
-        push_gc_root(vm, ev_val);
-        let ev_type = js_str(vm, "message")?;
-        let origin_val = js_str(vm, &origin)?;
-        define_readonly_prop(vm, ev, "type", ev_type)?;
-        define_readonly_prop(vm, ev, "data", data)?;
-        define_readonly_prop(vm, ev, "origin", origin_val)?;
-        define_readonly_prop(vm, ev, "source", source)?;
-        dispatch_window_event_obj(vm, "message", ev_val)?;
-        Ok(js_undef())
-    })();
-    restore_gc_roots(vm, mark);
-    res
-}
-
-/// Native `window.postMessage(data, targetOrigin)` scheduling async message delivery.
-pub(crate) fn window_post_message(
-    vm: &mut Vm,
-    _this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let data = arg(args, 0);
-    let current = current_url_string(vm)?;
-    let origin = Url::parse(&current)
-        .map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization());
-    let root = ensure_post_message_queue(vm)?;
-    if let Some(store) = vm.host_data_mut::<PostMessageQueue>(root) {
-        store.entries.push((data, origin));
-    }
-    let cb = vm.alloc_host_method(Box::new(deliver_next_post_message))?;
-    vm.enqueue_microtask(cb);
-    Ok(js_undef())
-}
-
 fn location_get_href(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let current = current_url_string(vm)?;
     let href = Url::parse(&current).map_or(current, |u| u.to_string());
@@ -673,7 +572,6 @@ fn location_get_origin(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRe
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::{FrameJsRealm, JsLimits};
@@ -682,7 +580,7 @@ mod tests {
     fn history_push_and_replace_state_update_location_across_turns() {
         let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let base = Some("http://127.0.0.1:8080/push.html");
         realm
             .eval_script(
@@ -741,7 +639,7 @@ mod tests {
         for (label, stmt, expected_nav) in cases {
             let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
             let mut realm = FrameJsRealm::new(1);
-            let cache = HashMap::new();
+            let cache = crate::js::FetchCacheMap::default();
             let base = Some("https://site-a.example/page");
             let script = format!(
                 r#"
@@ -785,7 +683,7 @@ mod tests {
     fn location_hash_and_push_state_update_location_across_turns() {
         let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
         let mut realm = FrameJsRealm::new(2);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let base = Some("https://site-a.example/page");
         let outcome = realm
             .eval_script(
@@ -834,7 +732,7 @@ mod tests {
     fn script_navigation_rejects_disallowed_schemes_and_last_request_wins() {
         let mut dom = parse_html_chunked(r#"<html><body></body></html>"#);
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let base = Some("https://site-a.example/page");
         // file: and javascript: are ignored; last valid http/https wins with replace flag.
         let outcome = realm
@@ -878,7 +776,7 @@ mod tests {
     fn window_and_document_location_assignment_navigates_without_replacing_object() {
         let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let base = Some("https://site-a.example/start");
         let outcome = realm
             .eval_script(
@@ -915,7 +813,7 @@ mod tests {
     fn push_state_throws_real_dom_exception_and_rejects_userinfo_and_exposes_document_url() {
         let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let base = Some("https://site-a.example/start");
         realm
             .eval_script(
@@ -957,7 +855,7 @@ mod tests {
             r#"<html><body><iframe id="f" src="https://site-a.example/child1"></iframe></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let base = Some("https://site-a.example/parent");
         let outcome = realm
             .eval_script(

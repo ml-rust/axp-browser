@@ -369,6 +369,27 @@ impl EngineAdapter for SupervisedRenderer {
         self.record_if_transport_error(call_gen, result).await
     }
 
+    async fn navigate_cancellable_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        profile_id: &str,
+        url: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<crate::adapter::NavigatedState>, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = EngineAdapter::navigate_cancellable_in_profile(
+            adapter.as_ref(),
+            tab_id,
+            frame_id,
+            profile_id,
+            url,
+            cancel,
+        )
+        .await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
     async fn tick_frame(
         &self,
         frame_id: u64,

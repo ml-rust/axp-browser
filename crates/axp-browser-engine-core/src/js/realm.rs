@@ -11,11 +11,11 @@ use ecmar::{Realm, Vm};
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 use crate::js::backend::{
-    FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer,
+    FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer,
     configure_realm_limits,
 };
 use crate::js::dom_bridge::{
-    DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
+    DomBridgeState, FetchCacheMap, dispatch_lifecycle_event, install_dom_globals,
 };
 use crate::js::ecmar_rt::make_vm_config;
 use crate::js::element::ElementHandle;
@@ -156,7 +156,7 @@ impl FrameJsRealm {
         base_url: Option<&str>,
         max_timer_delay_ms: Option<u64>,
         storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> Result<JsRunOutcome, CoreEngineError> {
         let (outcome, err) = self.eval_document_scripts_partial(
             dom,
@@ -183,7 +183,7 @@ impl FrameJsRealm {
         max_timer_delay_ms: Option<u64>,
         skip_modules: bool,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> (JsRunOutcome, Option<CoreEngineError>) {
         let mut items = collect_script_items(dom);
         if skip_modules {
@@ -272,7 +272,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> Result<JsRunOutcome, CoreEngineError> {
         if self.realm.is_none() {
             return Ok(JsRunOutcome::default());
@@ -317,7 +317,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> Result<JsRunOutcome, CoreEngineError> {
         if self.realm.is_none() {
             return Ok(JsRunOutcome::default());
@@ -367,7 +367,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> Result<JsRunOutcome, CoreEngineError> {
         let (outcome, result) =
             self.eval_script_with_value(dom, script, limits, base_url, storage, fetch_cache);
@@ -384,7 +384,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> (JsRunOutcome, Result<String, CoreEngineError>) {
         let watchdog = WatchdogTimer::new(limits);
         if let Err(err) = watchdog.check() {
@@ -443,7 +443,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         storage: &mut Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> Result<(), CoreEngineError> {
         let owned_dom = std::mem::take(dom);
         let (owned_local, owned_session) = take_storage_pair(storage);
@@ -501,7 +501,7 @@ impl FrameJsRealm {
         limits: JsLimits,
         base_url: Option<&str>,
         storage: &mut Option<StoragePair<'_>>,
-        fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+        fetch_cache: &FetchCacheMap,
     ) -> Result<(), CoreEngineError> {
         let Some(shared) = self.bridge_state.as_ref() else {
             return Err(CoreEngineError::Script(
@@ -645,6 +645,7 @@ impl FrameJsRealm {
             history_entries: std::mem::take(&mut guard.history_entries),
             submitted_forms: std::mem::take(&mut guard.submitted_forms),
             pending_fetches: std::mem::take(&mut guard.pending_fetches),
+            settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
             missing_module_urls,
             default_prevented,
             canvas_frames,

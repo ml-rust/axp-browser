@@ -61,8 +61,6 @@ pub enum LiveBgEvent {
         frame_id: u64,
         /// Document epoch the request belonged to.
         document_epoch: u64,
-        /// Optional in-flight fetch dedup key to release upon completion.
-        fetch_key: Option<(String, String)>,
     },
     /// Background navigation finished for `(tab_id, req_id)`.
     NavigationReady {
@@ -129,6 +127,10 @@ impl TabClockEntry {
 }
 
 /// Deadline-driven, zero-polling event-loop scheduler for all open tabs.
+/// Maximum concurrent in-flight subresource fetch tasks in the live loop.
+const MAX_IN_FLIGHT_LIVE_FETCHES: usize = 16;
+
+/// Shared, headless live-page scheduler driving timers, animation frames, and subresources.
 ///
 /// - Tracks one monotonic real-time clock per tab with sub-millisecond remainder preservation.
 /// - Enforces the 16 ms `requestAnimationFrame` cadence (1 s for background tabs) on every turn,
@@ -141,9 +143,9 @@ pub struct LiveTabScheduler<A: EngineAdapter + 'static> {
     window_id: Option<u64>,
     active_tab_id: Option<u64>,
     tabs: HashMap<u64, TabClockEntry>,
-    in_flight_navs: HashMap<u64, (u64, tokio::task::JoinHandle<()>)>,
-    in_flight_fetches: HashSet<(u64, u64, String, String)>,
+    in_flight_navs: HashMap<u64, (u64, watch::Sender<bool>)>,
     next_nav_req_id: u64,
+    fetch_sem: Arc<tokio::sync::Semaphore>,
     bg_tx: mpsc::UnboundedSender<LiveBgEvent>,
     bg_rx: mpsc::UnboundedReceiver<LiveBgEvent>,
 }
@@ -160,8 +162,8 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             active_tab_id,
             tabs: HashMap::new(),
             in_flight_navs: HashMap::new(),
-            in_flight_fetches: HashSet::new(),
             next_nav_req_id: 0,
+            fetch_sem: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_LIVE_FETCHES)),
             bg_tx,
             bg_rx,
         }
@@ -199,7 +201,6 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         for id in closed {
             self.tabs.remove(&id);
             self.cancel_tab_navigation(id);
-            self.in_flight_fetches.retain(|(tid, _, _, _)| *tid != id);
         }
         self.refresh_active_tab(now);
     }
@@ -238,10 +239,13 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         }
     }
 
-    /// Cancel any in-flight asynchronous navigation for `tab_id`.
+    /// Signal cancellation for any in-flight asynchronous navigation on `tab_id`.
+    ///
+    /// Stops only the network phase; if the page was already handed to the renderer IPC,
+    /// the IPC and host commit run to completion together.
     pub fn cancel_tab_navigation(&mut self, tab_id: u64) {
-        if let Some((_, handle)) = self.in_flight_navs.remove(&tab_id) {
-            handle.abort();
+        if let Some((_, cancel_tx)) = self.in_flight_navs.remove(&tab_id) {
+            let _ = cancel_tx.send(true);
         }
     }
 
@@ -265,17 +269,10 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                 tab_id,
                 frame_id,
                 document_epoch,
-                fetch_key,
             } => {
-                if let Some((method, raw_url)) = fetch_key {
-                    self.in_flight_fetches
-                        .remove(&(tab_id, document_epoch, method, raw_url));
-                }
                 let Ok(tab) = self.state.get_tab(tab_id).await else {
                     self.tabs.remove(&tab_id);
                     self.cancel_tab_navigation(tab_id);
-                    self.in_flight_fetches
-                        .retain(|(tid, _, _, _)| *tid != tab_id);
                     return updates;
                 };
                 if tab.root_frame_id != frame_id || tab.document_epoch != document_epoch {
@@ -290,14 +287,13 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                 req_id,
                 nav,
             } => {
-                let is_current = self
+                if self
                     .in_flight_navs
                     .get(&tab_id)
-                    .is_some_and(|&(id, _)| id == req_id);
-                if !is_current {
-                    return updates;
+                    .is_some_and(|(id, _)| *id == req_id)
+                {
+                    self.in_flight_navs.remove(&tab_id);
                 }
-                self.in_flight_navs.remove(&tab_id);
                 let Some(cmd) = nav else {
                     return updates;
                 };
@@ -445,7 +441,7 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
     }
 
     fn spawn_subresources(
-        &mut self,
+        &self,
         tab_id: u64,
         frame_id: u64,
         document_epoch: u64,
@@ -455,27 +451,16 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         let mut fetches = Vec::new();
         for hint in hints {
             if hint.kind == WireSubresourceKind::Fetch {
-                let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
-                let key = (tab_id, document_epoch, method.clone(), hint.raw_url.clone());
-                if self.in_flight_fetches.insert(key) {
-                    fetches.push((hint, (method,)));
-                }
+                fetches.push(hint);
             } else {
                 ordered.push(hint);
             }
         }
         if !ordered.is_empty() {
-            self.spawn_subresource_batch(tab_id, frame_id, document_epoch, ordered, None);
+            self.spawn_subresource_batch(tab_id, frame_id, document_epoch, ordered);
         }
-        for (fetch_hint, (method,)) in fetches {
-            let fetch_key = Some((method, fetch_hint.raw_url.clone()));
-            self.spawn_subresource_batch(
-                tab_id,
-                frame_id,
-                document_epoch,
-                vec![fetch_hint],
-                fetch_key,
-            );
+        for fetch_hint in fetches {
+            self.spawn_subresource_batch(tab_id, frame_id, document_epoch, vec![fetch_hint]);
         }
     }
 
@@ -485,11 +470,12 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         frame_id: u64,
         document_epoch: u64,
         batch: Vec<WireSubresourceHint>,
-        fetch_key: Option<(String, String)>,
     ) {
         let state = Arc::clone(&self.state);
+        let sem = Arc::clone(&self.fetch_sem);
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
             if let Err(err) = state
                 .adapter()
                 .fetch_and_push_subresources(frame_id, batch)
@@ -503,14 +489,13 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                 tab_id,
                 frame_id,
                 document_epoch,
-                fetch_key,
             });
         });
     }
 
-    fn register_nav_task(&mut self, tab_id: u64, req_id: u64, handle: tokio::task::JoinHandle<()>) {
-        if let Some((_, prev)) = self.in_flight_navs.insert(tab_id, (req_id, handle)) {
-            prev.abort();
+    fn register_nav_cancel(&mut self, tab_id: u64, req_id: u64, cancel_tx: watch::Sender<bool>) {
+        if let Some((_, prev_tx)) = self.in_flight_navs.insert(tab_id, (req_id, cancel_tx)) {
+            let _ = prev_tx.send(true);
         }
     }
 
@@ -519,15 +504,21 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         self.next_nav_req_id
     }
 
-    /// Spawn an arbitrary asynchronous navigation future for `tab_id`, aborting any older
-    /// in-flight navigation for the same tab and delivering its result via [`LiveBgEvent::NavigationReady`].
-    pub fn spawn_navigation_future<F>(&mut self, tab_id: u64, fut: F)
+    /// Spawn a cooperatively cancellable asynchronous navigation for `tab_id`.
+    ///
+    /// Cancels only the network phase of any older navigation on `tab_id`; never aborts
+    /// an IPC or host-commit step mid-flight.
+    pub fn spawn_navigation_future<F, Fut>(&mut self, tab_id: u64, make_fut: F)
     where
-        F: std::future::Future<Output = Option<NavCommandResult>> + Send + 'static,
+        F: FnOnce(watch::Receiver<bool>) -> Fut,
+        Fut: std::future::Future<Output = Option<NavCommandResult>> + Send + 'static,
     {
         let req_id = self.next_req_id();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.register_nav_cancel(tab_id, req_id, cancel_tx);
+        let fut = make_fut(cancel_rx);
         let tx = self.bg_tx.clone();
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             let nav = fut.await;
             let _ = tx.send(LiveBgEvent::NavigationReady {
                 tab_id,
@@ -535,27 +526,26 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                 nav,
             });
         });
-        self.register_nav_task(tab_id, req_id, handle);
     }
 
     /// Spawn a non-blocking user-initiated navigation (link click or address bar) for `tab_id`.
-    /// Replaces and aborts any older in-flight navigation for the same tab.
+    /// Cancels only the network phase of any older navigation on the same tab.
     pub fn spawn_user_navigation(&mut self, tab_id: u64, url: String, replace: bool) {
         let state = Arc::clone(&self.state);
-        self.spawn_navigation_future(tab_id, async move {
-            let res = if replace {
-                state
-                    .commands()
-                    .navigate_replace(&ActorContext::Human, tab_id, &url, &ExecOptions::default())
-                    .await
-            } else {
-                state
-                    .commands()
-                    .navigate(&ActorContext::Human, tab_id, &url, &ExecOptions::default())
-                    .await
-            };
-            match res {
-                Ok(nav) => Some(nav),
+        self.spawn_navigation_future(tab_id, move |cancel| async move {
+            match state
+                .commands()
+                .navigate_cancellable(
+                    &ActorContext::Human,
+                    tab_id,
+                    &url,
+                    replace,
+                    &ExecOptions::default(),
+                    cancel,
+                )
+                .await
+            {
+                Ok(nav) => nav,
                 Err(err) => {
                     eprintln!(
                         "axp-browser live loop: navigate(tab={tab_id}, url={url}) failed: {err}"
@@ -567,33 +557,22 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
     }
 
     /// Spawn a non-blocking history navigation (`Back`, `Forward`, `Reload`) for `tab_id`.
-    /// Replaces and aborts any older in-flight navigation for the same tab.
+    /// Cancels only the network phase of any older navigation on the same tab.
     pub fn spawn_history_navigation(&mut self, tab_id: u64, kind: HistoryNavKind) {
         let state = Arc::clone(&self.state);
-        self.spawn_navigation_future(tab_id, async move {
-            let opts = ExecOptions::default();
-            let res = match kind {
-                HistoryNavKind::Back => {
-                    state
-                        .commands()
-                        .go_back(&ActorContext::Human, tab_id, &opts)
-                        .await
-                }
-                HistoryNavKind::Forward => {
-                    state
-                        .commands()
-                        .go_forward(&ActorContext::Human, tab_id, &opts)
-                        .await
-                }
-                HistoryNavKind::Reload => {
-                    state
-                        .commands()
-                        .reload(&ActorContext::Human, tab_id, &opts)
-                        .await
-                }
-            };
-            match res {
-                Ok(nav) => Some(nav),
+        self.spawn_navigation_future(tab_id, move |cancel| async move {
+            match state
+                .commands()
+                .history_navigate_cancellable(
+                    &ActorContext::Human,
+                    tab_id,
+                    kind,
+                    &ExecOptions::default(),
+                    cancel,
+                )
+                .await
+            {
+                Ok(nav) => nav,
                 Err(err) => {
                     eprintln!(
                         "axp-browser live loop: history nav({kind:?}, tab={tab_id}) failed: {err}"
@@ -622,16 +601,17 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             return;
         }
         let state = Arc::clone(&self.state);
-        self.spawn_navigation_future(tab_id, async move {
+        self.spawn_navigation_future(tab_id, move |cancel| async move {
             match state
                 .commands()
-                .navigate_script_if_current(
+                .navigate_script_if_current_cancellable(
                     &ActorContext::System,
                     tab_id,
                     expected_frame_id,
                     expected_epoch,
                     &url,
                     replace,
+                    cancel,
                 )
                 .await
             {

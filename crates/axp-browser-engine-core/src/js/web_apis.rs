@@ -141,6 +141,20 @@ fn timer_store_mut(vm: &mut Vm) -> EcmaResult<&mut TimerStore> {
         .ok_or_else(|| type_error("timer store not initialized"))
 }
 
+/// Enqueue a host-scheduled timer entry into the GC-traced `TimerStore`.
+pub(crate) fn push_host_timer(
+    vm: &mut Vm,
+    entry: TimerEntry,
+    max_timers: usize,
+) -> EcmaResult<bool> {
+    let store = timer_store_mut(vm)?;
+    if store.entries.len() >= max_timers {
+        return Ok(false);
+    }
+    store.entries.push(entry);
+    Ok(true)
+}
+
 fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|handle| {
         matches!(
@@ -749,7 +763,7 @@ mod tests {
             dom,
             JsLimits::default(),
             Some("http://127.0.0.1:8080/".to_owned()),
-            HashMap::new(),
+            crate::js::FetchCacheMap::default(),
             HashMap::new(),
             HashMap::new(),
         )));

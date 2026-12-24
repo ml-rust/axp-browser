@@ -14,6 +14,7 @@ use crate::js::ecmar_rt::{
     arg, arg_str, define_accessor, define_method, get_prop, get_this_data, get_vm_data,
     install_host_data_object, js_bool, js_str, js_undef, set_prop, set_vm_data, type_error,
 };
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{
     ChildWindowHandle, child_window_store, child_window_store_mut, ensure_child_frame_doc,
 };
@@ -43,8 +44,17 @@ pub(crate) fn build_child_location(
             generation,
             doc_id,
             parent_doc_id,
+            location: None,
         },
     )?;
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, JsValue::from_handle(loc));
+    let res = attach_child_location_accessors(vm, loc);
+    restore_gc_roots(vm, mark);
+    res.map(|()| loc)
+}
+
+fn attach_child_location_accessors(vm: &mut Vm, loc: Handle) -> EcmaResult<()> {
     type UrlPartFn = fn(Url) -> String;
     let ro: [(&str, UrlPartFn); 6] = [
         ("protocol", |p| format!("{}:", p.scheme())),
@@ -56,7 +66,7 @@ pub(crate) fn build_child_location(
         }),
         ("hostname", |p| p.host_str().unwrap_or_default().to_owned()),
         ("port", |p| {
-            p.port().map(|v| v.to_string()).unwrap_or_default()
+            p.port().map_or_else(String::new, |v| v.to_string())
         }),
         ("pathname", |p| p.path().to_owned()),
         ("origin", |p| p.origin().ascii_serialization()),
@@ -70,11 +80,6 @@ pub(crate) fn build_child_location(
             None,
         )?;
     }
-    attach_child_location_accessors(vm, loc)?;
-    Ok(loc)
-}
-
-fn attach_child_location_accessors(vm: &mut Vm, loc: Handle) -> EcmaResult<()> {
     define_accessor(
         vm,
         loc,
@@ -371,7 +376,7 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     {
         val = g;
     }
-    if !is_callable(val) {
+    if !is_callable(val) || key == "postMessage" || is_builtin_ctor_key(&key) {
         return Ok(val);
     }
     let is_timer = matches!(
@@ -388,13 +393,9 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 | "addEventListener"
                 | "removeEventListener"
                 | "dispatchEvent"
-                | "postMessage"
                 | "matchMedia"
         );
     if same_frame && !is_frame_method {
-        return Ok(val);
-    }
-    if is_builtin_ctor_key(&key) {
         return Ok(val);
     }
     wrap_frame_fn_proxy(vm, val, data, is_timer)

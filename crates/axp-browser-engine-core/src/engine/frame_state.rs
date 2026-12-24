@@ -4,8 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axp_browser_ipc::{
-    MAX_LOCAL_STORAGE_WRITES, WireCredentialsMode, WireSubresourceHint, WireSubresourceKind,
-    fnv1a_64_hex,
+    MAX_LOCAL_STORAGE_WRITES, WireSubresourceHint, WireSubresourceKind, fnv1a_64_hex,
 };
 use url::Url;
 
@@ -17,13 +16,13 @@ use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_s
 use crate::dom::{NodeKind, NodeSlot, SlabDom, parse_html_chunked};
 use crate::error::CoreEngineError;
 use crate::js::{
-    ChildFrameDoc, FarblingSeed, ImportMap, IsolatedWorldOutcome, JsFetchResponse, JsLimits,
-    JsPendingFetch, JsRealmActor, JsRunOutcome, ModuleFetchResponse, RafMode, TurnState,
-    collect_script_items, execute_isolated_content_scripts, has_body_onload_attr,
+    ChildFrameDoc, FarblingSeed, ImportMap, IsolatedWorldOutcome, JsLimits, JsPendingFetch,
+    JsRealmActor, JsRunOutcome, ModuleFetchResponse, RafMode, TurnState, collect_script_items,
+    execute_isolated_content_scripts, has_body_onload_attr,
 };
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
-pub(super) type FetchCacheMap = HashMap<(String, String, String, String), JsFetchResponse>;
+pub(super) type FetchCacheMap = crate::js::FetchCacheMap;
 
 #[derive(Debug)]
 pub(super) struct PendingIframeLoad {
@@ -227,7 +226,7 @@ pub(super) fn build_document_state(
             Some(url.to_owned()),
             Some(0),
             skip_modules,
-            Arc::new(HashMap::new()),
+            Arc::new(FetchCacheMap::default()),
             Arc::new(HashMap::new()),
             limits.raf_mode,
             None,
@@ -336,23 +335,10 @@ pub(super) fn seed_seen_subresources(
 pub(super) fn append_pending_fetch_hints(
     hints: &mut Vec<WireSubresourceHint>,
     pending_fetches: &[JsPendingFetch],
-    max_hints: usize,
 ) {
     for pf in pending_fetches {
-        if hints.len() >= max_hints {
-            break;
-        }
         let trimmed = pf.url.trim();
         if trimmed.is_empty() || is_data_url(trimmed) {
-            continue;
-        }
-        if hints.iter().any(|hint| {
-            hint.kind == WireSubresourceKind::Fetch
-                && hint.raw_url == trimmed
-                && hint.method.as_deref() == Some(pf.method.as_str())
-                && hint.body == pf.body
-                && hint.credentials == pf.credentials
-        }) {
             continue;
         }
         hints.push(WireSubresourceHint {
@@ -363,8 +349,22 @@ pub(super) fn append_pending_fetch_hints(
             body: pf.body.clone(),
             credentials: pf.credentials,
             timeout_ms: pf.timeout_ms,
+            request_id: Some(pf.request_id),
+            revalidation_etag: pf.revalidation_etag.clone(),
+            request_origin: pf.request_origin.clone(),
         });
     }
+}
+
+pub(super) fn drain_subresource_hints(
+    queue: &mut Vec<WireSubresourceHint>,
+    max_hints: usize,
+) -> Vec<WireSubresourceHint> {
+    if queue.len() <= max_hints {
+        return std::mem::take(queue);
+    }
+    let rest = queue.split_off(max_hints);
+    std::mem::replace(queue, rest)
 }
 
 fn slot_subresource_hint(slot: &NodeSlot) -> Option<(WireSubresourceKind, &str)> {
@@ -477,61 +477,7 @@ pub(super) fn classify_subresource(headers: &[(String, String)]) -> Option<Subre
     None
 }
 
-pub(super) struct FetchSubresourceMeta {
-    pub(super) url: String,
-    pub(super) method: String,
-    pub(super) body_hash: String,
-    pub(super) credentials: String,
-    pub(super) timed_out: bool,
-}
-
-pub(super) fn parse_fetch_subresource_meta(
-    headers: &[(String, String)],
-) -> Option<FetchSubresourceMeta> {
-    let url = headers.iter().find_map(|(name, value)| {
-        let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-            || name.eq_ignore_ascii_case("content-location")
-            || name.eq_ignore_ascii_case("location");
-        let trimmed = value.trim();
-        (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-    })?;
-    let method = headers
-        .iter()
-        .find_map(|(name, value)| {
-            let trimmed = value.trim();
-            (name.eq_ignore_ascii_case("x-axp-method") && !trimmed.is_empty())
-                .then(|| trimmed.to_ascii_uppercase())
-        })
-        .unwrap_or_else(|| "GET".to_owned());
-    let body_hash = headers
-        .iter()
-        .find_map(|(name, value)| {
-            let trimmed = value.trim();
-            (name.eq_ignore_ascii_case("x-axp-body-hash") && !trimmed.is_empty())
-                .then(|| trimmed.to_owned())
-        })
-        .unwrap_or_default();
-    let credentials = headers
-        .iter()
-        .find_map(|(name, value)| {
-            let trimmed = value.trim();
-            (name.eq_ignore_ascii_case("x-axp-credentials") && !trimmed.is_empty())
-                .then(|| WireCredentialsMode::from_header_str(trimmed))
-        })
-        .unwrap_or(WireCredentialsMode::SameOrigin)
-        .as_header_str()
-        .to_owned();
-    let timed_out = headers
-        .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case("x-axp-timeout") && value.trim() == "1");
-    Some(FetchSubresourceMeta {
-        url,
-        method,
-        body_hash,
-        credentials,
-        timed_out,
-    })
-}
+pub(super) use super::bench_subresources::parse_fetch_subresource_meta;
 
 pub(super) fn is_module_script_url(dom: &SlabDom, base_url: &str, script_url: &str) -> bool {
     let base = Url::parse(base_url).ok();

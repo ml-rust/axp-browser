@@ -623,7 +623,7 @@ mod tests {
             r#"<html><body><iframe id="f"></iframe><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             const parentPromise = Promise;
             const frame = document.getElementById('f');
@@ -651,7 +651,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var fired = [];
             var host = document.getElementById('host');
@@ -691,7 +691,7 @@ mod tests {
             r#"<html><body><iframe id="a"></iframe><iframe id="b"></iframe><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var fa = document.getElementById('a');
             var fb = document.getElementById('b');
@@ -719,7 +719,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var origAdd = EventTarget.prototype.addEventListener;
             var host = document.getElementById('host');
@@ -756,7 +756,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var host = document.getElementById('host');
             var f1 = document.createElement('iframe');
@@ -785,7 +785,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var origNow = Date.now;
             var host = document.getElementById('host');
@@ -814,7 +814,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var host = document.getElementById('host');
             var f1 = document.createElement('iframe');
@@ -885,7 +885,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var host = document.getElementById('host');
             var f = document.createElement('iframe');
@@ -940,7 +940,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var origToString = Function.prototype.toString;
             var host = document.getElementById('host');
@@ -973,7 +973,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             Array.prototype.parentHelper = function() { return this.length * 10; };
             var host = document.getElementById('host');
@@ -1005,7 +1005,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var origToString = Function.prototype.toString;
             Array.prototype.parentTag = function() { return 'parent'; };
@@ -1042,7 +1042,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var origToString = Function.prototype.toString;
             Array.prototype.parentTag = function() { return 'parent'; };
@@ -1079,7 +1079,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var origToString = Function.prototype.toString;
             var origDateNow = Date.now;
@@ -1115,7 +1115,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var origDefine = customElements.define;
             var host = document.getElementById('host');
@@ -1144,7 +1144,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var origReplaceState = history.replaceState;
             var host = document.getElementById('host');
@@ -1173,7 +1173,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var host = document.getElementById('host');
             var f = document.createElement('iframe');
@@ -1199,7 +1199,7 @@ mod tests {
             r#"<!DOCTYPE html><html><head><title>parent</title></head><body><button id="close">x</button><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var seen = 'listener not run', D = document;
             document.getElementById('close').addEventListener('click', function() {
@@ -1260,7 +1260,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let base = Some("http://127.0.0.1:8080/parent.html");
         let mut local_storage = HashMap::new();
         let mut session_storage = HashMap::new();
@@ -1319,7 +1319,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="pbtn"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var log = [];
             var pbtn = document.getElementById('pbtn');
@@ -1363,7 +1363,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var parentDoc = document;
             var host = document.getElementById('host');

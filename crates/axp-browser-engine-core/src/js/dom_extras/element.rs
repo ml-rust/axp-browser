@@ -57,6 +57,13 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_accessor(
         vm,
         proto,
+        "src",
+        Some(element_get_src),
+        Some(element_set_src),
+    )?;
+    define_stateless_accessor(
+        vm,
+        proto,
         "innerHTML",
         Some(element_get_inner_html),
         Some(element_set_inner_html),
@@ -211,6 +218,36 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Box::new(el_compare_document_position),
     )?;
     Ok(())
+}
+
+fn element_get_src(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| node.attr("src"))
+            .unwrap_or("")
+            .to_owned()
+    })?;
+    js_str(vm, &val)
+}
+
+fn element_set_src(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let value = arg_str_cow(vm, args, 0);
+    check_string_limit(&value, max_bytes, "src")?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            node.set_attr("src", value.into_owned());
+            state.dom.bump_mutation_epoch();
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
 }
 
 fn element_get_class_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -682,8 +719,6 @@ fn element_set_dim(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
     use crate::js::realm::FrameJsRealm;
@@ -694,7 +729,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="box"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -741,7 +776,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="p"></div><div id="q"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -796,7 +831,7 @@ mod tests {
             r#"<!doctype html><html><body><template id="tpl"><my-leaf>ok</my-leaf><span>two</span></template><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -836,7 +871,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -891,7 +926,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="el" data-x="1"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -934,7 +969,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="el"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -984,7 +1019,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="root"><span>keep</span></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,

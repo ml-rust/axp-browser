@@ -60,66 +60,117 @@ impl CoreRenderer {
         let Some(meta) = parse_fetch_subresource_meta(&completed.headers) else {
             return Vec::new();
         };
-        let body_bytes = completed.body.clone();
+        let body_bytes = Arc::new(completed.body.clone());
         let response_headers: Vec<(String, String)> = completed
             .headers
             .iter()
             .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("x-axp-"))
             .cloned()
             .collect();
-        Arc::make_mut(&mut self.fetch_cache).insert(
-            (
-                meta.method.clone(),
-                meta.url.clone(),
-                meta.body_hash.clone(),
-                meta.credentials.clone(),
-            ),
-            JsFetchResponse {
-                status: completed.status,
-                url: meta.url.clone(),
-                headers: response_headers,
-                body_bytes,
-                timed_out: meta.timed_out,
-            },
+        let frame_id_opt = target_frame_id(&completed.headers, self.last_active_frame_id);
+        let fallback_origin = frame_id_opt
+            .and_then(|fid| self.frames.get(&fid))
+            .map(|f| normalized_origin(&f.url))
+            .unwrap_or_default();
+        let (cache_mode, req_headers, req_origin) = meta
+            .request_id
+            .and_then(|id| self.pending_fetch_meta.remove(&id))
+            .unwrap_or((
+                crate::js::FetchCacheMode::Default,
+                Vec::new(),
+                fallback_origin,
+            ));
+        let raw_resp = JsFetchResponse {
+            status: completed.status,
+            url: meta.url.clone(),
+            headers: response_headers,
+            body_bytes,
+            timed_out: meta.timed_out,
+        };
+        let effective_resp = Arc::make_mut(&mut self.fetch_cache).apply_http_response(
+            &req_origin,
+            &meta.method,
+            &meta.url,
+            &meta.credentials,
+            cache_mode,
+            req_headers,
+            &meta.cache_headers,
+            raw_resp,
         );
-        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+        if let Some(req_id) = meta.request_id {
+            Arc::make_mut(&mut self.fetch_cache).insert_by_id(req_id, effective_resp);
+        } else if meta.method.eq_ignore_ascii_case("GET") && effective_resp.status != 0 {
+            Arc::make_mut(&mut self.fetch_cache)
+                .insert_prefetched(meta.url.clone(), effective_resp);
+        }
+        let Some(frame_id) = frame_id_opt else {
             return Vec::new();
         };
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return Vec::new();
+        let (initial_done, origin) = {
+            let Some(frame) = self.frames.get_mut(&frame_id) else {
+                return Vec::new();
+            };
+            let was_pending = frame.pending_fetch_urls.remove(&(
+                meta.method,
+                meta.url,
+                meta.body_hash,
+                meta.credentials,
+            ));
+            let done = was_pending && frame.pending_fetch_urls.is_empty();
+            (done, normalized_origin(&frame.url))
         };
-        let was_initial_pending = frame.pending_fetch_urls.remove(&(
-            meta.method,
-            meta.url,
-            meta.body_hash,
-            meta.credentials,
-        ));
-        if was_initial_pending
-            && frame.pending_fetch_urls.is_empty()
-            && let Some(html) = frame.initial_html.take()
-        {
-            let origin = normalized_origin(&frame.url);
-            let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-            let before_local_storage = local_storage.clone();
-            replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
-            let writes = diff_local_storage(&before_local_storage, local_storage);
-            Arc::make_mut(&mut self.fetch_cache).retain(|_, resp| resp.status != 0);
-            return writes;
+        if initial_done {
+            if meta.request_id.is_some() {
+                return self.settle_initial_fetch_turn(frame_id, &origin);
+            }
+            if let Some(frame) = self.frames.get_mut(&frame_id)
+                && let Some(html) = frame.initial_html.take()
+            {
+                let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+                let before_local_storage = local_storage.clone();
+                replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
+                return diff_local_storage(&before_local_storage, local_storage);
+            }
         }
         Vec::new()
     }
 
+    fn settle_initial_fetch_turn(
+        &mut self,
+        frame_id: u64,
+        origin: &str,
+    ) -> Vec<(String, Option<String>)> {
+        if let Some(frame) = self.frames.get_mut(&frame_id) {
+            frame.initial_html = None;
+        }
+        let before_ls = self
+            .local_storage_by_origin
+            .get(origin)
+            .cloned()
+            .unwrap_or_default();
+        if let Ok(axp_browser_ipc::RendererToHost::TickFrameResult {
+            pending_subresources,
+            navigate_url,
+            navigate_replace,
+            ..
+        }) = self.tick_frame_with_raf(frame_id, 0, false)
+            && let Some(frame) = self.frames.get_mut(&frame_id)
+        {
+            frame.pending_tick_subresources.extend(pending_subresources);
+            if let Some(url) = navigate_url {
+                frame.pending_navigation = Some((url, navigate_replace));
+            }
+        }
+        let after_ls = self
+            .local_storage_by_origin
+            .get(origin)
+            .cloned()
+            .unwrap_or_default();
+        diff_local_storage(&before_ls, &after_ls)
+    }
+
     fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
-        let key = completed
-            .headers
-            .iter()
-            .find_map(|(name, value)| {
-                let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                    || name.eq_ignore_ascii_case("content-location")
-                    || name.eq_ignore_ascii_case("location");
-                let trimmed = value.trim();
-                (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-            })
+        let key = super::bench_subresources::subresource_url_header(&completed.headers)
             .unwrap_or_else(|| format!("stream:{}", completed.stream_id));
         let _ = self.image_cache.insert_or_decode(key, &completed.body);
     }
@@ -164,6 +215,7 @@ impl CoreRenderer {
         if source.trim().is_empty() {
             return Vec::new();
         }
+        let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
             return Vec::new();
@@ -171,13 +223,7 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
-        let url_opt = completed.headers.iter().find_map(|(name, value)| {
-            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                || name.eq_ignore_ascii_case("content-location")
-                || name.eq_ignore_ascii_case("location");
-            let trimmed = value.trim();
-            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
+        let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
         let allow_origin = completed.headers.iter().find_map(|(name, value)| {
             name.eq_ignore_ascii_case("access-control-allow-origin")
                 .then(|| value.trim().to_owned())
@@ -234,7 +280,79 @@ impl CoreRenderer {
         if let Err(err) = apply_script_to_frame(frame, source, &self.fetch_cache, local_storage) {
             frame.last_script_error = Some(err.to_string());
         }
+        if let Some(ref raw_url) = url_opt {
+            self.dispatch_dynamic_script_load(frame_id, raw_url, limits);
+        }
+        let Some(frame) = self.frames.get(&frame_id) else {
+            return Vec::new();
+        };
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
         diff_local_storage(&before_local_storage, local_storage)
+    }
+
+    fn dispatch_dynamic_script_load(
+        &mut self,
+        frame_id: u64,
+        raw_url: &str,
+        limits: crate::js::JsLimits,
+    ) {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        let script_slots =
+            super::bench_subresources::find_matching_dynamic_script_slots(frame, raw_url);
+        if script_slots.is_empty() || frame.js_actor.is_none() {
+            return;
+        }
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self
+            .local_storage_by_origin
+            .entry(origin.clone())
+            .or_default();
+        let fetch_cache = Arc::clone(&self.fetch_cache);
+        let frame_url = frame.url.clone();
+        let raf_mode = frame.js_raf_mode;
+        let farbling_seed = frame.js_farbling_seed;
+        for (slot_idx, slot_gen) in script_slots {
+            let turn_state = super::bench_subresources::take_turn_state(frame, local_storage);
+            let (returned, dispatch_res) = match frame.js_actor.as_mut() {
+                Some(actor) => actor.dispatch_dom_event(
+                    turn_state,
+                    slot_idx,
+                    slot_gen,
+                    "load".to_owned(),
+                    false,
+                    false,
+                    None,
+                    limits,
+                    Some(frame_url.clone()),
+                    Arc::clone(&fetch_cache),
+                    raf_mode,
+                    farbling_seed,
+                ),
+                None => (turn_state, Ok(crate::js::JsRunOutcome::default())),
+            };
+            super::bench_subresources::restore_turn_state(frame, local_storage, returned);
+            match dispatch_res {
+                Ok(outcome) => {
+                    apply_turn_side_effects(frame, &outcome);
+                    append_pending_fetch_hints(
+                        &mut frame.pending_tick_subresources,
+                        &outcome.pending_fetches,
+                    );
+                    for pf in &outcome.pending_fetches {
+                        let req_origin =
+                            pf.request_origin.clone().unwrap_or_else(|| origin.clone());
+                        self.pending_fetch_meta.insert(
+                            pf.request_id,
+                            (pf.cache_mode, pf.headers.clone(), req_origin),
+                        );
+                    }
+                }
+                Err(error) => frame.last_script_error = Some(error.to_string()),
+            }
+        }
     }
 
     fn ingest_document_subresource(
@@ -252,13 +370,8 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
-        let Some(raw_url) = completed.headers.iter().find_map(|(name, value)| {
-            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                || name.eq_ignore_ascii_case("content-location")
-                || name.eq_ignore_ascii_case("location");
-            let trimmed = value.trim();
-            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-        }) else {
+        let Some(raw_url) = super::bench_subresources::subresource_url_header(&completed.headers)
+        else {
             return Vec::new();
         };
         let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
@@ -343,7 +456,6 @@ impl CoreRenderer {
 
     fn try_finalize_pending_iframes(&mut self, frame_id: u64) -> Vec<(String, Option<String>)> {
         let limits = self.active_js_limits();
-        let max_hints = self.max_subresource_hints();
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
@@ -405,7 +517,7 @@ impl CoreRenderer {
                 classic_scripts,
                 module_entries,
                 limits,
-                Some(iframe_url),
+                Some(frame.url.clone()),
                 Arc::clone(&fetch_cache),
                 module_sources,
                 pending.import_map,
@@ -423,8 +535,18 @@ impl CoreRenderer {
             append_pending_fetch_hints(
                 &mut frame.pending_tick_subresources,
                 &outcome.pending_fetches,
-                max_hints,
             );
+            let default_origin = normalized_origin(&frame.url);
+            for pf in &outcome.pending_fetches {
+                let req_origin = pf
+                    .request_origin
+                    .clone()
+                    .unwrap_or_else(|| default_origin.clone());
+                self.pending_fetch_meta.insert(
+                    pf.request_id,
+                    (pf.cache_mode, pf.headers.clone(), req_origin),
+                );
+            }
         }
         diff_local_storage(&before_storage, local_storage)
     }
@@ -673,25 +795,7 @@ pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
         .map_or_else(|| trimmed.to_owned(), |u| u.to_string())
 }
 
-/// Return `url` without any `#fragment` component.
-pub(super) fn strip_url_fragment(url: &str) -> &str {
-    url.split('#').next().unwrap_or(url)
-}
-
-pub(super) fn has_document_hint(
-    hints: &[WireSubresourceHint],
-    base_url: &str,
-    src: &str,
-    resolved: &str,
-) -> bool {
-    let target = strip_url_fragment(resolved);
-    let src_no_frag = strip_url_fragment(src);
-    hints.iter().any(|h| {
-        h.kind == WireSubresourceKind::Document
-            && (strip_url_fragment(&h.raw_url) == src_no_frag
-                || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target)
-    })
-}
+pub(super) use crate::js::http_cache::strip_url_fragment;
 
 #[cfg(test)]
 mod tests {

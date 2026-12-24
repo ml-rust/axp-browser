@@ -236,7 +236,6 @@ pub(crate) fn evict_doc_xr_sessions(vm: &mut Vm, doc_id: u32) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -252,7 +251,7 @@ mod tests {
     fn run_xr_script(html: &str, script: &str) -> String {
         let mut dom = parse_html_chunked(html);
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let res = realm.eval_script(&mut dom, script, JsLimits::default(), None, None, &cache);
         if let Err(e) = res {
             panic!("JS error: {e}");
@@ -357,7 +356,7 @@ mod tests {
     fn frame_deactivates_even_when_callback_throws() {
         let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
         let mut realm = FrameJsRealm::new(2);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let res1 = realm.eval_script(
             &mut dom,
             r#"

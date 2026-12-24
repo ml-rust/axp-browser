@@ -27,6 +27,7 @@ pub(crate) mod focus_forms;
 mod frame_promise;
 pub(crate) mod gc_roots;
 mod history;
+pub(crate) mod http_cache;
 mod iframe;
 pub(crate) mod iframe_globals;
 mod iframe_isolated;
@@ -45,6 +46,7 @@ mod modules;
 mod observer;
 mod observer_proto;
 mod performance;
+mod post_message;
 mod realm;
 mod realm_ops;
 mod realtime;
@@ -61,6 +63,7 @@ mod webaudio;
 mod webtransport;
 mod worker;
 mod xhr;
+mod xhr_pending;
 
 pub(crate) use actor::{JsRealmActor, TurnState};
 pub(crate) use autoplay::monotonic_now_ms;
@@ -71,11 +74,13 @@ pub use autoplay::{
 
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
 pub(crate) use data_url::decode_data_url_script;
+pub(crate) use dom_bridge::FetchCacheMap;
 pub use dom_bridge::JsPendingFetch;
 pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};
 pub use ecmar_dom::{
     EcmarDomOutcome, MAX_DOM_MUTATIONS, MAX_TEXT_BYTES, execute_dom_script_with_ecmar,
 };
+pub use http_cache::FetchCacheMode;
 pub(crate) use iframe::ChildFrameDoc;
 pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
 pub(crate) use module_imports::{parse_dynamic_module_imports, parse_static_module_imports};

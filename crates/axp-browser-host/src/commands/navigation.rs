@@ -60,6 +60,69 @@ pub(crate) struct NavDetailedOutcome {
 }
 
 impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
+    /// Navigate `tab_id` while allowing cancellation ONLY during the network fetch.
+    ///
+    /// Once the fetched document is handed to the renderer IPC, both the renderer commit
+    /// and host state update run to completion together. Returns `Ok(None)` if cancelled
+    /// before IPC submission.
+    pub async fn navigate_cancellable(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+        url: &str,
+        replace: bool,
+        opts: &ExecOptions,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<NavCommandResult>, HostError> {
+        let kind = if replace {
+            NavKind::Replace(url)
+        } else {
+            NavKind::Push(url)
+        };
+        self.execute_navigation_cancellable(actor, tab_id, kind, opts, cancel)
+            .await
+    }
+
+    /// Execute a history navigation (`Back`, `Forward`, `Reload`) while allowing cancellation
+    /// ONLY during the network fetch.
+    pub async fn history_navigate_cancellable(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+        kind: crate::live_loop::HistoryNavKind,
+        opts: &ExecOptions,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<NavCommandResult>, HostError> {
+        let nav_kind = match kind {
+            crate::live_loop::HistoryNavKind::Back => NavKind::Back,
+            crate::live_loop::HistoryNavKind::Forward => NavKind::Forward,
+            crate::live_loop::HistoryNavKind::Reload => NavKind::Reload,
+        };
+        self.execute_navigation_cancellable(actor, tab_id, nav_kind, opts, cancel)
+            .await
+    }
+
+    /// Script-initiated navigation that checks `(expected_frame_id, expected_epoch)` before
+    /// fetching and allows cancellation ONLY during the network fetch.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn navigate_script_if_current_cancellable(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+        expected_frame_id: u64,
+        expected_epoch: u64,
+        url: &str,
+        replace: bool,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<NavCommandResult>, HostError> {
+        let tab = self.state.get_tab(tab_id).await?;
+        if tab.root_frame_id != expected_frame_id || tab.document_epoch != expected_epoch {
+            return Ok(None);
+        }
+        self.navigate_cancellable(actor, tab_id, url, replace, &ExecOptions::default(), cancel)
+            .await
+    }
+
     /// Navigate `tab_id` to `url` and push a new session history entry.
     pub async fn navigate(
         &self,
@@ -196,37 +259,6 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         self.state.tab_history.lock().ok().map(|h| h.live_wake())
     }
 
-    /// Execute a script-initiated navigation only if `tab_id` is still on `(expected_frame_id, expected_epoch)`.
-    ///
-    /// Runs under `actor` (`ActorContext::System` for background ticks) so it never steals control
-    /// from an active human or agent owner. Drops the request if the tab closed or already navigated.
-    pub(crate) async fn navigate_script_if_current(
-        &self,
-        actor: &ActorContext,
-        tab_id: u64,
-        expected_frame_id: u64,
-        expected_epoch: u64,
-        url: &str,
-        replace: bool,
-    ) -> Result<Option<NavCommandResult>, HostError> {
-        let tab = match self.state.get_tab(tab_id).await {
-            Ok(t) => t,
-            Err(_) => return Ok(None),
-        };
-        if tab.root_frame_id != expected_frame_id || tab.document_epoch != expected_epoch {
-            return Ok(None);
-        }
-        let kind = if replace {
-            NavKind::Replace(url)
-        } else {
-            NavKind::Push(url)
-        };
-        let out = self
-            .execute_navigation_once(actor, tab_id, kind, &ExecOptions::default())
-            .await?;
-        Ok(Some(out.command))
-    }
-
     /// Immediately follow any script-initiated navigation queued during initial page load,
     /// capped at [`MAX_SCRIPT_REDIRECTS`] per tab.
     pub(crate) async fn drain_load_script_navigations(
@@ -360,6 +392,67 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         self.commit_navigation(tab, &resolved, opts, digest).await
     }
 
+    async fn execute_navigation_cancellable(
+        &self,
+        actor: &ActorContext,
+        tab_id: u64,
+        kind: NavKind<'_>,
+        opts: &ExecOptions,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<NavCommandResult>, HostError> {
+        if *cancel.borrow() {
+            return Ok(None);
+        }
+        self.check_expected_revision(opts)?;
+        let tab = self.state.get_tab(tab_id).await?;
+        self.check_actor_control(actor, &tab)?;
+        let resolved = self.resolve_nav_target(&tab, &kind)?;
+        let target_url = match &resolved {
+            ResolvedTarget::Push(url)
+            | ResolvedTarget::Replace(url)
+            | ResolvedTarget::Step(_, url)
+            | ResolvedTarget::Reload(url) => url.as_str(),
+        };
+        let command_name = match kind {
+            NavKind::Push(_) => "nav.navigate",
+            NavKind::Replace(_) => "nav.replace",
+            NavKind::Back => "nav.back",
+            NavKind::Forward => "nav.forward",
+            NavKind::Reload => "nav.reload",
+        };
+        let digest = CommandIdempotencyStore::canonical_request_digest(
+            command_name,
+            &json!({ "tab_id": tab_id, "url": target_url }),
+        );
+        if let Some(replayed) = self.lookup_idempotency::<NavCommandResult>(opts, &digest)? {
+            return Ok(Some(replayed));
+        }
+        let Some(nav) = self
+            .state
+            .adapter()
+            .navigate_cancellable_in_profile(
+                tab_id,
+                tab.root_frame_id,
+                &tab.profile_id,
+                target_url,
+                cancel,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Renderer already received the new page: complete host commit uncancellably.
+        let out = self
+            .finalize_committed_navigation(tab, &resolved, opts, digest, nav)
+            .await?;
+        let mut command = out.command;
+        if let Some(redirected) = Box::pin(self.drain_load_script_navigations(actor, tab_id)).await
+        {
+            command = redirected;
+        }
+        Ok(Some(command))
+    }
+
     async fn commit_navigation(
         &self,
         tab: TabRecord,
@@ -379,6 +472,19 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             .adapter()
             .navigate_in_profile(tab_id, tab.root_frame_id, &tab.profile_id, target_url)
             .await?;
+        self.finalize_committed_navigation(tab, resolved, opts, digest, nav)
+            .await
+    }
+
+    async fn finalize_committed_navigation(
+        &self,
+        tab: TabRecord,
+        resolved: &ResolvedTarget,
+        opts: &ExecOptions,
+        digest: String,
+        nav: crate::adapter::NavigatedState,
+    ) -> Result<NavDetailedOutcome, HostError> {
+        let tab_id = tab.tab_id;
         self.state.bind_tab_site_isolation(
             tab_id,
             &tab.profile_id,
