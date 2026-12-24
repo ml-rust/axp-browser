@@ -99,8 +99,9 @@ pub(crate) struct DomBridgeState {
     pub(crate) pending_fetches: Vec<JsPendingFetch>,
     pub(crate) settled_fetch_ids: Vec<u64>,
     pub(crate) cancelled_fetch_ids: Vec<u64>,
-    pub(crate) local_storage: HashMap<String, String>,
-    pub(crate) session_storage: HashMap<String, String>,
+    pub(crate) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(crate) session_storage_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(crate) cookies_by_origin: HashMap<String, HashMap<String, String>>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
     pub(crate) element_namespaces: HashMap<(Option<u32>, u32, u32), Option<String>>,
@@ -121,6 +122,11 @@ impl DomBridgeState {
         let time_origin_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let mut local_storage_by_origin = HashMap::new();
+        let mut session_storage_by_origin = HashMap::new();
+        let top_origin = super::dom_bridge_doc::origin_from_url_str(base_url.as_deref());
+        local_storage_by_origin.insert(top_origin.clone(), local_storage);
+        session_storage_by_origin.insert(top_origin, session_storage);
         Self {
             dom,
             limits,
@@ -139,8 +145,9 @@ impl DomBridgeState {
             pending_fetches: Vec::new(),
             settled_fetch_ids: Vec::new(),
             cancelled_fetch_ids: Vec::new(),
-            local_storage,
-            session_storage,
+            local_storage_by_origin,
+            session_storage_by_origin,
+            cookies_by_origin: HashMap::new(),
             child_frames: HashMap::new(),
             dom_indices: HashMap::new(),
             element_namespaces: HashMap::new(),
@@ -148,6 +155,35 @@ impl DomBridgeState {
             origin: Instant::now(),
             time_origin_ms,
         }
+    }
+
+    pub(crate) fn top_document_origin(&self) -> String {
+        super::dom_bridge_doc::origin_from_url_str(self.base_url.as_deref())
+    }
+
+    pub(crate) fn sync_top_storage_in(
+        &mut self,
+        local: HashMap<String, String>,
+        session: HashMap<String, String>,
+    ) {
+        let origin = self.top_document_origin();
+        self.local_storage_by_origin.insert(origin.clone(), local);
+        self.session_storage_by_origin.insert(origin, session);
+    }
+
+    pub(crate) fn sync_top_storage_out(
+        &mut self,
+    ) -> (HashMap<String, String>, HashMap<String, String>) {
+        let origin = self.top_document_origin();
+        let l = self
+            .local_storage_by_origin
+            .remove(&origin)
+            .unwrap_or_default();
+        let s = self
+            .session_storage_by_origin
+            .remove(&origin)
+            .unwrap_or_default();
+        (l, s)
     }
 
     pub(crate) fn elapsed_ms(&self) -> f64 {
@@ -386,12 +422,24 @@ pub(crate) fn install_dom_globals(
     let _ = crate::js::iframe::ensure_child_window_store_root(vm);
     set_vm_data(vm, ChildRealmStore::default());
     let _ = install_dom_prototypes(vm)?;
+    if let Some(node_proto) = crate::js::element::dom_prototypes(vm).map(|p| p.node_proto) {
+        define_stateless_method(
+            vm,
+            node_proto,
+            "getRootNode",
+            crate::js::dom_bridge_doc::node_get_root_node,
+        )?;
+    }
 
     let console_obj = alloc_object(vm)?;
     define_method(vm, console_obj, "log", Box::new(console_log))?;
     install_console_extras(vm, console_obj)?;
     vm.set_global("console", JsValue::from_handle(console_obj));
     let document_obj = build_document_object_for(vm, None)?;
+    set_vm_data(
+        vm,
+        crate::js::dom_bridge_doc::MainDocumentHandle(document_obj),
+    );
     let window_obj = vm
         .get_global("globalThis")
         .and_then(|v| v.as_handle())
@@ -438,6 +486,17 @@ pub(crate) fn install_dom_globals(
     let doc_val = JsValue::from_handle(document_obj);
     let loc_val = vm.get_global("location").unwrap_or_else(js_undef);
     crate::js::iframe_globals::record_parent_window_handles(vm, win_val, doc_val, loc_val);
+    install_window_global_bindings(vm, window_obj, win_val, doc_val)?;
+    crate::js::frame_promise::install_frame_promise_then_wrapper(vm)?;
+    Ok(win_proxy)
+}
+
+fn install_window_global_bindings(
+    vm: &mut Vm,
+    window_obj: Handle,
+    win_val: JsValue,
+    doc_val: JsValue,
+) -> EcmaResult<()> {
     for name in ["window", "parent", "top", "self", "globalThis", "frames"] {
         set_prop(vm, window_obj, name, win_val)?;
         vm.set_global(name, win_val);
@@ -475,9 +534,7 @@ pub(crate) fn install_dom_globals(
     vm.register_host_fn(
         "postMessage",
         Box::new(|vm, args| window_post_message(vm, js_undef(), args)),
-    )?;
-    crate::js::frame_promise::install_frame_promise_then_wrapper(vm)?;
-    Ok(win_proxy)
+    )
 }
 
 fn install_extended_web_apis(vm: &mut Vm, win: Handle, doc: Handle) -> EcmaResult<()> {

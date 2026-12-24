@@ -13,8 +13,8 @@ use url::Url;
 
 use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_vm_data, js_bool, js_null,
-    js_num, js_str, js_undef, make_dom_exception_obj, make_pending_promise, make_rejected_promise,
+    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_vm_data, js_null, js_num,
+    js_str, js_undef, make_dom_exception_obj, make_pending_promise, make_rejected_promise,
     make_resolved_promise, make_type_error_obj, make_vm_config, range_error, set_prop, set_vm_data,
     type_error,
 };
@@ -24,6 +24,7 @@ use crate::js::fetch_api::{
 use crate::js::fetch_response::{build_fetch_response_object, reject_type_error};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::http_cache::{FetchCacheMode, next_fetch_request_id};
+use crate::js::web_std::{SerializedValue, deserialize_value, serialize_for_transfer};
 
 pub(super) const MAX_WORKER_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_WORKER_LISTENERS: usize = 32;
@@ -33,31 +34,15 @@ const MAX_WORKER_IMPORTS: usize = 16;
 const MAX_WORKER_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
-pub(super) enum SerializedMsg {
-    Undefined,
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Json(String),
-}
-
-#[derive(Clone, Debug)]
 pub(super) enum WorkerEventPayload {
-    Message(SerializedMsg),
+    Message(SerializedValue),
     Error(String),
 }
 
 impl WorkerEventPayload {
     fn byte_len(&self) -> usize {
         match self {
-            Self::Message(SerializedMsg::String(s) | SerializedMsg::Json(s)) => s.len(),
-            Self::Message(
-                SerializedMsg::Undefined
-                | SerializedMsg::Null
-                | SerializedMsg::Bool(_)
-                | SerializedMsg::Number(_),
-            ) => 0,
+            Self::Message(msg) => msg.byte_len(),
             Self::Error(msg) => msg.len(),
         }
     }
@@ -228,55 +213,13 @@ pub(super) fn build_worker_realm(
     Ok(realm)
 }
 
-pub(super) fn serialize_js_value(vm: &mut Vm, val: JsValue) -> SerializedMsg {
-    if val.is_undefined() {
-        return SerializedMsg::Undefined;
-    }
-    if val.is_null() {
-        return SerializedMsg::Null;
-    }
-    if let Some(b) = val.as_bool() {
-        return SerializedMsg::Bool(b);
-    }
-    if let Some(n) = val.as_number() {
-        return SerializedMsg::Number(n);
-    }
-    if val.is_string() {
-        return SerializedMsg::String(vm.format_value(val));
-    }
-    if let Some(json) = vm.get_global("JSON")
-        && let Ok(stringify) = vm.get_property(json, "stringify")
-        && is_callable(stringify)
-        && let Ok(enc) = vm.call_value(stringify, json, &[val])
-        && enc.is_string()
+pub(super) fn extract_transfer_arg(vm: &mut Vm, raw: JsValue) -> EcmaResult<JsValue> {
+    if let Some(h) = raw.as_handle()
+        && vm.heap.obj(h).is_some()
     {
-        return SerializedMsg::Json(vm.format_value(enc));
+        return vm.get_property(raw, "transfer");
     }
-    SerializedMsg::Undefined
-}
-
-pub(super) fn deserialize_js_value(vm: &mut Vm, msg: &SerializedMsg) -> JsValue {
-    match msg {
-        SerializedMsg::Undefined => js_undef(),
-        SerializedMsg::Null => js_null(),
-        SerializedMsg::Bool(b) => js_bool(*b),
-        SerializedMsg::Number(n) => js_num(*n),
-        SerializedMsg::String(s) => js_str(vm, s).unwrap_or_else(|_| js_undef()),
-        SerializedMsg::Json(raw) => {
-            let Ok(raw_val) = js_str(vm, raw) else {
-                return js_undef();
-            };
-            if let Some(json) = vm.get_global("JSON")
-                && let Ok(parse) = vm.get_property(json, "parse")
-                && is_callable(parse)
-                && let Ok(parsed) = vm.call_value(parse, json, &[raw_val])
-            {
-                parsed
-            } else {
-                js_undef()
-            }
-        }
-    }
+    Ok(raw)
 }
 
 pub(super) fn push_outbox_event(outbox: &Rc<RefCell<WorkerOutbox>>, event: WorkerEventPayload) {
@@ -332,11 +275,17 @@ pub(super) fn update_listener_vec(list: &mut Vec<JsValue>, cb: JsValue, add: boo
 
 pub(super) fn dispatch_to_worker_realm(
     realm: &mut Realm,
-    msg: &SerializedMsg,
+    msg: &SerializedValue,
     outbox: &Rc<RefCell<WorkerOutbox>>,
 ) {
     let vm = realm.vm_mut();
-    let payload = deserialize_js_value(vm, msg);
+    let payload = match deserialize_value(vm, msg) {
+        Ok(val) => val,
+        Err(err) => {
+            push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+            return;
+        }
+    };
     let Ok(ev) = make_message_event(vm, payload) else {
         return;
     };
@@ -363,7 +312,8 @@ pub(super) fn dispatch_to_worker_realm(
 }
 
 fn worker_self_post_message(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let msg = serialize_js_value(vm, arg(args, 0));
+    let transfer = extract_transfer_arg(vm, arg(args, 1))?;
+    let msg = serialize_for_transfer(vm, arg(args, 0), transfer)?;
     if let Some(env) = get_vm_data::<WorkerEnv>(vm) {
         push_outbox_event(&env.outbox, WorkerEventPayload::Message(msg));
     }

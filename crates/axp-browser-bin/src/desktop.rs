@@ -3803,4 +3803,497 @@ window.parent.postMessage(out.join(','), '*');
         let _ = h.loop_task.await;
         srv.abort();
     }
+
+    async fn spawn_http_router(
+        handler: impl Fn(String, String) -> (String, String, String) + Send + Sync + 'static,
+    ) -> (String, u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind router");
+        let port = listener.local_addr().expect("router addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    let (status, ct, body) = handler(path, req.into_owned());
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (origin, port, task)
+    }
+
+    async fn assert_both_modes(url: &str, expected: &str, label: &str) {
+        for mode in ["bench-url", "live-loop"] {
+            let out = if mode == "bench-url" {
+                Box::pin(run_bench_url_until_done(url.to_owned())).await
+            } else {
+                Box::pin(run_live_loop_until_done(url)).await
+            };
+            assert_eq!(out, expected, "{mode} {label}");
+        }
+    }
+
+    fn trap_probe_js(expr: &str, loc_expr: &str) -> String {
+        format!(
+            r#"function probe(t, loc, ownLoc) {{
+  var fails = [];
+  function ok(cond, name) {{ if (!cond) fails.push(name); }}
+  function isSec(fn) {{ try {{ fn(); return false; }} catch (e) {{ return e && e.name === 'SecurityError'; }} }}
+  var pmDesc = Object.getOwnPropertyDescriptor(t, 'postMessage');
+  ok(pmDesc && pmDesc.enumerable === false && pmDesc.configurable === true, 'pmDesc');
+  ok(Object.getOwnPropertyDescriptor(t, 'then') === undefined, 'then');
+  ok(Object.getOwnPropertyDescriptor(t, Symbol.toStringTag) === undefined, 'toStringTag');
+  ok(Object.getOwnPropertyDescriptor(t, Symbol.hasInstance) === undefined, 'hasInstance');
+  ok(Object.getOwnPropertyDescriptor(t, Symbol.isConcatSpreadable) === undefined, 'concat');
+  ok(isSec(function() {{ Object.getOwnPropertyDescriptor(t, 'secret'); }}), 'descSec');
+  var hDesc = Object.getOwnPropertyDescriptor(loc, 'href');
+  ok(hDesc && hDesc.get === undefined, 'locHrefGet');
+  ok(isSec(function() {{ Object.defineProperty(t, 'x', {{ value: 1 }}); }}), 'defSec');
+  ok(isSec(function() {{ delete t.secret; }}), 'delSec');
+  ok(isSec(function() {{ t.secret = 1; }}), 'setSec');
+  ok(Object.getPrototypeOf(t) === null, 'protoNull');
+  ok(Reflect.setPrototypeOf(t, null) === true, 'setProtoNull');
+  ok(Reflect.setPrototypeOf(t, {{}}) === false, 'setProtoObj');
+  ok(Object.isExtensible(t) === true, 'isExt');
+  ok(Reflect.preventExtensions(t) === false, 'prevExt');
+  ok(Object.keys({{ ...t }}).length === 0, 'spread');
+  var fi = 0; for (var k in t) fi++; ok(fi === 0, 'forIn');
+  ok(Object.entries(t).length === 0, 'entries');
+  ok(typeof t.postMessage === 'function' && t.postMessage !== null, 'pmFn');
+  ok(typeof t.close === 'function', 'closeFn');
+  ok(typeof t.focus === 'function', 'focusFn');
+  ok(typeof t.blur === 'function', 'blurFn');
+  ok(typeof loc.replace === 'function', 'repFn');
+  var ownGet = Object.getOwnPropertyDescriptor(ownLoc, 'href');
+  ok(isSec(function() {{ ownGet.get.call(loc); }}), 'hrefCallSec');
+  return fails.length === 0 ? 'OK' : fails.join(',');
+}}
+var _tgt = {expr};
+var _loc = {loc_expr};"#
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item1_cross_origin_proxy_traps_both_directions() {
+        let (ob, _pb, srv_b) = spawn_http_router(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            if p == "/child.html" {
+                let probe = trap_probe_js("window.parent", "window.parent.location");
+                let body = format!(
+                    r#"<!doctype html><body><script>
+window.secret = 'cs';
+{probe}
+var c2p = probe(_tgt, _loc, window.location);
+var topOk = probe(window.top, window.top.location, window.location);
+var opNull = window.opener === null;
+window.parent.postMessage(c2p + ':' + topOk + ':' + opNull, '*');
+</script></body>"#
+                );
+                ("200 OK".to_owned(), "text/html".to_owned(), body)
+            } else {
+                (
+                    "404 Not Found".to_owned(),
+                    "text/plain".to_owned(),
+                    "nf".to_owned(),
+                )
+            }
+        })
+        .await;
+        let ob_for_a = ob.clone();
+        let (oa, _pa, srv_a) = spawn_http_router(move |path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            if p == "/parent.html" {
+                let probe = trap_probe_js("f.contentWindow", "f.contentWindow.location");
+                let body = format!(
+                    r#"<!doctype html><body><iframe id="f" src="{ob_for_a}/child.html"></iframe><script>
+window.parentSecret = 'ps';
+var f = document.getElementById('f');
+window.addEventListener('message', function(e) {{
+  {probe}
+  var p2c = probe(_tgt, _loc, window.location);
+  var esOk = probe(e.source, e.source.location, window.location);
+  var f0Ok = probe(window.frames[0], window.frames[0].location, window.location);
+  var pmSame = f.contentWindow.postMessage instanceof Function;
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = 'p2c=' + p2c + '|es=' + esOk + '|f0=' + f0Ok + '|c2p=' + e.data + '|pmFn=' + pmSame;
+  document.body.appendChild(d);
+}});
+</script></body>"#
+                );
+                ("200 OK".to_owned(), "text/html".to_owned(), body)
+            } else {
+                ("404 Not Found".to_owned(), "text/plain".to_owned(), "nf".to_owned())
+            }
+        })
+        .await;
+        assert_both_modes(
+            &format!("{oa}/parent.html"),
+            "p2c=OK|es=OK|f0=OK|c2p=OK:OK:true|pmFn=true",
+            "item1",
+        )
+        .await;
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item2_origin_keyed_storage_isolation() {
+        let (_tmp, port_b, srv_b) = spawn_http_router(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            if p == "/child.html" {
+                let body = r#"<!doctype html><body><script>
+try {
+  var ls = localStorage.getItem('k');
+  var ss = sessionStorage.getItem('k');
+  var ck = document.cookie;
+  localStorage.setItem('child_k', 'child_v');
+  sessionStorage.setItem('child_k', 'child_v');
+  document.cookie = 'ck=child';
+  var bcGot = false;
+  var bc = new BroadcastChannel('iso');
+  bc.onmessage = function() { bcGot = true; };
+  var req = indexedDB.open('iso_db', 1);
+  req.onsuccess = function() {
+    try {
+      var db = req.result;
+      var hasStore = db && db.objectStoreNames && db.objectStoreNames.contains('s');
+      setTimeout(function() {
+        window.parent.postMessage([
+          location.origin,
+          'ls=' + ls, 'ss=' + ss, 'ck=' + (ck === ''), 'idb=' + Boolean(hasStore), 'bc=' + bcGot
+        ].join(','), '*');
+      }, 50);
+    } catch (e2) {
+      window.parent.postMessage(location.origin + ',sucErr=' + e2, '*');
+    }
+  };
+  req.onerror = function(ev) {
+    window.parent.postMessage(location.origin + ',idbErr=' + ev, '*');
+  };
+} catch (err) {
+  window.parent.postMessage(location.origin + ',err=' + err, '*');
+}
+</script></body>"#
+                    .to_owned();
+                ("200 OK".to_owned(), "text/html".to_owned(), body)
+            } else {
+                (
+                    "404 Not Found".to_owned(),
+                    "text/plain".to_owned(),
+                    "nf".to_owned(),
+                )
+            }
+        })
+        .await;
+        let ob = format!("http://127.0.0.1:{port_b}");
+        let ob_local = format!("http://localhost:{port_b}");
+        let ob_c = ob.clone();
+        let ol_c = ob_local.clone();
+        let (oa, _pa, srv_a) = spawn_http_router(move |path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            if p == "/parent.html" {
+                let body = format!(
+                    r#"<!doctype html><body>
+<iframe id="f1" src="{ob_c}/child.html"></iframe>
+<iframe id="f2" src="{ol_c}/child.html"></iframe>
+<script>
+var got = {{}};
+try {{
+  localStorage.setItem('k', 'top_v');
+  sessionStorage.setItem('k', 'top_v');
+  document.cookie = 'ck=top';
+  var req = indexedDB.open('iso_db', 1);
+  req.onupgradeneeded = function() {{ req.result.createObjectStore('s'); }};
+  var bc = new BroadcastChannel('iso');
+  setTimeout(function() {{ bc.postMessage('ping'); }}, 10);
+}} catch (err) {{
+  var de = document.createElement('div'); de.id = 'done'; de.textContent = 'TOP_ERR=' + err; document.body.appendChild(de);
+}}
+window.addEventListener('message', function(e) {{
+  var s = String(e.data);
+  if (s.indexOf('127.0.0.1:{port_b}') !== -1) got.p = s.split(',').slice(1).join(',');
+  if (s.indexOf('localhost:{port_b}') !== -1) got.h = s.split(',').slice(1).join(',');
+  if (got.p && got.h) {{
+    var d = document.createElement('div'); d.id = 'done';
+    d.textContent = 'p=[' + got.p + ']|h=[' + got.h + ']|topHasChild=' + (localStorage.getItem('child_k') !== null);
+    document.body.appendChild(d);
+  }}
+}});
+setTimeout(function() {{
+  if (!document.getElementById('done')) {{
+    var d = document.createElement('div'); d.id = 'done';
+    d.textContent = 'PARTIAL p=' + got.p + ' h=' + got.h;
+    document.body.appendChild(d);
+  }}
+}}, 500);
+</script></body>"#
+                );
+                ("200 OK".to_owned(), "text/html".to_owned(), body)
+            } else {
+                ("404 Not Found".to_owned(), "text/plain".to_owned(), "nf".to_owned())
+            }
+        })
+        .await;
+        assert_both_modes(
+            &format!("{oa}/parent.html"),
+            "p=[ls=null,ss=null,ck=true,idb=false,bc=false]|h=[ls=null,ss=null,ck=true,idb=false,bc=false]|topHasChild=false",
+            "item2",
+        )
+        .await;
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item3_html_structured_clone_all_channels() {
+        let (oa, _pa, srv_a) = spawn_http_router(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            if p == "/clone.html" {
+                let body = r#"<!doctype html><body><script>
+function checkPayload(c) {
+  var ok = [];
+  ok.push(c.dt instanceof Date && c.dt.getTime() === 1700000000000);
+  ok.push(c.re instanceof RegExp && c.re.source === 'abc' && c.re.flags === 'gi');
+  ok.push(c.mp instanceof Map && c.mp.get('self') === c.mp);
+  ok.push(c.st instanceof Set && c.st.has(c.st));
+  ok.push(c.er instanceof TypeError && c.er.message === 'boom');
+  ok.push(typeof c.bb === 'object' && c.bb.valueOf() === true);
+  ok.push(typeof c.bn === 'object' && c.bn.valueOf() === 42);
+  ok.push(typeof c.bs === 'object' && c.bs.valueOf() === 'hi');
+  ok.push(typeof c.bi === 'bigint' && c.bi === 12345678901234567890n);
+  ok.push(typeof c.bbi === 'object' && c.bbi.valueOf() === 9n);
+  ok.push(c.v1.buffer === c.v2.buffer && c.v1[0] === 7 && c.v2.getUint8(1) === 8);
+  ok.push(c.sp.length === 3 && !(1 in c.sp) && c.sp[2] === 'z');
+  ok.push(c.bl.size === 3 && c.bl.type === 'text/plain');
+  ok.push(c.fl.name === 'a.txt' && c.fl.size === 2);
+  ok.push(c.im.width === 1 && c.im.height === 1 && c.im.data[0] === 255);
+  return ok.every(Boolean) ? 'true' : ok.map(function(x,i){return x?'':i;}).filter(Boolean).join(',');
+}
+function makePayload() {
+  var mp = new Map(); mp.set('self', mp);
+  var st = new Set(); st.add(st);
+  var ab = new Uint8Array([7, 8, 9, 10]).buffer;
+  var sp = []; sp[0] = 'a'; sp[2] = 'z';
+  return {
+    dt: new Date(1700000000000), re: /abc/gi, mp: mp, st: st,
+    er: new TypeError('boom'),
+    bb: new Boolean(true), bn: new Number(42), bs: new String('hi'),
+    bi: 12345678901234567890n, bbi: Object(9n),
+    v1: new Uint8Array(ab, 0, 2), v2: new DataView(ab, 0, 4),
+    sp: sp, bl: new Blob(['hey'], { type: 'text/plain' }),
+    fl: new File(['ok'], 'a.txt', { type: 'text/plain', lastModified: 100 }),
+    im: { width: 1, height: 1, data: new Uint8ClampedArray([255, 0, 0, 255]) }
+  };
+}
+var res = {};
+var finish = function() {
+  if (res.mc !== undefined && res.pm !== undefined && res.wk !== undefined) {
+    if (document.getElementById('done')) return;
+    var d = document.createElement('div'); d.id = 'done';
+    d.textContent = 'sc=' + res.sc + '|dt=' + res.dtErr + '|fn=' + res.fnErr + '|hs=' + res.hs + '|mc=' + res.mc + '|pm=' + res.pm + '|wk=' + res.wk;
+    document.body.appendChild(d);
+  }
+};
+try {
+  res.sc = checkPayload(structuredClone(makePayload()));
+  var dtErr = 'none';
+  var tbuf = new Uint8Array([1, 2]).buffer;
+  structuredClone(tbuf, { transfer: [tbuf] });
+  try { structuredClone(tbuf, { transfer: [tbuf] }); } catch (e) { dtErr = e && e.name; }
+  var fnErr = 'none';
+  try { structuredClone(function() {}); } catch (e) { fnErr = e && e.name; }
+  res.dtErr = dtErr === 'DataCloneError' && tbuf.byteLength === 0;
+  res.fnErr = fnErr === 'DataCloneError';
+  history.replaceState(makePayload(), '');
+  res.hs = checkPayload(history.state);
+  var mc = new MessageChannel();
+  mc.port1.onmessage = function(e) { res.mc = checkPayload(e.data); finish(); };
+  mc.port2.postMessage(makePayload());
+  window.addEventListener('message', function(e) { if (e.data && e.data.dt) { res.pm = checkPayload(e.data); finish(); } });
+  window.postMessage(makePayload(), '*');
+  var wAlive = false;
+  setTimeout(function() {
+    var wurl = URL.createObjectURL(new Blob(['postMessage("ALIVE");onmessage=function(e){postMessage(e.data);};'], { type: 'text/javascript' }));
+    var w = new Worker(wurl);
+    w.onmessage = function(e) { if (e.data === 'ALIVE') { wAlive = true; return; } res.wk = checkPayload(e.data); finish(); w.terminate(); };
+    w.onerror = function(e) { res.wk = 'ERR:' + (e && e.message); finish(); w.terminate(); };
+    w.postMessage(makePayload());
+  }, 20);
+  setTimeout(function() {
+    finish();
+    if (!document.getElementById('done')) {
+      var d = document.createElement('div'); d.id = 'done';
+      d.textContent = 'PARTIAL ' + JSON.stringify({sc:res.sc,dt:res.dtErr,fn:res.fnErr,hs:res.hs,mc:res.mc,pm:res.pm,wk:res.wk,wAlive:wAlive});
+      document.body.appendChild(d);
+    }
+  }, 3000);
+} catch (err) {
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = 'ERR=' + err;
+  document.body.appendChild(d);
+}
+</script></body>"#.to_owned();
+                ("200 OK".to_owned(), "text/html".to_owned(), body)
+            } else {
+                ("404 Not Found".to_owned(), "text/plain".to_owned(), "nf".to_owned())
+            }
+        })
+        .await;
+        assert_both_modes(
+            &format!("{oa}/clone.html"),
+            "sc=true|dt=true|fn=true|hs=true|mc=true|pm=true|wk=true",
+            "item3",
+        )
+        .await;
+        srv_a.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_item4_cookie_referrer_get_root_node_timers_content_window() {
+        let (ob, _pb, srv_b) = spawn_http_router(|path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            let body = match p {
+                "/ref_x.html" => r#"<!doctype html><body><script>
+try { window.parent.postMessage('rx=' + document.referrer, '*'); } catch (e) { window.parent.postMessage('rx=ERR:' + e, '*'); }
+</script></body>"#
+                    .to_owned(),
+                "/nav_x.html" => r#"<!doctype html><body><script>
+try { window.parent.postMessage('navReady', '*'); } catch (e) { window.parent.postMessage('navErr=' + e, '*'); }
+</script></body>"#
+                    .to_owned(),
+                _ => "nf".to_owned(),
+            };
+            ("200 OK".to_owned(), "text/html".to_owned(), body)
+        })
+        .await;
+        let ob_for_a = ob.clone();
+        let (oa, _pa, srv_a) = spawn_http_router(move |path, _req| {
+            let p = path.split('?').next().unwrap_or("/");
+            let body = match p {
+                "/main_dom.html" => format!(
+                    r#"<!doctype html><body>
+<iframe id="same" src="/ref_same.html"></iframe>
+<iframe id="xorig" src="{ob_for_a}/ref_x.html"></iframe>
+<script>
+var out = {{}};
+out.ckEmpty = document.cookie === '';
+out.topRef = document.referrer === '';
+var det = document.createElement('div');
+out.grDet = det.getRootNode() === det;
+var con = document.createElement('div'); document.body.appendChild(con);
+out.grCon = con.getRootNode() === document;
+var host = document.createElement('div'); document.body.appendChild(host);
+var sr = host.attachShadow({{ mode: 'open' }});
+var inner = document.createElement('span'); sr.appendChild(inner);
+out.grSr = inner.getRootNode() === sr;
+out.grComp = inner.getRootNode({{ composed: true }}) === document;
+window.addEventListener('message', function(e) {{
+  var s = String(e.data);
+  if (s.indexOf('rs=') === 0) out.rs = s.slice(3);
+  if (s.indexOf('rx=') === 0) out.rx = s.slice(3);
+  if (out.rs !== undefined && out.rx !== undefined) {{
+    var d = document.createElement('div'); d.id = 'done';
+    d.textContent = [
+      'ck=' + out.ckEmpty, 'tr=' + out.topRef,
+      'gr=' + (out.grDet && out.grCon && out.grSr && out.grComp),
+      'rs=' + (out.rs === location.href),
+      'rx=' + (out.rx === location.origin + '/')
+    ].join('|');
+    document.body.appendChild(d);
+  }}
+}});
+</script></body>"#
+                ),
+                "/main_timers.html" => r#"<!doctype html><body>
+<iframe src="/ref_same.html"></iframe>
+<script>
+window._tOk = false; window._iCnt = 0; window._iid = null;
+setTimeout("window._tOk = true;", 0);
+window._iid = setInterval("window._iCnt++; if (window._iCnt >= 2) clearInterval(window._iid);", 5);
+window.addEventListener('message', function(e) {
+  if (String(e.data).indexOf('ifTimer=') === 0) {
+    setTimeout(function() {
+      var d = document.createElement('div'); d.id = 'done';
+      d.textContent = 't=' + (window._tOk && window._iCnt >= 2 && e.data === 'ifTimer=true');
+      document.body.appendChild(d);
+    }, 60);
+  }
+});
+</script></body>"#
+                    .to_owned(),
+                "/main_cw.html" => format!(
+                    r#"<!doctype html><body>
+<iframe id="nav" src="/nav_same.html"></iframe>
+<script>
+var navFrame = document.getElementById('nav');
+var wBefore = navFrame.contentWindow;
+window.addEventListener('message', function(e) {{
+  if (e.data === 'sameReady') {{ navFrame.src = '{ob_for_a}/nav_x.html'; }}
+  if (e.data === 'navReady') {{
+    var wAfter = navFrame.contentWindow;
+    var sec = false; try {{ wBefore.document; }} catch (err) {{ sec = err && err.name === 'SecurityError'; }}
+    var d = document.createElement('div'); d.id = 'done';
+    d.textContent = 'cw=' + ((wBefore === wAfter) && sec && (wBefore.closed === false) && (navFrame.contentDocument === null));
+    document.body.appendChild(d);
+  }}
+}});
+</script></body>"#
+                ),
+                "/main_noref.html" => format!(
+                    r#"<!doctype html><head><meta name="referrer" content="no-referrer"></head><body>
+<iframe src="{ob_for_a}/ref_x.html"></iframe>
+<script>
+window.addEventListener('message', function(e) {{
+  var d = document.createElement('div'); d.id = 'done';
+  d.textContent = 'rn=' + (e.data === 'rx=');
+  document.body.appendChild(d);
+}});
+</script></body>"#
+                ),
+                "/ref_same.html" => r#"<!doctype html><body><script>
+window._ifOk = false;
+setTimeout("window._ifOk = true; window.parent.postMessage('ifTimer=' + window._ifOk, '*');", 0);
+window.parent.postMessage('rs=' + document.referrer, '*');
+</script></body>"#
+                    .to_owned(),
+                "/nav_same.html" => r#"<!doctype html><body><script>window.parent.postMessage('sameReady', '*');</script></body>"#
+                    .to_owned(),
+                _ => "nf".to_owned(),
+            };
+            ("200 OK".to_owned(), "text/html".to_owned(), body)
+        })
+        .await;
+        assert_both_modes(&format!("{oa}/main_noref.html"), "rn=true", "item4-noref").await;
+        assert_both_modes(
+            &format!("{oa}/main_dom.html"),
+            "ck=true|tr=true|gr=true|rs=true|rx=true",
+            "item4-dom",
+        )
+        .await;
+        assert_both_modes(&format!("{oa}/main_timers.html"), "t=true", "item4-timers").await;
+        assert_both_modes(&format!("{oa}/main_cw.html"), "cw=true", "item4-cw").await;
+        srv_a.abort();
+        srv_b.abort();
+    }
 }

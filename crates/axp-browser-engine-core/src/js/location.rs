@@ -462,20 +462,46 @@ fn dom_parser_parse_from_string(
     Ok(JsValue::from_handle(doc_obj))
 }
 
-fn location_get_href(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn check_main_location_receiver(vm: &mut Vm, this: JsValue, prop: &str) -> EcmaResult<()> {
+    if let Some(target_doc) = crate::js::cross_origin::is_cross_origin_location_proxy(vm, this) {
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            target_doc,
+            &format!("location.{prop}"),
+        ));
+    }
+    if let Some(h) = this
+        .as_handle()
+        .and_then(|h| vm.host_data::<crate::js::iframe::ChildWindowHandle>(h))
+        .copied()
+        && crate::js::cross_origin::is_cross_origin_target(vm, Some(h.doc_id))
+    {
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            Some(h.doc_id),
+            &format!("location.{prop}"),
+        ));
+    }
+    Ok(())
+}
+
+fn location_get_href(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "href")?;
     let current = current_url_string(vm)?;
     let href = Url::parse(&current).map_or(current, |u| u.to_string());
     js_str(vm, &href)
 }
 
-fn location_get_protocol(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn location_get_protocol(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "protocol")?;
     let current = current_url_string(vm)?;
     let protocol =
         Url::parse(&current).map_or_else(|_| String::new(), |u| format!("{}:", u.scheme()));
     js_str(vm, &protocol)
 }
 
-fn location_get_host(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn location_get_host(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "host")?;
     let current = current_url_string(vm)?;
     let host = Url::parse(&current).map_or_else(
         |_| String::new(),
@@ -492,7 +518,8 @@ fn location_get_host(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResu
     js_str(vm, &host)
 }
 
-fn location_get_hostname(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn location_get_hostname(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "hostname")?;
     let current = current_url_string(vm)?;
     let hostname = Url::parse(&current)
         .ok()
@@ -501,7 +528,8 @@ fn location_get_hostname(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> Ecma
     js_str(vm, &hostname)
 }
 
-fn location_get_port(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn location_get_port(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "port")?;
     let current = current_url_string(vm)?;
     let port = Url::parse(&current)
         .ok()
@@ -510,7 +538,8 @@ fn location_get_port(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResu
     js_str(vm, &port)
 }
 
-fn location_get_pathname(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn location_get_pathname(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "pathname")?;
     let current = current_url_string(vm)?;
     let pathname = if let Ok(parsed) = Url::parse(&current) {
         parsed.path().to_owned()
@@ -527,7 +556,8 @@ fn location_get_pathname(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> Ecma
     js_str(vm, &pathname)
 }
 
-fn location_get_search(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn location_get_search(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "search")?;
     let current = current_url_string(vm)?;
     let search = if let Ok(parsed) = Url::parse(&current) {
         parsed
@@ -545,7 +575,8 @@ fn location_get_search(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRe
     js_str(vm, &search)
 }
 
-fn location_get_hash(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn location_get_hash(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "hash")?;
     let current = current_url_string(vm)?;
     let hash = if let Ok(parsed) = Url::parse(&current) {
         parsed
@@ -562,7 +593,8 @@ fn location_get_hash(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResu
     js_str(vm, &hash)
 }
 
-fn location_get_origin(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn location_get_origin(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    check_main_location_receiver(vm, this, "origin")?;
     let origin = with_bridge(vm, |state| state.active_document_origin())?;
     js_str(vm, &origin)
 }

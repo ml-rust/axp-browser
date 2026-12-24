@@ -17,12 +17,13 @@ use crate::js::ecmar_rt::{
 use crate::js::fetch_api::decode_data_url;
 use crate::js::http_cache::FetchCacheMode;
 use crate::js::web_apis::{TimerEntry, push_host_timer};
+use crate::js::web_std::{deserialize_value, serialize_for_transfer};
 
 use super::runtime::{
     MAX_WORKER_SCRIPT_BYTES, WorkerEventPayload, WorkerOutbox, build_worker_realm,
-    deserialize_js_value, dispatch_to_worker_realm, drain_outbox, drain_worker_pending_fetches,
-    is_callable, make_error_event, make_message_event, push_outbox_event, serialize_js_value,
-    settle_worker_fetch, update_listener_vec, worker_pending_fetch_ids,
+    dispatch_to_worker_realm, drain_outbox, drain_worker_pending_fetches, extract_transfer_arg,
+    is_callable, make_error_event, make_message_event, push_outbox_event, settle_worker_fetch,
+    update_listener_vec, worker_pending_fetch_ids,
 };
 
 const MAX_WORKERS: usize = 32;
@@ -562,7 +563,7 @@ fn deliver_worker_event(
     }
     let (handler, listeners, event_obj) = match payload {
         WorkerEventPayload::Message(msg) => {
-            let val = deserialize_js_value(vm, msg);
+            let val = deserialize_value(vm, msg)?;
             let ev = make_message_event(vm, val)?;
             let Some(data) = vm.host_data::<WorkerData>(worker_obj) else {
                 return Ok(js_undef());
@@ -608,7 +609,8 @@ fn worker_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         .host_data::<WorkerData>(worker_obj)
         .map(|d| Rc::clone(&d.inner))
         .ok_or_else(|| type_error("invalid Worker receiver"))?;
-    let msg = serialize_js_value(vm, arg(args, 0));
+    let transfer = extract_transfer_arg(vm, arg(args, 1))?;
+    let msg = serialize_for_transfer(vm, arg(args, 0), transfer)?;
     let pending = {
         let Ok(mut inner) = inner_rc.try_borrow_mut() else {
             return Err(type_error("Worker re-entrancy error"));

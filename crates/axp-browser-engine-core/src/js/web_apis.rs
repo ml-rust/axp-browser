@@ -102,6 +102,7 @@ impl TimerEntry {
 #[derive(Default)]
 pub(crate) struct TimerStore {
     pub(crate) entries: Vec<TimerEntry>,
+    pub(crate) sources: HashMap<u64, String>,
     pub(crate) nesting_level: u32,
 }
 
@@ -398,10 +399,19 @@ fn schedule_timer(
     repeating: bool,
     label: &'static str,
 ) -> EcmaResult<JsValue> {
-    let callback = arg(args, 0);
-    if !is_callable(vm, callback) {
-        return Err(type_error(&format!("{label} requires a callable")));
-    }
+    let raw_arg = arg(args, 0);
+    let (callback, source) = if is_callable(vm, raw_arg) {
+        (raw_arg, None)
+    } else if vm.heap.as_str(raw_arg).is_some() {
+        let code = arg_str(vm, args, 0);
+        let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+        check_string_limit(&code, max_bytes, "timer source")?;
+        (js_undef(), Some(code))
+    } else {
+        return Err(type_error(&format!(
+            "{label} requires a callable or string"
+        )));
+    };
     let raw_delay = arg_f64(vm, args, 1).unwrap_or(0.0);
     let delay_ms = if raw_delay.is_finite() && raw_delay > 0.0 {
         (raw_delay as u64).min(MAX_TIMER_DELAY_MS)
@@ -423,6 +433,9 @@ fn schedule_timer(
     } else {
         delay_ms
     };
+    if let Some(code) = source {
+        store.sources.insert(id, code);
+    }
     store.entries.push(TimerEntry {
         id,
         delay_ms,
@@ -450,6 +463,7 @@ fn global_clear_timeout(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
     let target_id = raw_id as u64;
     if let Ok(store) = timer_store_mut(vm) {
         store.entries.retain(|entry| entry.id != target_id);
+        store.sources.remove(&target_id);
     }
     Ok(js_undef())
 }
@@ -459,7 +473,14 @@ pub(crate) fn cancel_doc_timers(vm: &mut Vm, doc_id: u32) {
     if let Some(root) = get_vm_data::<TimerStoreRoot>(vm).map(|r| r.0)
         && let Some(store) = vm.host_data_mut::<TimerStore>(root)
     {
-        store.entries.retain(|e| e.doc_id != Some(doc_id));
+        let sources = &mut store.sources;
+        store.entries.retain(|e| {
+            let keep = e.doc_id != Some(doc_id);
+            if !keep {
+                sources.remove(&e.id);
+            }
+            keep
+        });
     }
 }
 
@@ -496,11 +517,22 @@ fn invoke_timer_callback(
 ) -> Result<(), CoreEngineError> {
     let mark = save_gc_roots(vm);
     push_gc_root(vm, entry.callback);
+    let source = timer_store_mut(vm).ok().and_then(|s| {
+        if entry.interval_ms.is_some() {
+            s.sources.get(&entry.id).cloned()
+        } else {
+            s.sources.remove(&entry.id)
+        }
+    });
     let prev = timer_store_mut(vm).map_or(0, |s| {
         std::mem::replace(&mut s.nesting_level, entry.nesting_level)
     });
     let res = with_child_frame_globals(vm, entry.doc_id, |vm| {
-        vm.call_value(entry.callback, js_undef(), &[])
+        if let Some(ref code) = source {
+            vm.eval_source(code)
+        } else {
+            vm.call_value(entry.callback, js_undef(), &[])
+        }
     })
     .map_err(|e| CoreEngineError::Script(e.to_string()));
     if let Ok(store) = timer_store_mut(vm) {

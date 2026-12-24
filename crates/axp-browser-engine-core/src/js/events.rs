@@ -666,7 +666,10 @@ fn dispatch_three_phase(
                 .unwrap_or(0);
             let child_win = get_or_create_child_window(vm, doc_id, frame_gen)?;
             let child_doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
-            let child_loc = get_prop(vm, child_win, "location")?;
+            let child_loc = vm
+                .host_data::<crate::js::iframe::ChildWindowHandle>(child_win)
+                .and_then(|h| h.location)
+                .map_or_else(JsValue::undefined, JsValue::from_handle);
             let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(doc_id))?;
             Some(swap_window_globals(
                 vm,

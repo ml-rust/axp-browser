@@ -5,18 +5,19 @@ use url::Url;
 
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_vm_data_mut, js_null, js_num, js_str, js_undef, range_error, set_prop, set_vm_data,
+    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    get_vm_data_mut, js_num, js_str, js_undef, range_error, set_prop, set_vm_data,
     throw_dom_exception, type_error,
 };
 use crate::js::location::update_document_url;
+use crate::js::web_std::{SerializedValue, deserialize_value, serialize_for_transfer};
 
 const MAX_HISTORY_URL_BYTES: usize = 2_048;
 
 #[derive(Debug, Clone)]
 struct HistoryEntry {
     url: String,
-    state_json: String,
+    state: SerializedValue,
 }
 
 /// Bounded in-realm history stack stored inside [`Vm`] host state.
@@ -74,41 +75,11 @@ fn ensure_seeded(vm: &mut Vm) -> EcmaResult<()> {
     if store.entries.is_empty() {
         store.entries.push(HistoryEntry {
             url: initial_url,
-            state_json: "null".to_owned(),
+            state: SerializedValue::null(),
         });
         store.index = 0;
     }
     Ok(())
-}
-
-fn serialize_state_arg(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
-    if val.is_nullish() {
-        return Ok("null".to_owned());
-    }
-    let Some(json_handle) = vm.get_global("JSON").and_then(|v| v.as_handle()) else {
-        return Ok("null".to_owned());
-    };
-    let stringify_fn = get_prop(vm, json_handle, "stringify")?;
-    let out = vm.call_value(stringify_fn, JsValue::from_handle(json_handle), &[val])?;
-    if out.is_nullish() {
-        return Ok("null".to_owned());
-    }
-    let serialized = vm.format_value(out);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&serialized, max_bytes, "history state")?;
-    Ok(serialized)
-}
-
-fn parse_state_json(vm: &mut Vm, json: &str) -> EcmaResult<JsValue> {
-    if json.is_empty() || json == "null" {
-        return Ok(js_null());
-    }
-    let Some(json_handle) = vm.get_global("JSON").and_then(|v| v.as_handle()) else {
-        return Ok(js_null());
-    };
-    let parse_fn = get_prop(vm, json_handle, "parse")?;
-    let str_val = js_str(vm, json)?;
-    vm.call_value(parse_fn, JsValue::from_handle(json_handle), &[str_val])
 }
 
 fn history_get_length(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -120,15 +91,15 @@ fn history_get_length(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 fn history_get_state(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     ensure_seeded(vm)?;
-    let json = {
+    let serialized = {
         let store = get_vm_data_mut::<HistoryStore>(vm)
             .ok_or_else(|| type_error("history store not initialized"))?;
         store
             .entries
             .get(store.index)
-            .map_or_else(|| "null".to_owned(), |entry| entry.state_json.clone())
+            .map_or_else(SerializedValue::null, |entry| entry.state.clone())
     };
-    parse_state_json(vm, &json)
+    deserialize_value(vm, &serialized)
 }
 
 fn is_same_origin(a: &Url, b: &Url) -> bool {
@@ -218,15 +189,17 @@ fn resolve_same_origin_url(
 
 fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaResult<JsValue> {
     ensure_seeded(vm)?;
-    let state_json = serialize_state_arg(vm, arg(args, 0))?;
-    let (base_url, max_entries) = with_bridge(vm, |state| {
+    let state = serialize_for_transfer(vm, arg(args, 0), js_undef())?;
+    let (base_url, max_entries, max_bytes) = with_bridge(vm, |st| {
         (
-            state
-                .document_base_url_for(state.active_doc)
-                .map(str::to_owned),
-            state.limits.max_history_entries,
+            st.document_base_url_for(st.active_doc).map(str::to_owned),
+            st.limits.max_history_entries,
+            st.limits.max_string_bytes,
         )
     })?;
+    if state.byte_len() > max_bytes {
+        return Err(range_error("history state size limit exceeded"));
+    }
     let fallback_url = base_url.unwrap_or_else(|| "/".to_owned());
     let url_arg = arg(args, 2);
     let resolved = if !url_arg.is_nullish() {
@@ -247,11 +220,11 @@ fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaRes
             let idx = store.index;
             if let Some(slot) = store.entries.get_mut(idx) {
                 slot.url = resolved.clone();
-                slot.state_json = state_json;
+                slot.state = state;
             } else if store.entries.len() < max_entries {
                 store.entries.push(HistoryEntry {
                     url: resolved.clone(),
-                    state_json,
+                    state,
                 });
                 store.index = store.entries.len().saturating_sub(1);
             } else {
@@ -265,7 +238,7 @@ fn update_history_entry(vm: &mut Vm, args: &[JsValue], replace: bool) -> EcmaRes
             }
             store.entries.push(HistoryEntry {
                 url: resolved.clone(),
-                state_json,
+                state,
             });
             store.index = store.entries.len().saturating_sub(1);
         }
@@ -313,7 +286,7 @@ fn navigate_history_delta(vm: &mut Vm, delta: isize) -> EcmaResult<JsValue> {
         return Ok(js_undef());
     };
     let _ = update_document_url(vm, entry.url.clone())?;
-    let state_val = parse_state_json(vm, &entry.state_json)?;
+    let state_val = deserialize_value(vm, &entry.state)?;
     let event_obj = alloc_object(vm)?;
     let ev_type = js_str(vm, "popstate")?;
     define_readonly_prop(vm, event_obj, "type", ev_type)?;

@@ -371,8 +371,9 @@ fn extract_script_outcome(
         Ok(mut guard) => {
             *dom = std::mem::take(&mut guard.dom);
             if let Some((local, session)) = storage {
-                *local = std::mem::take(&mut guard.local_storage);
-                *session = std::mem::take(&mut guard.session_storage);
+                let (l, s) = guard.sync_top_storage_out();
+                *local = l;
+                *session = s;
             }
             let outcome = JsRunOutcome {
                 scripts_executed,

@@ -1190,6 +1190,118 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 
+    async fn spawn_ok_server() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ok server");
+        let port = listener.local_addr().expect("local addr").port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn local_storage_restart_persists_top_origin_and_excludes_child_origin() {
+        let db_path = unique_storage_path("restart-origin-iso");
+        let _ = std::fs::remove_file(&db_path);
+        let (p1, srv1) = spawn_ok_server().await;
+        let (p2, srv2) = spawn_ok_server().await;
+        let (p3, srv3) = spawn_ok_server().await;
+
+        {
+            let storage = Arc::new(PartitionedStorage::open(&db_path).expect("open storage"));
+            let (host_transport, child_transport) =
+                FramedTransport::pair().expect("transport pair");
+            let adapter = SocketPairAdapter::for_loopback(host_transport)
+                .with_profile_id("prof-iso")
+                .with_web_storage(storage);
+            let writes = std::collections::VecDeque::from([
+                vec![("top_key".to_owned(), Some("top_val".to_owned()))],
+                vec![("child_key".to_owned(), Some("child_val".to_owned()))],
+                vec![("host_key".to_owned(), Some("host_val".to_owned()))],
+            ]);
+            let child_task = tokio::spawn(run_storage_fake_child(child_transport, writes));
+
+            let _ = adapter
+                .open_url(1, &format!("http://127.0.0.1:{p1}/top.html"))
+                .await
+                .expect("open top origin");
+            let _ = adapter
+                .open_url(2, &format!("http://127.0.0.1:{p2}/child.html"))
+                .await
+                .expect("open child port origin");
+            let _ = adapter
+                .open_url(3, &format!("http://localhost:{p1}/host.html"))
+                .await
+                .expect("open localhost origin");
+
+            assert_eq!(adapter.storage_error_count(), 0);
+            drop(adapter);
+            let seeds = child_task.await.expect("child task joins");
+            assert_eq!(seeds.len(), 3);
+            assert!(seeds.iter().all(Vec::is_empty));
+        }
+
+        let reopened = Arc::new(PartitionedStorage::open(&db_path).expect("reopen storage"));
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport)
+            .with_profile_id("prof-iso")
+            .with_web_storage(reopened);
+        let child_task = tokio::spawn(run_storage_fake_child(
+            child_transport,
+            std::collections::VecDeque::new(),
+        ));
+
+        let _ = adapter
+            .open_url(1, &format!("http://127.0.0.1:{p1}/after.html"))
+            .await
+            .expect("reopen top origin");
+        let _ = adapter
+            .open_url(2, &format!("http://127.0.0.1:{p2}/after.html"))
+            .await
+            .expect("reopen child port origin");
+        let _ = adapter
+            .open_url(3, &format!("http://localhost:{p1}/after.html"))
+            .await
+            .expect("reopen localhost origin");
+        let _ = adapter
+            .open_url(4, &format!("http://127.0.0.1:{p3}/after.html"))
+            .await
+            .expect("reopen fresh port origin");
+        assert_eq!(adapter.storage_error_count(), 0);
+        drop(adapter);
+        let seeds = child_task.await.expect("child task joins");
+        assert_eq!(seeds.len(), 4);
+        assert_eq!(seeds[0], vec![("top_key".to_owned(), "top_val".to_owned())]);
+        assert_eq!(
+            seeds[1],
+            vec![("child_key".to_owned(), "child_val".to_owned())]
+        );
+        assert_eq!(
+            seeds[2],
+            vec![("host_key".to_owned(), "host_val".to_owned())]
+        );
+        assert!(seeds[3].is_empty());
+
+        srv1.abort();
+        srv2.abort();
+        srv3.abort();
+        let _ = std::fs::remove_file(&db_path);
+    }
+
     #[tokio::test]
     async fn local_storage_writes_are_clamped_to_max_limit() {
         let db_path = unique_storage_path("clamp");
