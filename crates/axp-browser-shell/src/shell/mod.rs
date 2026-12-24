@@ -5,6 +5,7 @@ pub(crate) mod devtools_network;
 pub(crate) mod devtools_network_detail;
 pub(crate) mod devtools_paint;
 pub(crate) mod devtools_perf;
+pub(crate) mod devtools_perf_summary;
 pub(crate) mod devtools_sources_perf;
 pub(crate) mod devtools_storage_axp;
 pub(crate) mod devtools_styles;
