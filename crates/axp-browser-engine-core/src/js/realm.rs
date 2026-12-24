@@ -58,6 +58,15 @@ impl fmt::Debug for FrameJsRealm {
     }
 }
 
+#[cfg(debug_assertions)]
+impl Drop for FrameJsRealm {
+    fn drop(&mut self) {
+        if let Some(realm) = self.realm.as_mut() {
+            crate::js::iframe_leak_check::check_removed_iframe_leaks(realm);
+        }
+    }
+}
+
 impl FrameJsRealm {
     /// Create a new uninitialized realm for `document_epoch` with zero JS heap allocation.
     #[must_use]

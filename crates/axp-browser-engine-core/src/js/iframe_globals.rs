@@ -320,11 +320,25 @@ pub(crate) fn cleanup_child_frame_state(vm: &mut Vm, doc_id: u32) {
             .element_namespaces
             .retain(|(d, _, _), _| *d != Some(doc_id));
     });
-    if let Some(store) = child_window_store_mut(vm) {
-        store.windows.remove(&doc_id);
-        store.window_proxies.remove(&doc_id);
+    let removed_window = if let Some(store) = child_window_store_mut(vm) {
+        let win = store.windows.remove(&doc_id).map(|(_, h)| h);
+        let proxy = store.window_proxies.remove(&doc_id).map(|(_, h)| h);
         store.documents.remove(&doc_id);
+        proxy.or(win)
+    } else {
+        None
+    };
+    #[cfg(debug_assertions)]
+    if let Some(win_handle) = removed_window {
+        crate::js::iframe_leak_check::record_removed_iframe_window(
+            vm,
+            doc_id,
+            String::new(),
+            win_handle,
+        );
     }
+    #[cfg(not(debug_assertions))]
+    let _ = removed_window;
     let _ = vm.evict_modules_with_prefix(&format!("axp-frame://{doc_id}/"));
     restore_pristine_prototypes(vm);
 }

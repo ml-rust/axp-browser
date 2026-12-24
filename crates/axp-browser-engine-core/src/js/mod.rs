@@ -30,6 +30,8 @@ mod history;
 mod iframe;
 pub(crate) mod iframe_globals;
 mod iframe_isolated;
+#[cfg(debug_assertions)]
+pub(crate) mod iframe_leak_check;
 mod iframe_lifecycle;
 mod iframe_nav;
 mod indexed_db;
