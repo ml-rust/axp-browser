@@ -15,7 +15,7 @@ use axp_browser_engine_core::{
 };
 use axp_browser_net::sha256_hex;
 use axp_browser_shell::{
-    ChromeLayout, FixtureKind, RenderedShot, ShowcaseShot, ThemeMode, compute_chrome_layout,
+    FixtureKind, RenderedShot, ShellLayout, ShowcaseShot, ThemeMode, compute_shell_layout,
     extended_page_shots, render_shot_scaled, showcase_shots, verify_dual_theme_pair,
 };
 use clap::{Parser, ValueEnum};
@@ -149,7 +149,7 @@ fn hero_editorial_html(width: u32, height: u32, color_scheme: ColorScheme) -> St
   <div class="topbar"><div class="brand">BROWSR · ARCHITECTURE NOTES</div><div class="pill">AXP 1.0 · Rust Engine</div></div>
   <div class="hero">
     <h1>Process-isolated rendering with zero wasted pixels.</h1>
-    <p class="lead">Every tab runs inside a dedicated sandboxed renderer backed by our pure-Rust HTML5 parser, CSS cascade, Taffy layout bridge, and vector compositor. Dual-theme chrome stays crisp and verified in headless CI.</p>
+    <p class="lead">Every tab runs inside a dedicated sandboxed renderer backed by our pure-Rust HTML5 parser, CSS cascade, Taffy layout bridge, and vector compositor. Dual-theme shell UI stays crisp and verified in headless CI.</p>
   </div>
   <div class="grid"><div class="card"><div class="metric-label">First Paint</div><div class="metric-value">11.4 ms</div><div class="metric-note">p50 local fixture</div></div><div class="card"><div class="metric-label">Viewport Share</div><div class="metric-value">76.5%</div><div class="metric-note">1440 x 900 budget</div></div><div class="card"><div class="metric-label">Redaction Audit</div><div class="metric-value">100%</div><div class="metric-note">0x181818FF enforced</div></div><div class="card"><div class="metric-label">Unsafe Blocks</div><div class="metric-value">0</div><div class="metric-note">workspace deny</div></div></div>
   <div class="split"><div class="panel">
@@ -280,7 +280,7 @@ fn split_right_html(width: u32, height: u32, color_scheme: ColorScheme) -> Strin
     <h2>CI Invariant Checks</h2>
     <div class="tbl">
       <div class="thead"><div class="c-chk">Check</div><div class="c-met">Metric</div><div class="c-tgt">Target</div><div class="c-res">Result</div></div>
-      <div class="trow"><div class="c-chk">Chrome Height</div><div class="c-met">56 px</div><div class="c-tgt">&lt;= 96 px</div><div class="c-res ok">PASS</div></div>
+      <div class="trow"><div class="c-chk">Toolbar Height</div><div class="c-met">56 px</div><div class="c-tgt">&lt;= 96 px</div><div class="c-res ok">PASS</div></div>
       <div class="trow"><div class="c-chk">Viewport Ratio</div><div class="c-met">0.765</div><div class="c-tgt">&gt;= 0.650</div><div class="c-res ok">PASS</div></div>
       <div class="trow"><div class="c-chk">WCAG Contrast</div><div class="c-met">10.9 : 1</div><div class="c-tgt">&gt;= 4.5 : 1</div><div class="c-res ok">PASS</div></div>
       <div class="trow"><div class="c-chk">Sibling Overlaps</div><div class="c-met">0</div><div class="c-tgt">0</div><div class="c-res ok">PASS</div></div>
