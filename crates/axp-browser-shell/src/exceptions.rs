@@ -712,6 +712,7 @@ mod tests {
             sidebar_bg: DARK_TOKENS.shell,
             sidebar_top: DARK_TOKENS.shell,
             omnibox_bg: DARK_TOKENS.panel,
+            panel: DARK_TOKENS.panel,
             input_bg: DARK_TOKENS.canvas,
             input_border: DARK_TOKENS.separator,
             raised: DARK_TOKENS.raised,

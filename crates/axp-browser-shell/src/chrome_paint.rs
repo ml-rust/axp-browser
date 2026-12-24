@@ -31,6 +31,7 @@ fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, s: f32) -> u32 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ChromePalette {
     pub(crate) bg: [u8; 4],
+    pub(crate) panel: [u8; 4],
     pub(crate) sidebar_bg: [u8; 4],
     pub(crate) sidebar_top: [u8; 4],
     pub(crate) omnibox_bg: [u8; 4],
@@ -74,6 +75,7 @@ fn resolve_palette(theme: ThemeMode) -> ChromePalette {
     };
     ChromePalette {
         bg: t.shell,
+        panel: t.panel,
         sidebar_bg: t.shell,
         sidebar_top: t.panel,
         omnibox_bg: t.shell,
@@ -489,11 +491,11 @@ fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, Pixel
     let pause_w = (measure_text_styled(px, ChromeFont::SemiBold, "Pause") as f32 / s).ceil() as u32;
     let act_w =
         (measure_text_styled(px, ChromeFont::SemiBold, "Activity") as f32 / s).ceil() as u32;
-    let take_w = take_text_w.saturating_add(32);
-    let take_h = 30u32.min(bar.height.saturating_sub(4)).max(20);
+    let take_w = take_text_w.saturating_add(34);
+    let take_h = 28u32.min(bar.height.saturating_sub(6)).max(20);
     let take_y = bar.y.saturating_add(bar.height.saturating_sub(take_h) / 2);
-    let right = bar.x.saturating_add(bar.width).saturating_sub(8);
-    let gap = 16u32;
+    let right = bar.x.saturating_add(bar.width).saturating_sub(10);
+    let gap = 26u32;
 
     let take_rect = PixelRect {
         x: right.saturating_sub(take_w),
@@ -528,7 +530,7 @@ fn paint_takeover_banner_vector(
         return;
     }
     let bar_phys = scale_rect(bar, s);
-    let bar_r = scale_f64(12.0, s);
+    let bar_r = scale_f64(10.0, s);
     let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
     painter.fill_rounded_rect(bar_phys, bar_r, palette.tint);
     let cy = f64::from(bar_phys.y) + f64::from(bar_phys.height) * 0.5;

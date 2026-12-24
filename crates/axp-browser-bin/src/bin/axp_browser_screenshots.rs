@@ -89,8 +89,8 @@ struct ManifestThemeEntry {
 
 fn hero_editorial_html(width: u32, height: u32, color_scheme: ColorScheme) -> String {
     let page_bg = match color_scheme {
-        ColorScheme::Light => "#f6f9fa",
-        ColorScheme::Dark => "#141b21",
+        ColorScheme::Light => "#edf3f5",
+        ColorScheme::Dark => "#070d14",
     };
     let inner_w = width.saturating_sub(64);
     let kpi_gap = 14u32;
@@ -136,7 +136,7 @@ fn hero_editorial_html(width: u32, height: u32, color_scheme: ColorScheme) -> St
     .brand {{ color: #4fd1de; }}
     .pill {{ background: #1b363c; color: #7ee3ec; }}
     .lead, .metric-label, .thead, .caption {{ color: #9db2bc; }}
-    .card, .panel {{ background: #1d262e; border-color: #2f3b44; }}
+    .card, .panel {{ background: #1b252e; border-color: #2f3b44; }}
     .metric-value {{ color: #eef3f5; }}
     .metric-note {{ color: #4fd1de; }}
     .thead {{ border-bottom-color: #2f3b44; }}
@@ -179,8 +179,8 @@ let frame = render_rgba_with_resources(
 
 fn split_left_html(width: u32, height: u32, color_scheme: ColorScheme) -> String {
     let page_bg = match color_scheme {
-        ColorScheme::Light => "#f6f9fa",
-        ColorScheme::Dark => "#141b21",
+        ColorScheme::Light => "#edf3f5",
+        ColorScheme::Dark => "#070d14",
     };
     let inner_w = width.saturating_sub(48);
     let stage_gap = 12u32;
@@ -207,7 +207,7 @@ fn split_left_html(width: u32, height: u32, color_scheme: ColorScheme) -> String
     body, .page {{ background: {page_bg}; color: #eef3f5; }}
     .header {{ border-bottom-color: #2f3b44; }}
     .badge {{ color: #7ee3ec; background: #1b363c; }}
-    .stage, .code-card {{ background: #1d262e; border-color: #2f3b44; }}
+    .stage, .code-card {{ background: #1b252e; border-color: #2f3b44; }}
     .k, .sub {{ color: #9db2bc; }}
     pre {{ background: #0f151a; color: #dce7ec; border: 1px solid #28343d; }}
   }}
@@ -228,8 +228,8 @@ total_ms:    8.0   status:      OK</pre>
 
 fn split_right_html(width: u32, height: u32, color_scheme: ColorScheme) -> String {
     let page_bg = match color_scheme {
-        ColorScheme::Light => "#eef3f4",
-        ColorScheme::Dark => "#10161b",
+        ColorScheme::Light => "#edf3f5",
+        ColorScheme::Dark => "#070d14",
     };
     let inner_w = width.saturating_sub(48);
     let stat_gap = 12u32;
@@ -267,7 +267,7 @@ fn split_right_html(width: u32, height: u32, color_scheme: ColorScheme) -> Strin
     body, .page {{ background: {page_bg}; color: #eef3f5; }}
     .header {{ border-bottom-color: #2c3842; }}
     .badge {{ color: #4cc96d; background: #163020; }}
-    .card, .stat {{ background: #192229; border-color: #2c3842; }}
+    .card, .stat {{ background: #1b252e; border-color: #2c3842; }}
     .thead {{ color: #9db2bc; border-bottom-color: #2c3842; }}
     .trow {{ border-bottom-color: #232d36; }}
     .k {{ color: #9db2bc; }}

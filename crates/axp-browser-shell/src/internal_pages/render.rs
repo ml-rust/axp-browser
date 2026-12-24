@@ -398,7 +398,7 @@ fn build_settings_nav_rail(
         let ry = f64::from(rail.y);
         let rw = f64::from(rail.width);
         let rh = f64::from(rail.height);
-        p.fill_rounded_rect_f64(rx, ry, rw, rh, 0.0, palette.omnibox_bg);
+        p.fill_rounded_rect_f64(rx, ry, rw, rh, 0.0, palette.panel);
         let div_x = f64::from(rail.x.saturating_add(rail.width).saturating_sub(1));
         p.fill_rounded_rect_f64(div_x, ry, 1.0, rh, 0.0, palette.divider);
     }
@@ -880,7 +880,7 @@ fn build_agent_panel(
         height: 74,
     };
     if let Some(p) = painter {
-        p.fill_rounded_rect(card, CARD_RADIUS, palette.omnibox_bg);
+        p.fill_rounded_rect(card, CARD_RADIUS, palette.panel);
         p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
     }
     scene.text(

@@ -352,7 +352,7 @@ fn paint_content_backdrop(
         }
     };
     p.fill_rounded_rect(body, 0.0, palette.content_bg);
-    p.fill_rounded_rect(layout.nav_rect, 0.0, palette.omnibox_bg);
+    p.fill_rounded_rect(layout.nav_rect, 0.0, palette.panel);
     if layout.nav_horizontal {
         let div = PixelRect {
             x: layout.nav_rect.x,
@@ -571,7 +571,7 @@ fn draw_virtual_rows(
             height: 60,
         };
         if let Some(p) = painter {
-            p.fill_rounded_rect(card, CARD_RADIUS, palette.omnibox_bg);
+            p.fill_rounded_rect(card, CARD_RADIUS, palette.panel);
             p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
         }
         let ty = y.saturating_add(60u32.saturating_sub(15) / 2);
@@ -602,7 +602,7 @@ fn draw_virtual_rows(
         height: card_h,
     };
     if let Some(p) = painter.as_deref_mut() {
-        p.fill_rounded_rect(card, CARD_RADIUS, palette.omnibox_bg);
+        p.fill_rounded_rect(card, CARD_RADIUS, palette.panel);
         p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
     }
     let last_idx = visible.len().saturating_sub(1);
@@ -758,11 +758,7 @@ fn draw_row_trailing_control(
             } else {
                 sw.x.saturating_add(10)
             };
-            let knob = if on {
-                palette.on_accent
-            } else {
-                palette.omnibox_bg
-            };
+            let knob = if on { palette.on_accent } else { palette.text };
             p.fill_circle(
                 f64::from(knob_x),
                 f64::from(sw.y) + f64::from(sw.height) * 0.5,

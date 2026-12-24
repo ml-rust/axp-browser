@@ -269,7 +269,7 @@ fn populate_nav(
     accent: [u8; 4],
 ) {
     if let Some(p) = painter.as_deref_mut() {
-        p.fill_rounded_rect(nav, 0.0, palette.omnibox_bg);
+        p.fill_rounded_rect(nav, 0.0, palette.panel);
         let div = if horizontal {
             PixelRect {
                 x: nav.x,
@@ -465,7 +465,7 @@ fn populate_toggle_control(
         let knob_color = if checked {
             palette.on_accent
         } else {
-            palette.omnibox_bg
+            palette.text
         };
         p.fill_circle(knob_cx, knob_cy, 7.5, knob_color);
     }
@@ -528,7 +528,7 @@ fn populate_select_control(
         let active = idx == selected;
         if active && let Some(p) = painter.as_deref_mut() {
             p.draw_soft_shadow(pill, 6.0, 0.25);
-            p.fill_rounded_rect(pill, 6.0, palette.omnibox_bg);
+            p.fill_rounded_rect(pill, 6.0, palette.panel);
             p.stroke_rounded_rect(pill, 6.0, 1.0, palette.divider);
         }
         let color = if active {
@@ -673,7 +673,7 @@ fn populate_range_control(
             );
             let thumb_cx = f64::from(track.x.saturating_add(fill_w));
             let thumb_cy = f64::from(track.y) + 3.0;
-            p.fill_circle(thumb_cx, thumb_cy, 6.5, palette.omnibox_bg);
+            p.fill_circle(thumb_cx, thumb_cy, 6.5, palette.panel);
             p.stroke_circle(thumb_cx, thumb_cy, 6.5, 1.5, accent);
         }
     }
@@ -893,7 +893,7 @@ fn paint_settings_rows(
         height: (drawn_rows.len() as u32).saturating_mul(ROW_H),
     };
     if let Some(p) = painter.as_deref_mut() {
-        p.fill_rounded_rect(card, CARD_RADIUS, palette.omnibox_bg);
+        p.fill_rounded_rect(card, CARD_RADIUS, palette.panel);
         p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
     }
     let last_idx = drawn_rows.len().saturating_sub(1);

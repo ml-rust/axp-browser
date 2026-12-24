@@ -5,7 +5,7 @@ use axp_browser_proto::{ACCENT_SWATCHES, LayoutPreference, SearchEngine};
 use crate::chrome::PixelRect;
 use crate::chrome_font::GLYPH_H;
 use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, lerp_rgba};
+use crate::chrome_vector::VectorPainter;
 use crate::model::{ShellState, ThemeMode};
 use crate::tokens::tokens_for_theme;
 
@@ -301,11 +301,12 @@ pub(super) fn build_toggle_row(
         } else {
             track.x + 10
         };
+        let knob_color = if on { palette.on_accent } else { palette.text };
         p.fill_circle(
             f64::from(knob_x),
             f64::from(track.y + track_h / 2),
             7.0,
-            [255, 255, 255, 255],
+            knob_color,
         );
     }
     scene.text(
@@ -332,9 +333,9 @@ pub(super) fn paint_option_card(
         return;
     };
     let bg = if selected {
-        lerp_rgba(palette.omnibox_bg, accent, 0.14)
+        palette.tint
     } else {
-        palette.omnibox_bg
+        palette.panel
     };
     let border = if selected { accent } else { palette.divider };
     let sw = if selected { 1.5 } else { 1.0 };
@@ -352,6 +353,7 @@ pub(super) fn dummy_palette() -> ChromePalette {
     let z = [0, 0, 0, 255];
     ChromePalette {
         bg: z,
+        panel: t.panel,
         sidebar_bg: z,
         sidebar_top: z,
         omnibox_bg: z,

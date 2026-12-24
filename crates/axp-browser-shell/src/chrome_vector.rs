@@ -56,37 +56,32 @@ const PATH_TOLERANCE: f64 = 0.1;
 const GRAD_140_DX: f64 = 0.642_787_609_686_539_4;
 const GRAD_140_DY: f64 = 0.766_044_443_118_978;
 
-/// Parameters for one Gaussian-attenuated quadratic-falloff shadow pass.
+/// Parameters for one analytical Gaussian rounded-rectangle shadow pass.
 struct ShadowLayer {
-    steps: u8,
     y_offset: f64,
     blur: f64,
     peak_alpha: f32,
 }
 
 const OVERLAY_AMBIENT_SHADOW: ShadowLayer = ShadowLayer {
-    steps: 12,
-    y_offset: 12.0,
-    blur: 26.0,
-    peak_alpha: 0.075,
+    y_offset: 14.0,
+    blur: 42.0,
+    peak_alpha: 0.20,
 };
 
 const OVERLAY_KEY_SHADOW: ShadowLayer = ShadowLayer {
-    steps: 4,
     y_offset: 2.0,
     blur: 6.0,
-    peak_alpha: 0.04,
+    peak_alpha: 0.10,
 };
 
 const SOFT_AMBIENT_SHADOW: ShadowLayer = ShadowLayer {
-    steps: 10,
-    y_offset: 6.0,
+    y_offset: 4.0,
     blur: 14.0,
-    peak_alpha: 0.07,
+    peak_alpha: 0.08,
 };
 
 const SOFT_KEY_SHADOW: ShadowLayer = ShadowLayer {
-    steps: 3,
     y_offset: 1.0,
     blur: 3.0,
     peak_alpha: 0.04,
@@ -266,55 +261,35 @@ impl VectorPainter {
         intensity: f32,
         layer: ShadowLayer,
     ) {
-        if rect.width == 0
-            || rect.height == 0
-            || layer.steps == 0
-            || !intensity.is_finite()
-            || intensity <= 0.0
-        {
+        if rect.width == 0 || rect.height == 0 || !intensity.is_finite() || intensity <= 0.0 {
             return;
         }
         let peak = (layer.peak_alpha * intensity.clamp(0.0, 2.5)).clamp(0.0, 0.92);
-        if peak <= 0.001 {
+        let alpha = (peak * 255.0).round().clamp(0.0, 255.0) as u8;
+        if alpha == 0 {
             return;
         }
-        let steps_f = f64::from(layer.steps);
-        let mut weight_sum = 0.0_f64;
-        for step in 1..=layer.steps {
-            let t = (f64::from(step) - 0.5) / steps_f;
-            let one_minus_t = 1.0 - t;
-            weight_sum += one_minus_t * one_minus_t;
-        }
-        if weight_sum <= 0.0 {
+        let Some(ctx) = self.ctx.as_mut() else {
             return;
-        }
-        let base_x = f64::from(rect.x);
-        let base_y = f64::from(rect.y);
-        let base_w = f64::from(rect.width);
-        let base_h = f64::from(rect.height);
-        let base_r = radius.max(0.0);
-        let remain = 1.0 - f64::from(peak);
-
-        for step in (1..=layer.steps).rev() {
-            let t = (f64::from(step) - 0.5) / steps_f;
-            let one_minus_t = 1.0 - t;
-            let w = one_minus_t * one_minus_t;
-            let alpha_f = 1.0 - remain.powf(w / weight_sum);
-            let alpha = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
-            if alpha == 0 {
-                continue;
-            }
-            let spread = layer.blur * t;
-            let oy = layer.y_offset * (0.25 + 0.75 * (1.0 - t * 0.35));
-            self.fill_rounded_rect_f64(
-                base_x - spread,
-                base_y + oy - spread * 0.65,
-                base_w + spread * 2.0,
-                base_h + spread * 1.65,
-                base_r + spread * 0.8,
-                [SHADOW_RGB[0], SHADOW_RGB[1], SHADOW_RGB[2], alpha],
-            );
-        }
+        };
+        let x0 = f64::from(rect.x);
+        let y0 = f64::from(rect.y) + layer.y_offset;
+        let x1 = x0 + f64::from(rect.width);
+        let y1 = y0 + f64::from(rect.height);
+        let shadow_rect = Rect::new(x0, y0, x1, y1);
+        let r = radius
+            .max(0.0)
+            .min(f64::from(rect.width) * 0.5)
+            .min(f64::from(rect.height) * 0.5) as f32;
+        let std_dev = (layer.blur * 0.5).max(0.5) as f32;
+        ctx.set_paint(to_alpha_color([
+            SHADOW_RGB[0],
+            SHADOW_RGB[1],
+            SHADOW_RGB[2],
+            alpha,
+        ]));
+        ctx.fill_blurred_rounded_rect(&shadow_rect, r, std_dev);
+        self.has_ops = true;
     }
 
     /// Fill a circle centered at `(cx, cy)` with radius `r`.
@@ -638,5 +613,164 @@ pub(crate) fn blit_web_pane(
         } else {
             break;
         }
+    }
+}
+
+/// Apply an `O(W * H)` 3-pass separable box blur to an RGBA8 buffer in place.
+///
+/// Uses clamped edge sampling and integer accumulators with `radius_px` clamped to `1..=32`.
+pub(crate) fn blur_rgba_backdrop(buf: &mut [u8], width: u32, height: u32, radius_px: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return;
+    };
+    let Some(byte_len) = pixel_count.checked_mul(4) else {
+        return;
+    };
+    let Some(active) = buf.get_mut(..byte_len) else {
+        return;
+    };
+    let radius = radius_px.clamp(1, 32) as usize;
+    let w = width as usize;
+    let h = height as usize;
+    let mut scratch = vec![0u8; byte_len];
+    for _ in 0..3 {
+        box_blur_h(active, &mut scratch, w, h, radius);
+        box_blur_v(&scratch, active, w, h, radius);
+    }
+}
+
+fn read_rgba_u32(src: &[u8], offset: usize) -> [u32; 4] {
+    let Some(end) = offset.checked_add(4) else {
+        return [0; 4];
+    };
+    let Some(p) = src.get(offset..end) else {
+        return [0; 4];
+    };
+    [
+        u32::from(p[0]),
+        u32::from(p[1]),
+        u32::from(p[2]),
+        u32::from(p[3]),
+    ]
+}
+
+fn write_avg_rgba(dst: &mut [u8], offset: usize, acc: [u32; 4], win: u32, half: u32) {
+    let Some(end) = offset.checked_add(4) else {
+        return;
+    };
+    let Some(p) = dst.get_mut(offset..end) else {
+        return;
+    };
+    p[0] = ((acc[0] + half) / win) as u8;
+    p[1] = ((acc[1] + half) / win) as u8;
+    p[2] = ((acc[2] + half) / win) as u8;
+    p[3] = ((acc[3] + half) / win) as u8;
+}
+
+fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let win = (r * 2 + 1) as u32;
+    let half = win / 2;
+    let r_i = r as isize;
+    let max_x = w.saturating_sub(1) as isize;
+    let row_bytes = w.saturating_mul(4);
+
+    for y in 0..h {
+        let row_off = y.saturating_mul(row_bytes);
+        let mut acc = [0u32; 4];
+        for k in -r_i..=r_i {
+            let sx = k.clamp(0, max_x) as usize;
+            let px = read_rgba_u32(src, row_off + sx * 4);
+            for c in 0..4 {
+                acc[c] += px[c];
+            }
+        }
+        for x in 0..w {
+            write_avg_rgba(dst, row_off + x * 4, acc, win, half);
+            let out_x = (x as isize - r_i).clamp(0, max_x) as usize;
+            let in_x = (x as isize + r_i + 1).clamp(0, max_x) as usize;
+            let p_out = read_rgba_u32(src, row_off + out_x * 4);
+            let p_in = read_rgba_u32(src, row_off + in_x * 4);
+            for c in 0..4 {
+                acc[c] = acc[c] + p_in[c] - p_out[c];
+            }
+        }
+    }
+}
+
+fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let win = (r * 2 + 1) as u32;
+    let half = win / 2;
+    let r_i = r as isize;
+    let max_y = h.saturating_sub(1) as isize;
+    let stride = w.saturating_mul(4);
+
+    for x in 0..w {
+        let col_off = x.saturating_mul(4);
+        let mut acc = [0u32; 4];
+        for k in -r_i..=r_i {
+            let sy = k.clamp(0, max_y) as usize;
+            let px = read_rgba_u32(src, sy * stride + col_off);
+            for c in 0..4 {
+                acc[c] += px[c];
+            }
+        }
+        for y in 0..h {
+            write_avg_rgba(dst, y * stride + col_off, acc, win, half);
+            let out_y = (y as isize - r_i).clamp(0, max_y) as usize;
+            let in_y = (y as isize + r_i + 1).clamp(0, max_y) as usize;
+            let p_out = read_rgba_u32(src, out_y * stride + col_off);
+            let p_in = read_rgba_u32(src, in_y * stride + col_off);
+            for c in 0..4 {
+                acc[c] = acc[c] + p_in[c] - p_out[c];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blur_rgba_backdrop;
+
+    #[test]
+    fn blur_rgba_backdrop_softens_edge_and_handles_small_buffers() {
+        let mut empty = [];
+        blur_rgba_backdrop(&mut empty, 0, 0, 5);
+        blur_rgba_backdrop(&mut empty, 4, 4, 5);
+
+        let mut single = [10u8, 20, 30, 255];
+        blur_rgba_backdrop(&mut single, 1, 1, 10);
+        assert_eq!(single, [10, 20, 30, 255]);
+
+        let (w, h) = (32u32, 16u32);
+        let mut img = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let v = if x < w / 2 { 0u8 } else { 255u8 };
+                img[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+
+        blur_rgba_backdrop(&mut img, w, h, 4);
+
+        let mid_y = (h / 2) as usize;
+        let row = mid_y * (w as usize) * 4;
+        let left_edge = img[row + 15 * 4];
+        let right_edge = img[row + 16 * 4];
+        let far_left = img[row];
+        let far_right = img[row + 31 * 4];
+
+        assert!(left_edge > 40 && left_edge < 215, "left_edge={left_edge}");
+        assert!(
+            right_edge > 40 && right_edge < 215,
+            "right_edge={right_edge}"
+        );
+        assert!(left_edge < right_edge);
+        assert!(far_left < left_edge);
+        assert!(far_right > right_edge);
+        assert_eq!(img[row + 15 * 4 + 3], 255);
     }
 }

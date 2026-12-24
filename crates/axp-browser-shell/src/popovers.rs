@@ -328,7 +328,7 @@ pub(crate) fn measure_menu(spec: &MenuSpec) -> (u32, u32) {
 
 /// Paint a popover menu card into an RGBA8 buffer at HiDPI `scale`.
 ///
-/// Uses `RADIUS_PANEL_PX` (`16.0`), `panel` background (`palette.omnibox_bg`), `divider` border,
+/// Uses `RADIUS_PANEL_PX` (`16.0`), `panel` background (`palette.panel`), `divider` border,
 /// a bold header row, and highlights the selected row with a `1.5px` `accent` outline.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_popover_menu(
@@ -347,17 +347,12 @@ pub(crate) fn paint_popover_menu(
     let s = clamp_scale_factor(scale);
     let dark = is_dark_palette(palette);
     let accent = accent_for_palette(palette);
-    let sep_color = if dark {
-        [0x4a, 0x5e, 0x70, 0xff]
-    } else {
-        palette.divider
-    };
     let shadow_intensity = if dark { 2.4 } else { 1.0 };
     let mut painter = VectorPainter::new(phys_w, phys_h);
     painter.set_scale(s);
 
     painter.draw_shadow_stack(rect, f64::from(RADIUS_PANEL_PX), shadow_intensity);
-    painter.fill_rounded_rect(rect, f64::from(RADIUS_PANEL_PX), palette.omnibox_bg);
+    painter.fill_rounded_rect(rect, f64::from(RADIUS_PANEL_PX), palette.panel);
     painter.stroke_rounded_rect(rect, f64::from(RADIUS_PANEL_PX), 1.0, palette.divider);
 
     let inner_x = rect.x.saturating_add(MENU_PAD_PX);
@@ -374,13 +369,18 @@ pub(crate) fn paint_popover_menu(
         match *row {
             MenuRowKind::Separator => {
                 let sep_y = cursor_y.saturating_add(MENU_SEP_H_PX / 2);
+                let sep_color = if dark {
+                    [0x44, 0x56, 0x67, 0xff]
+                } else {
+                    palette.divider
+                };
                 let sep_rect = PixelRect {
                     x: inner_x.saturating_add(6),
                     y: sep_y,
                     width: inner_w.saturating_sub(12),
                     height: 1,
                 };
-                painter.fill_rounded_rect(sep_rect, 0.5, sep_color);
+                painter.fill_rect_alpha(sep_rect, sep_color);
                 cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX);
             }
             MenuRowKind::Action { icon, submenu, .. } => {
@@ -395,7 +395,7 @@ pub(crate) fn paint_popover_menu(
                     painter.fill_rounded_rect(
                         row_rect,
                         f64::from(RADIUS_CONTROL_PX),
-                        palette.omnibox_bg,
+                        palette.panel,
                     );
                     painter.stroke_rounded_rect(
                         row_rect,
@@ -415,7 +415,7 @@ pub(crate) fn paint_popover_menu(
                     cy,
                     MENU_ICON_SIZE,
                     f64::from(ICON_STROKE_PX),
-                    fg,
+                    palette.text_muted,
                 );
                 if submenu {
                     draw_icon(
@@ -706,6 +706,7 @@ mod tests {
             sidebar_bg: bg,
             sidebar_top: bg,
             omnibox_bg: bg,
+            panel: bg,
             input_bg: bg,
             input_border: fg,
             raised: bg,

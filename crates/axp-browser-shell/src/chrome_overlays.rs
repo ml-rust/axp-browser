@@ -341,7 +341,7 @@ fn syntax_colors(palette: &ChromePalette, accent: [u8; 4]) -> SyntaxColors {
 fn devtools_tab_title(tab: DevToolsTab) -> &'static str {
     match tab {
         DevToolsTab::Dom => "Elements",
-        DevToolsTab::Css => "Styles",
+        DevToolsTab::Css => "CSS",
         DevToolsTab::Network => "Network",
         DevToolsTab::Console => "Console",
         DevToolsTab::Sources => "Sources",
@@ -454,7 +454,7 @@ fn draw_devtools_header_icons(
     };
     let mut vp = VectorPainter::new(canvas.cw, canvas.ch);
     vp.set_scale(canvas.s);
-    vp.fill_rect_alpha(dock, palette.omnibox_bg);
+    vp.fill_rect_alpha(dock, palette.panel);
     vp.fill_rect_alpha(header_rect, palette.bg);
     // Left toolbar icons + right utility icons inside the 34px header bar.
     let cy = f64::from(dock.y) + f64::from(tab_bar_h) * 0.5;
@@ -903,7 +903,7 @@ fn draw_styles_subtabs(
     let max_x = pane.x.saturating_add(pane.width).saturating_sub(10);
     let mut sx = pane.x.saturating_add(12);
     let sy = pane.y.saturating_add(sub_h.saturating_sub(12) / 2);
-    for (idx, tab_lbl) in ["Styles", "Computed", "Layout", "AXP"].iter().enumerate() {
+    for (idx, tab_lbl) in ["Styles", "Computed", "Layout"].iter().enumerate() {
         let tw = measure_logical(11.5, ChromeFont::Medium, tab_lbl, s);
         if sx.saturating_add(tw) > max_x {
             break;

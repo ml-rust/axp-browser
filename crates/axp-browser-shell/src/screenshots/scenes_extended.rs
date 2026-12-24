@@ -368,8 +368,7 @@ fn build_dialog_clear_data(theme: ThemeMode) -> (ShellState, UiInteractionState)
 }
 
 fn build_exception_offline(theme: ThemeMode) -> (ShellState, UiInteractionState) {
-    let mut state = build_base_state(theme, OFFLINE_TABS, 2);
-    state.toasts.push_undo("Tab closed", "restore");
+    let state = build_base_state(theme, OFFLINE_TABS, 2);
     let interaction = UiInteractionState::settled_for(&state);
     (state, interaction)
 }

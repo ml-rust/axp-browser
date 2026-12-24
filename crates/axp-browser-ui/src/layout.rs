@@ -21,7 +21,7 @@ const TAB_STRIP_HEIGHT: u32 = 43;
 const MAX_VISIBLE_PROFILE_ROWS: usize = 8;
 
 const ACCENT_RAIL_W: u32 = 0;
-const TAKEOVER_BANNER_H: u32 = 38;
+const TAKEOVER_BANNER_H: u32 = 40;
 const TAB_PILL_H: u32 = 38;
 const TAB_PILL_GAP: u32 = 2;
 const NEW_TAB_PILL_H: u32 = 36;
@@ -287,7 +287,7 @@ fn layout_devtools_dock(
     if !open || content.width == 0 || content.height == 0 {
         return (None, Vec::new());
     }
-    let h = 180u32.min(content.height / 2).max(28.min(content.height));
+    let h = 204u32.min(content.height / 2).max(28.min(content.height));
     let dock = PixelRect {
         x: content.x,
         y: content.y.saturating_add(content.height).saturating_sub(h),

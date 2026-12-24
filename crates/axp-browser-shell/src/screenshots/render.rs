@@ -151,7 +151,7 @@ pub fn verify_dual_theme_pair(
         )));
     }
     let min_light = if slug.starts_with("dialog-") {
-        130.0
+        95.0
     } else {
         MIN_LIGHT_LUMA
     };

@@ -407,6 +407,13 @@ pub(crate) fn paint_modal_dialog(
     let layout = compute_dialog_layout(viewport, &spec, safety);
     let s = clamp_scale_factor(scale);
 
+    crate::chrome_vector::blur_rgba_backdrop(
+        buf,
+        phys_w,
+        phys_h,
+        (5.0 * s).round().max(1.0) as u32,
+    );
+
     let mut painter = VectorPainter::new(phys_w, phys_h);
     painter.set_scale(s);
 
@@ -416,7 +423,7 @@ pub(crate) fn paint_modal_dialog(
     // Centered 440px panel card with airy shadow stack and crisp 1px border.
     let shadow_intensity = if dark { 2.4 } else { 1.0 };
     painter.draw_shadow_stack(layout.card, DIALOG_CARD_RADIUS_PX, shadow_intensity);
-    painter.fill_rounded_rect(layout.card, DIALOG_CARD_RADIUS_PX, palette.omnibox_bg);
+    painter.fill_rounded_rect(layout.card, DIALOG_CARD_RADIUS_PX, palette.panel);
     painter.stroke_rounded_rect(layout.card, DIALOG_CARD_RADIUS_PX, 1.0, palette.divider);
 
     if safety == DialogSafety::Destructive {
@@ -827,6 +834,7 @@ mod tests {
             sidebar_bg: t.shell,
             sidebar_top: t.shell,
             omnibox_bg: t.panel,
+            panel: t.panel,
             input_bg: t.canvas,
             input_border: t.separator,
             raised: t.raised,
