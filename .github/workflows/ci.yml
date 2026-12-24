@@ -136,4 +136,4 @@ jobs:
           socat "TCP-LISTEN:${PORT},bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:${SOCK}" &
           BRIDGE_PID=$!
           sleep 0.2
-          axp-conformance --url "http://127.0.0.1:${PORT}" --workspace "$WORKDIR" --no-resources --tool browser.diagnostics --tool-params '{"action":"summary"}'
+          axp-conformance --url "http://127.0.0.1:${PORT}" --no-resources --tool browser.diagnostics --tool-params '{"action":"summary"}'

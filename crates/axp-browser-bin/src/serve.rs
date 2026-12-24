@@ -230,18 +230,17 @@ fn open_profile_storage(
     Ok((Some(layout), options))
 }
 
+type ProfileRegistryAndJar = (
+    Arc<ProfileRegistry>,
+    Option<Arc<std::sync::Mutex<CookieJar>>>,
+);
+
 fn open_profile_registry_and_jar(
     data_dir: Option<&Path>,
     layout: Option<&ProfileStorageLayout>,
     profile: &str,
     receipts: Option<&Arc<ReceiptLedger>>,
-) -> Result<
-    (
-        Arc<ProfileRegistry>,
-        Option<Arc<std::sync::Mutex<CookieJar>>>,
-    ),
-    String,
-> {
+) -> Result<ProfileRegistryAndJar, String> {
     let (Some(dir), Some(profile_layout)) = (data_dir, layout) else {
         let registry = ProfileRegistry::in_memory(profile).map_err(|err| err.to_string())?;
         return Ok((Arc::new(registry), None));
