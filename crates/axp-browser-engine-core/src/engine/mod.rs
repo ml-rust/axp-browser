@@ -2,6 +2,9 @@
 
 mod actions;
 mod actions_form;
+mod agent_nested;
+mod agent_pool;
+mod agent_routing;
 mod bench;
 mod bench_subresources;
 mod bench_subresources_dynamic;
@@ -23,6 +26,10 @@ mod repl;
 mod script_manifest;
 mod subresource_ingest;
 
+#[allow(unused_imports)]
+pub(crate) use agent_pool::{
+    AgentKey, AgentPool, CrossAgentMessage, HostedAgentDoc, MAX_AGENTS_PER_PAGE, OriginAgent,
+};
 pub use find_in_page::FindInPageResult;
 pub use frame_tree::{EngineFrameTree, FrameTreeNode, FrameTreeSnapshot};
 pub use ime::ImeTraceEvent;

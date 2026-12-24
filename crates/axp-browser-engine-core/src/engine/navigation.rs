@@ -44,6 +44,41 @@ pub(super) struct NavigationCommit<'a> {
     pub(super) session_storage: HashMap<String, String>,
 }
 
+pub(super) fn merge_local_storage_seed(
+    map: &mut HashMap<String, String>,
+    seed: Vec<(String, String)>,
+) {
+    for (key, value) in seed {
+        if !key.starts_with("\0axp_cookie")
+            && map.len() >= axp_browser_ipc::MAX_LOCAL_STORAGE_WRITES
+            && !map.contains_key(&key)
+        {
+            continue;
+        }
+        map.insert(key, value);
+    }
+}
+
+pub(super) fn diff_local_storage(
+    before: &HashMap<String, String>,
+    after: &HashMap<String, String>,
+) -> Vec<(String, Option<String>)> {
+    let mut writes = Vec::new();
+    for (key, val) in after {
+        if !key.starts_with("\0axp_cookie") && before.get(key) != Some(val) {
+            writes.push((key.clone(), Some(val.clone())));
+        }
+    }
+    for key in before.keys() {
+        if !key.starts_with("\0axp_cookie") && !after.contains_key(key) {
+            writes.push((key.clone(), None));
+        }
+    }
+    writes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    writes.truncate(axp_browser_ipc::MAX_LOCAL_STORAGE_WRITES);
+    writes
+}
+
 pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: NavigationCommit<'_>) {
     frame.tab_id = commit.tab_id;
     frame.origin_id = commit.origin_id;
@@ -93,6 +128,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.pending_cookie_sync = None;
     frame.child_frames = commit.built.child_frames;
     frame.frame_tree = commit.built.frame_tree;
+    frame.agent_pool = super::agent_pool::AgentPool::new();
     frame.pending_iframes.clear();
     frame.initial_html = commit.initial_html;
     frame.replay_local_storage = commit.replay_local_storage;

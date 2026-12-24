@@ -15,8 +15,8 @@ use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, define_readonly_prop, get_vm_data, js_null, js_num,
     js_str, js_undef, make_dom_exception_obj, make_pending_promise, make_rejected_promise,
-    make_resolved_promise, make_type_error_obj, make_vm_config, range_error, set_prop, set_vm_data,
-    type_error,
+    make_resolved_promise, make_type_error_obj, make_vm_config, pin_internal_gc_root, range_error,
+    set_prop, set_vm_data, type_error,
 };
 use crate::js::fetch_api::{
     ParsedFetchInit, decode_data_url, extract_fetch_input, parse_fetch_init,
@@ -154,14 +154,11 @@ pub(super) fn build_worker_realm(
 
     let listeners_holder = alloc_object(vm)?;
     vm.set_host_data(listeners_holder, Box::new(WorkerListenerList::default()))?;
-    vm.set_global(
-        "__axp_worker_listeners",
-        JsValue::from_handle(listeners_holder),
-    );
+    pin_internal_gc_root(vm, listeners_holder);
 
     let fetches_holder = alloc_object(vm)?;
     vm.set_host_data(fetches_holder, Box::new(WorkerPendingPromises::default()))?;
-    vm.set_global("__axp_worker_fetches", JsValue::from_handle(fetches_holder));
+    pin_internal_gc_root(vm, fetches_holder);
 
     set_vm_data(
         vm,

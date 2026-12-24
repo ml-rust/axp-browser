@@ -155,6 +155,70 @@ impl EngineFrameTree {
         {
             parent_node.children.push(frame_id);
         }
+        // Keep sibling frames ordered by DOM slot so `frames[i]` matches document order
+        // even when cross-origin subresources finish downloading out of order.
+        if let Some(pid) = parent_frame_id
+            && let Some(mut parent_node) = self.nodes.remove(&pid)
+        {
+            parent_node.children.sort_by_key(|&cid| {
+                self.nodes
+                    .get(&cid)
+                    .and_then(|n| n.iframe_slot)
+                    .unwrap_or(u32::MAX)
+            });
+            self.nodes.insert(pid, parent_node);
+        }
+        (frame_id, doc_id)
+    }
+
+    /// Attach or reuse a child frame directly under `parent_frame_id` (including remote parents)
+    /// and return `(child_frame_id, local_doc_id)`.
+    pub(crate) fn attach_child_under_frame(
+        &mut self,
+        parent_frame_id: u64,
+        iframe_slot: u32,
+        name: &str,
+    ) -> (u64, u32) {
+        if let Some(existing) = self.nodes.get(&parent_frame_id).and_then(|p| {
+            p.children.iter().copied().find(|&cid| {
+                self.nodes
+                    .get(&cid)
+                    .is_some_and(|c| c.iframe_slot == Some(iframe_slot))
+            })
+        }) && let Some(node) = self.nodes.get(&existing)
+        {
+            return (existing, node.doc_id.unwrap_or(iframe_slot));
+        }
+        let doc_id = NESTED_DOC_ID_BASE.wrapping_add(self.next_nested_doc_id);
+        self.next_nested_doc_id = self.next_nested_doc_id.wrapping_add(1);
+        let frame_id = self.alloc_frame_id();
+        let node = FrameTreeNode {
+            frame_id,
+            doc_id: Some(doc_id),
+            parent: Some(parent_frame_id),
+            iframe_slot: Some(iframe_slot),
+            children: Vec::new(),
+            name: name.to_owned(),
+            url: "about:blank".to_owned(),
+            origin: String::new(),
+            opaque_origin: false,
+            allow_scripts: true,
+            epoch: 1,
+            closed: false,
+        };
+        self.nodes.insert(frame_id, node);
+        if let Some(mut parent_node) = self.nodes.remove(&parent_frame_id) {
+            if !parent_node.children.contains(&frame_id) {
+                parent_node.children.push(frame_id);
+            }
+            parent_node.children.sort_by_key(|&cid| {
+                self.nodes
+                    .get(&cid)
+                    .and_then(|n| n.iframe_slot)
+                    .unwrap_or(u32::MAX)
+            });
+            self.nodes.insert(parent_frame_id, parent_node);
+        }
         (frame_id, doc_id)
     }
 
@@ -175,6 +239,12 @@ impl EngineFrameTree {
         (parent_doc_id, slot)
     }
 
+    /// Return the metadata node for `frame_id`, if present.
+    #[must_use]
+    pub fn node(&self, frame_id: u64) -> Option<&FrameTreeNode> {
+        self.nodes.get(&frame_id)
+    }
+
     /// Return the `frame_id` associated with `doc_id`, if present.
     #[must_use]
     pub fn frame_id_for_doc(&self, doc_id: Option<u32>) -> Option<u64> {
@@ -184,7 +254,58 @@ impl EngineFrameTree {
     /// Return the `doc_id` (`Option<u32>`) associated with `frame_id`, if present.
     #[must_use]
     pub fn doc_id_for_frame(&self, frame_id: u64) -> Option<Option<u32>> {
-        self.nodes.get(&frame_id).map(|n| n.doc_id)
+        let node = self.nodes.get(&frame_id)?;
+        if self.by_doc_id.get(&node.doc_id).copied() == Some(frame_id) {
+            Some(node.doc_id)
+        } else {
+            None
+        }
+    }
+
+    /// Return `true` when `frame_id` is hosted locally in this frame tree's JS agent.
+    #[must_use]
+    pub fn is_local_frame(&self, frame_id: u64) -> bool {
+        self.nodes.get(&frame_id).is_some_and(|node| {
+            !node.closed && self.by_doc_id.get(&node.doc_id).copied() == Some(frame_id)
+        })
+    }
+
+    /// Build a view of this frame tree for a child agent hosting `local_docs`.
+    ///
+    /// Preserves all frame IDs, parent/child ordering, names, URLs, origins, and epochs while
+    /// mapping only `local_docs` entries into `by_doc_id` so remote frames resolve as non-local.
+    #[must_use]
+    pub(crate) fn for_agent(&self, local_docs: &HashMap<u64, Option<u32>>) -> Self {
+        let mut nodes = self.nodes.clone();
+        let mut by_doc_id = HashMap::new();
+        for (&fid, node) in &mut nodes {
+            if let Some(&doc_id) = local_docs.get(&fid) {
+                node.doc_id = doc_id;
+                by_doc_id.insert(doc_id, fid);
+            } else {
+                node.doc_id = None;
+            }
+        }
+        Self {
+            root_frame_id: self.root_frame_id,
+            next_frame_id: self.next_frame_id,
+            nodes,
+            by_doc_id,
+            by_parent_slot: HashMap::new(),
+            next_nested_doc_id: self.next_nested_doc_id,
+        }
+    }
+
+    /// Return the `frame_id` attached at `(parent_doc_id, iframe_slot)`, if any.
+    #[must_use]
+    pub fn frame_id_for_parent_slot(
+        &self,
+        parent_doc_id: Option<u32>,
+        iframe_slot: u32,
+    ) -> Option<u64> {
+        self.by_parent_slot
+            .get(&(parent_doc_id, iframe_slot))
+            .copied()
     }
 
     /// Return the `doc_id` attached at `(parent_doc_id, iframe_slot)`, if any.
@@ -196,6 +317,34 @@ impl EngineFrameTree {
     ) -> Option<u32> {
         let frame_id = self.by_parent_slot.get(&(parent_doc_id, iframe_slot))?;
         self.nodes.get(frame_id)?.doc_id
+    }
+
+    /// Remove `frame_id` and its entire subtree, returning all removed `frame_id`s.
+    pub(crate) fn remove_frame_by_id(&mut self, root_remove_id: u64) -> Option<Vec<u64>> {
+        if !self.nodes.contains_key(&root_remove_id) || root_remove_id == self.root_frame_id {
+            return None;
+        }
+        if let Some(parent_id) = self.nodes.get(&root_remove_id).and_then(|n| n.parent)
+            && let Some(parent) = self.nodes.get_mut(&parent_id)
+        {
+            parent.children.retain(|&cid| cid != root_remove_id);
+        }
+        let mut stack = vec![root_remove_id];
+        let mut removed = Vec::new();
+        while let Some(fid) = stack.pop() {
+            let Some(mut node) = self.nodes.remove(&fid) else {
+                continue;
+            };
+            node.closed = true;
+            if let Some(did) = node.doc_id {
+                self.by_doc_id.remove(&Some(did));
+            }
+            removed.push(fid);
+            stack.extend(node.children);
+        }
+        self.by_parent_slot
+            .retain(|_, fid| self.nodes.contains_key(fid));
+        Some(removed)
     }
 
     /// Return the ordered child `frame_id`s of `frame_id`.
@@ -260,6 +409,23 @@ impl EngineFrameTree {
         node.allow_scripts = allow_scripts;
         node.epoch = node.epoch.wrapping_add(1);
         node.epoch
+    }
+
+    /// Detach `frame_id` from local `by_doc_id` lookup while keeping its node in the tree.
+    pub(crate) fn detach_local_doc(&mut self, frame_id: u64) {
+        if let Some(node) = self.nodes.get(&frame_id)
+            && self.by_doc_id.get(&node.doc_id).copied() == Some(frame_id)
+        {
+            self.by_doc_id.remove(&node.doc_id);
+        }
+    }
+
+    /// Re-attach `frame_id` to local `by_doc_id` lookup (used for `A -> B -> A` navigations).
+    pub(crate) fn attach_local_doc(&mut self, frame_id: u64, doc_id: u32) {
+        if let Some(node) = self.nodes.get_mut(&frame_id) {
+            node.doc_id = Some(doc_id);
+            self.by_doc_id.insert(Some(doc_id), frame_id);
+        }
     }
 
     /// Remove the child frame for `doc_id` and its entire subtree, returning removed `frame_id`s.

@@ -17,8 +17,8 @@ use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_
 use crate::js::dom_exception::install_dom_exception;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_method, define_readonly_prop,
-    get_prop, get_vm_data, js_num, js_str, js_undef, range_error, set_prop, set_vm_data,
-    throw_dom_exception, type_error,
+    get_prop, get_vm_data, js_num, js_str, js_undef, pin_internal_gc_root, range_error, set_prop,
+    set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::fetch_api::global_fetch;
@@ -39,7 +39,6 @@ const MAX_TRAVERSAL_NODES: usize = 65_536;
 const MAX_QUERY_RESULTS: usize = 4_096;
 const MAX_TIMER_DELAY_MS: u64 = 3_600_000;
 const MAX_SELECTOR_CACHE_ENTRIES: usize = 256;
-const TIMER_STORE_GLOBAL: &str = "__axp_timer_store";
 
 thread_local! {
     static SELECTOR_CACHE: RefCell<HashMap<String, SelectorList>> = RefCell::new(HashMap::new());
@@ -134,7 +133,7 @@ fn ensure_timer_store(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(TimerStore::default()))?;
-    vm.set_global(TIMER_STORE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, TimerStoreRoot(holder));
     Ok(holder)
 }

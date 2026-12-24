@@ -16,7 +16,7 @@ pub(crate) use crate::js::dom_ranges::{
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_method, define_readonly_prop, get_prop, get_this_data,
     get_vm_data, get_vm_data_mut, install_host_data_object, js_null, js_num, js_str, js_undef,
-    range_error, set_prop, set_vm_data, type_error,
+    pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
@@ -30,9 +30,6 @@ pub(crate) use crate::js::observer_proto::{
 };
 
 const MAX_PARENT_HOPS: usize = 512;
-const OBSERVER_ROOTS_GLOBAL: &str = "__axp_observer_roots";
-const OBSERVER_PROTO_GLOBAL: &str = "__axp_proto_mutation_observer";
-const RESIZE_QUEUE_GLOBAL: &str = "__axp_resize_observer_queue";
 
 /// Recorded DOM mutation delivered to matching [`ObserverEntry`] instances.
 #[derive(Clone, Debug)]
@@ -109,7 +106,7 @@ fn ensure_observer_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(ObserverGcRoots::default()))?;
-    vm.set_global(OBSERVER_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<ObserverStore>(vm) {
         store.gc_root = Some(holder);
     }
@@ -131,7 +128,7 @@ pub(crate) fn install_mutation_observer(vm: &mut Vm, window: Handle) -> EcmaResu
     define_method(vm, proto, "observe", Box::new(observer_observe))?;
     define_method(vm, proto, "disconnect", Box::new(observer_disconnect))?;
     define_method(vm, proto, "takeRecords", Box::new(observer_take_records))?;
-    vm.set_global(OBSERVER_PROTO_GLOBAL, JsValue::from_handle(proto));
+    pin_internal_gc_root(vm, proto);
     set_vm_data(
         vm,
         ObserverStore {
@@ -267,7 +264,7 @@ fn ensure_resize_queue(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(ResizeObserverQueue::default()))?;
-    vm.set_global(RESIZE_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, ResizeQueueRoot(holder));
     Ok(holder)
 }

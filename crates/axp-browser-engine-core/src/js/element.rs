@@ -21,7 +21,7 @@ use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object_with_proto, arg_bool, arg_str, define_accessor,
     define_stateless_accessor, define_stateless_method, get_this_data, get_vm_data, js_bool,
-    js_str, set_prop, set_vm_data, throw_dom_exception, type_error,
+    js_str, pin_internal_gc_root, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::events::{
     dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
@@ -104,13 +104,13 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
             obj.set_proto(Some(parent));
         }
     }
-    for (name, proto) in [
-        ("__axp_proto_event_target", event_target_proto),
-        ("__axp_proto_node", node_proto),
-        ("__axp_proto_element", element_proto),
-        ("__axp_proto_html_element", html_element_proto),
+    for proto in [
+        event_target_proto,
+        node_proto,
+        element_proto,
+        html_element_proto,
     ] {
-        vm.set_global(name, JsValue::from_handle(proto));
+        pin_internal_gc_root(vm, proto);
     }
     type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     for (name, f) in [

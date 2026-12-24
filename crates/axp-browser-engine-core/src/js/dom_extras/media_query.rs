@@ -9,13 +9,12 @@ use crate::css::{ColorScheme, MediaEnv};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
     get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null,
-    js_str, js_undef, set_prop, set_vm_data,
+    js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 pub(super) const DEFAULT_VIEWPORT_WIDTH: f64 = 1280.0;
 pub(super) const DEFAULT_VIEWPORT_HEIGHT: f64 = 720.0;
-const MQL_ROOTS_GLOBAL: &str = "__axp_mql_roots";
 const MAX_MQL_ENTRIES: usize = 256;
 const MAX_MQL_LISTENERS: usize = 64;
 
@@ -99,7 +98,7 @@ fn ensure_mql_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(MqlGcRoots::default()))?;
-    vm.set_global(MQL_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<MediaQueryStore>(vm) {
         store.gc_root = Some(holder);
     }

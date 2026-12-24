@@ -10,7 +10,7 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     arg, arg_opt_str, arg_str, get_prop, get_this_data, get_vm_data, make_dom_exception_obj,
     make_pending_promise, make_rejected_promise, make_resolved_promise, make_type_error_obj,
-    range_error, set_vm_data, type_error,
+    pin_internal_gc_root, range_error, set_vm_data, type_error,
 };
 use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, reject_type_error};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
@@ -18,7 +18,6 @@ use crate::js::http_cache::FetchCacheMode;
 
 const MAX_FETCH_HEADERS: usize = 64;
 const MAX_PENDING_FETCH_PROMISES: usize = 2_048;
-const PENDING_FETCH_GLOBAL: &str = "__axp_pending_fetches";
 
 type HeaderList = Vec<(String, String)>;
 
@@ -62,7 +61,7 @@ fn ensure_pending_fetches(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(PendingFetchPromises::default()))?;
-    vm.set_global(PENDING_FETCH_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, PendingFetchRoot(holder));
     Ok(holder)
 }

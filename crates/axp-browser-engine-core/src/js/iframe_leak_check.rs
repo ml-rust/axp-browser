@@ -10,9 +10,9 @@ use std::any::Any;
 use ecmar::heap::{HeapObject, JsWeakRef};
 use ecmar::{Handle, HostData, JsValue, Realm, Vm};
 
-use crate::js::ecmar_rt::{get_vm_data, install_host_data_object, set_vm_data};
-
-const LEAK_TRACKER_GLOBAL: &str = "__axp_removed_iframe_leak_tracker__";
+use crate::js::ecmar_rt::{
+    get_vm_data, install_host_data_object, pin_internal_gc_root, set_vm_data,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct RemovedIframeTrackerRoot(Handle);
@@ -52,7 +52,7 @@ fn ensure_tracker_root(vm: &mut Vm) -> Option<Handle> {
     }
     let root =
         install_host_data_object(vm, vm.object_proto(), RemovedIframeTracker::default()).ok()?;
-    vm.set_global(LEAK_TRACKER_GLOBAL, JsValue::from_handle(root));
+    pin_internal_gc_root(vm, root);
     set_vm_data(vm, RemovedIframeTrackerRoot(root));
     Some(root)
 }

@@ -11,7 +11,7 @@ use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
 
 use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
-use crate::engine::EngineFrameTree;
+use crate::engine::{CrossAgentMessage, EngineFrameTree};
 use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::crypto::install_crypto_api;
 pub(crate) use crate::js::dom_bridge_doc::{
@@ -104,6 +104,8 @@ pub(crate) struct DomBridgeState {
     pub(crate) session_storage_by_origin: HashMap<String, HashMap<String, String>>,
     pub(crate) cookies_by_host: HashMap<(String, String), Vec<super::dom_bridge_doc::DocCookie>>,
     pub(crate) pending_cookie_writes: Vec<(String, String)>,
+    pub(crate) outbound_agent_messages: Vec<CrossAgentMessage>,
+    pub(crate) removed_frame_ids: Vec<u64>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(crate) frame_tree: EngineFrameTree,
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
@@ -159,6 +161,8 @@ impl DomBridgeState {
             session_storage_by_origin,
             cookies_by_host,
             pending_cookie_writes: Vec::new(),
+            outbound_agent_messages: Vec::new(),
+            removed_frame_ids: Vec::new(),
             child_frames: HashMap::new(),
             frame_tree,
             dom_indices: HashMap::new(),
@@ -508,12 +512,17 @@ pub(crate) fn install_dom_globals(
     Ok(win_proxy)
 }
 
+/// Pinned handle to the agent's true root `window` object (unaffected by `with_child_frame_globals` swaps).
+#[derive(Clone, Copy)]
+pub(crate) struct RootWindowRef(pub(crate) Handle);
+
 fn install_window_global_bindings(
     vm: &mut Vm,
     window_obj: Handle,
     win_val: JsValue,
     doc_val: JsValue,
 ) -> EcmaResult<()> {
+    set_vm_data(vm, RootWindowRef(window_obj));
     for name in ["window", "parent", "top", "self", "globalThis", "frames"] {
         set_prop(vm, window_obj, name, win_val)?;
         vm.set_global(name, win_val);

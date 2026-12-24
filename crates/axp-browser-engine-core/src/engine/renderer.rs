@@ -382,6 +382,7 @@ impl CoreRenderer {
             pending_cookie_sync: None,
             child_frames: prep.built.child_frames,
             frame_tree: prep.built.frame_tree,
+            agent_pool: super::agent_pool::AgentPool::new(),
             pending_iframes: HashMap::new(),
             initial_html: prep.initial_html,
             replay_local_storage: prep.replay_local_storage,

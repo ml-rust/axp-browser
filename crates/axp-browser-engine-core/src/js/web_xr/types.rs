@@ -17,7 +17,6 @@ pub(crate) const DEFAULT_DEPTH_NEAR: f64 = 0.1;
 pub(crate) const DEFAULT_DEPTH_FAR: f64 = 1000.0;
 pub(crate) const DEFAULT_FRAMEBUFFER_WIDTH: u32 = 300;
 pub(crate) const DEFAULT_FRAMEBUFFER_HEIGHT: u32 = 150;
-pub(crate) const XR_RUNTIME_GLOBAL: &str = "__axp_xr_runtime_state";
 
 /// Supported W3C WebXR session modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

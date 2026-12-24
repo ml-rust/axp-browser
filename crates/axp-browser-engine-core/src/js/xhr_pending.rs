@@ -7,12 +7,11 @@ use std::rc::Rc;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::dom_bridge::with_bridge;
-use crate::js::ecmar_rt::{get_vm_data, set_vm_data};
+use crate::js::ecmar_rt::{get_vm_data, pin_internal_gc_root, set_vm_data};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::xhr::{XhrInner, complete_xhr_failure, complete_xhr_success};
 
 const MAX_PENDING_XHR_REQUESTS: usize = 512;
-const PENDING_XHR_GLOBAL: &str = "__axp_pending_xhrs";
 
 struct PendingXhrEntry {
     request_id: u64,
@@ -52,7 +51,7 @@ fn ensure_pending_xhrs(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(PendingXhrRequests::default()))?;
-    vm.set_global(PENDING_XHR_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, PendingXhrRoot(holder));
     Ok(holder)
 }

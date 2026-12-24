@@ -148,12 +148,13 @@ impl CoreRenderer {
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
 
         let (
-            pending_timers,
-            pending_raf,
-            next_due_ms,
+            mut pending_timers,
+            mut pending_raf,
+            mut next_due_ms,
             pending_fetches,
             settled_fetch_ids,
             missing_modules,
+            mut outbound_agent_messages,
         ) = if frame.js_actor.is_some() {
             let origin = normalized_origin(&frame.url);
             let local_storage = self.local_storage_by_origin.entry(origin).or_default();
@@ -189,10 +190,38 @@ impl CoreRenderer {
                 tick.outcome.pending_fetches,
                 tick.outcome.settled_fetch_ids,
                 tick.outcome.missing_module_urls,
+                tick.outcome.outbound_agent_messages,
             )
         } else {
-            (0, 0, None, Vec::new(), Vec::new(), Vec::new())
+            (0, 0, None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
+
+        let origin = normalized_origin(&frame.url);
+        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        if !outbound_agent_messages.is_empty() {
+            super::agent_routing::drain_agent_messages(
+                frame,
+                &mut outbound_agent_messages,
+                limits,
+                &self.fetch_cache,
+                local_storage,
+                &mut self.pending_fetch_meta,
+            );
+        }
+        let (agent_timers, agent_raf, agent_due) = super::agent_routing::tick_agent_pool(
+            frame,
+            advance_ms,
+            run_raf,
+            limits,
+            &self.fetch_cache,
+            local_storage,
+            &mut self.pending_fetch_meta,
+        );
+        pending_timers = pending_timers.saturating_add(agent_timers);
+        pending_raf = pending_raf.saturating_add(agent_raf);
+        if let Some(due) = agent_due {
+            next_due_ms = Some(next_due_ms.map_or(due, |cur| cur.min(due)));
+        }
 
         super::bench_subresources::append_missing_module_hints(frame, &missing_modules, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);

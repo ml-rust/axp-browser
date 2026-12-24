@@ -12,8 +12,8 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
     define_readonly_prop, dom_exception, get_prop, get_this_data, get_vm_data, get_vm_data_mut,
-    install_host_data_object, js_null, js_num, js_str, js_undef, range_error, set_prop,
-    set_vm_data, throw_dom_exception, type_error,
+    install_host_data_object, js_null, js_num, js_str, js_undef, pin_internal_gc_root, range_error,
+    set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
@@ -21,7 +21,6 @@ const MAX_DATABASES: usize = 32;
 const MAX_STORES_PER_DB: usize = 64;
 const MAX_RECORDS_PER_STORE: usize = 2_048;
 const MAX_TOTAL_IDB_BYTES: usize = 16 * 1024 * 1024;
-const IDB_QUEUE_GLOBAL: &str = "__axp_idb_queue";
 
 #[derive(Debug, Default)]
 struct ObjectStoreState {
@@ -98,7 +97,7 @@ fn ensure_idb_queue(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(IdbCallbackQueue::default()))?;
-    vm.set_global(IDB_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, IdbQueueRoot(holder));
     Ok(holder)
 }

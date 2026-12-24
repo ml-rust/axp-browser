@@ -12,7 +12,8 @@ use crate::js::blob::lookup_blob;
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_object_with_proto, arg, arg_str, define_accessor, define_method, dom_exception,
-    get_this_data, get_vm_data, js_null, js_undef, set_prop, set_vm_data, type_error,
+    get_this_data, get_vm_data, js_null, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
+    type_error,
 };
 use crate::js::fetch_api::decode_data_url;
 use crate::js::http_cache::FetchCacheMode;
@@ -29,7 +30,6 @@ use super::runtime::{
 
 const MAX_WORKERS: usize = 32;
 const MAX_WORKER_IMPORT_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const WORKER_REGISTRY_GLOBAL: &str = "__axp_worker_registry";
 
 #[derive(Default)]
 struct WorkerRegistry {
@@ -136,10 +136,7 @@ pub(crate) fn install_worker_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> 
     let (ctor, proto) = vm.create_constructor(Box::new(worker_ctor))?;
     let registry_holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(registry_holder, Box::new(WorkerRegistry::default()))?;
-    vm.set_global(
-        WORKER_REGISTRY_GLOBAL,
-        JsValue::from_handle(registry_holder),
-    );
+    pin_internal_gc_root(vm, registry_holder);
     set_vm_data(
         vm,
         WorkerStore {

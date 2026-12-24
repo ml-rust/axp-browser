@@ -18,13 +18,12 @@ use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
     define_readonly_prop, get_prop, get_this_data, get_vm_data, get_vm_data_mut,
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_dom_exception_obj,
-    make_rejected_promise, make_resolved_promise, set_prop, set_vm_data, type_error,
+    make_rejected_promise, make_resolved_promise, pin_internal_gc_root, set_prop, set_vm_data,
+    type_error,
 };
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::media_api::can_play_mime;
 use crate::js::web_apis::{TimerEntry, push_host_timer};
-
-const IDLE_ROOT_GLOBAL: &str = "__axp_idle_cb_root";
 
 /// Install all Section 5 APIs onto `window`, `doc`, and `el_proto`.
 pub(crate) fn install_section5_apis(
@@ -391,7 +390,7 @@ fn ensure_idle_root(vm: &mut Vm) -> EcmaResult<Handle> {
             entries: Vec::new(),
         }),
     )?;
-    vm.set_global(IDLE_ROOT_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, IdleRoot(holder));
     Ok(holder)
 }

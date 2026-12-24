@@ -9,8 +9,8 @@ use url::Url;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, get_this_data, get_this_data_mut, get_vm_data,
-    js_bool, js_num, js_str, js_undef, range_error, set_prop, set_vm_data, throw_dom_exception,
-    type_error,
+    js_bool, js_num, js_str, js_undef, pin_internal_gc_root, range_error, set_prop, set_vm_data,
+    throw_dom_exception, type_error,
 };
 use crate::js::iframe_lifecycle::call_in_doc;
 
@@ -27,7 +27,6 @@ pub(super) const MAX_LISTENERS: usize = 64;
 pub(super) const MAX_REALTIME_SESSIONS: usize = 64;
 const MAX_REALTIME_COMMANDS: usize = 1024;
 const DEFAULT_MAX_URL_BYTES: usize = 64 * 1024;
-const REALTIME_QUEUE_GLOBAL: &str = "__axp_realtime_queue";
 
 /// Outbound command emitted by JS `WebSocket` or `EventSource` operations.
 #[allow(dead_code)]
@@ -163,7 +162,7 @@ fn ensure_realtime_queue(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(RealtimeQueue::new()))?;
-    vm.set_global(REALTIME_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, RealtimeQueueRoot(holder));
     Ok(holder)
 }

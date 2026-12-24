@@ -419,12 +419,18 @@ impl CoreRenderer {
 
         let effective_no_frag = strip_url_fragment(&effective_base_url);
         for (iframe_slot, generation, slot_resolved, sandbox_attr) in matching_slots {
-            let loaded = frame.child_frames.get(&iframe_slot).is_some_and(|c| {
-                c.generation == generation
-                    && c.loaded
-                    && (strip_url_fragment(&c.url) == resolved_no_frag
-                        || strip_url_fragment(&c.url) == effective_no_frag)
-            });
+            let loaded =
+                frame.child_frames.get(&iframe_slot).is_some_and(|c| {
+                    c.generation == generation
+                        && c.loaded
+                        && (strip_url_fragment(&c.url) == resolved_no_frag
+                            || strip_url_fragment(&c.url) == effective_no_frag)
+                }) || frame
+                    .agent_pool
+                    .is_slot_loaded(iframe_slot, generation, resolved_no_frag)
+                    || frame
+                        .agent_pool
+                        .is_slot_loaded(iframe_slot, generation, effective_no_frag);
             let pending = frame.pending_iframes.get(&iframe_slot).is_some_and(|p| {
                 p.generation == generation
                     && (strip_url_fragment(&p.resolved_url) == resolved_no_frag
@@ -485,7 +491,51 @@ impl CoreRenderer {
                 },
             );
         }
-        self.try_finalize_pending_iframes(frame_id)
+        let matching_agent_slots = super::agent_routing::match_agent_iframe_slots(
+            &mut frame.agent_pool,
+            resolved_no_frag,
+            raw_no_frag,
+        );
+        let mut writes = self.try_finalize_pending_iframes(frame_id);
+        if !matching_agent_slots.is_empty() {
+            let limits = self.active_js_limits();
+            let fetch_cache = Arc::clone(&self.fetch_cache);
+            if let Some(frame) = self.frames.get_mut(&frame_id) {
+                let origin = normalized_origin(&frame.url);
+                let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+                let before_ls = local_storage.clone();
+                for (parent_fid, iframe_slot, generation, slot_resolved, sandbox_attr) in
+                    matching_agent_slots
+                {
+                    let effective_url = if !effective_base_url.contains('#')
+                        && let Some(frag_idx) = slot_resolved.find('#')
+                    {
+                        format!("{effective_base_url}{}", &slot_resolved[frag_idx..])
+                    } else {
+                        effective_base_url.clone()
+                    };
+                    let (opaque_origin, allow_scripts) =
+                        crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
+                    let child_dom = parse_html_chunked(html);
+                    super::agent_routing::finalize_nested_agent_iframe(
+                        frame,
+                        parent_fid,
+                        iframe_slot,
+                        generation,
+                        &effective_url,
+                        child_dom,
+                        opaque_origin,
+                        allow_scripts,
+                        limits,
+                        &fetch_cache,
+                        local_storage,
+                        &mut self.pending_fetch_meta,
+                    );
+                }
+                writes.extend(diff_local_storage(&before_ls, local_storage));
+            }
+        }
+        writes
     }
 
     pub(super) fn try_finalize_pending_iframes(
@@ -526,9 +576,32 @@ impl CoreRenderer {
             let iframe_url = pending.resolved_url.clone();
             let (mut classic_scripts, module_entries) =
                 collect_iframe_scripts(frame, &iframe_url, pending.pending_script_order);
+            let (opaque_origin, allow_scripts) = frame
+                .child_frames
+                .get(&iframe_slot)
+                .map_or((false, true), |c| (c.opaque_origin, c.allow_scripts));
             if let Some(child) = frame.child_frames.get_mut(&iframe_slot) {
                 child.loaded = true;
                 child.url = pending.resolved_url;
+            }
+            if super::agent_routing::finalize_cross_origin_iframe(
+                frame,
+                iframe_slot,
+                pending.generation,
+                &iframe_url,
+                opaque_origin,
+                allow_scripts,
+                classic_scripts.clone(),
+                module_entries.clone(),
+                limits,
+                &fetch_cache,
+                Arc::clone(&pending.import_map),
+                local_storage,
+                &mut self.pending_fetch_meta,
+            )
+            .is_some()
+            {
+                continue;
             }
             let epoch = frame.document_epoch;
             let raf_mode = frame.js_raf_mode;

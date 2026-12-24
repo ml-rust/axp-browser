@@ -7,7 +7,7 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm, VmConfig};
 
 use crate::dom::{SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{DomBridgeState, with_bridge};
-use crate::js::ecmar_rt::{get_vm_data, set_vm_data, type_error};
+use crate::js::ecmar_rt::{get_vm_data, pin_internal_gc_root, set_vm_data, type_error};
 
 /// Minimal HTML document created synchronously for `about:blank` / src-less `<iframe>`s.
 pub(crate) const ABOUT_BLANK_HTML: &str = "<!doctype html><html><head></head><body></body></html>";
@@ -98,7 +98,6 @@ pub(crate) struct ChildListener {
 }
 
 /// Global property name keeping [`ChildWindowStore`] rooted in mark-sweep GC.
-const CHILD_WINDOW_STORE_GLOBAL: &str = "__axp_child_window_store";
 
 /// Cached heap handle pointing to the VM's GC-rooted [`ChildWindowStore`].
 struct ChildWindowStoreRoot(Handle);
@@ -149,7 +148,7 @@ pub(crate) fn ensure_child_window_store_root(vm: &mut Vm) -> Option<Handle> {
     let holder = vm.heap.alloc_object(None).ok()?;
     vm.set_host_data(holder, Box::new(ChildWindowStore::default()))
         .ok()?;
-    vm.set_global(CHILD_WINDOW_STORE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, ChildWindowStoreRoot(holder));
     Some(holder)
 }
@@ -170,7 +169,7 @@ pub(crate) fn child_window_store_mut(vm: &mut Vm) -> Option<&mut ChildWindowStor
 
 /// Registry of child `window`, `document`, `onload` handlers, and listeners.
 ///
-/// Stored on a GC-rooted global handle (`__axp_child_window_store`) so mark-sweep GC
+/// Pinned as an internal GC root via `pin_internal_gc_root` so mark-sweep GC
 /// traces all live child frame objects and listener callbacks.
 #[derive(Default)]
 pub(crate) struct ChildWindowStore {

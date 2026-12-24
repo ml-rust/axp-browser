@@ -13,7 +13,8 @@ use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_method, define_readonly_prop,
     define_stateless_method, dom_exception, get_prop, get_vm_data, get_vm_data_mut,
     install_host_data_object, js_num, js_str, js_undef, make_pending_promise,
-    make_rejected_promise, make_resolved_promise, range_error, set_prop, set_vm_data, type_error,
+    make_rejected_promise, make_resolved_promise, pin_internal_gc_root, range_error, set_prop,
+    set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -24,7 +25,6 @@ const MAX_PENDING_CE_TAGS: usize = 512;
 const MAX_PENDING_CE_WAITERS: usize = 32;
 const MAX_CE_TREE_DEPTH: usize = 512;
 const MAX_CE_TREE_NODES: usize = 16_384;
-const CE_ROOTS_GLOBAL: &str = "__axp_custom_element_roots";
 
 /// Native constructor for `HTMLElement`, supporting both element upgrades and direct subclass `new`.
 pub(crate) fn html_element_ctor(
@@ -546,7 +546,7 @@ fn ensure_ce_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(CustomElementGcRoots::default()))?;
-    vm.set_global(CE_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<CustomElementRegistry>(vm) {
         store.gc_root = Some(holder);
     }

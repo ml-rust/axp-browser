@@ -9,8 +9,8 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 use crate::dom::NO_NODE;
 use crate::js::dom_bridge::{check_string_limit, get_cached_element_wrapper, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_undef, range_error,
-    type_error,
+    arg, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_undef, pin_internal_gc_root,
+    range_error, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_element_handle, require_live_handle,
@@ -33,7 +33,6 @@ const MAX_PARENT_HOPS: usize = 512;
 const EVENT_PHASE_CAPTURING: u8 = 1;
 pub(super) const EVENT_PHASE_AT_TARGET: u8 = 2;
 const EVENT_PHASE_BUBBLING: u8 = 3;
-const LISTENER_ROOTS_GLOBAL: &str = "__axp_event_listener_roots";
 
 type HandleKey = (Option<u32>, u32, u32);
 
@@ -91,7 +90,7 @@ fn ensure_listener_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(ListenerGcRoots::default()))?;
-    vm.set_global(LISTENER_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<ListenerStore>(vm) {
         store.gc_root = Some(holder);
     }

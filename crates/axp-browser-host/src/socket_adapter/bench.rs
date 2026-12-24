@@ -678,16 +678,24 @@ impl SocketPairAdapter {
     }
 
     /// Repeatedly fetch and push subresources until no new `pending_subresources`
-    /// are discovered or [`MAX_SUBRESOURCE_ROUNDS`] rounds complete.
+    /// are discovered or the safety round cap is reached.
     pub async fn drain_subresources_or_nav(
         &self,
         frame_id: u64,
         initial_hints: Vec<WireSubresourceHint>,
     ) -> Result<(u64, Option<(String, bool)>), HostError> {
-        let (pushed, nav, _remaining) = self
-            .drain_subresources_step(frame_id, initial_hints)
-            .await?;
-        Ok((pushed, nav))
+        const MAX_DRAIN_CONTINUATIONS: usize = 16;
+        let mut total_pushed = 0u64;
+        let mut queue = initial_hints;
+        for _ in 0..MAX_DRAIN_CONTINUATIONS {
+            let (pushed, nav, remaining) = self.drain_subresources_step(frame_id, queue).await?;
+            total_pushed = total_pushed.saturating_add(pushed);
+            if nav.is_some() || remaining.is_empty() {
+                return Ok((total_pushed, nav));
+            }
+            queue = remaining;
+        }
+        Ok((total_pushed, None))
     }
 
     /// Repeatedly fetch and push subresources until no new `pending_subresources`

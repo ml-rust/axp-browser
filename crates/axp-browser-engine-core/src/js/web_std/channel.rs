@@ -10,7 +10,7 @@ use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_accessor, define_method, define_readonly_prop,
     get_this_data, get_this_data_mut, get_vm_data, install_host_data_object, js_null, js_str,
-    js_undef, range_error, set_vm_data, type_error,
+    js_undef, pin_internal_gc_root, range_error, set_vm_data, type_error,
 };
 use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::with_child_frame_globals;
@@ -22,7 +22,6 @@ pub(super) use super::structured_clone_ser::global_structured_clone;
 
 const MAX_PORT_QUEUE: usize = 4096;
 const MAX_PORT_LISTENERS: usize = 256;
-const MESSAGE_PORT_QUEUE_GLOBAL: &str = "__axp_message_port_queue";
 
 struct PortMsgEntry {
     peer: Handle,
@@ -71,7 +70,7 @@ fn ensure_message_port_queue(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(MessagePortQueue::default()))?;
-    vm.set_global(MESSAGE_PORT_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, MessagePortQueueRoot(holder));
     Ok(holder)
 }

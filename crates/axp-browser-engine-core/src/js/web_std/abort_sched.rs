@@ -10,7 +10,7 @@ use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_f64, define_accessor, define_method, define_readonly_prop, get_prop,
     get_this_data, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
-    js_undef, range_error, set_prop, set_vm_data, type_error,
+    js_undef, pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
@@ -26,9 +26,6 @@ const MAX_RAF_CALLBACKS: usize = 64;
 const RAF_TICK_MS: f64 = 16.0;
 const MIN_ABORT_TIMEOUT_MS: f64 = 1.0;
 const MAX_ABORT_TIMEOUT_MS: f64 = 30_000.0;
-const ABORT_SIGNAL_STORE_GLOBAL: &str = "__axp_abort_signal_store";
-const MICROTASK_STORE_GLOBAL: &str = "__axp_microtask_store";
-const RAF_STORE_GLOBAL: &str = "__axp_raf_store";
 
 #[derive(Clone, Copy)]
 struct AbortSignalStoreRoot(Handle);
@@ -153,7 +150,7 @@ fn ensure_abort_signal_store(vm: &mut Vm) -> EcmaResult<Handle> {
         return Ok(root.0);
     }
     let holder = install_host_data_object(vm, None, AbortSignalStore::default())?;
-    vm.set_global(ABORT_SIGNAL_STORE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, AbortSignalStoreRoot(holder));
     Ok(holder)
 }
@@ -163,7 +160,7 @@ fn ensure_microtask_store(vm: &mut Vm) -> EcmaResult<Handle> {
         return Ok(root.0);
     }
     let holder = install_host_data_object(vm, None, MicrotaskStore::default())?;
-    vm.set_global(MICROTASK_STORE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, MicrotaskStoreRoot(holder));
     Ok(holder)
 }
@@ -173,7 +170,7 @@ fn ensure_raf_store(vm: &mut Vm) -> EcmaResult<Handle> {
         return Ok(root.0);
     }
     let holder = install_host_data_object(vm, None, RafStore::default())?;
-    vm.set_global(RAF_STORE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, RafStoreRoot(holder));
     Ok(holder)
 }

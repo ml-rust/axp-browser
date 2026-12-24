@@ -514,6 +514,7 @@ impl FrameJsRealm {
             restore_from_bridge(&shared, dom, storage);
             return Err(CoreEngineError::Script(js_err.to_string()));
         }
+        let _ = crate::js::remote_window::sync_root_window_frame_bindings(realm.vm_mut());
         self.origin_url = base_url.map(str::to_owned);
         self.realm = Some(realm);
         self.bridge_state = Some(shared);
@@ -572,6 +573,7 @@ impl FrameJsRealm {
         }
         if let Some(realm) = self.realm.as_mut() {
             configure_realm_limits(realm.vm_mut(), limits);
+            let _ = crate::js::remote_window::sync_root_window_frame_bindings(realm.vm_mut());
         }
         Ok(())
     }
@@ -679,6 +681,8 @@ impl FrameJsRealm {
             settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
             cancelled_fetch_ids: std::mem::take(&mut guard.cancelled_fetch_ids),
             cookie_writes: std::mem::take(&mut guard.pending_cookie_writes),
+            outbound_agent_messages: std::mem::take(&mut guard.outbound_agent_messages),
+            removed_frame_ids: std::mem::take(&mut guard.removed_frame_ids),
             missing_module_urls,
             default_prevented,
             canvas_frames,

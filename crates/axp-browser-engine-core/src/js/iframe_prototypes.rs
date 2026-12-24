@@ -5,10 +5,8 @@ use std::collections::HashSet;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, OwnPropertySnapshot, Vm};
 
-use crate::js::ecmar_rt::{get_prop, get_vm_data, set_vm_data};
+use crate::js::ecmar_rt::{get_prop, get_vm_data, pin_internal_gc_root, set_vm_data};
 use crate::js::iframe_globals::{is_fixed_child_prop, record_child_owned_global};
-
-const PRISTINE_PROTOTYPES_GLOBAL: &str = "__axp_pristine_prototypes";
 
 struct PristinePrototypesRoot(Handle);
 
@@ -60,7 +58,7 @@ fn ensure_pristine_prototypes_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(PristinePrototypes::default()))?;
-    vm.set_global(PRISTINE_PROTOTYPES_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, PristinePrototypesRoot(holder));
     Ok(holder)
 }

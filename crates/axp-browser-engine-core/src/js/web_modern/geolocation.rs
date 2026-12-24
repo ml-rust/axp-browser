@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ecmar::{EcmaResult, Handle, HeapKind, JsValue, PropertyAttributes, Vm};
+use ecmar::{EcmaResult, Handle, HeapKind, JsValue, Vm};
 use url::Url;
 
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_f64, define_method, get_prop, get_vm_data, get_vm_data_mut, js_null,
-    js_num, js_str, js_undef, set_prop, set_vm_data, type_error,
+    js_num, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data, type_error,
 };
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
@@ -20,7 +20,6 @@ pub const MAX_GEOLOCATION_WATCHES: usize = 8;
 
 static NEXT_GEO_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-const GEO_CALLBACKS_GLOBAL: &str = "__axp_geo_callbacks__";
 const GEO_PERMISSION_DENIED: f64 = 1.0;
 const GEO_POSITION_UNAVAILABLE: f64 = 2.0;
 const SECURE_CONTEXT_MSG: &str = "Geolocation requires a secure context";
@@ -35,16 +34,7 @@ fn ensure_geo_callbacks(vm: &mut Vm) -> EcmaResult<Handle> {
         return Ok(root.0);
     }
     let holder = alloc_object(vm)?;
-    if let Some(global) = vm.get_global("globalThis").and_then(|v| v.as_handle()) {
-        let _ = vm.define_property(
-            global,
-            GEO_CALLBACKS_GLOBAL,
-            JsValue::from_handle(holder),
-            PropertyAttributes::new(false, false, false),
-        );
-    } else {
-        vm.set_global(GEO_CALLBACKS_GLOBAL, JsValue::from_handle(holder));
-    }
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, GeoCallbacksRoot(holder));
     Ok(holder)
 }

@@ -9,15 +9,13 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::registry::html_element_ctor;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_bool, arg_str, define_accessor, define_readonly_prop, get_prop,
-    get_vm_data, get_vm_data_mut, js_bool, js_num, js_str, js_undef, range_error, set_prop,
-    type_error,
+    get_vm_data, get_vm_data_mut, js_bool, js_num, js_str, js_undef, pin_internal_gc_root,
+    range_error, set_prop, type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::events::{add_handle_listener, remove_handle_listener};
 use crate::js::iframe::{read_doc_id, record_child_listener, with_doc_dom};
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
-
-const LIFECYCLE_ROOTS_GLOBAL: &str = "__axp_lifecycle_roots";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LifecycleTarget {
@@ -69,7 +67,7 @@ fn ensure_lifecycle_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(LifecycleGcRoots::default()))?;
-    vm.set_global(LIFECYCLE_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<LifecycleListenerStore>(vm) {
         store.gc_root = Some(holder);
     }

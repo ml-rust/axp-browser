@@ -133,7 +133,8 @@ fn cleanup_child_frame_state_inner(vm: &mut Vm, doc_id: u32, keep_window_proxy: 
             .element_namespaces
             .retain(|(d, _, _), _| *d != Some(doc_id));
         if !keep_window_proxy {
-            let _ = state.frame_tree.remove_doc(doc_id);
+            let removed = state.frame_tree.remove_doc(doc_id);
+            state.removed_frame_ids.extend(removed);
         }
     });
     let removed_window = if let Some(store) = child_window_store_mut(vm) {
@@ -190,7 +191,12 @@ pub(crate) fn collect_removed_iframes(dom: &SlabDom, roots: &[u32]) -> Vec<(u32,
 /// Collect and tear down any `<iframe>` elements inside `roots` (inclusive) in `doc_id`.
 pub(crate) fn cleanup_iframes_in_subtree(vm: &mut Vm, doc_id: Option<u32>, roots: &[u32]) {
     let Ok(iframes) = with_bridge(vm, |state| {
-        if state.child_frames.is_empty() {
+        if state.child_frames.is_empty()
+            && state
+                .frame_tree
+                .children_of(state.frame_tree.root_frame_id())
+                .is_empty()
+        {
             return Vec::new();
         }
         let prev = swap_active_doc(state, doc_id);
@@ -206,7 +212,12 @@ pub(crate) fn cleanup_iframes_in_subtree(vm: &mut Vm, doc_id: Option<u32>, roots
 /// Collect and tear down any `<iframe>` elements among `parent`'s descendants in `doc_id`.
 pub(crate) fn cleanup_iframes_in_children(vm: &mut Vm, doc_id: Option<u32>, parent: u32) {
     let Ok(iframes) = with_bridge(vm, |state| {
-        if state.child_frames.is_empty() {
+        if state.child_frames.is_empty()
+            && state
+                .frame_tree
+                .children_of(state.frame_tree.root_frame_id())
+                .is_empty()
+        {
             return Vec::new();
         }
         let prev = swap_active_doc(state, doc_id);
@@ -260,8 +271,18 @@ pub(crate) fn cleanup_removed_iframes(
                 }
                 state.child_frames.remove(&doc_id);
                 state.dom_indices.remove(&Some(doc_id));
+                return true;
             }
-            matches
+            // Cross-origin iframes live in AgentPool rather than child_frames; detach them from frame_tree.
+            if let Some(fid) = state
+                .frame_tree
+                .frame_id_for_parent_slot(parent_doc_id, doc_id)
+                && let Some(removed) = state.frame_tree.remove_frame_by_id(fid)
+            {
+                state.removed_frame_ids.extend(removed);
+                return true;
+            }
+            false
         })
         .unwrap_or(false);
         if !removed_frame && expected_gen.is_some() {

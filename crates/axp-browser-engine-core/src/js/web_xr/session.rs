@@ -6,7 +6,7 @@ use crate::js::ecmar_rt::{
     alloc_object, arg, arg_f64, define_accessor, define_method, define_readonly_prop, get_prop,
     get_this_data, install_host_data_object, js_bool, js_num, js_str, js_undef,
     make_dom_exception_obj, make_rejected_promise, make_resolved_promise, make_type_error_obj,
-    range_error, set_prop, set_vm_data, type_error,
+    pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::events::{is_valid_listener, parse_listener_options};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
@@ -23,9 +23,9 @@ use super::objects::{
     webgl_layer_ctor,
 };
 use super::types::{
-    MAX_XR_LISTENERS, MAX_XR_RAF_CALLBACKS, MAX_XR_SESSIONS, XR_RUNTIME_GLOBAL, XrListenerEntry,
-    XrPrototypes, XrRafEntry, XrRenderStateSnapshot, XrRuntimeRoot, XrRuntimeState,
-    XrSessionHandle, XrSessionMode, XrSessionState, XrSystemTag, xr_runtime, xr_runtime_mut,
+    MAX_XR_LISTENERS, MAX_XR_RAF_CALLBACKS, MAX_XR_SESSIONS, XrListenerEntry, XrPrototypes,
+    XrRafEntry, XrRenderStateSnapshot, XrRuntimeRoot, XrRuntimeState, XrSessionHandle,
+    XrSessionMode, XrSessionState, XrSystemTag, xr_runtime, xr_runtime_mut,
 };
 
 fn set_proto_chain(vm: &mut Vm, child: Handle, parent: Option<Handle>) {
@@ -62,7 +62,7 @@ fn register_xr_ctor(
 /// Install `navigator.xr` and all WebXR Device API 1.0 constructors on `window` and `globalThis`.
 pub(crate) fn install_webxr_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let holder = install_host_data_object(vm, None, XrRuntimeState::default())?;
-    vm.set_global(XR_RUNTIME_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, XrRuntimeRoot(holder));
 
     let et_proto = event_target_proto(vm);

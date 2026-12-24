@@ -11,7 +11,7 @@ use crate::canvas2d::MAX_TOTAL_CANVAS_BYTES;
 use crate::js::ecmar_rt::{
     StatelessMethodFn, arg, arg_f64, define_readonly_prop, define_stateless_method, get_prop,
     get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null,
-    js_num, js_undef, range_error, set_prop, set_vm_data, type_error,
+    js_num, js_undef, pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::webgl2::{
     COMPILE_STATUS, LINK_STATUS, MAX_BUFFER_FLOATS, MAX_VERTICES, TRIANGLES, UNSIGNED_INT,
@@ -26,7 +26,6 @@ use super::webgl2_ext::{
 use super::webgl2_v2::{attach_gl2_constants, attach_gl2_methods, f16_bits_to_f32};
 
 const MAX_WEBGL_SURFACES: usize = 16;
-const WEBGL_PROTO_CACHE_GLOBAL: &str = "__axp_webgl_proto_cache__";
 
 struct WebGlProtoCacheRoot(Handle);
 
@@ -257,7 +256,7 @@ fn ensure_webgl_globals(vm: &mut Vm) -> EcmaResult<Handle> {
         contexts: HashMap::new(),
     };
     let holder = install_host_data_object(vm, None, cache)?;
-    vm.set_global(WEBGL_PROTO_CACHE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, WebGlProtoCacheRoot(holder));
     expose_webgl_ctors(vm, gl1_ctor, gl2_ctor)?;
     Ok(holder)

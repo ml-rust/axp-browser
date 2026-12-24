@@ -10,15 +10,14 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     arg, arg_str, define_stateless_method, get_prop, get_this_data, get_vm_data,
-    install_host_data_object, js_bool, js_str, js_undef, set_prop, set_vm_data, type_error,
+    install_host_data_object, js_bool, js_str, js_undef, pin_internal_gc_root, set_prop,
+    set_vm_data, type_error,
 };
 use crate::js::iframe::{ChildWindowHandle, child_window_store, child_window_store_mut};
 use crate::js::iframe_lifecycle::{is_callable, restore_window_globals, swap_window_globals};
 pub(crate) use crate::js::iframe_src::{
     build_child_location, child_loc_set_href, extract_top_level_decls, reset_iframe_for_src,
 };
-
-const FRAME_PROXY_FNS_GLOBAL: &str = "__axp_frame_proxy_fns";
 
 #[derive(Clone, Copy)]
 struct FrameProxyFnCacheRoot(Handle);
@@ -61,7 +60,7 @@ fn ensure_frame_proxy_fns(vm: &mut Vm) -> EcmaResult<FrameProxyFnCache> {
         return Ok(*cache);
     }
     let holder = vm.heap.alloc_object(None)?;
-    vm.set_global(FRAME_PROXY_FNS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     let cache = FrameProxyFnCache {
         win_get: vm.alloc_stateless_method(frame_proxy_get)?,
         win_set: vm.alloc_stateless_method(frame_proxy_set)?,

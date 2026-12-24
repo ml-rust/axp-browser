@@ -3,9 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axp_browser_ipc::{
-    MAX_LOCAL_STORAGE_WRITES, WireSubresourceHint, WireSubresourceKind, fnv1a_64_hex,
-};
+use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind, fnv1a_64_hex};
 use url::Url;
 
 use super::bench::PendingScriptEntry;
@@ -81,6 +79,7 @@ pub(super) struct FrameState {
     pub(super) pending_cookie_sync: Option<Vec<String>>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) frame_tree: EngineFrameTree,
+    pub(super) agent_pool: super::agent_pool::AgentPool,
     pub(super) pending_iframes: HashMap<u32, PendingIframeLoad>,
     pub(super) initial_html: Option<String>,
     pub(super) replay_local_storage: Option<HashMap<String, String>>,
@@ -146,40 +145,7 @@ pub(super) fn normalized_origin(url: &str) -> String {
         .unwrap_or_else(|_| "null".to_owned())
 }
 
-pub(super) fn merge_local_storage_seed(
-    map: &mut HashMap<String, String>,
-    seed: Vec<(String, String)>,
-) {
-    for (key, value) in seed {
-        if !key.starts_with("\0axp_cookie")
-            && map.len() >= MAX_LOCAL_STORAGE_WRITES
-            && !map.contains_key(&key)
-        {
-            continue;
-        }
-        map.insert(key, value);
-    }
-}
-
-pub(super) fn diff_local_storage(
-    before: &HashMap<String, String>,
-    after: &HashMap<String, String>,
-) -> Vec<(String, Option<String>)> {
-    let mut writes = Vec::new();
-    for (key, val) in after {
-        if !key.starts_with("\0axp_cookie") && before.get(key) != Some(val) {
-            writes.push((key.clone(), Some(val.clone())));
-        }
-    }
-    for key in before.keys() {
-        if !key.starts_with("\0axp_cookie") && !after.contains_key(key) {
-            writes.push((key.clone(), None));
-        }
-    }
-    writes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    writes.truncate(MAX_LOCAL_STORAGE_WRITES);
-    writes
-}
+pub(super) use super::navigation::{diff_local_storage, merge_local_storage_seed};
 
 pub(super) fn collect_pending_fetch_keys(
     subresources: &[WireSubresourceHint],
@@ -770,6 +736,9 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
         (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
     }
     apply_nav_outcome(frame, outcome);
+    for &fid in &outcome.removed_frame_ids {
+        frame.agent_pool.detach_frame(fid);
+    }
     frame
         .pending_cookie_writes
         .extend(outcome.cookie_writes.iter().cloned());

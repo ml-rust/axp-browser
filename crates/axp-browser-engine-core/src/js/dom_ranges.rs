@@ -13,8 +13,8 @@ use crate::js::dom_constructors::{
 use crate::js::ecmar_rt::{
     StatelessMethodFn, alloc_array, alloc_object, alloc_object_with_proto, arg, arg_f64,
     define_readonly_prop, define_stateless_accessor, define_stateless_method, get_this_data,
-    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_undef, range_error,
-    set_vm_data, throw_dom_exception, type_error,
+    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_undef,
+    pin_internal_gc_root, range_error, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::element::{
     ElementHandle, collect_subtree_handles, is_ancestor_or_too_deep, make_element_object,
@@ -535,8 +535,6 @@ pub(crate) fn common_ancestor(dom: &SlabDom, a: u32, b: u32) -> Option<ElementHa
     None
 }
 
-const RANGE_PROTO_GLOBAL: &str = "__axp_proto_range";
-
 #[derive(Clone, Copy)]
 struct RangeProto(Handle);
 
@@ -545,7 +543,7 @@ fn ensure_range_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         return Ok(proto.0);
     }
     let proto = alloc_object_with_proto(vm, vm.object_proto())?;
-    vm.set_global(RANGE_PROTO_GLOBAL, JsValue::from_handle(proto));
+    pin_internal_gc_root(vm, proto);
     set_vm_data(vm, RangeProto(proto));
     let getters: &[(&str, StatelessMethodFn)] = &[
         ("collapsed", range_get_collapsed),

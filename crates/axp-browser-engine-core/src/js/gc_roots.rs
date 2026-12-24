@@ -4,9 +4,7 @@ use std::any::Any;
 
 use ecmar::{Handle, HostData, JsValue, Vm};
 
-use crate::js::ecmar_rt::{get_vm_data, set_vm_data};
-
-const TEMP_GC_ROOTS_GLOBAL: &str = "__axp_temp_gc_roots";
+use crate::js::ecmar_rt::{get_vm_data, pin_internal_gc_root, set_vm_data};
 
 #[derive(Default)]
 struct TempGcRootStack {
@@ -39,7 +37,7 @@ fn ensure_temp_gc_roots(vm: &mut Vm) -> Option<Handle> {
     let holder = vm.heap.alloc_object(None).ok()?;
     vm.set_host_data(holder, Box::new(TempGcRootStack::default()))
         .ok()?;
-    vm.set_global(TEMP_GC_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, TempGcRootHolder(holder));
     Some(holder)
 }

@@ -51,7 +51,7 @@ getIter:function(v){var fn=v[iter];return typeof fn==='function'?fn.call(v):null
 #[derive(Clone, Copy)]
 struct CloneHelpersRoot(Handle);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum SStr {
     Utf8(String),
     Utf16(Vec<u16>),
@@ -99,7 +99,7 @@ pub(super) fn sstr_from_key(vm: &Vm, key: PropertyKey) -> SStr {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum SVal {
     Undef,
     Null,
@@ -120,7 +120,7 @@ impl SVal {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum SNode {
     Date(f64),
     RegExp(String, String),
@@ -183,7 +183,7 @@ impl SNode {
 }
 
 /// Realm-independent structured-clone value graph preserving cycles and shared buffers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SerializedValue {
     pub(super) root: SVal,
     pub(super) nodes: Vec<SNode>,

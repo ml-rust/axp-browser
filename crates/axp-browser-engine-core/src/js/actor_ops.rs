@@ -9,7 +9,7 @@ use crate::js::dom_bridge::FetchCacheMap;
 use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
 
-use super::actor::{RealmCommand, TurnReply, TurnState, empty_turn_state, panic_payload_message};
+use super::actor::{RealmCommand, TurnReply, TurnState, WorkerMessage, empty_turn_state};
 
 pub(super) fn run_guarded_turn(
     realm: &mut FrameJsRealm,
@@ -377,6 +377,62 @@ fn execute_bench_command(
             );
             (out, None, err)
         }),
+        RealmCommand::DeliverRemoteMessage {
+            state,
+            target_frame_id,
+            source_frame_id,
+            source_origin,
+            target_origin,
+            payload,
+            port_ids,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.deliver_remote_message(
+                &mut s.dom,
+                target_frame_id,
+                source_frame_id,
+                &source_origin,
+                &target_origin,
+                &payload,
+                &port_ids,
+                limits,
+                base_url.as_deref(),
+                st,
+                &fetch_cache,
+            );
+            (out, None, err)
+        }),
+        RealmCommand::FireIframeOnload {
+            state,
+            iframe_slot,
+            generation,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.fire_iframe_onload(
+                &mut s.dom,
+                iframe_slot,
+                generation,
+                limits,
+                base_url.as_deref(),
+                st,
+                &fetch_cache,
+            );
+            (out, None, err)
+        }),
         other => execute_tick_or_click_command(realm, epoch, other),
     }
 }
@@ -507,4 +563,23 @@ fn run_resolve_geolocation(
         }
         (JsRunOutcome::default(), None, None)
     })
+}
+
+pub(super) fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
+pub(super) fn run_actor_loop(initial_epoch: u64, rx: std::sync::mpsc::Receiver<WorkerMessage>) {
+    let mut epoch = initial_epoch;
+    let mut realm = FrameJsRealm::new(epoch);
+    while let Ok(msg) = rx.recv() {
+        let reply = execute_command_on_realm(&mut realm, &mut epoch, msg.cmd);
+        let _ = msg.reply.send(reply);
+    }
 }

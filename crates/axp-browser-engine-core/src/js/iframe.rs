@@ -324,9 +324,33 @@ fn install_child_window_members(
         }
     }
     let win_val = JsValue::from_handle(win_obj);
-    let parent_proxy = wrap_frame_window_proxy(vm, parent_window, parent_doc_id)?;
+    let self_doc_id = vm.host_data::<ChildWindowHandle>(win_obj).map(|h| h.doc_id);
+    let (self_parent_fid, parent_is_local, top_is_local, root_fid) = with_bridge(vm, |st| {
+        let self_fid = st.frame_tree.frame_id_for_doc(self_doc_id);
+        let p_fid = self_fid.and_then(|id| st.frame_tree.parent_of(id));
+        let p_local = p_fid.is_some_and(|id| st.frame_tree.is_local_frame(id));
+        let r_fid = st.frame_tree.root_frame_id();
+        let t_local = st.frame_tree.is_local_frame(r_fid);
+        (p_fid, p_local, t_local, r_fid)
+    })?;
+    let parent_proxy = match (self_parent_fid, parent_is_local, parent_doc_id) {
+        (Some(pfid), false, _) => crate::js::remote_window::get_or_create_remote_window(vm, pfid)?,
+        (_, true, Some(pid)) => wrap_frame_window_proxy(vm, parent_window, Some(pid))?,
+        (_, true, None) => wrap_frame_window_proxy(vm, parent_window, None)?,
+        (None, _, _) => {
+            if top_is_local {
+                wrap_frame_window_proxy(vm, parent_window, parent_doc_id)?
+            } else {
+                crate::js::remote_window::get_or_create_remote_window(vm, root_fid)?
+            }
+        }
+    };
     push_gc_root(vm, parent_proxy);
-    let top_proxy = wrap_frame_window_proxy(vm, root_window, None)?;
+    let top_proxy = if top_is_local {
+        wrap_frame_window_proxy(vm, root_window, None)?
+    } else {
+        crate::js::remote_window::get_or_create_remote_window(vm, root_fid)?
+    };
     push_gc_root(vm, top_proxy);
     set_prop(vm, win_obj, "window", win_val)?;
     set_prop(vm, win_obj, "self", win_val)?;
@@ -418,9 +442,15 @@ pub(crate) fn element_get_content_window(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
-    let doc_id = resolve_child_doc_id(vm, h.doc_id, h.slot);
-    let win = get_or_create_child_window(vm, doc_id, h.generation)?;
-    wrap_frame_window_proxy(vm, win, Some(doc_id))
+    let (frame_id, doc_id, is_local) = with_bridge(vm, |st| {
+        let (fid, did) = st.frame_tree.resolve_or_attach_child(h.doc_id, h.slot, "");
+        let local = st.frame_tree.is_local_frame(fid);
+        (fid, did, local)
+    })?;
+    if is_local {
+        let _ = get_or_create_child_window(vm, doc_id, h.generation)?;
+    }
+    crate::js::remote_window::get_or_create_remote_window(vm, frame_id)
 }
 
 /// Property getter for `iframe.contentDocument`.
@@ -431,7 +461,12 @@ pub(crate) fn element_get_content_document(
 ) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
     let doc_id = resolve_child_doc_id(vm, h.doc_id, h.slot);
-    let same_origin = with_bridge(vm, |st| st.is_same_origin_docs(st.active_doc, Some(doc_id)))?;
+    let same_origin = with_bridge(vm, |st| {
+        st.frame_tree
+            .frame_id_for_doc(Some(doc_id))
+            .is_some_and(|fid| st.frame_tree.is_local_frame(fid))
+            && st.is_same_origin_docs(st.active_doc, Some(doc_id))
+    })?;
     if !same_origin {
         return Ok(js_null());
     }

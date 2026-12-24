@@ -15,9 +15,6 @@ use ecmar::{
 
 use crate::js::backend::{JsLimits, WatchdogTimer};
 
-/// Global binding name holding the GC-rooted [`EcmarWrapperCache`] object.
-pub const WRAPPER_CACHE_GLOBAL: &str = "__axp_wrapper_cache";
-
 /// Key identifying a cached JS wrapper object: `(doc_id, slot_index, generation)`.
 pub type WrapperCacheKey = (Option<u32>, u32, u32);
 
@@ -211,6 +208,8 @@ pub fn get_vm_data_mut<T: 'static>(vm: &mut Vm) -> Option<&mut T> {
     vm.host_state_mut::<T>()
 }
 
+pub(crate) use crate::js::internal_roots::pin_internal_gc_root;
+
 /// Ensure the VM owns a GC-rooted [`EcmarWrapperCache`] handle and return it.
 pub fn ensure_wrapper_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = vm.host_state::<WrapperCacheRoot>() {
@@ -218,7 +217,7 @@ pub fn ensure_wrapper_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(EcmarWrapperCache::new()))?;
-    vm.set_global(WRAPPER_CACHE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     vm.set_host_state(WrapperCacheRoot(holder));
     Ok(holder)
 }

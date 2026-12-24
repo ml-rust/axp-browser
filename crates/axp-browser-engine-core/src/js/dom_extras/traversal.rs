@@ -17,7 +17,7 @@ use crate::js::dom_index::{
 use crate::js::ecmar_rt::{
     MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_array, alloc_object, arg, arg_bool, arg_str,
     define_method, dom_exception, get_vm_data, install_host_data_object, js_bool, js_null, js_num,
-    js_str, js_undef, set_vm_data, type_error,
+    js_str, js_undef, pin_internal_gc_root, set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
@@ -29,9 +29,6 @@ use crate::js::observer_proto::static_upper_tag;
 use crate::js::web_apis::{
     arg_str_cow, classify_simple_selector, parse_selector_cached, simple_selector_matches,
 };
-
-const DATASET_SHARED_GLOBAL: &str = "__axp_dataset_shared";
-const DATASET_PROXY_CACHE_GLOBAL: &str = "__axp_dataset_proxy_cache";
 
 #[derive(Clone, Copy)]
 struct DatasetSharedRoot(Handle);
@@ -205,7 +202,7 @@ fn ensure_dataset_handler(vm: &mut Vm) -> EcmaResult<Handle> {
     let handler = alloc_object(vm)?;
     define_method(vm, handler, "get", Box::new(dataset_get))?;
     define_method(vm, handler, "set", Box::new(dataset_set))?;
-    vm.set_global(DATASET_SHARED_GLOBAL, JsValue::from_handle(handler));
+    pin_internal_gc_root(vm, handler);
     set_vm_data(vm, DatasetSharedRoot(handler));
     Ok(handler)
 }
@@ -216,7 +213,7 @@ fn ensure_dataset_proxy_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(DatasetProxyCache::default()))?;
-    vm.set_global(DATASET_PROXY_CACHE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, DatasetProxyCacheRoot(holder));
     Ok(holder)
 }

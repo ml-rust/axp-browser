@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use axp_browser_ipc::WireDialogEvent;
 use ecmar::Vm;
 
+use crate::engine::CrossAgentMessage;
 use crate::error::CoreEngineError;
 use crate::js::dom_bridge::JsPendingFetch;
 use crate::js::ecmar_rt::configure_vm_limits;
@@ -192,6 +193,10 @@ pub struct JsRunOutcome {
     pub dialogs: Vec<WireDialogEvent>,
     /// Pending `document.cookie` writes `(document_url, raw_assignment)` recorded during this turn.
     pub cookie_writes: Vec<(String, String)>,
+    /// Outbound cross-agent messages emitted by remote `WindowProxy` calls during this turn.
+    pub(crate) outbound_agent_messages: Vec<CrossAgentMessage>,
+    /// Child `frame_id`s removed from the frame tree during this turn.
+    pub(crate) removed_frame_ids: Vec<u64>,
 }
 
 /// Scheduling mode for draining `requestAnimationFrame` callbacks.

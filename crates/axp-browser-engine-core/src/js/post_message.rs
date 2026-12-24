@@ -8,12 +8,10 @@ use url::Url;
 use crate::js::dom_bridge::{dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_readonly_prop, get_prop, get_vm_data, js_null, js_str,
-    js_undef, set_vm_data, throw_dom_exception,
+    js_undef, pin_internal_gc_root, set_vm_data, throw_dom_exception,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::child_window_store;
-
-const POST_MESSAGE_QUEUE_GLOBAL: &str = "__axp_post_message_queue";
 
 #[derive(Clone)]
 enum PostMessageTargetOrigin {
@@ -64,7 +62,7 @@ fn ensure_post_message_queue(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(PostMessageQueue::default()))?;
-    vm.set_global(POST_MESSAGE_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, PostMessageQueueRoot(holder));
     Ok(holder)
 }
@@ -72,6 +70,93 @@ fn ensure_post_message_queue(vm: &mut Vm) -> EcmaResult<Handle> {
 /// Install the realm-scoped `window.postMessage` queue.
 pub(crate) fn install_post_message_queue(vm: &mut Vm) {
     let _ = ensure_post_message_queue(vm);
+}
+
+/// Deliver a cross-agent `MessageEvent` directly into this realm's target frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deliver_remote_message(
+    vm: &mut Vm,
+    target_frame_id: u64,
+    source_frame_id: u64,
+    source_origin: &str,
+    target_origin: &str,
+    payload: &crate::js::web_std::SerializedValue,
+    _port_ids: &[u64],
+) -> EcmaResult<()> {
+    let (target_doc_id, target_current_origin, source_local_doc) = with_bridge(vm, |st| {
+        let doc_opt = st
+            .frame_tree
+            .doc_id_for_frame(target_frame_id)
+            .unwrap_or(None);
+        let cur_origin = st.document_origin_for(doc_opt);
+        let src_local = st.frame_tree.doc_id_for_frame(source_frame_id);
+        (doc_opt, cur_origin, src_local)
+    })?;
+    if target_origin != "*" && (target_origin == "null" || target_origin != target_current_origin) {
+        return Ok(());
+    }
+    let target_child_gen = match target_doc_id {
+        Some(doc_id) => {
+            let gen_opt = with_bridge(vm, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?;
+            let Some(generation) = gen_opt else {
+                return Ok(());
+            };
+            Some((doc_id, generation))
+        }
+        None => None,
+    };
+    let mark = save_gc_roots(vm);
+    let res = (|| -> EcmaResult<()> {
+        let data = crate::js::web_std::deserialize_value(vm, payload)?;
+        push_gc_root(vm, data);
+        let source = match source_local_doc {
+            Some(None) => vm
+                .get_global("window")
+                .filter(|v| !v.is_undefined())
+                .unwrap_or_else(js_null),
+            Some(Some(src_doc_id)) => {
+                let src_gen = with_bridge(vm, |st| {
+                    st.child_frames.get(&src_doc_id).map(|c| c.generation)
+                })?;
+                if let Some(g) = src_gen {
+                    let win = crate::js::iframe::get_or_create_child_window(vm, src_doc_id, g)?;
+                    crate::js::iframe_nav::wrap_frame_window_proxy(vm, win, Some(src_doc_id))?
+                } else {
+                    crate::js::remote_window::get_or_create_remote_window(vm, source_frame_id)?
+                }
+            }
+            None => crate::js::remote_window::get_or_create_remote_window(vm, source_frame_id)?,
+        };
+        push_gc_root(vm, source);
+        let ports_arr = alloc_array(vm, Vec::new())?;
+        let ev = alloc_object(vm)?;
+        let ev_val = JsValue::from_handle(ev);
+        push_gc_root(vm, ev_val);
+        let ev_type = js_str(vm, "message")?;
+        let origin_val = js_str(vm, source_origin)?;
+        define_readonly_prop(vm, ev, "type", ev_type)?;
+        define_readonly_prop(vm, ev, "data", data)?;
+        define_readonly_prop(vm, ev, "origin", origin_val)?;
+        define_readonly_prop(vm, ev, "source", source)?;
+        define_readonly_prop(vm, ev, "ports", JsValue::from_handle(ports_arr))?;
+        match target_child_gen {
+            Some((doc_id, generation)) => {
+                let _ = crate::js::iframe_lifecycle::with_child_frame_globals(
+                    vm,
+                    Some(doc_id),
+                    |vm| dispatch_child_window_message(vm, doc_id, generation, ev_val),
+                )?;
+            }
+            None => {
+                let _ = crate::js::iframe_lifecycle::with_child_frame_globals(vm, None, |vm| {
+                    dispatch_window_event_obj(vm, "message", ev_val)
+                })?;
+            }
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res
 }
 
 fn unwrap_window_proxy(vm: &Vm, mut val: JsValue) -> JsValue {

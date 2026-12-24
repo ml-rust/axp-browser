@@ -14,7 +14,7 @@ thread_local! {
     static LOCAL_REALMS: RefCell<HashMap<u64, FrameJsRealm>> = RefCell::new(HashMap::new());
 }
 
-use super::actor_ops::execute_command_on_realm;
+use super::actor_ops::{execute_command_on_realm, run_actor_loop};
 use crate::dom::SlabDom;
 use crate::engine::EngineFrameTree;
 use crate::error::CoreEngineError;
@@ -105,6 +105,32 @@ pub(super) enum RealmCommand {
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
+    DeliverRemoteMessage {
+        state: TurnState,
+        target_frame_id: u64,
+        source_frame_id: u64,
+        source_origin: String,
+        target_origin: String,
+        payload: crate::js::web_std::SerializedValue,
+        port_ids: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    },
+    FireIframeOnload {
+        state: TurnState,
+        iframe_slot: u32,
+        generation: u32,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    },
     TickFrame {
         state: TurnState,
         advance_ms: u64,
@@ -156,9 +182,9 @@ pub(super) enum RealmCommand {
     },
 }
 
-struct WorkerMessage {
-    cmd: RealmCommand,
-    reply: mpsc::SyncSender<TurnReply>,
+pub(super) struct WorkerMessage {
+    pub(super) cmd: RealmCommand,
+    pub(super) reply: mpsc::SyncSender<TurnReply>,
 }
 
 impl RealmCommand {
@@ -169,6 +195,8 @@ impl RealmCommand {
             | Self::EvalModuleGraph { state, .. }
             | Self::DispatchLifecycle { state, .. }
             | Self::RunChildIframe { state, .. }
+            | Self::DeliverRemoteMessage { state, .. }
+            | Self::FireIframeOnload { state, .. }
             | Self::TickFrame { state, .. }
             | Self::ClickSelector { state, .. }
             | Self::DispatchDomEvent { state, .. } => Some(state),
@@ -574,6 +602,70 @@ impl JsRealmActor {
         (reply.state, reply.outcome, reply.error)
     }
 
+    /// Deliver a cross-agent `MessageEvent` into `target_frame_id` inside this realm.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_remote_message(
+        &mut self,
+        state: TurnState,
+        target_frame_id: u64,
+        source_frame_id: u64,
+        source_origin: String,
+        target_origin: String,
+        payload: crate::js::web_std::SerializedValue,
+        port_ids: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::DeliverRemoteMessage {
+            state,
+            target_frame_id,
+            source_frame_id,
+            source_origin,
+            target_origin,
+            payload,
+            port_ids,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
+    }
+
+    /// Fire the `load` event on the parent's `<iframe>` element at `(iframe_slot, generation)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fire_iframe_onload(
+        &mut self,
+        state: TurnState,
+        iframe_slot: u32,
+        generation: u32,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::FireIframeOnload {
+            state,
+            iframe_slot,
+            generation,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
+    }
+
     /// Advance due timers by `advance_ms` and optionally fire one `requestAnimationFrame` wave.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick_frame(
@@ -693,24 +785,5 @@ impl JsRealmActor {
                 let _ = reply_rx.recv();
             }
         }
-    }
-}
-
-pub(super) fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".to_owned()
-    }
-}
-
-fn run_actor_loop(initial_epoch: u64, rx: mpsc::Receiver<WorkerMessage>) {
-    let mut epoch = initial_epoch;
-    let mut realm = FrameJsRealm::new(epoch);
-    while let Ok(msg) = rx.recv() {
-        let reply = execute_command_on_realm(&mut realm, &mut epoch, msg.cmd);
-        let _ = msg.reply.send(reply);
     }
 }
