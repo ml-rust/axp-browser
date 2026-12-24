@@ -15,7 +15,9 @@ mod window;
 
 pub(crate) use computed_style::invalidate_computed_style_cache;
 pub(crate) use element::{attach_extra_element_apis, element_append, element_remove_child};
-pub(crate) use inline_script::{maybe_exec_inline_script, notify_slotchange};
+pub(crate) use inline_script::{
+    evict_doc_inline_scripts, maybe_exec_inline_script, notify_slotchange,
+};
 pub(crate) use media_query::{current_media_env, evict_doc_media_queries};
 #[cfg(test)]
 pub(crate) use media_query::{notify_media_query_changes, set_viewport_media};

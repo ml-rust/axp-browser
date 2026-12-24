@@ -392,7 +392,7 @@ impl CookieJar {
         is_top_level_safe_navigation: bool,
     ) -> Option<String> {
         let is_cross_site = schemeful_site(top_site) != schemeful_site(origin);
-        let parts: Vec<String> = self
+        let mut matching: Vec<&Cookie> = self
             .cookies_for(profile_id, top_site, origin)
             .into_iter()
             .filter(|c| {
@@ -406,7 +406,19 @@ impl CookieJar {
                         is_top_level_safe_navigation,
                     )
             })
-            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        // RFC 6265 §5.4: cookies with longer paths are listed before shorter paths.
+        matching.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+        let parts: Vec<String> = matching
+            .into_iter()
+            .map(|c| {
+                if c.name.is_empty() {
+                    c.value.clone()
+                } else {
+                    format!("{}={}", c.name, c.value)
+                }
+            })
+            .filter(|part| http::HeaderValue::from_bytes(part.as_bytes()).is_ok())
             .collect();
         (!parts.is_empty()).then(|| parts.join("; "))
     }
@@ -538,8 +550,8 @@ fn is_expired(cookie: &Cookie, now: i64) -> bool {
 }
 
 fn validate_cookie_fields(cookie: &Cookie) -> Result<(), NetError> {
-    if cookie.name.is_empty() {
-        return Err(invalid_cookie("cookie name is empty"));
+    if cookie.name.is_empty() && cookie.value.is_empty() {
+        return Err(invalid_cookie("cookie name and value are empty"));
     }
     validate_no_control("name", &cookie.name)?;
     if cookie
@@ -720,7 +732,7 @@ mod tests {
     fn parse_set_cookie_fails_closed_on_malformed_or_control_inputs() {
         for bad in [
             "",
-            "=value",
+            "=",
             "noequals",
             "bad name=val",
             "bad\tname=val",

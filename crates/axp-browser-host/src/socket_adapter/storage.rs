@@ -58,7 +58,23 @@ impl SocketPairAdapter {
             let Some(origin) = parse_origin(doc_url).as_ref().map(format_origin) else {
                 continue;
             };
-            if let Some(cookie) = axp_browser_net::Cookie::parse_set_cookie(raw) {
+            let default_path = url::Url::parse(doc_url)
+                .ok()
+                .map(|u| {
+                    let p = u.path();
+                    if !p.starts_with('/') {
+                        "/".to_owned()
+                    } else {
+                        match p.rfind('/') {
+                            Some(0) | None => "/".to_owned(),
+                            Some(idx) => p[..idx].to_owned(),
+                        }
+                    }
+                })
+                .unwrap_or_else(|| "/".to_owned());
+            if let Some(cookie) =
+                axp_browser_net::Cookie::parse_set_cookie_with_default_path(raw, &default_path)
+            {
                 let _ = guard.set_cookie_from_script(&self.profile_id, &origin, &origin, cookie);
             }
         }

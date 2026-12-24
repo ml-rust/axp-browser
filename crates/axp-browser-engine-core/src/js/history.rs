@@ -34,6 +34,13 @@ pub(crate) struct HistoryStore {
     by_doc: HashMap<Option<u32>, DocHistory>,
 }
 
+/// Drop per-document history state for removed child iframe `doc_id`.
+pub(crate) fn evict_doc_history(vm: &mut Vm, doc_id: u32) {
+    if let Some(store) = get_vm_data_mut::<HistoryStore>(vm) {
+        store.by_doc.remove(&Some(doc_id));
+    }
+}
+
 /// Install `window.history` and global `history` onto `vm` and `window_obj`.
 pub(crate) fn install_history_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     set_vm_data(vm, HistoryStore::default());

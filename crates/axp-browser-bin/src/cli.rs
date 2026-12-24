@@ -374,6 +374,7 @@ pub enum Command {
 
 /// Run the CLI using process arguments.
 pub fn run() -> ExitCode {
+    axp_browser_sandbox::configure_process_allocator();
     run_from(std::env::args_os())
 }
 

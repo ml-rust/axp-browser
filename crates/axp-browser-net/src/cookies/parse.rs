@@ -72,11 +72,21 @@ impl Cookie {
     ///
     /// Extracts `name=value` and optional `Path`, `Domain`, `Secure`, `HttpOnly`,
     /// `SameSite`, `Max-Age`, and `Expires` attributes. Fails closed to `None` when
-    /// the name is empty or malformed, when control bytes or forbidden name delimiters
+    /// both name and value are empty, when control bytes or forbidden name delimiters
     /// are present, when `name + value` exceeds [`MAX_COOKIE_BYTES`], when `SameSite`
     /// has an unknown value, or when `SameSite=None` is set without `Secure`.
     #[must_use]
     pub fn parse_set_cookie(header_value: &str) -> Option<Self> {
+        Self::parse_set_cookie_with_default_path(header_value, "/")
+    }
+
+    /// Parse a `Set-Cookie` or `document.cookie` string using `default_path` when
+    /// no explicit `Path=` attribute is present.
+    #[must_use]
+    pub fn parse_set_cookie_with_default_path(
+        header_value: &str,
+        default_path: &str,
+    ) -> Option<Self> {
         if header_value.bytes().any(|b| b <= 0x1f || b == 0x7f) {
             return None;
         }
@@ -84,7 +94,7 @@ impl Cookie {
         let (raw_name, raw_value) = parts.next()?.trim().split_once('=')?;
         let name = raw_name.trim();
         let value = raw_value.trim();
-        if name.is_empty()
+        if (name.is_empty() && value.is_empty())
             || name
                 .bytes()
                 .any(|b| b == b';' || b == b'=' || b.is_ascii_whitespace())
@@ -94,6 +104,9 @@ impl Cookie {
         }
 
         let mut cookie = Self::new(name, value);
+        if default_path.starts_with('/') {
+            cookie.path = default_path.to_owned();
+        }
         for raw_attr in parts {
             let attr = raw_attr.trim();
             if attr.is_empty() {

@@ -125,6 +125,8 @@ fn cleanup_child_frame_state_inner(vm: &mut Vm, doc_id: u32, keep_window_proxy: 
     cancel_doc_fetches(vm, doc_id);
     remove_doc_listeners(vm, doc_id);
     clear_doc_custom_elements(vm, doc_id);
+    crate::js::history::evict_doc_history(vm, doc_id);
+    crate::js::dom_extras::evict_doc_inline_scripts(vm, doc_id);
     let _ = with_bridge(vm, |state| {
         state.dom_indices.remove(&Some(doc_id));
         state

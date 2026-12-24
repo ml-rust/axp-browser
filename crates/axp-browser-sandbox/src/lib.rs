@@ -14,7 +14,8 @@ mod seccomp;
 
 pub use apply::{
     SandboxApplyOptions, SandboxReport, apply_landlock_policy, apply_renderer_sandbox,
-    parse_proc_status_threads, probe_sandbox_report, sandbox_enforcement_tier,
+    configure_process_allocator, parse_proc_status_threads, probe_sandbox_report,
+    sandbox_enforcement_tier,
 };
 #[cfg(target_os = "linux")]
 pub use backend::LinuxSandboxBackend;

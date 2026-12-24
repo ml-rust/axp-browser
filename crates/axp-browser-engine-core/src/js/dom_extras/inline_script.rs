@@ -14,6 +14,13 @@ use crate::js::iframe_lifecycle::with_child_frame_globals;
 #[derive(Default)]
 struct ExecutedInlineScripts(HashSet<(Option<u32>, u32, u32)>);
 
+/// Drop executed inline-script tracking entries belonging to removed child iframe `doc_id`.
+pub(crate) fn evict_doc_inline_scripts(vm: &mut Vm, doc_id: u32) {
+    if let Some(set) = get_vm_data_mut::<ExecutedInlineScripts>(vm) {
+        set.0.retain(|(d, _, _)| *d != Some(doc_id));
+    }
+}
+
 fn is_slot_node_connected(dom: &SlabDom, slot: u32) -> bool {
     let doc_slot = dom.document_slot();
     let mut cur = slot;
@@ -65,7 +72,7 @@ pub(crate) fn maybe_exec_inline_script(vm: &mut Vm, handle: &ElementHandle) {
         }
         Some((text, is_module))
     });
-    let Ok(Some((source, _is_module))) = info else {
+    let Ok(Some((source, is_module))) = info else {
         return;
     };
     let key = (handle.doc_id, handle.slot, handle.generation);
@@ -79,7 +86,20 @@ pub(crate) fn maybe_exec_inline_script(vm: &mut Vm, handle: &ElementHandle) {
         set.0.insert(key);
         set_vm_data(vm, set);
     }
-    let _ = with_child_frame_globals(vm, handle.doc_id, |vm| vm.eval_source(&source));
+    let _ = with_child_frame_globals(vm, handle.doc_id, |vm| {
+        if is_module {
+            let entry_url = match handle.doc_id {
+                Some(doc_id) => format!(
+                    "axp-frame://{doc_id}/inline-module-{}-{}.js",
+                    handle.slot, handle.generation
+                ),
+                None => format!("inline://module-{}-{}.js", handle.slot, handle.generation),
+            };
+            vm.eval_module(&entry_url, &source).map(|_| ())
+        } else {
+            vm.eval_source(&source).map(|_| ())
+        }
+    });
 }
 
 /// Dispatch `"slotchange"` on any `<slot>` elements inside `parent`'s shadow root.

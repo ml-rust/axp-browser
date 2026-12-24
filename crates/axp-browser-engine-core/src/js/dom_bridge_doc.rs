@@ -516,13 +516,18 @@ fn document_get_cookie(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             return Ok(String::new());
         };
         let now = now_unix();
-        let pairs: Vec<String> = jar
+        let mut matching: Vec<&DocCookie> = jar
             .iter()
             .filter(|c| {
                 c.expires_at_unix.is_none_or(|ts| ts > now)
                     && (!c.secure || is_https)
                     && path_matches(&c.path, &req_path)
             })
+            .collect();
+        // RFC 6265 §5.4: cookies with longer paths come first.
+        matching.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+        let pairs: Vec<String> = matching
+            .into_iter()
             .map(|c| {
                 if c.name.is_empty() {
                     c.value.clone()

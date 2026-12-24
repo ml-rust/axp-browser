@@ -5,6 +5,26 @@ use crate::error::SandboxError;
 use crate::landlock::LandlockStatus;
 use crate::profile::{KERNEL_SETUP_ORDER, SandboxProfile, SandboxStage};
 
+/// Bound glibc's per-thread malloc arena count before spawning worker threads.
+///
+/// Multi-threaded Tokio and background JIT workers otherwise allocate up to
+/// `8 * cores` independent 64 MiB arenas that retain freed memory across pages.
+/// Respects an explicit `MALLOC_ARENA_MAX` environment override when set.
+pub fn configure_process_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            #[allow(unsafe_code)]
+            // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a process-wide glibc allocator
+            // hint with no memory safety preconditions; called at startup before
+            // background threads are created.
+            unsafe {
+                let _ = libc::mallopt(libc::M_ARENA_MAX, 2);
+            }
+        }
+    }
+}
+
 /// Stage selection flags passed to [`apply_renderer_sandbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SandboxApplyOptions {

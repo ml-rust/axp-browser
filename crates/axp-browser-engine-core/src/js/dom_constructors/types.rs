@@ -251,7 +251,72 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
         set_prop(vm, window, name, ctor_val)?;
         vm.set_global(name, ctor_val);
     }
+    let (img_ctor, img_proto) = vm.create_constructor(Box::new(image_ctor))?;
+    if let Some(&html_img_proto) = protos.get("HTMLImageElement")
+        && let Some(mut obj) = vm.heap.obj_mut(img_proto)
+    {
+        obj.set_proto(Some(html_img_proto));
+    } else if let Some(&html_el_proto) = protos.get("HTMLElement")
+        && let Some(mut obj) = vm.heap.obj_mut(img_proto)
+    {
+        obj.set_proto(Some(html_el_proto));
+    }
+    let img_ctor_val = JsValue::from_handle(img_ctor);
+    crate::js::ecmar_rt::set_vm_data(vm, ImageProto(img_proto));
+    set_prop(vm, window, "Image", img_ctor_val)?;
+    vm.set_global("Image", img_ctor_val);
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ImageProto(Handle);
+
+fn image_dim_arg(vm: &Vm, args: &[JsValue], idx: usize) -> Option<u32> {
+    let val = *args.get(idx)?;
+    if val.is_undefined() {
+        return None;
+    }
+    let n = vm.to_number(val);
+    if !n.is_finite() {
+        return Some(0);
+    }
+    let clamped = n.trunc().clamp(0.0, f64::from(u32::MAX));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(clamped as u32)
+}
+
+fn image_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = active_doc_id(vm);
+    let width = image_dim_arg(vm, args, 0);
+    let height = image_dim_arg(vm, args, 1);
+    let mut attrs = Vec::new();
+    if let Some(w) = width {
+        attrs.push(("width".to_owned(), w.to_string()));
+    }
+    if let Some(h) = height {
+        attrs.push(("height".to_owned(), h.to_string()));
+    }
+    let handle = with_doc_dom(vm, doc_id, |state| {
+        let slot = state.dom.alloc_slot(
+            crate::dom::NodeKind::Element {
+                tag: "img".to_owned(),
+            },
+            attrs,
+        );
+        let generation = state.dom.get(slot).map_or(0, |n| n.generation);
+        ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }
+    })?;
+    let obj = crate::js::element::make_element_object(handle, vm)?;
+    if let Some(proto_h) = get_vm_data::<ImageProto>(vm).map(|p| p.0)
+        && let Some(mut js_obj) = vm.heap.obj_mut(obj)
+    {
+        js_obj.set_proto(Some(proto_h));
+    }
+    Ok(JsValue::from_handle(obj))
 }
 
 /// All 12 standard DOM `Node` type constants.

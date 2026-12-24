@@ -180,8 +180,16 @@ pub(crate) fn build_request(
         present.record(&lower);
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|err| NetError::Http(format!("invalid header name `{name}`: {err}")))?;
-        let header_value = HeaderValue::from_str(value)
-            .map_err(|err| NetError::Http(format!("invalid header value for `{name}`: {err}")))?;
+        let header_value = if lower == "cookie" {
+            let Some(val) = build_cookie_header_value(value) else {
+                continue;
+            };
+            val
+        } else {
+            HeaderValue::from_str(value).map_err(|err| {
+                NetError::Http(format!("invalid header value for `{name}`: {err}"))
+            })?
+        };
         builder = builder.header(header_name, header_value);
     }
 
@@ -315,13 +323,34 @@ where
     Ok((status, headers, body, sender))
 }
 
+pub(crate) fn build_cookie_header_value(raw: &str) -> Option<HeaderValue> {
+    if let Ok(val) = HeaderValue::from_bytes(raw.as_bytes()) {
+        return Some(val);
+    }
+    let kept: Vec<&str> = raw
+        .split("; ")
+        .filter(|part| !part.is_empty() && HeaderValue::from_bytes(part.as_bytes()).is_ok())
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    HeaderValue::from_bytes(kept.join("; ").as_bytes()).ok()
+}
+
 pub(crate) fn collect_response_headers(map: &HeaderMap) -> Vec<(String, String)> {
     map.iter()
         .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|val| (name.as_str().to_owned(), val.to_owned()))
+            let lower = name.as_str();
+            if let Ok(val) = std::str::from_utf8(value.as_bytes()) {
+                return Some((lower.to_owned(), val.to_owned()));
+            }
+            if lower.eq_ignore_ascii_case("set-cookie") {
+                return Some((
+                    lower.to_owned(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                ));
+            }
+            None
         })
         .collect()
 }
@@ -557,6 +586,52 @@ mod tests {
             Some("configured-agent/3.0")
         );
         assert!(proxy_req.headers().get(header::HOST).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn non_ascii_cookie_header_and_set_cookie_roundtrip_and_bad_cookie_omitted()
+    -> Result<(), NetError> {
+        let target = parse_target_url("http://127.0.0.1:8861/cookie")?;
+        let headers = vec![("Cookie".to_owned(), "g=é; e=😀; novalue".to_owned())];
+        let req = build_request(
+            &target,
+            &Method::GET,
+            &headers,
+            None,
+            opts(false, false, false),
+        )?;
+        assert_eq!(
+            req.headers().get(header::COOKIE).map(HeaderValue::as_bytes),
+            Some("g=é; e=😀; novalue".as_bytes())
+        );
+
+        let mixed = vec![("Cookie".to_owned(), "ok=1; bad=a\nb; keep=é".to_owned())];
+        let req2 = build_request(
+            &target,
+            &Method::GET,
+            &mixed,
+            None,
+            opts(false, false, false),
+        )?;
+        assert_eq!(
+            req2.headers()
+                .get(header::COOKIE)
+                .map(HeaderValue::as_bytes),
+            Some("ok=1; keep=é".as_bytes())
+        );
+
+        let mut resp_map = HeaderMap::new();
+        resp_map.insert(
+            header::SET_COOKIE,
+            HeaderValue::from_bytes("srv=café; Path=/".as_bytes())
+                .map_err(|err| NetError::Http(err.to_string()))?,
+        );
+        let collected = collect_response_headers(&resp_map);
+        assert_eq!(
+            collected,
+            vec![("set-cookie".to_owned(), "srv=café; Path=/".to_owned())]
+        );
         Ok(())
     }
 }
