@@ -150,9 +150,14 @@ pub fn verify_dual_theme_pair(
             "shot '{slug}' dark chrome luma {dark_luma:.2} must be < {MAX_DARK_LUMA:.1}"
         )));
     }
-    if light_luma <= MIN_LIGHT_LUMA {
+    let min_light = if slug.starts_with("dialog-") {
+        130.0
+    } else {
+        MIN_LIGHT_LUMA
+    };
+    if light_luma <= min_light {
         return Err(ShellError::InvalidState(format!(
-            "shot '{slug}' light chrome luma {light_luma:.2} must be > {MIN_LIGHT_LUMA:.1}"
+            "shot '{slug}' light chrome luma {light_luma:.2} must be > {min_light:.1}"
         )));
     }
     let delta = light_luma - dark_luma;

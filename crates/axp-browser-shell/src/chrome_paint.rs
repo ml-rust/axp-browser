@@ -257,33 +257,7 @@ fn paint_content_and_overlays(
     let content_phys = scale_rect(layout.content, s);
     let is_split = layout.panes.len() > 1;
     if is_split {
-        fill_rect(buf, phys_w, phys_h, content_phys, palette.bg);
-        for (_, pane_rect) in &layout.panes {
-            let pane_phys = scale_rect(*pane_rect, s);
-            fill_rect(buf, phys_w, phys_h, pane_phys, palette.content_bg);
-            if ctx
-                .state
-                .active_tab()
-                .is_some_and(|t| is_internal_url(&t.url))
-            {
-                render_internal_page(
-                    buf, phys_w, phys_h, ctx.state, *pane_rect, palette, ctx.accent, s,
-                );
-            } else if let Some((pw, ph, rgba)) = web_pane {
-                blit_web_pane(buf, phys_w, phys_h, pane_phys, pw, ph, rgba);
-            }
-            clip_rounded_corners_rgba(
-                buf,
-                phys_w,
-                phys_h,
-                pane_phys,
-                SPLIT_CARD_RADIUS_PX * s,
-                palette.bg,
-            );
-        }
-        let mut frame_vec = VectorPainter::new(phys_w, phys_h);
-        paint_split_handle_vector(&mut frame_vec, &layout.panes, palette, s);
-        frame_vec.render_into_rgba(buf, phys_w, phys_h);
+        paint_split_content_panes(buf, phys_w, phys_h, ctx, content_phys, web_pane);
     } else {
         fill_rect(buf, phys_w, phys_h, content_phys, palette.content_bg);
         if ctx
@@ -338,6 +312,63 @@ fn paint_content_and_overlays(
     );
     paint_active_popover(buf, phys_w, phys_h, ctx);
     paint_modal_and_toast(buf, phys_w, phys_h, ctx);
+}
+
+fn paint_split_content_panes(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    ctx: &OverlayPaintCtx<'_>,
+    content_phys: PixelRect,
+    web_pane: Option<(u32, u32, &[u8])>,
+) {
+    let layout = ctx.layout;
+    let palette = ctx.palette;
+    let s = ctx.scale;
+    fill_rect(buf, phys_w, phys_h, content_phys, palette.bg);
+    let active_is_internal = ctx
+        .state
+        .active_tab()
+        .is_some_and(|t| is_internal_url(&t.url));
+    if !active_is_internal && let Some((pw, ph, rgba)) = web_pane {
+        blit_web_pane(buf, phys_w, phys_h, content_phys, pw, ph, rgba);
+    }
+    for (_, pane_rect) in &layout.panes {
+        let pane_phys = scale_rect(*pane_rect, s);
+        if active_is_internal {
+            fill_rect(buf, phys_w, phys_h, pane_phys, palette.content_bg);
+            render_internal_page(
+                buf, phys_w, phys_h, ctx.state, *pane_rect, palette, ctx.accent, s,
+            );
+        } else if web_pane.is_none() {
+            fill_rect(buf, phys_w, phys_h, pane_phys, palette.content_bg);
+        }
+        clip_rounded_corners_rgba(
+            buf,
+            phys_w,
+            phys_h,
+            pane_phys,
+            SPLIT_CARD_RADIUS_PX * s,
+            palette.bg,
+        );
+    }
+    if layout.panes.len() >= 2 {
+        let a = scale_rect(layout.panes[0].1, s);
+        let b = scale_rect(layout.panes[1].1, s);
+        let gutter_x = a.x.saturating_add(a.width);
+        if b.x > gutter_x {
+            let gutter = PixelRect {
+                x: gutter_x,
+                y: content_phys.y,
+                width: b.x.saturating_sub(gutter_x),
+                height: content_phys.height,
+            };
+            fill_rect(buf, phys_w, phys_h, gutter, palette.bg);
+        }
+    }
+    let mut frame_vec = VectorPainter::new(phys_w, phys_h);
+    paint_split_handle_vector(&mut frame_vec, &layout.panes, palette, s);
+    frame_vec.render_into_rgba(buf, phys_w, phys_h);
 }
 
 fn popover_anchor_for_menu(active_id: &str, layout: &ChromeLayout) -> (PixelRect, bool, bool) {
