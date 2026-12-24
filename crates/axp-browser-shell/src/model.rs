@@ -410,6 +410,10 @@ pub struct ShellState {
     pub toasts: crate::exceptions::ToastQueue,
     /// Eight-step first-launch onboarding selections state.
     pub onboarding: crate::internal_pages::OnboardingState,
+    /// Agent session lifecycle, scoped capability grants, and action receipts.
+    pub agent_sessions: crate::agent_sessions::AgentSessionController,
+    /// Bounded developer tools network, console, and HAR export workspace.
+    pub devtools_workspace: crate::devtools_suite::DevToolsWorkspace,
     /// Pending human permission prompt queue across tabs.
     pub permissions: PermissionQueue,
     /// Most recent blocked autoplay notification `(tab_id, top_site, origin)`.
@@ -511,6 +515,8 @@ impl ShellState {
             modal_dialog: crate::dialogs::ModalDialogState::new(),
             toasts: crate::exceptions::ToastQueue::new(),
             onboarding: crate::internal_pages::OnboardingState::default(),
+            agent_sessions: crate::agent_sessions::AgentSessionController::new(),
+            devtools_workspace: crate::devtools_suite::DevToolsWorkspace::new(),
             permissions: PermissionQueue::new(),
             autoplay_blocked: None,
             stored_permissions: Vec::new(),
@@ -694,6 +700,7 @@ impl ShellState {
             self.popovers.dismiss_all();
             self.modal_dialog.close();
             self.toasts.dismiss();
+            self.agent_sessions.disconnect();
             self.command_palette.open = false;
             self.command_palette.query.clear();
             self.command_palette.selected_index = 0;

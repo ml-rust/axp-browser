@@ -86,6 +86,8 @@ impl ShellState {
             modal_dialog: crate::dialogs::ModalDialogState::new(),
             toasts: crate::exceptions::ToastQueue::new(),
             onboarding: crate::internal_pages::OnboardingState::default(),
+            agent_sessions: crate::agent_sessions::AgentSessionController::new(),
+            devtools_workspace: crate::devtools_suite::DevToolsWorkspace::new(),
             permissions: PermissionQueue::new(),
             autoplay_blocked: None,
             stored_permissions: Vec::new(),

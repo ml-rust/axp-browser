@@ -1057,3 +1057,79 @@ fn webgl2_wgpu_pipeline_validates_shader_and_rejects_bad_vertex_count() {
             .is_err()
     );
 }
+
+#[test]
+fn all_235_prototype_routes_are_accounted_for_in_shell_registries() {
+    use std::collections::HashSet;
+
+    use axp_browser_shell::{
+        AGENT_ROUTES, DEVICE_ROUTES, DEVTOOLS_ROUTES, DIALOG_IDS, EXCEPTION_ROUTES,
+        FOUNDATION_ROUTES, LIBRARY_ROUTES, ONBOARDING_ROUTES, POPOVER_MENU_IDS, SETTINGS_ROUTES,
+    };
+    use axp_browser_ui::PROTOTYPE_ROUTES;
+
+    const SHELL_SCREEN_ROUTES: &[&str] = &[
+        "home",
+        "article",
+        "horizontal",
+        "rail",
+        "bookbar",
+        "compact",
+        "fullscreen",
+        "private",
+        "split",
+        "pip",
+        "overview",
+        "loading",
+        "drag",
+        "pinned",
+        "strips",
+        "notes",
+        "media",
+        "guest",
+        "temporary",
+        "focus",
+        "suggest",
+        "editurl",
+        "commands",
+        "engine",
+        "tabsearch",
+        "find",
+        "peek",
+        "translated",
+        "capture",
+        "toast",
+        "notification",
+        "done",
+    ];
+
+    let mut covered = HashSet::new();
+    for registry in [
+        POPOVER_MENU_IDS,
+        DIALOG_IDS,
+        ONBOARDING_ROUTES,
+        EXCEPTION_ROUTES,
+        AGENT_ROUTES,
+        DEVTOOLS_ROUTES,
+        DEVICE_ROUTES,
+        FOUNDATION_ROUTES,
+        SHELL_SCREEN_ROUTES,
+    ] {
+        for &id in registry {
+            covered.insert(id);
+        }
+    }
+    covered.extend(LIBRARY_ROUTES.iter().map(|(id, _)| *id));
+    covered.extend(SETTINGS_ROUTES.iter().map(|(id, _)| *id));
+
+    assert_eq!(PROTOTYPE_ROUTES.len(), 235);
+    let missing: Vec<&str> = PROTOTYPE_ROUTES
+        .iter()
+        .map(|route| route.id)
+        .filter(|id| !covered.contains(id))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "prototype routes missing from shell registries: {missing:?}"
+    );
+}

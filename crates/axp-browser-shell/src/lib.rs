@@ -2,6 +2,7 @@
 //! for `axp-browser`.
 
 mod a11y;
+mod agent_sessions;
 mod ai_drawer;
 mod app;
 mod app_events;
@@ -12,6 +13,7 @@ mod chrome;
 mod chrome_find_bar;
 mod chrome_font;
 mod chrome_font_vector;
+mod chrome_glyph_atlas;
 mod chrome_icons;
 mod chrome_overlays;
 mod chrome_overlays_extra;
@@ -24,6 +26,7 @@ mod context_menu;
 mod control;
 mod daily_data;
 mod devtools;
+mod devtools_suite;
 mod dialog_specs;
 mod dialogs;
 mod error;
@@ -38,6 +41,7 @@ mod model_profile_switcher;
 mod model_sync;
 mod omnibox;
 mod palette;
+mod platform_frames;
 mod popover_specs;
 mod popovers;
 mod rendr_bridge;
@@ -52,6 +56,10 @@ mod webgl2_wgpu;
 mod window_manager;
 
 pub use a11y::{build_chrome_a11y_tree, pane_node_id, tab_node_id};
+pub use agent_sessions::{
+    AGENT_ROUTES, ActionReceipt, AgentDenyReason, AgentLifecycle, AgentRouteSpec,
+    AgentSessionController, AttachResult, ScopedGrant, agent_route_spec,
+};
 pub use ai_drawer::{AiDrawerState, AiMessage, AiRole, ai_drawer_rect};
 pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
 pub use bookmarks::{
@@ -60,6 +68,10 @@ pub use bookmarks::{
 };
 pub use chrome::{
     ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout, hit_test_chrome,
+};
+pub use chrome_glyph_atlas::{
+    CachedGlyph, GlyphAtlas, GlyphKey, MAX_GLYPH_ATLAS_ENTRIES, OrloFontRole, TextRenderAudit,
+    apply_horizontal_fade_mask,
 };
 pub use chrome_icons::ChromeIcon;
 pub use chrome_paint::{
@@ -80,6 +92,10 @@ pub use control::{
 };
 pub use daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry};
 pub use devtools::{DevToolsState, DevToolsTab};
+pub use devtools_suite::{
+    DEVTOOLS_ROUTES, DevToolsDock, DevToolsWorkspace, MAX_NETWORK_ENTRIES, NetworkEntry,
+    REDACTED_VALUE,
+};
 pub use dialogs::{
     DIALOG_IDS, DialogFieldKind, DialogFieldSpec, DialogOutcome, DialogSafety, DialogSpec,
     ModalDialogState, dialog_spec,
@@ -119,6 +135,11 @@ pub use omnibox::{
     build_omni_suggestions, classify_omnibox_input,
 };
 pub use palette::{CommandPalette, PaletteEntry};
+pub use platform_frames::{
+    DEVICE_ROUTES, DRAG_REORDER_THRESHOLD_PX, FOUNDATION_ROUTES, LONG_PRESS_CANCEL_PX,
+    LONG_PRESS_MS, PlatformAdapterRules, PlatformKind, ResponsiveBreakpoint, platform_rules,
+    resolve_responsive_breakpoint, swipe_changes_space,
+};
 pub use popovers::{
     MenuRowKind, MenuSpec, POPOVER_GAP_PX, POPOVER_MARGIN_PX, POPOVER_MAX_W_PX, POPOVER_MENU_IDS,
     POPOVER_MIN_W_PX, PopoverAnchor, PopoverStack, SUBMENU_HOVER_MS, menu_spec, position_popover,
