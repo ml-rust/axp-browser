@@ -94,6 +94,7 @@ pub use project::{
 pub use project_budget::apply_head_tail_budget;
 pub use raster::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_resources,
+    render_rgba_with_resources_scaled,
 };
 pub use shaping_metrics::{
     ShapedCluster, VariableAxisConfig, measure_shaped_width, shape_clusters,

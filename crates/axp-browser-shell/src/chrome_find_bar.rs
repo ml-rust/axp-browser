@@ -1,10 +1,10 @@
 //! Vector Find-in-Page (`Ctrl+F`) bar and highlight overlay renderer.
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba};
+use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
+use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::model::ShellState;
 
 const FIND_BAR_RADIUS: f64 = 10.0;
@@ -14,6 +14,7 @@ const HIGHLIGHT_ALPHA: u8 = 72;
 const ACTIVE_HIGHLIGHT_ALPHA: u8 = 128;
 
 /// Render Find-in-Page highlight rects over `content` and the floating vector Find bar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_find_bar_and_highlights(
     buf: &mut [u8],
     cw: u32,
@@ -22,12 +23,14 @@ pub(crate) fn draw_find_bar_and_highlights(
     content: PixelRect,
     palette: &ChromePalette,
     accent: [u8; 4],
+    scale: f32,
 ) {
     if !state.find_bar.open || content.width == 0 || content.height == 0 {
         return;
     }
-
+    let s = clamp_scale_factor(scale);
     let mut painter = VectorPainter::new(cw, ch);
+    painter.set_scale(s);
     paint_highlights(&mut painter, state, content, accent);
 
     let w = FIND_BAR_W.min(content.width.saturating_sub(16));
@@ -92,25 +95,25 @@ pub(crate) fn draw_find_bar_and_highlights(
     } else {
         palette.text
     };
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        text_x,
-        text_y,
-        query_w,
-        1,
+        scale_u32(text_x, s),
+        scale_u32(text_y, s),
+        scale_u32(query_w, s),
+        s,
         query_color,
         query_text,
     );
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        text_x.saturating_add(query_w).saturating_add(6),
-        text_y,
-        counter_w,
-        1,
+        scale_u32(text_x.saturating_add(query_w).saturating_add(6), s),
+        scale_u32(text_y, s),
+        scale_u32(counter_w, s),
+        s,
         palette.text_muted,
         &counter,
     );

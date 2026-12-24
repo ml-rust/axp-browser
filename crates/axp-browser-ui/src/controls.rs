@@ -589,7 +589,7 @@ fn push_devtools_and_pane_nodes(
             input,
             NodeSpec {
                 key: format!("devtools_tab:{}", tab.label()),
-                layer: ControlLayer::Overlay,
+                layer: ControlLayer::Base,
                 parent_id: Some(devtools_parent.clone()),
                 sensitive: None,
                 role: "tab",
@@ -611,7 +611,7 @@ fn push_devtools_and_pane_nodes(
             input,
             NodeSpec {
                 key: "devtools_body".to_owned(),
-                layer: ControlLayer::Overlay,
+                layer: ControlLayer::Base,
                 parent_id: None,
                 sensitive: None,
                 role: "region",

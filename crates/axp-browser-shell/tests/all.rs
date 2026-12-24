@@ -292,8 +292,8 @@ fn top_tab_strip_renders_zero_sidebar_and_layout_toggle_switches_mode() {
     assert!(top_layout.sidebar.is_none());
     assert!(top_layout.top_tab_strip.is_some());
     assert_eq!(top_layout.accent_rail.width, 0);
-    assert_eq!(top_layout.content.x, 0);
-    assert_eq!(top_layout.content.width, 1200);
+    assert_eq!(top_layout.content.x, 8);
+    assert_eq!(top_layout.content.width, 1184);
     assert_eq!(
         hit_test_chrome(
             &top_layout,

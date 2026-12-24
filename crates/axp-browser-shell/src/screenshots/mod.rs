@@ -4,6 +4,6 @@ mod render;
 mod scenes;
 mod spec;
 
-pub use render::{render_shot, verify_dual_theme_pair};
+pub use render::{render_shot, render_shot_scaled, verify_dual_theme_pair};
 pub use scenes::showcase_shots;
 pub use spec::{FixtureKind, RenderedShot, ShotMetrics, ShowcaseShot};

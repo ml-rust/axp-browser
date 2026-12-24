@@ -3,7 +3,6 @@
 use axp_browser_proto::{SETTINGS_URL, SettingsCategory};
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::GLYPH_H;
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::VectorPainter;
 use crate::model::ShellState;
@@ -240,14 +239,7 @@ pub(super) fn build_sync_panel(
     } else {
         palette.text_muted
     };
-    scene.text(
-        btn.x.saturating_add(28),
-        btn.y.saturating_add(btn.height.saturating_sub(GLYPH_H) / 2),
-        btn.width.saturating_sub(32),
-        1,
-        btn_fg,
-        "Sync Now",
-    );
+    scene.text_centered(btn, 1, btn_fg, "Sync Now");
     scene.hit(btn, InternalHitTarget::SyncNow);
 }
 
@@ -356,14 +348,7 @@ pub(super) fn build_downloads_panel(
         palette.text,
         dir_label,
     );
-    scene.text(
-        btn.x.saturating_add(14),
-        btn.y.saturating_add(btn.height.saturating_sub(GLYPH_H) / 2),
-        btn.width.saturating_sub(20),
-        1,
-        [255, 255, 255, 255],
-        "Change\u{2026}",
-    );
+    scene.text_centered(btn, 1, [255, 255, 255, 255], "Change\u{2026}");
     scene.hit(btn, InternalHitTarget::ChangeDownloadDir);
 
     y = card.y.saturating_add(card.height + 12);

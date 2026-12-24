@@ -6,13 +6,15 @@ use axp_browser_present::{
 use axp_browser_ui::{UiSensitiveReason, build_chrome_control_tree};
 
 use crate::chrome::{ChromeLayout, PixelRect, layout_input_from_shell};
-use crate::chrome_paint::render_browser_frame_with_interaction;
+use crate::chrome_paint::render_browser_frame_scaled;
+use crate::chrome_vector::{clamp_scale_factor, scale_rect, scale_u32};
 use crate::error::ShellError;
 use crate::model::ThemeMode;
 use crate::screenshots::spec::{RenderedShot, ShotMetrics, ShowcaseShot};
 use crate::tokens::{tokens_for_theme, wcag_contrast_ratio};
 
 const MAX_TOP_BAR_PX: u32 = 96;
+const MIN_CANVAS_INSET_PX: u32 = 8;
 const MAX_SHOT_PNG_BYTES: usize = 64 * 1024 * 1024;
 const REDACT_PIXEL: [u8; 4] = [0x18, 0x18, 0x18, 0xFF];
 const MIN_CONTENT_MATCH_RATIO: f64 = 0.90;
@@ -22,8 +24,8 @@ const MAX_DARK_LUMA: f64 = 80.0;
 const MIN_LIGHT_LUMA: f64 = 170.0;
 const MIN_DUAL_THEME_LUMA_DELTA: f64 = 90.0;
 
-/// Render a [`ShowcaseShot`] at `(width, height)` and enforce layout, contrast,
-/// overlap, redaction, and web-pane fidelity invariants.
+/// Render a [`ShowcaseShot`] at logical `(width, height)` (`1.0x` scale) and enforce layout,
+/// contrast, overlap, redaction, and web-pane fidelity invariants.
 pub fn render_shot(
     shot: &ShowcaseShot,
     theme: ThemeMode,
@@ -31,13 +33,29 @@ pub fn render_shot(
     height: u32,
     web_pane: Option<(u32, u32, &[u8])>,
 ) -> Result<RenderedShot, ShellError> {
+    render_shot_scaled(shot, theme, width, height, 1.0, web_pane)
+}
+
+/// Render a [`ShowcaseShot`] at logical `(width, height)` rasterized at HiDPI `scale` and
+/// enforce layout, canvas-inset, contrast, overlap, redaction, and web-pane fidelity invariants.
+pub fn render_shot_scaled(
+    shot: &ShowcaseShot,
+    theme: ThemeMode,
+    width: u32,
+    height: u32,
+    scale: f32,
+    web_pane: Option<(u32, u32, &[u8])>,
+) -> Result<RenderedShot, ShellError> {
+    let s = clamp_scale_factor(scale);
+    let phys_w = scale_u32(width, s).max(1);
+    let phys_h = scale_u32(height, s).max(1);
     let (state, interaction) = (shot.builder)(theme);
     let (layout, mut rgba) =
-        render_browser_frame_with_interaction(&state, &interaction, width, height, web_pane)?;
+        render_browser_frame_scaled(&state, &interaction, phys_w, phys_h, s, web_pane)?;
 
     let top_bar_px = layout.content.y;
     let sidebar_px = layout.sidebar.map_or(0, |r| r.width);
-    let total_area = f64::from(width) * f64::from(height);
+    let total_area = f64::from(layout.window_w) * f64::from(layout.window_h);
     let content_area = f64::from(layout.content.width) * f64::from(layout.content.height);
     let viewport_area_ratio = if total_area > 0.0 {
         content_area / total_area
@@ -45,7 +63,7 @@ pub fn render_shot(
         0.0
     };
 
-    check_layout_budget(shot, top_bar_px, viewport_area_ratio)?;
+    check_layout_budget(shot, &layout, top_bar_px, viewport_area_ratio)?;
     check_theme_contrast(shot.slug, theme)?;
 
     let input = layout_input_from_shell(&state);
@@ -60,35 +78,46 @@ pub fn render_shot(
         )));
     }
 
+    let content_phys = scale_rect(layout.content, s);
     if let Some((pw, ph, pixels)) = web_pane {
-        check_web_pane_fidelity(shot.slug, &layout, width, &rgba, pw, ph, pixels)?;
+        check_web_pane_fidelity(
+            shot.slug,
+            &layout,
+            content_phys,
+            phys_w,
+            s,
+            &rgba,
+            pw,
+            ph,
+            pixels,
+        )?;
     }
 
-    let mean_chrome_luma = compute_mean_chrome_luma(width, height, &rgba, layout.content);
+    let mean_chrome_luma = compute_mean_chrome_luma(phys_w, phys_h, &rgba, content_phys);
     let redacted_regions = if shot.audit_redaction {
-        let sensitive = collect_sensitive_rects(&controls);
+        let sensitive = collect_sensitive_rects(&controls, s);
         if sensitive.is_empty() {
             return Err(ShellError::InvalidState(format!(
                 "shot '{}' requires redaction audit but emitted zero sensitive rects",
                 shot.slug
             )));
         }
-        let count = mask_rgba_for_agent(width, height, &mut rgba, &sensitive)
+        let count = mask_rgba_for_agent(phys_w, phys_h, &mut rgba, &sensitive)
             .map_err(|err| ShellError::Present(err.to_string()))?;
-        verify_redacted_pixels(shot.slug, width, height, &rgba, &sensitive)?;
+        verify_redacted_pixels(shot.slug, phys_w, phys_h, &rgba, &sensitive)?;
         count
     } else {
         0
     };
 
-    let png = encode_rgba_png(width, height, &rgba, MAX_SHOT_PNG_BYTES)
+    let png = encode_rgba_png(phys_w, phys_h, &rgba, MAX_SHOT_PNG_BYTES)
         .map_err(|err| ShellError::Present(err.to_string()))?;
 
     Ok(RenderedShot {
         png,
         rgba,
-        width,
-        height,
+        width: phys_w,
+        height: phys_h,
         metrics: ShotMetrics {
             top_bar_px,
             sidebar_px,
@@ -135,12 +164,35 @@ pub fn verify_dual_theme_pair(
 
 fn check_layout_budget(
     shot: &ShowcaseShot,
+    layout: &ChromeLayout,
     top_bar_px: u32,
     viewport_area_ratio: f64,
 ) -> Result<(), ShellError> {
     if top_bar_px > MAX_TOP_BAR_PX {
         return Err(ShellError::InvalidState(format!(
             "shot '{}' top bar height {top_bar_px}px exceeds max {MAX_TOP_BAR_PX}px",
+            shot.slug
+        )));
+    }
+    let left_edge = layout
+        .sidebar
+        .map_or(layout.accent_rail.width, |sb| sb.x.saturating_add(sb.width));
+    let top_edge = layout.takeover_banner.map_or(
+        layout.omnibox.y.saturating_add(layout.omnibox.height),
+        |b| b.y.saturating_add(b.height),
+    );
+    let left_inset = layout.content.x.saturating_sub(left_edge);
+    let top_inset = layout.content.y.saturating_sub(top_edge);
+    let right_inset = layout
+        .window_w
+        .saturating_sub(layout.content.x.saturating_add(layout.content.width));
+    let bottom_inset = layout
+        .window_h
+        .saturating_sub(layout.content.y.saturating_add(layout.content.height));
+    let min_inset = left_inset.min(top_inset).min(right_inset).min(bottom_inset);
+    if min_inset < MIN_CANVAS_INSET_PX {
+        return Err(ShellError::InvalidState(format!(
+            "shot '{}' canvas inset {min_inset}px below min {MIN_CANVAS_INSET_PX}px",
             shot.slug
         )));
     }
@@ -172,18 +224,24 @@ fn check_theme_contrast(slug: &str, theme: ThemeMode) -> Result<(), ShellError> 
     Ok(())
 }
 
-fn collect_sensitive_rects(controls: &axp_browser_ui::ControlRegistry) -> Vec<SensitiveRect> {
+fn collect_sensitive_rects(
+    controls: &axp_browser_ui::ControlRegistry,
+    scale: f32,
+) -> Vec<SensitiveRect> {
     controls
         .sensitive_rects()
         .into_iter()
-        .map(|entry| SensitiveRect {
-            rect: DamageRect {
-                x: entry.rect.x,
-                y: entry.rect.y,
-                width: entry.rect.width,
-                height: entry.rect.height,
-            },
-            reason: map_sensitive_reason(entry.reason),
+        .map(|entry| {
+            let phys = scale_rect(entry.rect, scale);
+            SensitiveRect {
+                rect: DamageRect {
+                    x: phys.x,
+                    y: phys.y,
+                    width: phys.width,
+                    height: phys.height,
+                },
+                reason: map_sensitive_reason(entry.reason),
+            }
         })
         .collect()
 }
@@ -229,10 +287,13 @@ fn verify_redacted_pixels(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_web_pane_fidelity(
     slug: &str,
     layout: &ChromeLayout,
+    content: PixelRect,
     frame_w: u32,
+    scale: f32,
     frame_rgba: &[u8],
     pane_w: u32,
     pane_h: u32,
@@ -243,12 +304,17 @@ fn check_web_pane_fidelity(
             "shot '{slug}' web pane has zero pixel variance"
         )));
     }
-    let content = layout.content;
     let compare_w = pane_w.min(content.width);
     let compare_h = pane_h.min(content.height);
     let frame_stride = (frame_w as usize).saturating_mul(4);
     let pane_stride = (pane_w as usize).saturating_mul(4);
-    let check_dividers = layout.panes.len() > 1;
+    let panes_phys: Vec<(u64, PixelRect)> = layout
+        .panes
+        .iter()
+        .map(|(id, rect)| (*id, scale_rect(*rect, scale)))
+        .collect();
+    let check_dividers = panes_phys.len() > 1;
+    let margin = scale_u32(SPLIT_DIVIDER_MARGIN_PX, scale).max(SPLIT_DIVIDER_MARGIN_PX);
     let mut checked: usize = 0;
     let mut matched: usize = 0;
 
@@ -256,7 +322,7 @@ fn check_web_pane_fidelity(
         let fy = content.y.saturating_add(row);
         for col in 0..compare_w {
             let fx = content.x.saturating_add(col);
-            if check_dividers && is_near_split_divider(fx, fy, content, &layout.panes) {
+            if check_dividers && is_near_split_divider(fx, fy, content, &panes_phys, margin) {
                 continue;
             }
             let f_off = (fy as usize)
@@ -298,16 +364,22 @@ fn has_nonzero_pixel_variance(rgba: &[u8]) -> bool {
     rest.iter().any(|px| px != first)
 }
 
-fn is_near_split_divider(x: u32, y: u32, content: PixelRect, panes: &[(u64, PixelRect)]) -> bool {
+fn is_near_split_divider(
+    x: u32,
+    y: u32,
+    content: PixelRect,
+    panes: &[(u64, PixelRect)],
+    margin: u32,
+) -> bool {
     let c_right = content.x.saturating_add(content.width);
     let c_bottom = content.y.saturating_add(content.height);
     for (_, rect) in panes {
         let rx = rect.x.saturating_add(rect.width);
-        if rx < c_right && x.abs_diff(rx) <= SPLIT_DIVIDER_MARGIN_PX {
+        if rx < c_right && x.abs_diff(rx) <= margin {
             return true;
         }
         let ry = rect.y.saturating_add(rect.height);
-        if ry < c_bottom && y.abs_diff(ry) <= SPLIT_DIVIDER_MARGIN_PX {
+        if ry < c_bottom && y.abs_diff(ry) <= margin {
             return true;
         }
     }
@@ -389,5 +461,19 @@ mod tests {
         assert!(dark.metrics.viewport_area_ratio >= shot.min_viewport_area_ratio);
         assert!(light.metrics.viewport_area_ratio >= shot.min_viewport_area_ratio);
         verify_dual_theme_pair(shot.slug, &dark, &light).expect("dual theme pair");
+    }
+
+    #[test]
+    fn settings_privacy_hidpi_2x_invariants_and_redaction() {
+        let shot = find_shot("settings-privacy");
+        let dark =
+            render_shot_scaled(&shot, ThemeMode::Dark, 1440, 900, 2.0, None).expect("dark 2x");
+        let light =
+            render_shot_scaled(&shot, ThemeMode::Light, 1440, 900, 2.0, None).expect("light 2x");
+        assert_eq!(dark.width, 2880);
+        assert_eq!(dark.height, 1800);
+        assert!(dark.metrics.redacted_regions > 0);
+        assert!(light.metrics.redacted_regions > 0);
+        verify_dual_theme_pair(shot.slug, &dark, &light).expect("dual theme pair 2x");
     }
 }

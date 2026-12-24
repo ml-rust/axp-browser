@@ -1,9 +1,9 @@
 //! Opt-in AI assistant drawer state and vector renderer for the desktop shell.
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba};
+use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
 use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, lerp_rgba};
+use crate::chrome_vector::{VectorPainter, clamp_scale_factor, lerp_rgba, scale_u32};
 
 const DRAWER_MAX_W: u32 = 320;
 const DRAWER_RADIUS: f64 = 12.0;
@@ -157,6 +157,7 @@ pub fn ai_drawer_rect(content_rect: PixelRect) -> PixelRect {
 }
 
 /// Paint the vector AI drawer overlay when `drawer.open` is `true`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_ai_drawer(
     buf: &mut [u8],
     cw: u32,
@@ -165,14 +166,17 @@ pub(crate) fn draw_ai_drawer(
     content_rect: PixelRect,
     palette: &ChromePalette,
     accent: [u8; 4],
+    scale: f32,
 ) {
     if !drawer.open || content_rect.width < 120 || content_rect.height < 120 {
         return;
     }
+    let s = clamp_scale_factor(scale);
     let rect = ai_drawer_rect(content_rect);
     let pad = 12u32;
     let inner_w = rect.width.saturating_sub(pad.saturating_mul(2));
     let mut painter = VectorPainter::new(cw, ch);
+    painter.set_scale(s);
 
     painter.draw_shadow_stack(rect, DRAWER_RADIUS, 0.55);
     painter.fill_rounded_rect(rect, DRAWER_RADIUS, palette.overlay_bg);
@@ -247,7 +251,7 @@ pub(crate) fn draw_ai_drawer(
     painter.stroke_rounded_rect(input_rect, PILL_RADIUS, 1.0, input_border);
     painter.render_into_rgba(buf, cw, ch);
 
-    draw_ai_drawer_labels(buf, cw, ch, drawer, rect, input_rect, palette, visible);
+    draw_ai_drawer_labels(buf, cw, ch, drawer, rect, input_rect, palette, visible, s);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,18 +264,19 @@ fn draw_ai_drawer_labels(
     input_rect: PixelRect,
     palette: &ChromePalette,
     visible: &[AiMessage],
+    s: f32,
 ) {
     let pad = 12u32;
     let inner_w = rect.width.saturating_sub(pad.saturating_mul(2));
     let x = rect.x.saturating_add(pad);
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        x,
-        rect.y.saturating_add(12),
-        inner_w,
-        1,
+        scale_u32(x, s),
+        scale_u32(rect.y.saturating_add(12), s),
+        scale_u32(inner_w, s),
+        s,
         palette.text,
         "AI ASSISTANT (CTRL+SHIFT+A)",
     );
@@ -286,28 +291,28 @@ fn draw_ai_drawer_labels(
     } else {
         palette.tls_warn
     };
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        x.saturating_add(8),
-        rect.y.saturating_add(34 + (22 - GLYPH_H) / 2),
-        inner_w.saturating_sub(16),
-        1,
+        scale_u32(x.saturating_add(8), s),
+        scale_u32(rect.y.saturating_add(34 + (22 - GLYPH_H) / 2), s),
+        scale_u32(inner_w.saturating_sub(16), s),
+        s,
         status_color,
         status_label,
     );
 
     let mut card_y = rect.y.saturating_add(64);
     if drawer.prompt_injection_framed {
-        draw_text_rgba(
+        draw_text_rgba_scaled(
             buf,
             cw,
             ch,
-            x.saturating_add(8),
-            card_y.saturating_add((20 - GLYPH_H) / 2),
-            inner_w.saturating_sub(16),
-            1,
+            scale_u32(x.saturating_add(8), s),
+            scale_u32(card_y.saturating_add((20 - GLYPH_H) / 2), s),
+            scale_u32(inner_w.saturating_sub(16), s),
+            s,
             palette.text,
             "UNTRUSTED CONTENT FRAMED",
         );
@@ -325,8 +330,9 @@ fn draw_ai_drawer_labels(
         msg_limit_y,
         palette,
         visible,
+        s,
     );
-    draw_ai_drawer_input_label(buf, cw, ch, drawer, input_rect, palette);
+    draw_ai_drawer_input_label(buf, cw, ch, drawer, input_rect, palette, s);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,6 +346,7 @@ fn draw_ai_drawer_messages(
     msg_limit_y: u32,
     palette: &ChromePalette,
     visible: &[AiMessage],
+    s: f32,
 ) {
     for msg in visible {
         if card_y.saturating_add(38) > msg_limit_y {
@@ -350,14 +357,14 @@ fn draw_ai_drawer_messages(
             AiRole::Assistant => "AI: ",
             AiRole::System => "SYS: ",
         };
-        draw_text_rgba(
+        draw_text_rgba_scaled(
             buf,
             cw,
             ch,
-            x.saturating_add(8),
-            card_y.saturating_add(12),
-            inner_w.saturating_sub(16),
-            1,
+            scale_u32(x.saturating_add(8), s),
+            scale_u32(card_y.saturating_add(12), s),
+            scale_u32(inner_w.saturating_sub(16), s),
+            s,
             palette.text,
             &format!("{prefix}{}", msg.text),
         );
@@ -372,6 +379,7 @@ fn draw_ai_drawer_input_label(
     drawer: &AiDrawerState,
     input_rect: PixelRect,
     palette: &ChromePalette,
+    s: f32,
 ) {
     let prompt_text = if drawer.input.is_empty() {
         if drawer.enabled {
@@ -387,16 +395,19 @@ fn draw_ai_drawer_input_label(
     } else {
         palette.text
     };
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        input_rect.x.saturating_add(10),
-        input_rect
-            .y
-            .saturating_add(input_rect.height.saturating_sub(GLYPH_H) / 2),
-        input_rect.width.saturating_sub(20),
-        1,
+        scale_u32(input_rect.x.saturating_add(10), s),
+        scale_u32(
+            input_rect
+                .y
+                .saturating_add(input_rect.height.saturating_sub(GLYPH_H) / 2),
+            s,
+        ),
+        scale_u32(input_rect.width.saturating_sub(20), s),
+        s,
         prompt_color,
         prompt_text,
     );

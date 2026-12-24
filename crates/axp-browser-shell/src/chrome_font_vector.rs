@@ -34,19 +34,57 @@ fn embedded_font() -> Option<FontRef<'static>> {
         .clone()
 }
 
-/// Rasterize `text` with `OrloSans-Regular.ttf` into an RGBA8 buffer starting at `(start_x, start_y)`,
-/// alpha-blending over existing pixels. Unmapped or missing glyphs fall back to the 5x7 bitmap font.
+/// Measure the rendered advance width of `text` at the given scale factor using
+/// the same `OrloSans-Regular.ttf` metrics and fallback advance as rasterization.
+pub(crate) fn measure_text_width(text: &str, scale: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let scale_f = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    let fallback_advance = f64::from(GLYPH_ADVANCE) * f64::from(scale_f);
+    let Some(font) = embedded_font() else {
+        return (text.chars().take(MAX_CHROME_GLYPHS).count() as f64 * fallback_advance) as f32;
+    };
+    let font_px = 11.0 * scale_f;
+    let size = Size::new(font_px);
+    let location = LocationRef::default();
+    let charmap = font.charmap();
+    let metrics = font.glyph_metrics(size, location);
+    let mut width = 0.0f64;
+    for ch in text.chars().take(MAX_CHROME_GLYPHS) {
+        if ch == '\n' || ch == '\r' {
+            continue;
+        }
+        let advance = charmap
+            .map(ch)
+            .and_then(|gid| metrics.advance_width(gid))
+            .map_or(fallback_advance, f64::from);
+        width += if advance.is_finite() && advance >= 0.0 {
+            advance
+        } else {
+            fallback_advance
+        };
+    }
+    width as f32
+}
+
+/// Rasterize `text` with `OrloSans-Regular.ttf` into an RGBA8 buffer starting at `(start_x, start_y)`
+/// using a floating-point HiDPI scale factor.
 ///
 /// Returns `false` if the embedded font cannot be parsed or the target dimensions are empty.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_text_vector_rgba(
+pub(crate) fn draw_text_vector_rgba_scaled(
     buf: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,
     start_x: u32,
     start_y: u32,
     max_width: u32,
-    scale: u32,
+    scale: f32,
     color: [u8; 4],
     text: &str,
 ) -> bool {
@@ -67,18 +105,25 @@ fn draw_text_with_font_rgba(
     start_x: u32,
     start_y: u32,
     max_width: u32,
-    scale: u32,
+    scale: f32,
     color: [u8; 4],
     text: &str,
 ) -> bool {
     if text.is_empty() || max_width == 0 || start_x >= canvas_w || start_y >= canvas_h {
         return true;
     }
-    let s = scale.max(1);
-    let font_px = (11u32.saturating_mul(s)) as f32;
+    let scale_f = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    let s = (scale_f.round() as u32).max(1);
+    let font_px = 11.0 * scale_f;
     let strip_w = max_width.min(canvas_w.saturating_sub(start_x));
-    let strip_h =
-        (GLYPH_H.saturating_add(7).saturating_mul(s)).min(canvas_h.saturating_sub(start_y));
+    let strip_h = (((GLYPH_H.saturating_add(7)) as f32 * scale_f)
+        .ceil()
+        .max(1.0) as u32)
+        .min(canvas_h.saturating_sub(start_y));
     let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(strip_w), u16::try_from(strip_h)) else {
         return false;
     };
@@ -97,7 +142,7 @@ fn draw_text_with_font_rgba(
     } else {
         f64::from(font_px) * 0.8
     };
-    let fallback_advance = f64::from(GLYPH_ADVANCE.saturating_mul(s));
+    let fallback_advance = f64::from(GLYPH_ADVANCE) * f64::from(scale_f);
 
     let mut path = BezPath::new();
     let mut pen_x = 0.0f64;
@@ -379,25 +424,25 @@ mod tests {
     fn vector_font_renders_at_scale_1_and_scale_2() {
         let mut buf1 = vec![0u8; (160 * 32 * 4) as usize];
         let mut buf2 = vec![0u8; (320 * 64 * 4) as usize];
-        assert!(draw_text_vector_rgba(
+        assert!(draw_text_vector_rgba_scaled(
             &mut buf1,
             160,
             32,
             4,
             4,
             150,
-            1,
+            1.0,
             [255, 255, 255, 255],
             "AXP Browser"
         ));
-        assert!(draw_text_vector_rgba(
+        assert!(draw_text_vector_rgba_scaled(
             &mut buf2,
             320,
             64,
             4,
             4,
             300,
-            2,
+            2.0,
             [255, 255, 255, 255],
             "AXP Browser"
         ));
@@ -410,14 +455,14 @@ mod tests {
     #[test]
     fn unmapped_glyph_falls_back_to_bitmap() {
         let mut buf = vec![0u8; (64 * 24 * 4) as usize];
-        assert!(draw_text_vector_rgba(
+        assert!(draw_text_vector_rgba_scaled(
             &mut buf,
             64,
             24,
             2,
             2,
             60,
-            1,
+            1.0,
             [20, 200, 120, 255],
             "\u{E000}"
         ));

@@ -5,14 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axp_browser_present::{DamageRect, ViewerInputEvent, ViewportTransform};
+use axp_browser_present::{ViewerInputEvent, ViewportTransform};
 use axp_browser_proto::{ShellControlCommand, save_settings};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{Window, WindowId};
+use winit::window::{Theme, Window, WindowId};
 
 use crate::app_events::{
     OverlayClickOutcome, UserEventOutcome, apply_content_left_press, apply_user_event,
@@ -28,13 +27,11 @@ use crate::app_input::{
 };
 pub use crate::app_windows::ShellLaunchConfig;
 use crate::app_windows::{
-    MAX_SECONDARY_WINDOWS, close_secondary_window, content_damage_rect, create_secondary_window,
+    FrameCompositeIo, MAX_SECONDARY_WINDOWS, build_browsr_window_attributes,
+    close_secondary_window, composite_and_upload_frame, create_secondary_window,
     resolved_control_endpoint, resolved_sideband_endpoint,
 };
 use crate::chrome::{ChromeHitTarget, ChromeLayout, hit_test_chrome};
-use crate::chrome_icons::build_browsr_window_icon;
-use crate::chrome_paint::render_browser_frame_with_interaction;
-use crate::chrome_vector::blit_web_pane;
 use crate::control::ControlSender;
 use crate::error::ShellError;
 use crate::file_dialog::{
@@ -47,7 +44,6 @@ use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, handle_omnibox_key};
 use crate::rendr_bridge::RendrShellCompositor;
 use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
-use crate::tokens::tokens_for_theme;
 use crate::window_manager::{ShellWindowId, WindowManager};
 
 /// Cross-OS `winit` `ApplicationHandler` owning shell state, window, and GPU compositor.
@@ -75,6 +71,7 @@ pub struct ShellApp {
     chrome_dirty: bool,
     last_upload_skipped: bool,
     interaction: UiInteractionState,
+    system_dark: bool,
     pending_inputs: Vec<ViewerInputEvent>,
     next_dialog_request_id: u64,
     init_error: Option<ShellError>,
@@ -127,6 +124,7 @@ impl ShellApp {
             chrome_dirty: true,
             last_upload_skipped: false,
             interaction,
+            system_dark: true,
             pending_inputs: Vec::new(),
             next_dialog_request_id: 1,
             init_error: None,
@@ -184,58 +182,20 @@ impl ShellApp {
             self.last_upload_skipped = true;
             return Ok(());
         }
-        let width = self.transform.width.max(1);
-        let height = self.transform.height.max(1);
-        self.state.context_menu.viewport = Some((width, height));
-        let web_pane = self
-            .latest_web_frame
-            .as_ref()
-            .map(|(pw, ph, rgba)| (*pw, *ph, rgba.as_slice()));
-        let (layout, rgba) = if web_pane_only
-            && let Some(layout) = self.last_layout.clone()
-            && let Some((cw, ch, cached)) = self.cached_chrome.as_ref()
-            && *cw == width
-            && *ch == height
-        {
-            let mut frame = cached.clone();
-            if let Some((pw, ph, src)) = web_pane {
-                blit_web_pane(&mut frame, width, height, layout.content, pw, ph, src);
-            }
-            (layout, frame)
-        } else {
-            let (layout, frame) = render_browser_frame_with_interaction(
-                &self.state,
-                &self.interaction,
-                width,
-                height,
-                web_pane,
-            )?;
-            self.cached_chrome = Some((width, height, frame.clone()));
-            (layout, frame)
+        let mut frame_io = FrameCompositeIo {
+            state: &mut self.state,
+            interaction: &self.interaction,
+            transform: &self.transform,
+            system_dark: self.system_dark,
+            latest_web_frame: self.latest_web_frame.as_ref(),
+            cached_chrome: &mut self.cached_chrome,
+            last_layout: &mut self.last_layout,
+            rendr_compositor: &mut self.rendr_compositor,
+            compositor: self.compositor.as_mut(),
+            web_pane_generation: self.web_pane_generation,
+            web_pane_only,
         };
-        let tokens = tokens_for_theme(self.state.theme_mode);
-        let rc = match self.rendr_compositor.as_mut() {
-            Some(existing) => existing,
-            None => self
-                .rendr_compositor
-                .insert(RendrShellCompositor::new(&layout, &tokens)?),
-        };
-        let _stats =
-            rc.sync_frame_with_generation(&layout, &tokens, web_pane, self.web_pane_generation)?;
-        let damage = if web_pane_only {
-            content_damage_rect(&layout, width, height)
-        } else {
-            DamageRect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            }
-        };
-        self.last_layout = Some(layout);
-        if let Some(comp) = self.compositor.as_mut() {
-            comp.upload_damage(width, height, &rgba, damage)?;
-        }
+        composite_and_upload_frame(&mut frame_io)?;
         self.chrome_dirty = false;
         self.last_uploaded_generation = Some(self.web_pane_generation);
         self.last_upload_skipped = false;
@@ -585,13 +545,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("Browsr")
-            .with_window_icon(build_browsr_window_icon())
-            .with_inner_size(LogicalSize::new(
-                f64::from(self.config.width),
-                f64::from(self.config.height),
-            ));
+        let attrs = build_browsr_window_attributes(self.config.width, self.config.height);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -604,6 +558,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
         if scale.is_finite() && scale > 0.0 {
             self.transform.scale = scale;
         }
+        self.system_dark = window.theme() != Some(Theme::Light);
         match GpuCompositor::new(Arc::clone(&window)) {
             Ok(comp) => {
                 self.compositor = Some(comp);
@@ -676,6 +631,11 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.handle_scale_factor_changed(event_loop, scale_factor);
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                self.system_dark = theme == Theme::Dark;
+                self.chrome_dirty = true;
+                self.request_redraw_with_chrome();
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();

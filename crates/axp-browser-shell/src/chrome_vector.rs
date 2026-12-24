@@ -1,11 +1,52 @@
 //! Vector chrome painter wrapping `vello_cpu::RenderContext` (`u8_pipeline`).
 
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{BezPath, Cap, Circle, Join, Rect, RoundedRect, Shape, Stroke};
+use vello_cpu::kurbo::{Affine, BezPath, Cap, Circle, Join, Rect, RoundedRect, Shape, Stroke};
 use vello_cpu::peniko::{Fill, ImageAlphaType};
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
 use crate::chrome::PixelRect;
+
+/// Clamp a HiDPI display scale factor into `0.5..=4.0`, defaulting invalid values to `1.0`.
+#[must_use]
+pub(crate) fn clamp_scale_factor(scale_factor: f32) -> f32 {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        1.0
+    } else {
+        scale_factor.clamp(0.5, 4.0)
+    }
+}
+
+/// Scale a logical CSS pixel distance into rounded physical pixels.
+#[must_use]
+pub(crate) fn scale_u32(v: u32, scale: f32) -> u32 {
+    (v as f32 * scale).round().max(0.0) as u32
+}
+
+/// Scale a floating-point logical distance or radius into physical pixels.
+#[must_use]
+pub(crate) fn scale_f64(v: f64, scale: f32) -> f64 {
+    v * f64::from(scale)
+}
+
+/// Scale a logical [`PixelRect`] into physical pixels using edge rounding to avoid seams.
+#[must_use]
+pub(crate) fn scale_rect(r: PixelRect, scale: f32) -> PixelRect {
+    let x0 = (r.x as f32 * scale).round().max(0.0) as u32;
+    let y0 = (r.y as f32 * scale).round().max(0.0) as u32;
+    let x1 = (r.x.saturating_add(r.width) as f32 * scale)
+        .round()
+        .max(0.0) as u32;
+    let y1 = (r.y.saturating_add(r.height) as f32 * scale)
+        .round()
+        .max(0.0) as u32;
+    PixelRect {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0),
+        height: y1.saturating_sub(y0),
+    }
+}
 
 const SHADOW_RGB: [u8; 3] = [0x00, 0x16, 0x22];
 const SHADOW_BASE_ALPHA: f32 = 6.0 / 255.0;
@@ -48,6 +89,16 @@ impl VectorPainter {
             width: w,
             height: h,
             has_ops: false,
+        }
+    }
+
+    /// Apply a uniform HiDPI scale transform so subsequent logical-pixel ops rasterize sharply.
+    pub(crate) fn set_scale(&mut self, scale: f32) {
+        let s = clamp_scale_factor(scale);
+        if (s - 1.0).abs() > f32::EPSILON
+            && let Some(ctx) = self.ctx.as_mut()
+        {
+            ctx.set_transform(Affine::scale(f64::from(s)));
         }
     }
 

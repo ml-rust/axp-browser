@@ -179,6 +179,24 @@ pub const DARK_TOKENS: ThemeTokens = ThemeTokens {
     success: [0x3f, 0xb9, 0x50, 0xff],
 };
 
+/// Resolve a [`ThemeMode`] preference against the OS dark-mode flag.
+///
+/// Always returns either [`ThemeMode::Dark`] or [`ThemeMode::Light`], never [`ThemeMode::System`].
+#[must_use]
+pub fn resolve_theme_mode(pref: ThemeMode, system_dark: bool) -> ThemeMode {
+    match pref {
+        ThemeMode::Light => ThemeMode::Light,
+        ThemeMode::Dark => ThemeMode::Dark,
+        ThemeMode::System => {
+            if system_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        }
+    }
+}
+
 /// Resolve the semantic [`ThemeTokens`] palette for a [`ThemeMode`].
 #[must_use]
 pub fn tokens_for_theme(theme: ThemeMode) -> ThemeTokens {
@@ -347,5 +365,22 @@ mod tests {
     #[test]
     fn dark_tokens_meet_wcag_contrast_thresholds() {
         assert_palette_contrast("DARK_TOKENS", DARK_TOKENS);
+    }
+
+    #[test]
+    fn resolve_theme_mode_maps_all_variants() {
+        use super::{ThemeMode, resolve_theme_mode};
+        assert_eq!(resolve_theme_mode(ThemeMode::Light, true), ThemeMode::Light);
+        assert_eq!(
+            resolve_theme_mode(ThemeMode::Light, false),
+            ThemeMode::Light
+        );
+        assert_eq!(resolve_theme_mode(ThemeMode::Dark, true), ThemeMode::Dark);
+        assert_eq!(resolve_theme_mode(ThemeMode::Dark, false), ThemeMode::Dark);
+        assert_eq!(resolve_theme_mode(ThemeMode::System, true), ThemeMode::Dark);
+        assert_eq!(
+            resolve_theme_mode(ThemeMode::System, false),
+            ThemeMode::Light
+        );
     }
 }

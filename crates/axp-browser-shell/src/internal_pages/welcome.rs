@@ -3,7 +3,6 @@
 use axp_browser_proto::ShieldMode;
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::GLYPH_H;
 use crate::chrome_icons::draw_browsr_logo;
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::VectorPainter;
@@ -99,26 +98,28 @@ fn build_welcome_header(
         draw_browsr_logo(p, f64::from(col_x + col_w / 2), f64::from(y + 24), 48.0);
     }
     y = y.saturating_add(56);
-    let title = "Welcome to Browsr";
-    let title_w = (title.len() as u32).saturating_mul(12);
-    scene.text(
-        col_x.saturating_add(col_w.saturating_sub(title_w) / 2),
-        y,
-        col_w,
+    scene.text_centered(
+        PixelRect {
+            x: col_x,
+            y,
+            width: col_w,
+            height: 16,
+        },
         2,
         palette.text,
-        title,
+        "Welcome to Browsr",
     );
     y = y.saturating_add(22);
-    let sub = "You can change any of this later in Settings.";
-    let sub_w = (sub.len() as u32).saturating_mul(6);
-    scene.text(
-        col_x.saturating_add(col_w.saturating_sub(sub_w) / 2),
-        y,
-        col_w,
+    scene.text_centered(
+        PixelRect {
+            x: col_x,
+            y,
+            width: col_w,
+            height: 12,
+        },
         1,
         palette.text_muted,
-        sub,
+        "You can change any of this later in Settings.",
     );
     y.saturating_add(22)
 }
@@ -178,15 +179,6 @@ fn build_welcome_privacy_cta(
     if let Some(p) = painter {
         p.fill_rounded_rect(btn, PILL_RADIUS, accent);
     }
-    let btn_label = "Start browsing";
-    let bw = (btn_label.len() as u32).saturating_mul(6);
-    scene.text(
-        btn.x.saturating_add(btn.width.saturating_sub(bw) / 2),
-        btn.y.saturating_add(btn.height.saturating_sub(GLYPH_H) / 2),
-        btn.width.saturating_sub(12),
-        1,
-        [255, 255, 255, 255],
-        btn_label,
-    );
+    scene.text_centered(btn, 1, [255, 255, 255, 255], "Start browsing");
     scene.hit(btn, InternalHitTarget::StartBrowsing);
 }

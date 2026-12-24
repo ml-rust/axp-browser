@@ -25,6 +25,7 @@ use crate::text_shaping::{
 };
 
 use super::glyphs::{append_text_run_advancing, scaled_ascent};
+use super::scaled::{FontResolver, SceneResources, checked_byte_len, checked_target_dims};
 
 /// Maximum pixel width or height permitted for a software capture buffer.
 pub const MAX_CAPTURE_DIM: u32 = 4_096;
@@ -99,7 +100,14 @@ where
         video_frames: paint_ctx.video_frames,
         canvas_frames: paint_ctx.canvas_frames,
     };
-    let rgba = render_scene(layout.boxes(), layout.viewport(), &resources, width, height)?;
+    let rgba = render_scene(
+        layout.boxes(),
+        layout.viewport(),
+        &resources,
+        width,
+        height,
+        None,
+    )?;
     Ok(RasterFrame {
         width,
         height,
@@ -155,55 +163,19 @@ pub(crate) fn render_boxes_rgba(
         video_frames: None,
         canvas_frames: None,
     };
-    match render_scene(boxes, viewport, &empty, width, height) {
+    match render_scene(boxes, viewport, &empty, width, height, None) {
         Ok(rgba) => (width, height, rgba),
         Err(_) => (0, 0, Vec::new()),
     }
 }
 
-type FontResolver<'a, 'f> = &'a dyn Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>;
-
-struct SceneResources<'a, 'b, 'f> {
-    dom: Option<&'a SlabDom>,
-    styles: Option<&'a StyleMap>,
-    font: Option<&'a FontRef<'b>>,
-    resolve_font: Option<FontResolver<'a, 'f>>,
-    images: Option<&'a DecodedImageCache>,
-    video_frames: Option<&'a VideoFrameMap>,
-    canvas_frames: Option<&'a VideoFrameMap>,
-}
-
-fn checked_target_dims(max_width: u32, max_height: u32) -> Result<(u32, u32), CoreEngineError> {
-    let width = max_width.min(MAX_CAPTURE_DIM);
-    let height = max_height.min(MAX_CAPTURE_DIM);
-    checked_byte_len(width, height)?;
-    Ok((width, height))
-}
-
-fn checked_byte_len(width: u32, height: u32) -> Result<usize, CoreEngineError> {
-    if width == 0 || height == 0 {
-        return Err(CoreEngineError::Paint(format!(
-            "raster dimension is zero ({width}x{height})"
-        )));
-    }
-    let byte_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| CoreEngineError::Paint("raster buffer byte size overflow".to_owned()))?;
-    if byte_len > MAX_CAPTURE_BYTES {
-        return Err(CoreEngineError::Paint(format!(
-            "raster buffer ({byte_len} bytes) exceeds MAX_CAPTURE_BYTES ({MAX_CAPTURE_BYTES})"
-        )));
-    }
-    Ok(byte_len)
-}
-
-fn render_scene(
+pub(super) fn render_scene(
     boxes: &[LayoutBox],
     viewport: Viewport,
     scene_resources: &SceneResources<'_, '_, '_>,
     width: u32,
     height: u32,
+    dpr: Option<f32>,
 ) -> Result<Vec<u8>, CoreEngineError> {
     let w_u16 = u16::try_from(width)
         .map_err(|_| CoreEngineError::Paint(format!("width {width} exceeds u16::MAX")))?;
@@ -211,8 +183,13 @@ fn render_scene(
         .map_err(|_| CoreEngineError::Paint(format!("height {height} exceeds u16::MAX")))?;
 
     let mut ctx = RenderContext::new(w_u16, h_u16);
-    let sx = width as f32 / viewport.width.max(1.0);
-    let sy = height as f32 / viewport.height.max(1.0);
+    let (sx, sy) = dpr.map_or(
+        (
+            width as f32 / viewport.width.max(1.0),
+            height as f32 / viewport.height.max(1.0),
+        ),
+        |d| (d, d),
+    );
     let scale_min = sx.min(sy).max(0.01);
     let mut redact_rects: Vec<KRect> = Vec::new();
 

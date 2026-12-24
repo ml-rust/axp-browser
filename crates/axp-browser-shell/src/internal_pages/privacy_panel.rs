@@ -120,14 +120,7 @@ fn build_stored_permissions_section(
         height: 28,
     };
     paint_option_card(painter.as_deref_mut(), clear_card, false, palette, accent);
-    scene.text(
-        clear_card.x + 12,
-        clear_card.y + 8,
-        clear_card.width.saturating_sub(24),
-        1,
-        palette.text,
-        "Clear All",
-    );
+    scene.text_centered(clear_card, 1, palette.text, "Clear All");
     scene.hit(clear_card, InternalHitTarget::ClearSitePermissions);
     y = y.saturating_add(48);
 
@@ -220,13 +213,6 @@ fn draw_stored_permission_row(
         height: 28,
     };
     paint_option_card(painter, reset_card, false, palette, accent);
-    scene.text(
-        reset_card.x + 14,
-        reset_card.y + 8,
-        reset_card.width.saturating_sub(20),
-        1,
-        palette.text,
-        "Reset",
-    );
+    scene.text_centered(reset_card, 1, palette.text, "Reset");
     scene.hit(reset_card, InternalHitTarget::RevokeSitePermission(idx));
 }

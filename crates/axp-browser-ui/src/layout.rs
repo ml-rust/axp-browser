@@ -6,6 +6,9 @@ pub use crate::layout_types::{
 
 const SIDEBAR_EXPANDED_WIDTH: u32 = 260;
 const SIDEBAR_COMPACT_WIDTH: u32 = 68;
+/// Inset in logical CSS pixels around the content canvas on all four sides.
+pub const CANVAS_INSET_PX: u32 = 8;
+
 const TOOLBAR_HEIGHT: u32 = 60;
 const TAB_STRIP_HEIGHT: u32 = 43;
 const MAX_VISIBLE_PROFILE_ROWS: usize = 8;
@@ -82,13 +85,23 @@ pub fn compute_chrome_layout(input: &LayoutInput, width: u32, height: u32) -> Ch
         layout_takeover_banner(active_agent, col_x, col_w, after_bar_y, after_bar_h);
 
     let content = PixelRect {
-        x: col_x,
-        y: next_y,
-        width: col_w,
-        height: rem_h,
+        x: col_x.saturating_add(CANVAS_INSET_PX),
+        y: next_y.saturating_add(CANVAS_INSET_PX),
+        width: col_w.saturating_sub(CANVAS_INSET_PX.saturating_mul(2)),
+        height: rem_h.saturating_sub(CANVAS_INSET_PX.saturating_mul(2)),
     };
     let (devtools_dock, devtools_tab_rects) = layout_devtools_dock(input.devtools_open, content);
-    let panes = layout_content_panes(input, content);
+    let pane_content = if let Some(dock) = devtools_dock {
+        PixelRect {
+            x: content.x,
+            y: content.y,
+            width: content.width,
+            height: content.height.saturating_sub(dock.height),
+        }
+    } else {
+        content
+    };
+    let panes = layout_content_panes(input, pane_content);
 
     ChromeLayout {
         window_w: width,
@@ -752,5 +765,63 @@ mod tests {
             hit_test_chrome(&layout, -1.0, 0.0),
             ChromeHitTarget::ChromeBackground
         );
+    }
+
+    #[test]
+    fn canvas_inset_applied_on_all_four_sides() {
+        let input = LayoutInput {
+            window_id: 1,
+            sidebar_mode: SidebarMode::VerticalExpanded,
+            tabs: vec![TabLayoutItem {
+                tab_id: 1,
+                title: "Home".to_owned(),
+                url: "https://example.com".to_owned(),
+                active: true,
+                agent_active: false,
+            }],
+            ..LayoutInput::default()
+        };
+        let layout = compute_chrome_layout(&input, 1280, 800);
+        let sidebar = layout.sidebar.expect("sidebar present");
+        let col_x = sidebar.x + sidebar.width;
+        let col_w = 1280 - col_x;
+        let next_y = layout.omnibox.y + layout.omnibox.height;
+        let rem_h = 800 - next_y;
+
+        assert_eq!(CANVAS_INSET_PX, 8);
+        assert_eq!(layout.content.x, col_x + CANVAS_INSET_PX);
+        assert_eq!(layout.content.y, next_y + CANVAS_INSET_PX);
+        assert_eq!(layout.content.width, col_w - CANVAS_INSET_PX * 2);
+        assert_eq!(layout.content.height, rem_h - CANVAS_INSET_PX * 2);
+    }
+
+    #[test]
+    fn devtools_dock_does_not_overlap_content_pane_and_controls_clean() {
+        let input = sample_input();
+        let layout = compute_chrome_layout(&input, 1280, 800);
+        let dock = layout.devtools_dock.expect("devtools dock present");
+        let (_, pane) = layout.panes[0];
+        assert!(
+            pane.y + pane.height <= dock.y,
+            "pane bottom {} exceeds dock top {}",
+            pane.y + pane.height,
+            dock.y
+        );
+        let controls = crate::controls::build_chrome_control_tree(&layout, &input);
+        assert!(
+            controls.sibling_overlaps().is_empty(),
+            "unexpected overlaps: {:?}",
+            controls.sibling_overlaps()
+        );
+    }
+
+    #[test]
+    fn tiny_window_10x10_does_not_underflow_or_panic() {
+        let input = sample_input();
+        let layout = compute_chrome_layout(&input, 10, 10);
+        assert_eq!(layout.content.width, 0);
+        assert_eq!(layout.content.height, 0);
+        assert!(layout.devtools_dock.is_none());
+        assert!(layout.panes.is_empty());
     }
 }

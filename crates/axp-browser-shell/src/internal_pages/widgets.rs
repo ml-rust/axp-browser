@@ -67,6 +67,25 @@ impl PageScene {
             });
         }
     }
+
+    pub(super) fn text_centered(
+        &mut self,
+        rect: PixelRect,
+        scale: u32,
+        color: [u8; 4],
+        text: impl Into<String>,
+    ) {
+        let s = text.into();
+        let sc = scale.max(1);
+        let tw = crate::chrome_font_vector::measure_text_width(&s, sc as f32).ceil() as u32;
+        let x = rect.x.saturating_add(rect.width.saturating_sub(tw) / 2);
+        let text_h = GLYPH_H.saturating_mul(sc);
+        let y = rect
+            .y
+            .saturating_add(rect.height.saturating_sub(text_h) / 2);
+        let max_w = rect.x.saturating_add(rect.width).saturating_sub(x);
+        self.text(x, y, max_w, sc, color, s);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -100,16 +119,7 @@ pub(super) fn build_search_grid(
             palette,
             accent,
         );
-        let tw = (engine.label().len() as u32).saturating_mul(6);
-        scene.text(
-            rect.x.saturating_add(rect.width.saturating_sub(tw) / 2),
-            rect.y
-                .saturating_add(rect.height.saturating_sub(GLYPH_H) / 2),
-            rect.width.saturating_sub(10),
-            1,
-            palette.text,
-            engine.label(),
-        );
+        scene.text_centered(rect, 1, palette.text, engine.label());
         scene.hit(rect, InternalHitTarget::SelectSearchEngine(engine));
     }
     let rows = (SearchEngine::ALL.len() as u32).div_ceil(cols);
@@ -147,15 +157,13 @@ pub(super) fn build_layout_cards(
             LayoutPreference::TabsOnSide => "Tabs on the side",
             LayoutPreference::UnifiedSidebar => "Unified sidebar",
         };
-        let lw = (label.len() as u32).saturating_mul(6);
-        scene.text(
-            rect.x.saturating_add(rect.width.saturating_sub(lw) / 2),
-            rect.y.saturating_add(card_h.saturating_sub(15)),
-            rect.width.saturating_sub(8),
-            1,
-            palette.text,
-            label,
-        );
+        let label_rect = PixelRect {
+            x: rect.x,
+            y: rect.y.saturating_add(card_h.saturating_sub(18)),
+            width: rect.width,
+            height: 16,
+        };
+        scene.text_centered(label_rect, 1, palette.text, label);
         scene.hit(rect, InternalHitTarget::SelectLayout(layout));
     }
     y.saturating_add(card_h)

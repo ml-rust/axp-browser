@@ -1,20 +1,18 @@
-//! Overlay, profile switcher popover, and DevTools dock painters for browser chrome.
+//! Overlay and DevTools dock painters for browser chrome.
 
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect};
-use crate::chrome_font::{GLYPH_H, draw_text_rgba};
+use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
 use crate::chrome_icons::{ChromeIcon, draw_browsr_logo, draw_icon};
 use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, fill_rect};
+use crate::chrome_vector::{
+    VectorPainter, clamp_scale_factor, fill_rect, scale_f64, scale_rect, scale_u32,
+};
 use crate::devtools::{DevToolsState, DevToolsTab};
 use crate::interaction::UiInteractionState;
-use crate::model::{ProfileMeta, ShellState, SidebarMode};
-use crate::tokens::{
-    BANNER_RADIUS_PX, MAX_VISIBLE_PROFILE_ROWS, POPOVER_RADIUS_PX, PROFILE_CARD_RADIUS_PX,
-};
+use crate::model::{ShellState, SidebarMode};
+use crate::tokens::{BANNER_RADIUS_PX, POPOVER_RADIUS_PX};
 
-const PROFILE_SEARCH_H: u32 = 34;
-const PROFILE_FOOTER_H: u32 = 26;
-const SEARCH_INPUT_RADIUS: f64 = 10.0;
+pub(crate) const SEARCH_INPUT_RADIUS: f64 = 10.0;
 
 /// Shared rendering context for chrome overlay and popover painters.
 pub(crate) struct OverlayPaintCtx<'a> {
@@ -23,266 +21,7 @@ pub(crate) struct OverlayPaintCtx<'a> {
     pub(crate) palette: &'a ChromePalette,
     pub(crate) accent: [u8; 4],
     pub(crate) interaction: &'a UiInteractionState,
-}
-
-pub(crate) fn draw_profile_switcher_popover(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    ctx: &OverlayPaintCtx<'_>,
-) {
-    let state = ctx.state;
-    let layout = ctx.layout;
-    let palette = ctx.palette;
-    let accent = ctx.accent;
-    let interaction = ctx.interaction;
-    let Some(popover) = layout.profile_switcher_popover else {
-        return;
-    };
-    let filtered = state.filtered_profiles();
-    let total = filtered.len();
-    let popover_alpha = ctx.interaction.popover_alpha.clamp(0.0, 1.0);
-
-    let mut painter = VectorPainter::new(cw, ch);
-    painter.draw_backdrop_veil(cw, ch, popover_alpha);
-    painter.draw_shadow_stack(popover, f64::from(POPOVER_RADIUS_PX), popover_alpha);
-    painter.fill_rounded_rect(popover, f64::from(POPOVER_RADIUS_PX), palette.omnibox_bg);
-    painter.stroke_rounded_rect(popover, f64::from(POPOVER_RADIUS_PX), 1.0, palette.divider);
-
-    let search = profile_search_rect(popover);
-    painter.fill_rounded_rect(search, SEARCH_INPUT_RADIUS, palette.input_bg);
-    painter.stroke_rounded_rect(search, SEARCH_INPUT_RADIUS, 1.0, palette.input_border);
-    draw_icon(
-        &mut painter,
-        ChromeIcon::Search,
-        f64::from(search.x.saturating_add(14)),
-        f64::from(search.y) + f64::from(search.height) * 0.5,
-        13.0,
-        1.5,
-        palette.text_muted,
-    );
-
-    for (profile_id, rect) in &layout.profile_switcher_rows {
-        let Some(meta) = filtered.iter().find(|m| m.id == *profile_id) else {
-            continue;
-        };
-        let is_active = state.active_profile_id == meta.id;
-        let is_hovered =
-            interaction.is_hovered(&ChromeHitTarget::ProfileSwitcherItem(profile_id.clone()));
-        paint_profile_row_vector(
-            &mut painter,
-            *rect,
-            meta,
-            is_active,
-            is_hovered,
-            palette,
-            accent,
-        );
-    }
-    painter.render_into_rgba(buf, cw, ch);
-
-    draw_profile_search_text(buf, cw, ch, state, search, palette);
-    for (profile_id, rect) in &layout.profile_switcher_rows {
-        let Some(meta) = filtered.iter().find(|m| m.id == *profile_id) else {
-            continue;
-        };
-        draw_profile_row_text(buf, cw, ch, *rect, meta, palette);
-    }
-    draw_profile_footer(buf, cw, ch, state, popover, layout, total, palette);
-}
-
-fn profile_search_rect(popover: PixelRect) -> PixelRect {
-    PixelRect {
-        x: popover.x.saturating_add(8),
-        y: popover.y.saturating_add(8),
-        width: popover.width.saturating_sub(16),
-        height: PROFILE_SEARCH_H.saturating_sub(8).min(popover.height),
-    }
-}
-
-fn paint_profile_row_vector(
-    painter: &mut VectorPainter,
-    rect: PixelRect,
-    meta: &ProfileMeta,
-    is_active: bool,
-    is_hovered: bool,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    let row_r = f64::from(PROFILE_CARD_RADIUS_PX) - 4.0;
-    if is_active || is_hovered {
-        let inset = PixelRect {
-            x: rect.x.saturating_add(4),
-            y: rect.y.saturating_add(2),
-            width: rect.width.saturating_sub(8),
-            height: rect.height.saturating_sub(4),
-        };
-        painter.fill_rounded_rect(inset, row_r, palette.hover_bg);
-    }
-    if is_active {
-        let pill = PixelRect {
-            x: rect.x.saturating_add(6),
-            y: rect.y.saturating_add(7),
-            width: 3.min(rect.width),
-            height: rect.height.saturating_sub(14),
-        };
-        painter.fill_rounded_rect(pill, 1.5, accent);
-    }
-    let badge = profile_badge_rect(rect);
-    let cx = f64::from(badge.x) + f64::from(badge.width) * 0.5;
-    let cy = f64::from(badge.y) + f64::from(badge.height) * 0.5;
-    let r = (f64::from(badge.width.min(badge.height)) * 0.5).max(1.0);
-    let row_accent = [
-        meta.accent_rgb[0],
-        meta.accent_rgb[1],
-        meta.accent_rgb[2],
-        255,
-    ];
-    let row_tint = [meta.tint_rgb[0], meta.tint_rgb[1], meta.tint_rgb[2], 255];
-    painter.fill_circle(cx, cy, r, row_tint);
-    painter.stroke_circle(cx, cy, r, 1.25, row_accent);
-
-    if is_active {
-        draw_icon(
-            painter,
-            ChromeIcon::Check,
-            f64::from(rect.x.saturating_add(rect.width).saturating_sub(18)),
-            f64::from(rect.y) + f64::from(rect.height) * 0.5,
-            13.0,
-            1.75,
-            accent,
-        );
-    }
-}
-
-fn profile_badge_rect(rect: PixelRect) -> PixelRect {
-    let bsize = 22u32.min(rect.height.saturating_sub(8));
-    PixelRect {
-        x: rect.x.saturating_add(12),
-        y: rect.y.saturating_add(rect.height.saturating_sub(bsize) / 2),
-        width: bsize,
-        height: bsize,
-    }
-}
-
-fn draw_profile_search_text(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    state: &ShellState,
-    search: PixelRect,
-    palette: &ChromePalette,
-) {
-    let search_text = if state.profile_switcher.query.is_empty() {
-        "SEARCH PROFILES..."
-    } else {
-        state.profile_switcher.query.as_str()
-    };
-    let search_color = if state.profile_switcher.query.is_empty() {
-        palette.text_muted
-    } else {
-        palette.text
-    };
-    let sy = search
-        .y
-        .saturating_add(search.height.saturating_sub(GLYPH_H) / 2);
-    draw_text_rgba(
-        buf,
-        cw,
-        ch,
-        search.x.saturating_add(26),
-        sy,
-        search.width.saturating_sub(34),
-        1,
-        search_color,
-        search_text,
-    );
-}
-
-fn draw_profile_row_text(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    rect: PixelRect,
-    meta: &ProfileMeta,
-    palette: &ChromePalette,
-) {
-    let badge = profile_badge_rect(rect);
-    let by = badge
-        .y
-        .saturating_add(badge.height.saturating_sub(GLYPH_H) / 2);
-    draw_text_rgba(
-        buf,
-        cw,
-        ch,
-        badge.x.saturating_add(4),
-        by,
-        badge.width.saturating_sub(6),
-        1,
-        [20, 44, 50, 255],
-        &meta.initials,
-    );
-    let ty = rect
-        .y
-        .saturating_add(rect.height.saturating_sub(GLYPH_H) / 2);
-    let nx = badge.x.saturating_add(badge.width).saturating_add(8);
-    draw_text_rgba(
-        buf,
-        cw,
-        ch,
-        nx,
-        ty,
-        rect.x
-            .saturating_add(rect.width)
-            .saturating_sub(nx)
-            .saturating_sub(28),
-        1,
-        palette.text,
-        &meta.display_name,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_profile_footer(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    state: &ShellState,
-    popover: PixelRect,
-    layout: &ChromeLayout,
-    total: usize,
-    palette: &ChromePalette,
-) {
-    if total <= MAX_VISIBLE_PROFILE_ROWS || layout.profile_switcher_rows.is_empty() {
-        return;
-    }
-    let max_offset = total.saturating_sub(MAX_VISIBLE_PROFILE_ROWS);
-    let start = state.profile_switcher.scroll_offset.min(max_offset);
-    let end = start.saturating_add(layout.profile_switcher_rows.len());
-    let footer = PixelRect {
-        x: popover.x.saturating_add(8),
-        y: popover
-            .y
-            .saturating_add(popover.height)
-            .saturating_sub(PROFILE_FOOTER_H),
-        width: popover.width.saturating_sub(16),
-        height: PROFILE_FOOTER_H.min(popover.height),
-    };
-    let label = format!("showing {}-{} of {}", start + 1, end, total);
-    let fy = footer
-        .y
-        .saturating_add(footer.height.saturating_sub(GLYPH_H) / 2);
-    draw_text_rgba(
-        buf,
-        cw,
-        ch,
-        footer.x.saturating_add(6),
-        fy,
-        footer.width.saturating_sub(12),
-        1,
-        palette.text_muted,
-        &label,
-    );
+    pub(crate) scale: f32,
 }
 
 pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaintCtx<'_>) {
@@ -292,12 +31,13 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
     let accent = ctx.accent;
     let interaction = ctx.interaction;
     let c = layout.content;
+    let s = clamp_scale_factor(ctx.scale);
     if c.width == 0 || c.height == 0 {
         return;
     }
     if state.find_bar.open {
         crate::chrome_find_bar::draw_find_bar_and_highlights(
-            buf, cw, ch, state, c, palette, accent,
+            buf, cw, ch, state, c, palette, accent, s,
         );
     }
     if let Some(dock) = layout.devtools_dock {
@@ -310,10 +50,11 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
             &state.devtools,
             palette,
             accent,
+            s,
         );
     }
     if state.command_palette.open {
-        draw_command_palette(buf, cw, ch, c, state, palette, accent);
+        draw_command_palette(buf, cw, ch, c, state, palette, accent, s);
     }
     if let Some(glance) = state.glance.as_ref() {
         let w = 520u32.min(c.width.saturating_sub(24).max(1));
@@ -342,20 +83,25 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
             accent,
             true,
             alpha,
+            layout.window_w,
+            layout.window_h,
+            s,
         );
     }
     if state.context_menu.open {
-        crate::context_menu::draw_context_menu(
+        crate::context_menu::draw_context_menu_scaled(
             buf,
             cw,
             ch,
             &state.context_menu,
             state.theme_mode,
             accent,
+            s,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_command_palette(
     buf: &mut [u8],
     cw: u32,
@@ -364,6 +110,7 @@ fn draw_command_palette(
     state: &ShellState,
     palette: &ChromePalette,
     accent: [u8; 4],
+    s: f32,
 ) {
     let w = 440u32.min(content.width.saturating_sub(16).max(1));
     let h = 180u32.min(content.height.saturating_sub(16).max(1));
@@ -384,6 +131,7 @@ fn draw_command_palette(
         height: 36u32.min(card.height.saturating_sub(24)),
     };
     let mut painter = VectorPainter::new(cw, ch);
+    painter.set_scale(s);
     painter.draw_shadow_stack(card, f64::from(POPOVER_RADIUS_PX), 1.0);
     painter.fill_rounded_rect(card, f64::from(POPOVER_RADIUS_PX), palette.overlay_bg);
     painter.stroke_rounded_rect(card, f64::from(POPOVER_RADIUS_PX), 1.25, accent);
@@ -413,14 +161,14 @@ fn draw_command_palette(
     let ty = search
         .y
         .saturating_add(search.height.saturating_sub(GLYPH_H) / 2);
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        search.x.saturating_add(30),
-        ty,
-        search.width.saturating_sub(40),
-        1,
+        scale_u32(search.x.saturating_add(30), s),
+        scale_u32(ty, s),
+        scale_u32(search.width.saturating_sub(40), s),
+        s,
         color,
         &label,
     );
@@ -436,21 +184,25 @@ fn draw_devtools_dock(
     devtools: &DevToolsState,
     palette: &ChromePalette,
     accent: [u8; 4],
+    s: f32,
 ) {
     if dock.width == 0 || dock.height == 0 {
         return;
     }
-    fill_rect(buf, cw, ch, dock, palette.omnibox_bg);
+    fill_rect(buf, cw, ch, scale_rect(dock, s), palette.omnibox_bg);
     fill_rect(
         buf,
         cw,
         ch,
-        PixelRect {
-            x: dock.x,
-            y: dock.y,
-            width: dock.width,
-            height: 1,
-        },
+        scale_rect(
+            PixelRect {
+                x: dock.x,
+                y: dock.y,
+                width: dock.width,
+                height: 1,
+            },
+            s,
+        ),
         palette.divider,
     );
     let tab_bar_h = 30u32.min(dock.height);
@@ -458,12 +210,15 @@ fn draw_devtools_dock(
         buf,
         cw,
         ch,
-        PixelRect {
-            x: dock.x,
-            y: dock.y.saturating_add(tab_bar_h.saturating_sub(1)),
-            width: dock.width,
-            height: 1,
-        },
+        scale_rect(
+            PixelRect {
+                x: dock.x,
+                y: dock.y.saturating_add(tab_bar_h.saturating_sub(1)),
+                width: dock.width,
+                height: 1,
+            },
+            s,
+        ),
         palette.divider,
     );
 
@@ -475,14 +230,14 @@ fn draw_devtools_dock(
         } else {
             palette.text_muted
         };
-        draw_text_rgba(
+        draw_text_rgba_scaled(
             buf,
             cw,
             ch,
-            rect.x.saturating_add(6),
-            ty,
-            rect.width.saturating_sub(8),
-            1,
+            scale_u32(rect.x.saturating_add(6), s),
+            scale_u32(ty, s),
+            scale_u32(rect.width.saturating_sub(8), s),
+            s,
             color,
             tab.label(),
         );
@@ -491,19 +246,23 @@ fn draw_devtools_dock(
                 buf,
                 cw,
                 ch,
-                PixelRect {
-                    x: rect.x,
-                    y: dock.y.saturating_add(tab_bar_h.saturating_sub(3)),
-                    width: rect.width,
-                    height: 3.min(tab_bar_h),
-                },
+                scale_rect(
+                    PixelRect {
+                        x: rect.x,
+                        y: dock.y.saturating_add(tab_bar_h.saturating_sub(3)),
+                        width: rect.width,
+                        height: 3.min(tab_bar_h),
+                    },
+                    s,
+                ),
                 accent,
             );
         }
     }
-    draw_devtools_rows(buf, cw, ch, dock, tab_bar_h, devtools, palette);
+    draw_devtools_rows(buf, cw, ch, dock, tab_bar_h, devtools, palette, s);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_devtools_rows(
     buf: &mut [u8],
     cw: u32,
@@ -512,6 +271,7 @@ fn draw_devtools_rows(
     tab_bar_h: u32,
     devtools: &DevToolsState,
     palette: &ChromePalette,
+    s: f32,
 ) {
     let body_y = dock.y.saturating_add(tab_bar_h).saturating_add(4);
     let footer_h = 22u32;
@@ -534,7 +294,17 @@ fn draw_devtools_rows(
         if ry.saturating_add(GLYPH_H) > footer_y {
             break;
         }
-        draw_text_rgba(buf, cw, ch, text_x, ry, text_w, 1, palette.text, line);
+        draw_text_rgba_scaled(
+            buf,
+            cw,
+            ch,
+            scale_u32(text_x, s),
+            scale_u32(ry, s),
+            scale_u32(text_w, s),
+            s,
+            palette.text,
+            line,
+        );
         shown = shown.saturating_add(1);
     }
 
@@ -546,14 +316,14 @@ fn draw_devtools_rows(
         format!("showing {first}-{last} of {total}")
     };
     let fy = footer_y.saturating_add(footer_h.saturating_sub(GLYPH_H) / 2);
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        text_x,
-        fy,
-        text_w,
-        1,
+        scale_u32(text_x, s),
+        scale_u32(fy, s),
+        scale_u32(text_w, s),
+        s,
         palette.text_muted,
         &footer_label,
     );
@@ -572,13 +342,17 @@ fn draw_rounded_overlay_card(
     border_color: [u8; 4],
     with_veil: bool,
     veil_alpha: f32,
+    logical_w: u32,
+    logical_h: u32,
+    s: f32,
 ) {
     if card.width == 0 || card.height == 0 {
         return;
     }
     let mut painter = VectorPainter::new(cw, ch);
+    painter.set_scale(s);
     if with_veil {
-        painter.draw_backdrop_veil(cw, ch, veil_alpha);
+        painter.draw_backdrop_veil(logical_w, logical_h, veil_alpha);
     }
     painter.draw_shadow_stack(card, radius, 0.85);
     painter.fill_rounded_rect(card, radius, palette.overlay_bg);
@@ -600,14 +374,14 @@ fn draw_rounded_overlay_card(
     let text_y = card
         .y
         .saturating_add(card.height.saturating_sub(GLYPH_H) / 2);
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        card.x.saturating_add(text_offset),
-        text_y,
-        card.width.saturating_sub(text_offset.saturating_add(10)),
-        1,
+        scale_u32(card.x.saturating_add(text_offset), s),
+        scale_u32(text_y, s),
+        scale_u32(card.width.saturating_sub(text_offset.saturating_add(10)), s),
+        s,
         palette.text,
         title,
     );
@@ -619,6 +393,7 @@ pub(crate) fn paint_brand_header_vector(
     layout: &ChromeLayout,
     palette: &ChromePalette,
     interaction: &UiInteractionState,
+    s: f32,
 ) {
     if state.sidebar_mode == SidebarMode::VerticalExpanded
         && let Some(sb) = layout.sidebar
@@ -627,9 +402,9 @@ pub(crate) fn paint_brand_header_vector(
     {
         draw_browsr_logo(
             painter,
-            f64::from(sb.x.saturating_add(22)),
-            f64::from(sb.y.saturating_add(22)),
-            24.0,
+            scale_f64(f64::from(sb.x.saturating_add(22)), s),
+            scale_f64(f64::from(sb.y.saturating_add(22)), s),
+            scale_f64(24.0, s),
         );
     }
     paint_icon_button_vector(
@@ -639,9 +414,11 @@ pub(crate) fn paint_brand_header_vector(
         ChromeIcon::NewTab,
         palette,
         interaction,
+        s,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_brand_header_label(
     buf: &mut [u8],
     cw: u32,
@@ -649,26 +426,28 @@ pub(crate) fn draw_brand_header_label(
     state: &ShellState,
     layout: &ChromeLayout,
     palette: &ChromePalette,
+    s: f32,
 ) {
     if state.sidebar_mode == SidebarMode::VerticalExpanded
         && let Some(sb) = layout.sidebar
         && sb.width >= 120
         && sb.height >= 40
     {
-        draw_text_rgba(
+        draw_text_rgba_scaled(
             buf,
             cw,
             ch,
-            sb.x.saturating_add(40),
-            sb.y.saturating_add(16),
-            sb.width.saturating_sub(82),
-            2,
+            scale_u32(sb.x.saturating_add(40), s),
+            scale_u32(sb.y.saturating_add(16), s),
+            scale_u32(sb.width.saturating_sub(82), s),
+            2.0 * s,
             palette.text,
             "Browsr",
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_icon_button_vector(
     painter: &mut VectorPainter,
     rect: PixelRect,
@@ -676,6 +455,7 @@ pub(crate) fn paint_icon_button_vector(
     icon: ChromeIcon,
     palette: &ChromePalette,
     interaction: &UiInteractionState,
+    s: f32,
 ) {
     if rect.width == 0 || rect.height == 0 {
         return;
@@ -687,15 +467,16 @@ pub(crate) fn paint_icon_button_vector(
     } else {
         palette.input_bg
     };
-    painter.fill_rounded_rect(rect, 8.0, bg);
-    painter.stroke_rounded_rect(rect, 8.0, 1.0, palette.divider);
+    let pr = scale_rect(rect, s);
+    painter.fill_rounded_rect(pr, scale_f64(8.0, s), bg);
+    painter.stroke_rounded_rect(pr, scale_f64(8.0, s), scale_f64(1.0, s), palette.divider);
     draw_icon(
         painter,
         icon,
-        f64::from(rect.x) + f64::from(rect.width) * 0.5,
-        f64::from(rect.y) + f64::from(rect.height) * 0.5,
-        13.0,
-        1.5,
+        f64::from(pr.x) + f64::from(pr.width) * 0.5,
+        f64::from(pr.y) + f64::from(pr.height) * 0.5,
+        scale_f64(13.0, s),
+        scale_f64(1.5, s),
         palette.text_muted,
     );
 }
@@ -704,12 +485,17 @@ pub(crate) fn paint_takeover_pill_vector(
     painter: &mut VectorPainter,
     banner: PixelRect,
     palette: &ChromePalette,
+    s: f32,
 ) {
     if banner.width < 120 || banner.height < 16 {
         return;
     }
-    let pill = takeover_pill_rect(banner);
-    painter.fill_rounded_rect(pill, f64::from(BANNER_RADIUS_PX), palette.banner_pill_bg);
+    let pill = scale_rect(takeover_pill_rect(banner), s);
+    painter.fill_rounded_rect(
+        pill,
+        scale_f64(f64::from(BANNER_RADIUS_PX), s),
+        palette.banner_pill_bg,
+    );
 }
 
 pub(crate) fn draw_takeover_labels(
@@ -718,6 +504,7 @@ pub(crate) fn draw_takeover_labels(
     ch: u32,
     banner: PixelRect,
     palette: &ChromePalette,
+    s: f32,
 ) {
     let text_y = banner
         .y
@@ -727,14 +514,14 @@ pub(crate) fn draw_takeover_labels(
     } else {
         banner.width.saturating_sub(24)
     };
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         cw,
         ch,
-        banner.x.saturating_add(12),
-        text_y,
-        max_w,
-        1,
+        scale_u32(banner.x.saturating_add(12), s),
+        scale_u32(text_y, s),
+        scale_u32(max_w, s),
+        s,
         palette.banner_text,
         "AGENT ACTIVE",
     );
@@ -743,14 +530,14 @@ pub(crate) fn draw_takeover_labels(
         let py = pill
             .y
             .saturating_add(pill.height.saturating_sub(GLYPH_H) / 2);
-        draw_text_rgba(
+        draw_text_rgba_scaled(
             buf,
             cw,
             ch,
-            pill.x.saturating_add(12),
-            py,
-            pill.width.saturating_sub(20),
-            1,
+            scale_u32(pill.x.saturating_add(12), s),
+            scale_u32(py, s),
+            scale_u32(pill.width.saturating_sub(20), s),
+            s,
             palette.text,
             "Take over",
         );

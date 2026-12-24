@@ -6,9 +6,9 @@ use std::time::Instant;
 use axp_browser_proto::{PermissionDecision, PermissionKind, ShellControlCommand};
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba};
+use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
 use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
+use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::model::ShellState;
 
 const PERMISSION_BAR_H: u32 = 36;
@@ -270,14 +270,17 @@ pub(crate) fn paint_permission_infobar(
 }
 
 /// Draw text labels inside the active tab's permission infobar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_permission_infobar_labels(
     buf: &mut [u8],
     width: u32,
     height: u32,
+    logical_w: u32,
     state: &ShellState,
     top_y: f32,
     palette: &ChromePalette,
     now_ms: u64,
+    s: f32,
 ) {
     let Some(tab_id) = state.active_tab().map(|t| t.tab_id) else {
         return;
@@ -285,20 +288,20 @@ pub(crate) fn paint_permission_infobar_labels(
     let Some(prompt) = state.permissions.active_for_tab(tab_id) else {
         return;
     };
-    let bar = permission_infobar_rect(width, top_y);
+    let bar = permission_infobar_rect(logical_w, top_y);
     if bar.width == 0 {
         return;
     }
     let text_y = bar.y + (bar.height.saturating_sub(GLYPH_H)) / 2;
     let label = format!("{} requests {:?}", prompt.origin, prompt.kind);
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         width,
         height,
-        bar.x + 12,
-        text_y,
-        bar.width.saturating_sub(260),
-        1,
+        scale_u32(bar.x + 12, s),
+        scale_u32(text_y, s),
+        scale_u32(bar.width.saturating_sub(260), s),
+        s,
         palette.text,
         &label,
     );
@@ -316,36 +319,36 @@ pub(crate) fn paint_permission_infobar_labels(
     } else {
         palette.text_muted
     };
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         width,
         height,
-        allow.x + 12,
-        btn_y,
-        allow.width,
-        1,
+        scale_u32(allow.x + 12, s),
+        scale_u32(btn_y, s),
+        scale_u32(allow.width, s),
+        s,
         allow_fg,
         "Allow",
     );
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         width,
         height,
-        allow_once.x + 8,
-        btn_y,
-        allow_once.width,
-        1,
+        scale_u32(allow_once.x + 8, s),
+        scale_u32(btn_y, s),
+        scale_u32(allow_once.width, s),
+        s,
         once_fg,
         "Allow Once",
     );
-    draw_text_rgba(
+    draw_text_rgba_scaled(
         buf,
         width,
         height,
-        block.x + 12,
-        btn_y,
-        block.width,
-        1,
+        scale_u32(block.x + 12, s),
+        scale_u32(btn_y, s),
+        scale_u32(block.width, s),
+        s,
         palette.text,
         "Block",
     );
@@ -485,6 +488,7 @@ pub(crate) fn paint_status_banners(
 }
 
 /// Draw text labels for compact status pills.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_status_banner_labels(
     buf: &mut [u8],
     width: u32,
@@ -492,6 +496,7 @@ pub(crate) fn paint_status_banner_labels(
     state: &ShellState,
     top_y: f32,
     palette: &ChromePalette,
+    s: f32,
 ) {
     let mut y = if top_y.is_finite() && top_y >= 0.0 {
         (top_y as u32).saturating_add(6)
@@ -501,14 +506,14 @@ pub(crate) fn paint_status_banner_labels(
     if let Some((version, _)) = state.update_ready.as_ref() {
         let msg = format!("Update v{version} ready — restart to apply");
         let text_y = y + (STATUS_PILL_H.saturating_sub(GLYPH_H)) / 2;
-        draw_text_rgba(
+        draw_text_rgba_scaled(
             buf,
             width,
             height,
-            22,
-            text_y,
-            240,
-            1,
+            scale_u32(22, s),
+            scale_u32(text_y, s),
+            scale_u32(240, s),
+            s,
             [255, 255, 255, 255],
             &msg,
         );
@@ -516,14 +521,14 @@ pub(crate) fn paint_status_banner_labels(
     }
     if state.autoplay_blocked.is_some() {
         let text_y = y + (STATUS_PILL_H.saturating_sub(GLYPH_H)) / 2;
-        draw_text_rgba(
+        draw_text_rgba_scaled(
             buf,
             width,
             height,
-            22,
-            text_y,
-            130,
-            1,
+            scale_u32(22, s),
+            scale_u32(text_y, s),
+            scale_u32(130, s),
+            s,
             palette.banner_text,
             "Autoplay blocked",
         );
@@ -531,6 +536,7 @@ pub(crate) fn paint_status_banner_labels(
 }
 
 /// Paint permission infobar and status banners when active on the current frame.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_permission_and_status_bars(
     buf: &mut [u8],
     width: u32,
@@ -539,6 +545,7 @@ pub(crate) fn draw_permission_and_status_bars(
     top_y: f32,
     palette: &ChromePalette,
     accent: [u8; 4],
+    scale: f32,
 ) {
     let has_perm = state
         .active_tab()
@@ -547,14 +554,27 @@ pub(crate) fn draw_permission_and_status_bars(
     if !has_perm && !has_banner {
         return;
     }
+    let s = clamp_scale_factor(scale);
+    let logical_w = (width as f32 / s).round().max(1.0) as u32;
     let now_ms = monotonic_now_ms();
     let mut bar_vec = VectorPainter::new(width, height);
-    paint_permission_infobar(&mut bar_vec, state, width, top_y, palette, accent, now_ms);
+    bar_vec.set_scale(s);
+    paint_permission_infobar(
+        &mut bar_vec,
+        state,
+        logical_w,
+        top_y,
+        palette,
+        accent,
+        now_ms,
+    );
     let banner_y = if has_perm { top_y + 42.0 } else { top_y };
-    paint_status_banners(&mut bar_vec, state, width, banner_y, palette, accent);
+    paint_status_banners(&mut bar_vec, state, logical_w, banner_y, palette, accent);
     bar_vec.render_into_rgba(buf, width, height);
-    paint_permission_infobar_labels(buf, width, height, state, top_y, palette, now_ms);
-    paint_status_banner_labels(buf, width, height, state, banner_y, palette);
+    paint_permission_infobar_labels(
+        buf, width, height, logical_w, state, top_y, palette, now_ms, s,
+    );
+    paint_status_banner_labels(buf, width, height, state, banner_y, palette, s);
 }
 
 /// Handle a left click against the active permission infobar.

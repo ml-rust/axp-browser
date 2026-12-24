@@ -124,6 +124,49 @@ mod tests {
         [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
     }
 
+    fn assert_sidebar_mode_layout(state: &mut ShellState, mode: SidebarMode) {
+        state.sidebar_mode = mode;
+        let layout = compute_chrome_layout(state, 1024, 700);
+        assert!(!rects_overlap(layout.accent_rail, layout.omnibox));
+        assert!(!rects_overlap(layout.accent_rail, layout.content));
+        assert!(!rects_overlap(layout.omnibox, layout.content));
+        if let Some(sb) = layout.sidebar {
+            assert!(!rects_overlap(layout.accent_rail, sb));
+            assert!(!rects_overlap(sb, layout.omnibox));
+            assert!(!rects_overlap(sb, layout.content));
+        }
+        for (_, tab_rect) in &layout.tab_rects {
+            assert!(!rects_overlap(*tab_rect, layout.omnibox));
+            assert!(!rects_overlap(*tab_rect, layout.content));
+        }
+        match mode {
+            SidebarMode::AutoHide => {
+                assert!(layout.sidebar.is_none());
+                assert!(layout.top_tab_strip.is_none());
+                assert!(layout.tab_rects.is_empty());
+            }
+            SidebarMode::TopTabStrip => {
+                assert!(layout.sidebar.is_none());
+                assert!(layout.top_tab_strip.is_some());
+                assert_eq!(layout.accent_rail.width, 0);
+                assert_eq!(layout.content.x, axp_browser_ui::CANVAS_INSET_PX);
+                assert_eq!(
+                    layout.content.y,
+                    layout.omnibox.y + layout.omnibox.height + axp_browser_ui::CANVAS_INSET_PX
+                );
+                assert_eq!(
+                    layout.content.width,
+                    1024 - axp_browser_ui::CANVAS_INSET_PX * 2
+                );
+                assert_eq!(layout.tab_rects.len(), 2);
+            }
+            SidebarMode::VerticalExpanded | SidebarMode::VerticalCompact => {
+                assert!(layout.sidebar.is_some());
+                assert_eq!(layout.tab_rects.len(), 2);
+            }
+        }
+    }
+
     #[test]
     fn all_sidebar_modes_compute_non_overlapping_regions() {
         let mut state = ShellState::new("default", Some("https://example.com"));
@@ -141,34 +184,7 @@ mod tests {
             SidebarMode::TopTabStrip,
             SidebarMode::AutoHide,
         ] {
-            state.sidebar_mode = mode;
-            let layout = compute_chrome_layout(&state, 1024, 700);
-            assert!(!rects_overlap(layout.accent_rail, layout.omnibox));
-            assert!(!rects_overlap(layout.accent_rail, layout.content));
-            assert!(!rects_overlap(layout.omnibox, layout.content));
-            if let Some(sb) = layout.sidebar {
-                assert!(!rects_overlap(layout.accent_rail, sb));
-                assert!(!rects_overlap(sb, layout.omnibox));
-                assert!(!rects_overlap(sb, layout.content));
-            }
-            for (_, tab_rect) in &layout.tab_rects {
-                assert!(!rects_overlap(*tab_rect, layout.omnibox));
-                assert!(!rects_overlap(*tab_rect, layout.content));
-            }
-            if mode == SidebarMode::AutoHide {
-                assert!(layout.sidebar.is_none());
-                assert!(layout.top_tab_strip.is_none());
-                assert!(layout.tab_rects.is_empty());
-            } else if mode == SidebarMode::TopTabStrip {
-                assert!(layout.sidebar.is_none());
-                assert!(layout.top_tab_strip.is_some());
-                assert_eq!(layout.accent_rail.width, 0);
-                assert_eq!(layout.content.width, 1024);
-                assert_eq!(layout.tab_rects.len(), 2);
-            } else {
-                assert!(layout.sidebar.is_some());
-                assert_eq!(layout.tab_rects.len(), 2);
-            }
+            assert_sidebar_mode_layout(&mut state, mode);
         }
     }
 
@@ -278,7 +294,7 @@ mod tests {
             [204, 134, 24, 255]
         );
         assert_eq!(
-            sample_pixel(&rgba, 640, layout.content.x + 16, layout.content.y + 16),
+            sample_pixel(&rgba, 640, layout.content.x + 16, layout.content.y + 4),
             [200, 40, 220, 255]
         );
 

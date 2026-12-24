@@ -24,7 +24,7 @@ pub use input::{
     ImePhase, UiInputEvent, UiKeyEvent, UiModifiers, UiPointerButton, UiPointerEvent, UiScrollUnit,
     route_pointer_hit,
 };
-pub use layout::{compute_chrome_layout, hit_test_chrome};
+pub use layout::{CANVAS_INSET_PX, compute_chrome_layout, hit_test_chrome};
 pub use layout_types::{
     ChromeHitTarget, ChromeLayout, DevToolsTab, LayoutInput, PixelRect, ProfileRowInput,
     SidebarMode, TabLayoutItem,

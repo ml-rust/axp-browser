@@ -5,10 +5,12 @@ use axp_browser_proto::{
 };
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba};
+use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, fill_rect, lerp_rgba};
+use crate::chrome_vector::{
+    VectorPainter, clamp_scale_factor, fill_rect, lerp_rgba, scale_rect, scale_u32,
+};
 use crate::model::ShellState;
 
 use super::actions::InternalHitTarget;
@@ -25,7 +27,8 @@ const CARD_RADIUS: f64 = 12.0;
 const SMALL_RADIUS: f64 = 8.0;
 const RAIL_W: u32 = 200;
 
-/// Render the active `browsr://` screen inside `content_rect`.
+/// Render the active `browsr://` screen inside logical `content_rect`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_internal_page(
     buf: &mut [u8],
     cw: u32,
@@ -34,12 +37,15 @@ pub(crate) fn render_internal_page(
     content_rect: PixelRect,
     palette: &ChromePalette,
     accent: [u8; 4],
+    scale: f32,
 ) {
     let Some(url) = state.active_tab().map(|t| t.url.as_str()) else {
         return;
     };
-    fill_rect(buf, cw, ch, content_rect, palette.bg);
+    let s = clamp_scale_factor(scale);
+    fill_rect(buf, cw, ch, scale_rect(content_rect, s), palette.bg);
     let mut painter = VectorPainter::new(cw, ch);
+    painter.set_scale(s);
     let mut scene = PageScene::new();
 
     if url == WELCOME_URL {
@@ -74,8 +80,16 @@ pub(crate) fn render_internal_page(
 
     painter.render_into_rgba(buf, cw, ch);
     for op in scene.labels {
-        draw_text_rgba(
-            buf, cw, ch, op.x, op.y, op.max_w, op.scale, op.color, &op.text,
+        draw_text_rgba_scaled(
+            buf,
+            cw,
+            ch,
+            scale_u32(op.x, s),
+            scale_u32(op.y, s),
+            scale_u32(op.max_w, s),
+            op.scale.max(1) as f32 * s,
+            op.color,
+            &op.text,
         );
     }
 }
@@ -182,7 +196,7 @@ fn build_settings_nav_rail(
         p.fill_rounded_rect_f64(div_x, ry, 1.0, rh, 0.0, palette.divider);
     }
 
-    let mut ry = rail.y.saturating_add(20);
+    let mut ry = rail.y.saturating_add(24);
     scene.text(
         rail.x.saturating_add(16),
         ry,
@@ -272,15 +286,7 @@ fn build_appearance_panel(
             palette,
             accent,
         );
-        let tw = (theme.label().len() as u32).saturating_mul(6);
-        scene.text(
-            btn.x.saturating_add(btn.width.saturating_sub(tw) / 2),
-            btn.y.saturating_add(btn.height.saturating_sub(GLYPH_H) / 2),
-            btn.width.saturating_sub(8),
-            1,
-            palette.text,
-            theme.label(),
-        );
+        scene.text_centered(btn, 1, palette.text, theme.label());
         scene.hit(btn, InternalHitTarget::SelectTheme(theme));
     }
     y = y.saturating_add(50);
@@ -327,16 +333,14 @@ fn build_appearance_panel(
     paint_option_card(painter.as_deref_mut(), minus, false, palette, accent);
     paint_option_card(painter.as_deref_mut(), val_rect, false, palette, accent);
     paint_option_card(painter, plus, false, palette, accent);
-    scene.text(minus.x + 14, minus.y + 12, 16, 1, palette.text, "-");
-    scene.text(
-        val_rect.x + 22,
-        val_rect.y + 12,
-        50,
+    scene.text_centered(minus, 1, palette.text, "-");
+    scene.text_centered(
+        val_rect,
         1,
         palette.text,
         format!("{}%", state.settings.clamped_zoom()),
     );
-    scene.text(plus.x + 14, plus.y + 12, 16, 1, palette.text, "+");
+    scene.text_centered(plus, 1, palette.text, "+");
     scene.hit(minus, InternalHitTarget::ZoomOut);
     scene.hit(plus, InternalHitTarget::ZoomIn);
 }
@@ -551,14 +555,7 @@ fn build_blocking_custom_rules(
         text_col,
         display,
     );
-    scene.text(
-        add_rect.x + 22,
-        add_rect.y + 12,
-        40,
-        1,
-        [255, 255, 255, 255],
-        "Add",
-    );
+    scene.text_centered(add_rect, 1, [255, 255, 255, 255], "Add");
     scene.hit(input_rect, InternalHitTarget::FocusCustomRuleInput);
     scene.hit(add_rect, InternalHitTarget::AddCustomRule);
     y = y.saturating_add(40);

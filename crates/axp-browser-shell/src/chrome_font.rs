@@ -117,27 +117,30 @@ pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-/// Draw `text` at `(start_x, start_y)` into an RGBA8 canvas, clipping horizontally at `start_x + max_width` and canvas bounds.
-///
-/// Renders via the embedded vector font (`OrloSans-Regular.ttf`) and falls back to the 5x7 bitmap font when unavailable.
+/// Draw `text` with a floating-point HiDPI scale factor into an RGBA8 canvas.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_text_rgba(
+pub(crate) fn draw_text_rgba_scaled(
     buf: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,
     start_x: u32,
     start_y: u32,
     max_width: u32,
-    scale: u32,
+    scale: f32,
     color: [u8; 4],
     text: &str,
 ) {
-    if crate::chrome_font_vector::draw_text_vector_rgba(
-        buf, canvas_w, canvas_h, start_x, start_y, max_width, scale, color, text,
+    let scale_f = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    if crate::chrome_font_vector::draw_text_vector_rgba_scaled(
+        buf, canvas_w, canvas_h, start_x, start_y, max_width, scale_f, color, text,
     ) {
         return;
     }
-    let s = scale.max(1);
+    let s = (scale_f.round() as u32).max(1);
     let advance = GLYPH_ADVANCE.saturating_mul(s);
     let right_limit = start_x.saturating_add(max_width).min(canvas_w);
     let mut cursor_x = start_x;
