@@ -419,7 +419,9 @@ pub(crate) async fn handle_transfer<A: EngineAdapter + 'static>(
                 return Err(map_net_err(err));
             }
             let receipt = broker.finish_download(transfer_id).map_err(map_net_err)?;
-            state.domain_revs.record_transfer_committed();
+            state
+                .domain_revs
+                .record_transfer_committed(receipt.transfer_id.clone());
             let rev = state.next_rev();
             state.notify_state_changed(TRANSFERS_URI, rev);
             InProcessOutput::json(&json!({

@@ -392,6 +392,7 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 let (total_count, committed_count, staged_count, cancelled_count) =
                     self.state.domain_revs.transfer_counts();
                 Some(json!({
+                    "transfers": self.state.domain_revs.committed_transfer_ids(),
                     "total_count": total_count,
                     "committed_count": committed_count,
                     "staged_count": staged_count,

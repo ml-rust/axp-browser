@@ -491,7 +491,7 @@
       "predicates": [
         {
           "uri": "state://browser/permissions",
-          "pointer": "/total_count",
+          "pointer": "/permissions",
           "op": "changed_from_before"
         }
       ]
@@ -516,7 +516,7 @@
       "predicates": [
         {
           "uri": "state://browser/permissions",
-          "pointer": "/total_count",
+          "pointer": "/permissions",
           "op": "changed_from_before"
         }
       ]
@@ -824,7 +824,7 @@
       "predicates": [
         {
           "uri": "state://browser/transfers",
-          "pointer": "/committed_count",
+          "pointer": "/transfers",
           "op": "changed_from_before"
         }
       ]
@@ -850,7 +850,7 @@
       "predicates": [
         {
           "uri": "state://browser/cookies",
-          "pointer": "/total_count",
+          "pointer": "/cookies",
           "op": "changed_from_before"
         }
       ]
@@ -961,7 +961,7 @@
       "predicates": [
         {
           "uri": "state://browser/history",
-          "pointer": "/total_count",
+          "pointer": "/entries",
           "op": "changed_from_before"
         }
       ]
@@ -986,7 +986,7 @@
       "predicates": [
         {
           "uri": "state://browser/downloads",
-          "pointer": "/total_count",
+          "pointer": "/downloads",
           "op": "changed_from_before"
         }
       ]
@@ -1010,7 +1010,7 @@
       "predicates": [
         {
           "uri": "state://browser/profiles",
-          "pointer": "/total_count",
+          "pointer": "/profiles",
           "op": "changed_from_before"
         }
       ]
@@ -1035,7 +1035,7 @@
       "predicates": [
         {
           "uri": "state://browser/tab_groups",
-          "pointer": "/total_count",
+          "pointer": "/tab_groups",
           "op": "changed_from_before"
         }
       ]
@@ -1059,7 +1059,7 @@
       "predicates": [
         {
           "uri": "state://browser/workspaces",
-          "pointer": "/total_count",
+          "pointer": "/workspaces",
           "op": "changed_from_before"
         }
       ]
@@ -1085,7 +1085,7 @@
       "predicates": [
         {
           "uri": "state://browser/cookies",
-          "pointer": "/total_count",
+          "pointer": "/cookies",
           "op": "changed_from_before"
         }
       ]
@@ -1112,7 +1112,7 @@
       "predicates": [
         {
           "uri": "state://browser/credentials",
-          "pointer": "/total_count",
+          "pointer": "/accounts",
           "op": "changed_from_before"
         }
       ]
@@ -1138,7 +1138,7 @@
       "predicates": [
         {
           "uri": "state://browser/prompts",
-          "pointer": "/pending_count",
+          "pointer": "/prompts",
           "op": "changed_from_before"
         }
       ]
@@ -1162,7 +1162,7 @@
       "predicates": [
         {
           "uri": "state://browser/prompts",
-          "pointer": "/resolved_count",
+          "pointer": "/prompts",
           "op": "changed_from_before"
         }
       ]
@@ -1185,7 +1185,7 @@
       "predicates": [
         {
           "uri": "state://browser/sync",
-          "pointer": "/pushed_segment_count",
+          "pointer": "/persisted_segments",
           "op": "changed_from_before"
         }
       ]
@@ -1212,7 +1212,7 @@
       "predicates": [
         {
           "uri": "state://browser/recovery",
-          "pointer": "/crash_count",
+          "pointer": "/crashes",
           "op": "changed_from_before"
         }
       ]
@@ -1235,7 +1235,7 @@
       "predicates": [
         {
           "uri": "state://browser/recovery",
-          "pointer": "/crash_count",
+          "pointer": "/crashes",
           "op": "changed_from_before"
         }
       ]

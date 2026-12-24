@@ -74,8 +74,10 @@ pub struct SyncStatusSummary {
     pub device_id: Option<String>,
     /// Highest local segment sequence emitted by this device.
     pub local_seq: u64,
-    /// Number of encrypted CRDT segments pushed by this device.
-    pub pushed_segment_count: u64,
+    /// Sorted filenames of persisted encrypted `.seg` files on disk for this profile.
+    pub persisted_segments: Vec<String>,
+    /// SHA-256 manifest digest (`sha256:<64-lowercase-hex>`) over sorted persisted segments.
+    pub manifest_sha256: Option<String>,
     /// Highest `OrSet` tag counter emitted by this device.
     pub tag_counter: u64,
     /// Number of distinct remote devices tracked in pulled cursors.
@@ -285,6 +287,18 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
 
     /// Return live status for the host's [`axp_browser_sync::SyncEngine`].
     pub fn sync_status(&self) -> Result<SyncStatusSummary, HostError> {
+        let inactive = |feature_enabled: bool, mode: &str| SyncStatusSummary {
+            feature_enabled,
+            configured: false,
+            mode: mode.to_owned(),
+            profile_id: None,
+            device_id: None,
+            local_seq: 0,
+            persisted_segments: Vec::new(),
+            manifest_sha256: None,
+            tag_counter: 0,
+            tracked_devices: 0,
+        };
         #[cfg(feature = "sync")]
         {
             let guard = self
@@ -294,48 +308,37 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
                 .lock()
                 .map_err(|_| HostError::Server("sync lock poisoned".to_owned()))?;
             let Some(engine) = guard.as_ref() else {
-                return Ok(SyncStatusSummary {
-                    feature_enabled: true,
-                    configured: false,
-                    mode: "unconfigured".to_owned(),
-                    profile_id: None,
-                    device_id: None,
-                    local_seq: 0,
-                    pushed_segment_count: 0,
-                    tag_counter: 0,
-                    tracked_devices: 0,
-                });
+                return Ok(inactive(true, "unconfigured"));
             };
             let cp = engine.checkpoint();
             let mode = match engine.mode() {
                 axp_browser_sync::SyncMode::Disabled => "disabled",
                 axp_browser_sync::SyncMode::Enabled => "enabled",
             };
+            let backend = engine.backend();
+            let profile = engine.profile_id();
+            let persisted_segments = backend
+                .list_persisted_segments(profile)
+                .map_err(|err| HostError::Server(err.to_string()))?;
+            let manifest_sha256 = backend
+                .manifest_sha256(profile)
+                .map_err(|err| HostError::Server(err.to_string()))?;
             Ok(SyncStatusSummary {
                 feature_enabled: true,
                 configured: true,
                 mode: mode.to_owned(),
-                profile_id: Some(engine.profile_id().to_owned()),
+                profile_id: Some(profile.to_owned()),
                 device_id: Some(engine.device_id().to_owned()),
                 local_seq: cp.local_seq,
-                pushed_segment_count: cp.local_seq,
+                persisted_segments,
+                manifest_sha256,
                 tag_counter: cp.tag_counter,
                 tracked_devices: cp.pulled_by_device.len(),
             })
         }
         #[cfg(not(feature = "sync"))]
         {
-            Ok(SyncStatusSummary {
-                feature_enabled: false,
-                configured: false,
-                mode: "feature_disabled".to_owned(),
-                profile_id: None,
-                device_id: None,
-                local_seq: 0,
-                pushed_segment_count: 0,
-                tag_counter: 0,
-                tracked_devices: 0,
-            })
+            Ok(inactive(false, "feature_disabled"))
         }
     }
 

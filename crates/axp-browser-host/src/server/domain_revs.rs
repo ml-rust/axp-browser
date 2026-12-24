@@ -35,6 +35,7 @@ pub(crate) struct DomainRevTracker {
     transfers_committed_count: AtomicU64,
     transfers_staged_count: AtomicU64,
     transfers_cancelled_count: AtomicU64,
+    committed_transfer_ids: Mutex<Vec<String>>,
     prompts_resolved_count: AtomicU64,
     events_tx: broadcast::Sender<HostStateEvent>,
 }
@@ -57,6 +58,7 @@ impl DomainRevTracker {
             transfers_committed_count: AtomicU64::new(0),
             transfers_staged_count: AtomicU64::new(0),
             transfers_cancelled_count: AtomicU64::new(0),
+            committed_transfer_ids: Mutex::new(Vec::new()),
             prompts_resolved_count: AtomicU64::new(0),
             events_tx: broadcast::channel(STATE_EVENT_CHANNEL_CAP).0,
         }
@@ -101,11 +103,23 @@ impl DomainRevTracker {
             .unwrap_or(self.baseline)
     }
 
-    /// Increment committed transfer counters.
-    pub(crate) fn record_transfer_committed(&self) {
+    /// Increment committed transfer counters and record `transfer_id`.
+    pub(crate) fn record_transfer_committed(&self, transfer_id: String) {
         self.transfers_total_count.fetch_add(1, Ordering::AcqRel);
         self.transfers_committed_count
             .fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.committed_transfer_ids.lock() {
+            guard.push(transfer_id);
+        }
+    }
+
+    /// Return committed transfer IDs recorded on this host.
+    #[must_use]
+    pub(crate) fn committed_transfer_ids(&self) -> Vec<String> {
+        self.committed_transfer_ids
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Increment staged/checked-upload transfer counters.
