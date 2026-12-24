@@ -82,6 +82,7 @@ impl ShellState {
             ai_drawer: AiDrawerState::new(),
             sync_ui: SyncSettingsUiState::default(),
             context_menu: ContextMenuState::default(),
+            popovers: crate::popovers::PopoverStack::new(),
             permissions: PermissionQueue::new(),
             autoplay_blocked: None,
             stored_permissions: Vec::new(),

@@ -337,6 +337,46 @@ fn paint_content_and_overlays(
         ctx.accent,
         s,
     );
+    paint_active_popover(buf, phys_w, phys_h, ctx);
+}
+
+fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayPaintCtx<'_>) {
+    let layout = ctx.layout;
+    if ctx.state.popovers.is_open()
+        && let Some(active_id) = ctx.state.popovers.active_id()
+        && let Some(spec) = crate::popovers::menu_spec(active_id)
+    {
+        let anchor_rect = if layout.omnibox.width > 0 && layout.omnibox.height > 0 {
+            layout.omnibox
+        } else {
+            layout.content
+        };
+        let anchor = crate::popovers::PopoverAnchor {
+            x: anchor_rect.x,
+            y: anchor_rect.y,
+            w: anchor_rect.width,
+            h: anchor_rect.height,
+        };
+        let (pop_w, pop_h) = crate::popovers::measure_menu(&spec);
+        let rect = crate::popovers::position_popover(
+            anchor,
+            pop_w,
+            pop_h,
+            layout.window_w,
+            layout.window_h,
+            false,
+        );
+        crate::popovers::paint_popover_menu(
+            buf,
+            phys_w,
+            phys_h,
+            rect,
+            ctx.scale,
+            &spec,
+            ctx.state.popovers.selected_idx(),
+            ctx.palette,
+        );
+    }
 }
 
 fn paint_chrome_containers(

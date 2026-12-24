@@ -402,6 +402,8 @@ pub struct ShellState {
     pub sync_ui: SyncSettingsUiState,
     /// Right-click context menu overlay state.
     pub context_menu: ContextMenuState,
+    /// Active popover menu and nested submenu stack.
+    pub popovers: crate::popovers::PopoverStack,
     /// Pending human permission prompt queue across tabs.
     pub permissions: PermissionQueue,
     /// Most recent blocked autoplay notification `(tab_id, top_site, origin)`.
@@ -499,6 +501,7 @@ impl ShellState {
             ai_drawer: AiDrawerState::new(),
             sync_ui: SyncSettingsUiState::default(),
             context_menu: ContextMenuState::default(),
+            popovers: crate::popovers::PopoverStack::new(),
             permissions: PermissionQueue::new(),
             autoplay_blocked: None,
             stored_permissions: Vec::new(),
@@ -679,6 +682,7 @@ impl ShellState {
                 }
             }
             self.context_menu.close();
+            self.popovers.dismiss_all();
             self.command_palette.open = false;
             self.command_palette.query.clear();
             self.command_palette.selected_index = 0;

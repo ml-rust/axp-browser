@@ -2,9 +2,12 @@
 
 mod actions;
 mod diagnostics_pages;
+mod library_pages;
 mod managers;
 mod privacy_panel;
 mod render;
+mod settings_pages;
+mod settings_specs;
 mod sync_settings;
 mod welcome;
 mod widgets;
@@ -14,7 +17,14 @@ pub use actions::{
     handle_internal_key, hit_test_internal_page, is_internal_url,
 };
 pub(crate) use actions::{open_or_focus_settings, toggle_theme_mode};
+pub use library_pages::{
+    LIBRARY_ROUTES, LibraryRow, VirtualSlice, build_library_rows, compute_virtual_slice,
+};
 pub(crate) use render::render_internal_page;
+pub use settings_specs::{
+    SETTINGS_ROUTES, SettingControl, SettingsSectionSpec, apply_settings_change,
+    settings_section_spec,
+};
 pub use sync_settings::{
     SYNC_SETTINGS_URL, SettingsSection, SyncBackendOption, SyncSettingsUiState,
 };

@@ -35,6 +35,8 @@ mod model_profile_switcher;
 mod model_sync;
 mod omnibox;
 mod palette;
+mod popover_specs;
+mod popovers;
 mod rendr_bridge;
 mod route_nav;
 mod screenshots;
@@ -90,8 +92,11 @@ pub use gpu_video::{
 };
 pub use interaction::UiInteractionState;
 pub use internal_pages::{
-    InternalHitTarget, SYNC_SETTINGS_URL, SettingsSection, SyncBackendOption, SyncSettingsUiState,
-    apply_internal_action, handle_internal_key, hit_test_internal_page, is_internal_url,
+    InternalHitTarget, LIBRARY_ROUTES, LibraryRow, SETTINGS_ROUTES, SYNC_SETTINGS_URL,
+    SettingControl, SettingsSection, SettingsSectionSpec, SyncBackendOption, SyncSettingsUiState,
+    VirtualSlice, apply_internal_action, apply_settings_change, build_library_rows,
+    compute_virtual_slice, handle_internal_key, hit_test_internal_page, is_internal_url,
+    settings_section_spec,
 };
 pub use model::{
     FindBarState, GlanceModal, OmniboxState, PaneRect, ProfileContainer, ProfileMeta, ShellState,
@@ -102,6 +107,10 @@ pub use omnibox::{
     build_omni_suggestions, classify_omnibox_input,
 };
 pub use palette::{CommandPalette, PaletteEntry};
+pub use popovers::{
+    MenuRowKind, MenuSpec, POPOVER_GAP_PX, POPOVER_MARGIN_PX, POPOVER_MAX_W_PX, POPOVER_MENU_IDS,
+    POPOVER_MIN_W_PX, PopoverAnchor, PopoverStack, SUBMENU_HOVER_MS, menu_spec, position_popover,
+};
 pub use rendr_bridge::{ROOT_LAYER_ID, RendrShellCompositor, TOOLBAR_LAYER_ID, WEB_PANE_LAYER_ID};
 pub use route_nav::{RouteNavState, Scope};
 pub use screenshots::{

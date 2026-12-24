@@ -14,8 +14,11 @@ use crate::chrome_vector::{
 use crate::model::ShellState;
 
 use super::actions::InternalHitTarget;
+use super::library_pages::{LIBRARY_ROUTES, build_library_page_scene};
 use super::managers::build_manager_scene;
 use super::privacy_panel::build_privacy_panel;
+use super::settings_pages::build_settings_route_scene;
+use super::settings_specs::SETTINGS_ROUTES;
 use super::sync_settings::{SYNC_SETTINGS_URL, build_downloads_panel, build_sync_panel};
 use super::welcome::build_welcome_scene;
 use super::widgets::{
@@ -75,7 +78,16 @@ pub(crate) fn render_internal_page(
         palette,
         accent,
     ) {
-        return;
+        let Some(route_id) = url.strip_prefix("browsr://") else {
+            return;
+        };
+        if SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id) {
+            scene = build_settings_route_scene(route_id, state, "", 0, content_rect, palette);
+        } else if LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id) {
+            scene = build_library_page_scene(route_id, state, "", 0, content_rect, palette);
+        } else {
+            return;
+        }
     }
 
     painter.render_into_rgba(buf, cw, ch);

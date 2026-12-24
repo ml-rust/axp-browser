@@ -1,0 +1,642 @@
+//! Popover menu positioning, declarative `map.js` specs, nested stack state, and painting.
+
+use crate::chrome::PixelRect;
+use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
+use crate::chrome_icons::{ChromeIcon, draw_icon};
+use crate::chrome_paint::ChromePalette;
+use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
+use crate::tokens::{ICON_STROKE_PX, RADIUS_CONTROL_PX, RADIUS_PANEL_PX};
+
+/// Separation between an invoking control and its popover menu in logical pixels.
+pub const POPOVER_GAP_PX: u32 = 6;
+
+/// Minimum safe margin from viewport edges when clamping a popover in logical pixels.
+pub const POPOVER_MARGIN_PX: u32 = 8;
+
+/// Deliberate hover delay before opening a nested submenu in milliseconds.
+pub const SUBMENU_HOVER_MS: u32 = 180;
+
+/// Minimum popover menu width in logical pixels.
+pub const POPOVER_MIN_W_PX: u32 = 265;
+
+/// Maximum popover menu width in logical pixels.
+pub const POPOVER_MAX_W_PX: u32 = 296;
+
+const MENU_PAD_PX: u32 = 6;
+const MENU_ROW_H_PX: u32 = 34;
+const MENU_SEP_H_PX: u32 = 9;
+const MENU_ICON_SIZE: f64 = 15.0;
+const MENU_CHEVRON_SIZE: f64 = 14.0;
+const MENU_ICON_OFFSET_X: u32 = 18;
+const MENU_LABEL_OFFSET_X: u32 = 34;
+const MENU_TRAIL_PAD_X: u32 = 24;
+const SHORTCUT_CHAR_W_PX: u32 = 6;
+
+/// Logical-pixel bounding rectangle of the control that invokes a popover menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopoverAnchor {
+    /// Left edge in logical pixels.
+    pub x: u32,
+    /// Top edge in logical pixels.
+    pub y: u32,
+    /// Width in logical pixels.
+    pub w: u32,
+    /// Height in logical pixels.
+    pub h: u32,
+}
+
+/// Position a popover relative to `anchor` with a `6px` gap, edge flipping, and `8px` margin.
+///
+/// When the viewport is smaller than the requested popover plus margins, dimensions are clamped
+/// to fit cleanly inside the viewport without arithmetic underflow.
+#[must_use]
+pub fn position_popover(
+    anchor: PopoverAnchor,
+    pop_w: u32,
+    pop_h: u32,
+    win_w: u32,
+    win_h: u32,
+    open_upward: bool,
+) -> PixelRect {
+    let margin_x = POPOVER_MARGIN_PX.min(win_w / 2);
+    let margin_y = POPOVER_MARGIN_PX.min(win_h / 2);
+    let usable_w = win_w.saturating_sub(margin_x.saturating_mul(2));
+    let usable_h = win_h.saturating_sub(margin_y.saturating_mul(2));
+    let w = pop_w.min(usable_w);
+    let h = pop_h.min(usable_h);
+
+    let max_x = win_w.saturating_sub(margin_x).saturating_sub(w);
+    let max_y = win_h.saturating_sub(margin_y).saturating_sub(h);
+
+    let x = if anchor.x.saturating_add(w) <= win_w.saturating_sub(margin_x) {
+        anchor.x.max(margin_x).min(max_x)
+    } else {
+        anchor
+            .x
+            .saturating_add(anchor.w)
+            .saturating_sub(w)
+            .max(margin_x)
+            .min(max_x)
+    };
+
+    let below_y = anchor
+        .y
+        .saturating_add(anchor.h)
+        .saturating_add(POPOVER_GAP_PX);
+    let above_y = anchor.y.checked_sub(POPOVER_GAP_PX.saturating_add(h));
+    let fits_below = below_y.saturating_add(h) <= win_h.saturating_sub(margin_y);
+    let fits_above = above_y.is_some_and(|ay| ay >= margin_y);
+
+    let y = match (open_upward, fits_above, fits_below) {
+        (true, true, _) | (false, true, false) => above_y.unwrap_or(margin_y),
+        (false, _, true) | (true, false, true) => below_y,
+        _ => below_y.max(margin_y).min(max_y),
+    };
+
+    PixelRect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
+/// Single entry inside a popover menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuRowKind {
+    /// Interactive command row with optional shortcut hint and submenu chevron.
+    Action {
+        /// Leading icon from the Browsr `24x24` icon set.
+        icon: ChromeIcon,
+        /// Display label text.
+        label: &'static str,
+        /// Action or submenu target identifier matching `map.js`.
+        target: &'static str,
+        /// Optional keyboard shortcut hint (e.g. `"Ctrl T"`).
+        shortcut: Option<&'static str>,
+        /// True when activating this row opens a nested submenu.
+        submenu: bool,
+    },
+    /// Horizontal hairline separator between row groups.
+    Separator,
+}
+
+/// Declarative specification for a popover menu surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuSpec {
+    /// Stable menu identifier from `map.js`.
+    pub id: &'static str,
+    /// Accessible menu title.
+    pub title: &'static str,
+    /// Ordered menu rows and separators.
+    pub rows: &'static [MenuRowKind],
+}
+
+pub use crate::popover_specs::{POPOVER_MENU_IDS, menu_spec};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PopoverLevel {
+    menu_id: &'static str,
+    selected_idx: usize,
+}
+
+/// Manages a primary popover menu and an optional nested submenu stack.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PopoverStack {
+    levels: Vec<PopoverLevel>,
+}
+
+impl PopoverStack {
+    /// Create an empty, closed popover stack.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { levels: Vec::new() }
+    }
+
+    /// Open `menu_id` as the primary menu, replacing any previously open menus.
+    pub fn open(&mut self, menu_id: &'static str) {
+        self.levels.clear();
+        let selected_idx = first_action_index(menu_id);
+        self.levels.push(PopoverLevel {
+            menu_id,
+            selected_idx,
+        });
+    }
+
+    /// Open `menu_id` as a nested submenu above the primary menu.
+    ///
+    /// If no primary menu is open, opens `menu_id` as the primary menu.
+    /// If a submenu is already open, replaces it while keeping the primary menu intact.
+    pub fn open_submenu(&mut self, menu_id: &'static str) {
+        let selected_idx = first_action_index(menu_id);
+        if self.levels.is_empty() {
+            self.levels.push(PopoverLevel {
+                menu_id,
+                selected_idx,
+            });
+            return;
+        }
+        self.levels.truncate(1);
+        self.levels.push(PopoverLevel {
+            menu_id,
+            selected_idx,
+        });
+    }
+
+    /// Close the top menu level (`ArrowLeft`); returns `true` if a level was closed.
+    pub fn close_level(&mut self) -> bool {
+        self.levels.pop().is_some()
+    }
+
+    /// Close every open menu surface (`Escape`).
+    pub fn dismiss_all(&mut self) {
+        self.levels.clear();
+    }
+
+    /// Return `true` when at least one menu surface is open.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        !self.levels.is_empty()
+    }
+
+    /// Return the identifier of the currently active (topmost) menu, if any.
+    #[must_use]
+    pub fn active_id(&self) -> Option<&'static str> {
+        self.levels.last().map(|l| l.menu_id)
+    }
+
+    /// Return the selected row index on the active menu, or `0` if closed.
+    #[must_use]
+    pub fn selected_idx(&self) -> usize {
+        self.levels.last().map_or(0, |l| l.selected_idx)
+    }
+
+    /// Return the number of open menu levels (`0`, `1`, or `2`).
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Move selection on the active menu by `delta`, skipping separators and wrapping around.
+    pub fn move_selection(&mut self, delta: isize) {
+        let Some(top) = self.levels.last_mut() else {
+            return;
+        };
+        let Some(spec) = menu_spec(top.menu_id) else {
+            return;
+        };
+        let actionable: Vec<usize> = spec
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| matches!(row, MenuRowKind::Action { .. }).then_some(idx))
+            .collect();
+        if actionable.is_empty() {
+            return;
+        }
+        let pos = actionable
+            .iter()
+            .position(|&idx| idx == top.selected_idx)
+            .unwrap_or(0) as isize;
+        let len = actionable.len() as isize;
+        let next = (pos + delta).rem_euclid(len) as usize;
+        if let Some(&row_idx) = actionable.get(next) {
+            top.selected_idx = row_idx;
+        }
+    }
+
+    /// Return the target action/submenu ID of the currently selected row on the active menu.
+    #[must_use]
+    pub fn selected_target(&self) -> Option<&'static str> {
+        let top = self.levels.last()?;
+        let spec = menu_spec(top.menu_id)?;
+        match spec.rows.get(top.selected_idx)? {
+            MenuRowKind::Action { target, .. } => Some(target),
+            MenuRowKind::Separator => None,
+        }
+    }
+}
+
+fn first_action_index(menu_id: &str) -> usize {
+    menu_spec(menu_id)
+        .and_then(|spec| {
+            spec.rows
+                .iter()
+                .position(|row| matches!(row, MenuRowKind::Action { .. }))
+        })
+        .unwrap_or(0)
+}
+
+/// Compute logical `(width, height)` for a popover menu from its declarative [`MenuSpec`].
+pub(crate) fn measure_menu(spec: &MenuSpec) -> (u32, u32) {
+    let mut h = MENU_PAD_PX.saturating_mul(2);
+    for row in spec.rows {
+        h = h.saturating_add(match row {
+            MenuRowKind::Action { .. } => MENU_ROW_H_PX,
+            MenuRowKind::Separator => MENU_SEP_H_PX,
+        });
+    }
+    (POPOVER_MIN_W_PX, h)
+}
+
+/// Paint a popover menu card into an RGBA8 buffer at HiDPI `scale`.
+///
+/// Uses `RADIUS_PANEL_PX` (`16.0`), `panel` background (`palette.omnibox_bg`), `divider` border,
+/// and highlights the selected row with `palette.tint` fill and `palette.info` accent stroke.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_popover_menu(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    rect: PixelRect,
+    scale: f32,
+    spec: &MenuSpec,
+    selected_idx: usize,
+    palette: &ChromePalette,
+) {
+    if rect.width == 0 || rect.height == 0 || phys_w == 0 || phys_h == 0 {
+        return;
+    }
+    let s = clamp_scale_factor(scale);
+    let mut painter = VectorPainter::new(phys_w, phys_h);
+    painter.set_scale(s);
+
+    painter.draw_shadow_stack(rect, f64::from(RADIUS_PANEL_PX), 1.0);
+    painter.fill_rounded_rect(rect, f64::from(RADIUS_PANEL_PX), palette.omnibox_bg);
+    painter.stroke_rounded_rect(rect, f64::from(RADIUS_PANEL_PX), 1.0, palette.divider);
+
+    let inner_x = rect.x.saturating_add(MENU_PAD_PX);
+    let inner_w = rect.width.saturating_sub(MENU_PAD_PX.saturating_mul(2));
+    let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
+
+    for (idx, row) in spec.rows.iter().enumerate() {
+        if cursor_y >= rect.y.saturating_add(rect.height) {
+            break;
+        }
+        match *row {
+            MenuRowKind::Separator => {
+                let sep_y = cursor_y.saturating_add(MENU_SEP_H_PX / 2);
+                let sep_rect = PixelRect {
+                    x: inner_x.saturating_add(6),
+                    y: sep_y,
+                    width: inner_w.saturating_sub(12),
+                    height: 1,
+                };
+                painter.fill_rounded_rect(sep_rect, 0.5, palette.divider);
+                cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX);
+            }
+            MenuRowKind::Action { icon, submenu, .. } => {
+                let row_rect = PixelRect {
+                    x: inner_x,
+                    y: cursor_y,
+                    width: inner_w,
+                    height: MENU_ROW_H_PX,
+                };
+                let is_active = idx == selected_idx;
+                let fg = if is_active {
+                    painter.fill_rounded_rect(row_rect, f64::from(RADIUS_CONTROL_PX), palette.tint);
+                    painter.stroke_rounded_rect(
+                        row_rect,
+                        f64::from(RADIUS_CONTROL_PX),
+                        1.0,
+                        palette.info,
+                    );
+                    palette.info
+                } else {
+                    palette.text_muted
+                };
+                let cy = f64::from(row_rect.y) + f64::from(row_rect.height) * 0.5;
+                draw_icon(
+                    &mut painter,
+                    icon,
+                    f64::from(row_rect.x.saturating_add(MENU_ICON_OFFSET_X)),
+                    cy,
+                    MENU_ICON_SIZE,
+                    f64::from(ICON_STROKE_PX),
+                    fg,
+                );
+                if submenu {
+                    draw_icon(
+                        &mut painter,
+                        ChromeIcon::ChevronRight,
+                        f64::from(row_rect.x.saturating_add(row_rect.width).saturating_sub(14)),
+                        cy,
+                        MENU_CHEVRON_SIZE,
+                        f64::from(ICON_STROKE_PX),
+                        fg,
+                    );
+                }
+                cursor_y = cursor_y.saturating_add(MENU_ROW_H_PX);
+            }
+        }
+    }
+    painter.render_into_rgba(buf, phys_w, phys_h);
+    draw_popover_labels(buf, phys_w, phys_h, rect, s, spec, selected_idx, palette);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_popover_labels(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    rect: PixelRect,
+    s: f32,
+    spec: &MenuSpec,
+    selected_idx: usize,
+    palette: &ChromePalette,
+) {
+    let inner_x = rect.x.saturating_add(MENU_PAD_PX);
+    let inner_w = rect.width.saturating_sub(MENU_PAD_PX.saturating_mul(2));
+    let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
+    let text_offset_y = (MENU_ROW_H_PX.saturating_sub(GLYPH_H)) / 2;
+
+    for (idx, row) in spec.rows.iter().enumerate() {
+        if cursor_y >= rect.y.saturating_add(rect.height) {
+            break;
+        }
+        match *row {
+            MenuRowKind::Separator => {
+                cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX);
+            }
+            MenuRowKind::Action {
+                label,
+                shortcut,
+                submenu,
+                ..
+            } => {
+                let is_active = idx == selected_idx;
+                let text_color = if is_active {
+                    palette.info
+                } else {
+                    palette.text
+                };
+                let label_x = inner_x.saturating_add(MENU_LABEL_OFFSET_X);
+                let label_y = cursor_y.saturating_add(text_offset_y);
+                let shortcut_reserve = shortcut.map_or(0, |sc| {
+                    (sc.chars().count() as u32)
+                        .saturating_mul(SHORTCUT_CHAR_W_PX)
+                        .saturating_add(14)
+                });
+                let trail_reserve =
+                    if submenu { MENU_TRAIL_PAD_X } else { 10 }.saturating_add(shortcut_reserve);
+                let label_max_w = inner_w
+                    .saturating_sub(MENU_LABEL_OFFSET_X)
+                    .saturating_sub(trail_reserve);
+
+                draw_text_rgba_scaled(
+                    buf,
+                    phys_w,
+                    phys_h,
+                    scale_u32(label_x, s),
+                    scale_u32(label_y, s),
+                    scale_u32(label_max_w, s),
+                    s,
+                    text_color,
+                    label,
+                );
+
+                if let Some(sc) = shortcut {
+                    let sc_w = (sc.chars().count() as u32).saturating_mul(SHORTCUT_CHAR_W_PX);
+                    let sc_x = inner_x
+                        .saturating_add(inner_w)
+                        .saturating_sub(10)
+                        .saturating_sub(sc_w);
+                    draw_text_rgba_scaled(
+                        buf,
+                        phys_w,
+                        phys_h,
+                        scale_u32(sc_x, s),
+                        scale_u32(label_y, s),
+                        scale_u32(sc_w.saturating_add(6), s),
+                        s,
+                        palette.text_muted,
+                        sc,
+                    );
+                }
+
+                cursor_y = cursor_y.saturating_add(MENU_ROW_H_PX);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_popover_enforces_gap_below_and_margin() {
+        let anchor = PopoverAnchor {
+            x: 100,
+            y: 40,
+            w: 32,
+            h: 28,
+        };
+        let rect = position_popover(anchor, 265, 180, 1280, 800, false);
+        assert_eq!(rect.x, 100);
+        assert_eq!(rect.y, 40 + 28 + POPOVER_GAP_PX);
+        assert_eq!(rect.width, 265);
+        assert_eq!(rect.height, 180);
+    }
+
+    #[test]
+    fn position_popover_flips_above_at_bottom_edge() {
+        let anchor = PopoverAnchor {
+            x: 120,
+            y: 740,
+            w: 32,
+            h: 28,
+        };
+        let rect = position_popover(anchor, 265, 180, 1280, 800, false);
+        assert_eq!(rect.y, 740 - POPOVER_GAP_PX - 180);
+        assert!(rect.y >= POPOVER_MARGIN_PX);
+    }
+
+    #[test]
+    fn position_popover_flips_left_at_right_edge() {
+        let anchor = PopoverAnchor {
+            x: 1220,
+            y: 40,
+            w: 36,
+            h: 28,
+        };
+        let rect = position_popover(anchor, 265, 180, 1280, 800, false);
+        assert_eq!(rect.x + rect.width, 1220 + 36);
+        assert!(rect.x + rect.width <= 1280 - POPOVER_MARGIN_PX);
+    }
+
+    #[test]
+    fn position_popover_clamps_on_small_viewport() {
+        let anchor = PopoverAnchor {
+            x: 20,
+            y: 20,
+            w: 24,
+            h: 24,
+        };
+        let rect = position_popover(anchor, 296, 320, 200, 150, false);
+        assert_eq!(rect.x, POPOVER_MARGIN_PX);
+        assert_eq!(rect.y, POPOVER_MARGIN_PX);
+        assert_eq!(rect.width, 200 - POPOVER_MARGIN_PX * 2);
+        assert_eq!(rect.height, 150 - POPOVER_MARGIN_PX * 2);
+    }
+
+    #[test]
+    fn position_popover_upward_falls_back_below_near_top() {
+        let anchor = PopoverAnchor {
+            x: 100,
+            y: 20,
+            w: 32,
+            h: 24,
+        };
+        let rect = position_popover(anchor, 265, 180, 1280, 800, true);
+        assert_eq!(rect.y, 20 + 24 + POPOVER_GAP_PX);
+    }
+
+    #[test]
+    fn popover_stack_nested_close_level_vs_dismiss_all() {
+        let mut stack = PopoverStack::new();
+        assert!(!stack.is_open());
+        assert_eq!(stack.active_id(), None);
+
+        stack.open("menu");
+        assert!(stack.is_open());
+        assert_eq!(stack.depth(), 1);
+        assert_eq!(stack.active_id(), Some("menu"));
+        assert_eq!(stack.selected_target(), Some("new"));
+
+        stack.open_submenu("submenu");
+        assert_eq!(stack.depth(), 2);
+        assert_eq!(stack.active_id(), Some("submenu"));
+        assert_eq!(stack.selected_target(), Some("network"));
+
+        // ArrowLeft closes one level back to primary menu.
+        assert!(stack.close_level());
+        assert!(stack.is_open());
+        assert_eq!(stack.depth(), 1);
+        assert_eq!(stack.active_id(), Some("menu"));
+
+        // Re-open submenu and Escape dismisses all levels.
+        stack.open_submenu("zoom");
+        assert_eq!(stack.depth(), 2);
+        stack.dismiss_all();
+        assert!(!stack.is_open());
+        assert_eq!(stack.depth(), 0);
+        assert_eq!(stack.active_id(), None);
+        assert_eq!(stack.selected_target(), None);
+        assert!(!stack.close_level());
+    }
+
+    #[test]
+    fn popover_stack_move_selection_skips_separators_and_wraps() {
+        let mut stack = PopoverStack::new();
+        stack.open("menu");
+        // First 3 rows are actions: new (0), home (1), private (2), then SEP (3), then history-pop (4).
+        assert_eq!(stack.selected_target(), Some("new"));
+        stack.move_selection(3);
+        assert_eq!(stack.selected_target(), Some("history-pop"));
+        stack.move_selection(-1);
+        assert_eq!(stack.selected_target(), Some("private"));
+        // Wrapping backward from index 0 hits last action ("about").
+        stack.open("menu");
+        stack.move_selection(-1);
+        assert_eq!(stack.selected_target(), Some("about"));
+    }
+
+    #[test]
+    fn all_popover_menu_ids_resolve_to_specs() {
+        assert_eq!(POPOVER_MENU_IDS.len(), 30);
+        for &id in POPOVER_MENU_IDS {
+            let spec = menu_spec(id);
+            assert!(spec.is_some(), "missing menu_spec for id `{id}`");
+            let spec = spec.unwrap();
+            assert_eq!(spec.id, id);
+            assert!(!spec.title.is_empty(), "empty title for id `{id}`");
+            assert!(!spec.rows.is_empty(), "empty rows for id `{id}`");
+        }
+        assert!(menu_spec("nonexistent-menu").is_none());
+    }
+
+    #[test]
+    fn paint_popover_menu_renders_nonzero_pixels() {
+        let spec = menu_spec("menu").expect("menu spec exists");
+        let w = 320u32;
+        let h = 420u32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let rect = PixelRect {
+            x: 16,
+            y: 16,
+            width: POPOVER_MIN_W_PX,
+            height: 360,
+        };
+        let bg = [0xf7, 0xf9, 0xfa, 0xff];
+        let fg = [0x14, 0x1a, 0x20, 0xff];
+        let palette = ChromePalette {
+            bg,
+            sidebar_bg: bg,
+            omnibox_bg: bg,
+            input_bg: bg,
+            input_border: fg,
+            raised: bg,
+            tint: bg,
+            on_accent: bg,
+            info: fg,
+            tab_bg: bg,
+            tab_active_bg: bg,
+            hover_bg: bg,
+            press_bg: bg,
+            divider: fg,
+            text: fg,
+            text_muted: fg,
+            tls_ok: fg,
+            tls_warn: fg,
+            banner_bg: bg,
+            banner_text: fg,
+            banner_pill_bg: bg,
+            content_bg: bg,
+            overlay_bg: bg,
+            overlay_border: fg,
+        };
+        paint_popover_menu(&mut buf, w, h, rect, 1.0, &spec, 0, &palette);
+        assert!(buf.iter().any(|&b| b != 0));
+    }
+}
