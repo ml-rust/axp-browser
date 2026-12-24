@@ -2,6 +2,20 @@
 
 Standalone Rust browser built natively for the [Agent Execution Protocol (AXP)](https://github.com/ml-rust/axp), with on-demand visual presentation and instant human takeover.
 
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/workspace-hero.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/light/workspace-hero.png"><img alt="AXP Browser workspace" src="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/workspace-hero.png" width="100%"></picture>
+</p>
+
+## Showcase
+
+Inspect the dark and light views of the desktop browser workspace below.
+
+| Workspace | Split View & Sidebar |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/workspace-hero.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/light/workspace-hero.png"><img alt="AXP Browser workspace with tabs and active page" src="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/workspace-hero.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/split-view-sidebar.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/light/split-view-sidebar.png"><img alt="Split view layout with vertical tab sidebar" src="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/split-view-sidebar.png" width="100%"></picture> |
+| **Settings & Privacy** | **Encrypted Sync** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/settings-privacy.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/light/settings-privacy.png"><img alt="Settings and privacy controls" src="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/settings-privacy.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/sync-e2e.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/light/sync-e2e.png"><img alt="End-to-end encrypted sync status and devices" src="https://raw.githubusercontent.com/ml-rust/axp-browser/screenshots/dark/sync-e2e.png" width="100%"></picture> |
+
 ## What it is
 
 Conventional browser automation layers debugging protocols, injected scripts, and continuous screenshots onto browsers built for human viewing. `axp-browser` owns page state directly and serves structured semantic execution over AXP `1.0`, rendering pixels only when a person or visual task needs them.
@@ -44,7 +58,7 @@ These capabilities are planned and not shipped yet:
 
 ## Install
 
-Requires Linux x86-64 and Rust `1.89` or later.
+Requires Linux x86-64 and Rust `1.95` or later.
 
 ```bash
 cargo build --release
