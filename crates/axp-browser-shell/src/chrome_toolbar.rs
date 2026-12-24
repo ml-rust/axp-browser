@@ -3,7 +3,9 @@
 use axp_browser_ui::split_handle_rect;
 
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect};
-use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
+use crate::chrome_font_vector::{
+    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, lerp_rgba, scale_f64, scale_rect, scale_u32};
@@ -11,10 +13,13 @@ use crate::interaction::UiInteractionState;
 use crate::model::ShellState;
 use crate::tokens::{ICON_STROKE_PX, OMNIBOX_RADIUS_PX, RADIUS_CONTROL_PX};
 
-fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, s: f32) -> u32 {
-    let center_y = (rect.y as f32 + rect.height as f32 * 0.5) * s;
-    let font_phys = font_px_logical * s;
-    (center_y - font_phys * 0.54).round().max(0.0) as u32
+fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, font: ChromeFont, s: f32) -> u32 {
+    vertical_center_text_y(
+        scale_u32(rect.y, s),
+        scale_u32(rect.height, s),
+        font_px_logical * s,
+        font,
+    )
 }
 
 const NAV_GROUP_W: u32 = 108;
@@ -38,7 +43,7 @@ pub(crate) fn paint_omnibox_vector(
     if bar.width == 0 || bar.height == 0 {
         return PixelRect::ZERO;
     }
-    let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    let stroke_w = f64::from(ICON_STROKE_PX);
     let pad_x = 12u32.min(bar.width / 4);
     let pad_y = 10u32.min(bar.height / 4);
     let show_nav = bar.width >= 420;
@@ -108,7 +113,7 @@ fn paint_address_pill_vector(
     interaction: &UiInteractionState,
     s: f32,
 ) {
-    let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    let stroke_w = f64::from(ICON_STROKE_PX);
     let box_phys = scale_rect(box_rect, s);
     let focus_t = interaction.omnibox_focus_t.clamp(0.0, 1.0);
     let r = scale_f64(f64::from(OMNIBOX_RADIUS_PX), s);
@@ -169,7 +174,7 @@ fn paint_toolbar_right_group(
     s: f32,
 ) {
     let cy = scale_f64(f64::from(bar.y) + f64::from(bar.height) * 0.5, s);
-    let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    let stroke_w = f64::from(ICON_STROKE_PX);
     let ctrl_r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
     let icons = [
         ChromeIcon::SplitPane,
@@ -284,7 +289,7 @@ fn paint_profile_button_vector(
         ),
         f64::from(pr.y) + f64::from(pr.height) * 0.5,
         scale_f64(12.0, s),
-        scale_f64(f64::from(ICON_STROKE_PX), s),
+        f64::from(ICON_STROKE_PX),
         palette.text_muted,
     );
 }
@@ -312,7 +317,7 @@ pub(crate) fn draw_omnibox_labels(
             cw,
             ch,
             scale_u32(text_x, s),
-            centered_text_top_y(box_rect, 13.0, s),
+            centered_text_top_y(box_rect, 13.0, ChromeFont::Regular, s),
             scale_u32(max_w, s),
             13.0 * s,
             ChromeFont::Regular,
@@ -337,7 +342,7 @@ pub(crate) fn draw_omnibox_labels(
             cw,
             ch,
             bx,
-            centered_text_top_y(badge, 11.5, s),
+            centered_text_top_y(badge, 11.5, ChromeFont::SemiBold, s),
             scale_u32(badge.width, s),
             init_px,
             ChromeFont::SemiBold,
@@ -355,7 +360,7 @@ pub(crate) fn draw_omnibox_labels(
             cw,
             ch,
             scale_u32(name_x, s),
-            centered_text_top_y(prof, 13.0, s),
+            centered_text_top_y(prof, 13.0, ChromeFont::SemiBold, s),
             scale_u32(max_w, s),
             13.0 * s,
             ChromeFont::SemiBold,

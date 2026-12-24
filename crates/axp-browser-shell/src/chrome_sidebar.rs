@@ -3,7 +3,9 @@
 use axp_browser_ui::{TOOLBAR_HEIGHT_PX, sidebar_foot_rect, sidebar_space_switcher_rect};
 
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect};
-use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
+use crate::chrome_font_vector::{
+    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, scale_f64, scale_rect, scale_u32};
@@ -18,10 +20,13 @@ const FOOT_ICONS: [ChromeIcon; 4] = [
     ChromeIcon::Settings,
 ];
 
-fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, s: f32) -> u32 {
-    let center_y = (rect.y as f32 + rect.height as f32 * 0.5) * s;
-    let font_phys = font_px_logical * s;
-    (center_y - font_phys * 0.54).round().max(0.0) as u32
+fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, font: ChromeFont, s: f32) -> u32 {
+    vertical_center_text_y(
+        scale_u32(rect.y, s),
+        scale_u32(rect.height, s),
+        font_px_logical * s,
+        font,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -34,7 +39,7 @@ pub(crate) fn paint_sidebar_chrome_vector(
     interaction: &UiInteractionState,
     s: f32,
 ) {
-    let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    let stroke_w = f64::from(ICON_STROKE_PX);
     let Some(sb) = layout.sidebar else {
         if layout.new_tab_button.is_non_empty() {
             let pr = scale_rect(layout.new_tab_button, s);
@@ -202,7 +207,7 @@ fn paint_sidebar_foot_vector(
         0.0,
         palette.border_hairline,
     );
-    let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    let stroke_w = f64::from(ICON_STROKE_PX);
     let count = f64::from(FOOT_ICONS.len() as u32);
     for (idx, icon) in FOOT_ICONS.into_iter().enumerate() {
         let i = f64::from(idx as u32) + 0.5;
@@ -271,7 +276,7 @@ fn paint_sidebar_profile_vector(
             scale_f64(f64::from(rect.x + rect.width.saturating_sub(16)), s),
             cy,
             scale_f64(14.0, s),
-            scale_f64(f64::from(ICON_STROKE_PX), s),
+            f64::from(ICON_STROKE_PX),
             palette.text_muted,
         );
     }
@@ -332,7 +337,7 @@ fn draw_sidebar_header_labels(
             cw,
             ch,
             scale_u32(tx, s),
-            centered_text_top_y(sw, 13.5, s),
+            centered_text_top_y(sw, 13.5, ChromeFont::SemiBold, s),
             scale_u32(sw.x.saturating_add(sw.width).saturating_sub(tx + 28), s),
             13.5 * s,
             ChromeFont::SemiBold,
@@ -347,10 +352,10 @@ fn draw_sidebar_header_labels(
             cw,
             ch,
             scale_u32(pill.x.saturating_add(36), s),
-            centered_text_top_y(pill, 13.0, s),
+            centered_text_top_y(pill, 13.0, ChromeFont::Regular, s),
             scale_u32(pill.width.saturating_sub(44), s),
             13.0 * s,
-            ChromeFont::Medium,
+            ChromeFont::Regular,
             ctx.palette.text,
             "New tab",
         );
@@ -377,7 +382,7 @@ fn draw_sidebar_header_labels(
                 cw,
                 ch,
                 scale_u32(first_tab.x.saturating_add(10), s),
-                centered_text_top_y(section_rect, 11.0, s),
+                centered_text_top_y(section_rect, 11.0, ChromeFont::Medium, s),
                 scale_u32(first_tab.width.saturating_sub(14), s),
                 11.0 * s,
                 ChromeFont::Medium,
@@ -418,7 +423,7 @@ fn draw_sidebar_profile_label(
         (prof.x as f32 + prof.width as f32 * 0.5) * s
     };
     let ax = (avatar_center_x - initial_w * 0.5).round().max(0.0) as u32;
-    let ay = centered_text_top_y(prof, 12.5, s);
+    let ay = centered_text_top_y(prof, 12.5, ChromeFont::SemiBold, s);
     draw_text_styled(
         buf,
         cw,
@@ -438,7 +443,7 @@ fn draw_sidebar_profile_label(
             cw,
             ch,
             scale_u32(nx, s),
-            centered_text_top_y(prof, 13.0, s),
+            centered_text_top_y(prof, 13.0, ChromeFont::SemiBold, s),
             scale_u32(prof.x.saturating_add(prof.width).saturating_sub(nx + 26), s),
             13.0 * s,
             ChromeFont::SemiBold,

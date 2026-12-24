@@ -1,7 +1,7 @@
 //! Deterministic P0-A showcase scene builders for dual-theme shell screenshots.
 
 use axp_browser_proto::{
-    AutoplayPolicy, LayoutPreference, SETTINGS_URL, SettingsCategory, ShieldMode, ThemePreference,
+    AutoplayPolicy, LayoutPreference, SettingsCategory, ShieldMode, ThemePreference,
 };
 
 use crate::interaction::UiInteractionState;
@@ -36,7 +36,7 @@ const SETTINGS_TABS: &[(u64, &str, &str)] = &[
         "Browsr Architecture",
         "https://docs.browsr.dev/architecture",
     ),
-    (2, "Settings", SETTINGS_URL),
+    (2, "Privacy & Security", "browsr://privacy"),
 ];
 
 const SYNC_TABS: &[(u64, &str, &str)] = &[
@@ -79,7 +79,7 @@ pub fn showcase_shots() -> Vec<ShowcaseShot> {
             fixture: FixtureKind::None,
             min_viewport_area_ratio: 0.65,
             min_web_pane_fidelity: 0.90,
-            audit_redaction: true,
+            audit_redaction: false,
             builder: build_settings_privacy,
         },
         ShowcaseShot {

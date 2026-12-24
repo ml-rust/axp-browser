@@ -3,8 +3,9 @@
 use std::collections::VecDeque;
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::GLYPH_H;
-use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
+use crate::chrome_font_vector::{
+    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
@@ -400,9 +401,8 @@ pub(crate) fn paint_toast(
     );
     painter.render_into_rgba(buf, phys_w, phys_h);
 
-    let text_y = card
-        .y
-        .saturating_add(card.height.saturating_sub(TOAST_FONT_PX as u32) / 2);
+    let card_y_phys = scale_u32(card.y, s);
+    let card_h_phys = scale_u32(card.height, s);
     let msg_x = card
         .x
         .saturating_add(TOAST_PAD_X)
@@ -420,19 +420,22 @@ pub(crate) fn paint_toast(
             let aw = measure_text_styled(TOAST_FONT_PX, ChromeFont::SemiBold, label)
                 .min(right_edge.saturating_sub(msg_x));
             let ax = right_edge.saturating_sub(aw);
-            draw_toast_styled(
+            let ay = vertical_center_text_y(
+                card_y_phys,
+                card_h_phys,
+                TOAST_FONT_PX * s,
+                ChromeFont::SemiBold,
+            );
+            draw_text_styled(
                 buf,
                 phys_w,
                 phys_h,
-                ToastTextArgs {
-                    x: ax,
-                    y: text_y,
-                    max_w: aw.saturating_add(4),
-                    scale: s,
-                    color: accent,
-                },
-                TOAST_FONT_PX,
+                scale_u32(ax, s),
+                ay,
+                scale_u32(aw.saturating_add(4), s),
+                TOAST_FONT_PX * s,
                 ChromeFont::SemiBold,
+                accent,
                 label,
             );
             aw.saturating_add(TOAST_ACTION_GAP)
@@ -442,21 +445,26 @@ pub(crate) fn paint_toast(
     let msg_max_w = right_edge
         .saturating_sub(msg_x)
         .saturating_sub(action_reserve);
-    draw_toast_styled(
-        buf,
-        phys_w,
-        phys_h,
-        ToastTextArgs {
-            x: msg_x,
-            y: text_y,
-            max_w: msg_max_w,
-            scale: s,
-            color: palette.text,
-        },
-        TOAST_FONT_PX,
-        ChromeFont::Medium,
-        &toast.message,
-    );
+    if msg_max_w > 0 && !toast.message.is_empty() {
+        let msg_y = vertical_center_text_y(
+            card_y_phys,
+            card_h_phys,
+            TOAST_FONT_PX * s,
+            ChromeFont::Regular,
+        );
+        draw_text_styled(
+            buf,
+            phys_w,
+            phys_h,
+            scale_u32(msg_x, s),
+            msg_y,
+            scale_u32(msg_max_w, s),
+            TOAST_FONT_PX * s,
+            ChromeFont::Regular,
+            palette.text,
+            &toast.message,
+        );
+    }
 }
 
 const EXC_STACK_MAX_W: u32 = 520;
@@ -530,7 +538,7 @@ fn compute_exception_layout(
     let primary_w = measure_text_styled(EXC_BTN_FONT_PX, ChromeFont::SemiBold, cta_label)
         .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
         .clamp(96, inner_w);
-    let secondary_w = measure_text_styled(EXC_BTN_FONT_PX, ChromeFont::Medium, secondary_label)
+    let secondary_w = measure_text_styled(EXC_BTN_FONT_PX, ChromeFont::Regular, secondary_label)
         .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
         .clamp(96, inner_w);
     let primary_btn = PixelRect {
@@ -662,7 +670,7 @@ pub(crate) fn paint_exception_page(
         layout.secondary_btn,
         s,
         palette.text,
-        ChromeFont::Medium,
+        ChromeFont::Regular,
         secondary_label,
     );
 }
@@ -682,10 +690,11 @@ fn draw_centered_button_label(
     let rect_x = scale_u32(rect.x, scale);
     let rect_w = scale_u32(rect.width, scale);
     let tx = rect_x.saturating_add(rect_w.saturating_sub(text_w) / 2);
-    let ty = scale_u32(
-        rect.y
-            .saturating_add(rect.height.saturating_sub(GLYPH_H.max(14)) / 2),
-        scale,
+    let ty = vertical_center_text_y(
+        scale_u32(rect.y, scale),
+        scale_u32(rect.height, scale),
+        EXC_BTN_FONT_PX * scale,
+        font,
     );
     draw_text_styled(
         buf,

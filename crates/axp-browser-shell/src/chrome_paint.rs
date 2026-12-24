@@ -4,7 +4,9 @@ use axp_browser_present::validate_canvas_budget;
 
 use crate::ai_drawer::draw_ai_drawer;
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout};
-use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
+use crate::chrome_font_vector::{
+    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_overlays::{OverlayPaintCtx, draw_overlays};
 use crate::chrome_overlays_extra::draw_profile_switcher_popover;
@@ -22,10 +24,13 @@ use crate::tokens::{CANVAS_RADIUS_PX, ICON_STROKE_PX, RADIUS_CONTROL_PX, tokens_
 
 const SPLIT_CARD_RADIUS_PX: f32 = 12.0;
 
-fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, s: f32) -> u32 {
-    let center_y = (rect.y as f32 + rect.height as f32 * 0.5) * s;
-    let font_phys = font_px_logical * s;
-    (center_y - font_phys * 0.54).round().max(0.0) as u32
+fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, font: ChromeFont, s: f32) -> u32 {
+    vertical_center_text_y(
+        scale_u32(rect.y, s),
+        scale_u32(rect.height, s),
+        font_px_logical * s,
+        font,
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -531,7 +536,7 @@ fn paint_takeover_banner_vector(
     }
     let bar_phys = scale_rect(bar, s);
     let bar_r = scale_f64(10.0, s);
-    let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    let stroke_w = f64::from(ICON_STROKE_PX);
     painter.fill_rounded_rect(bar_phys, bar_r, palette.tint);
     let cy = f64::from(bar_phys.y) + f64::from(bar_phys.height) * 0.5;
     draw_icon(
@@ -572,7 +577,7 @@ fn draw_pill_label(
         cw,
         ch,
         lx,
-        centered_text_top_y(rect, 13.5, s),
+        centered_text_top_y(rect, 13.5, font, s),
         scale_u32(rect.width, s),
         px,
         font,
@@ -608,7 +613,7 @@ fn draw_takeover_banner_labels(
         cw,
         ch,
         scale_u32(bar.x.saturating_add(34), s),
-        centered_text_top_y(bar, 13.5, s),
+        centered_text_top_y(bar, 13.5, ChromeFont::SemiBold, s),
         scale_u32(max_w, s),
         13.5 * s,
         ChromeFont::SemiBold,
@@ -730,7 +735,7 @@ fn paint_tabs_vector(
     let active_id = ws.active_tab_id;
     let compact = state.sidebar_mode == SidebarMode::VerticalCompact;
     let tab_r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
-    let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    let stroke_w = f64::from(ICON_STROKE_PX);
 
     for (idx, (tab_id, rect)) in layout.tab_rects.iter().enumerate() {
         let Some(tab) = ws.tabs.iter().find(|t| t.tab_id == *tab_id) else {
@@ -847,17 +852,14 @@ fn draw_single_tab_label(
         .saturating_add(rect.width)
         .saturating_sub(text_x)
         .saturating_sub(right_pad);
-    let (color, font) = if is_active {
-        (accent, ChromeFont::Medium)
-    } else {
-        (palette.text, ChromeFont::Regular)
-    };
+    let color = if is_active { accent } else { palette.text };
+    let font = ChromeFont::Regular;
     draw_text_styled(
         buf,
         cw,
         ch,
         scale_u32(text_x, s),
-        centered_text_top_y(rect, 13.0, s),
+        centered_text_top_y(rect, 13.0, font, s),
         scale_u32(max_w, s),
         13.0 * s,
         font,

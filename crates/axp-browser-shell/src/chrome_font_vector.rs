@@ -112,6 +112,36 @@ pub(crate) fn measure_text_styled(font_px: f32, font: ChromeFont, text: &str) ->
     measure_text_internal(font_px, font, text).ceil().max(0.0) as u32
 }
 
+/// Compute the top strip `y` coordinate for `draw_text_styled` so the font's optical
+/// cap-height box `[baseline - cap_height, baseline]` is vertically centered inside
+/// `[rect_y, rect_y + rect_h]`.
+pub(crate) fn vertical_center_text_y(
+    rect_y: u32,
+    rect_h: u32,
+    font_px: f32,
+    style: ChromeFont,
+) -> u32 {
+    let px = sanitize_font_px(font_px);
+    let (ascent, cap_height) = style.font_ref().map_or((px * 0.80, px * 0.71), |font| {
+        let size = Size::new(px);
+        let loc_owned = style.location_for(&font, px);
+        let location = LocationRef::from(&loc_owned);
+        let font_metrics = font.metrics(size, location);
+        let ascent = if font_metrics.ascent.is_finite() && font_metrics.ascent > 0.0 {
+            font_metrics.ascent
+        } else {
+            px * 0.80
+        };
+        let cap_height = font_metrics
+            .cap_height
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(px * 0.71);
+        (ascent, cap_height)
+    });
+    let desired_baseline = f64::from(rect_y) + (f64::from(rect_h) + f64::from(cap_height)) * 0.5;
+    (desired_baseline - f64::from(ascent)).round().max(0.0) as u32
+}
+
 /// Measure the rendered advance width of `text` at the given scale factor using
 /// the same `OrloSans` Regular metrics and fallback advance as rasterization.
 pub(crate) fn measure_text_width(text: &str, scale: f32) -> f32 {

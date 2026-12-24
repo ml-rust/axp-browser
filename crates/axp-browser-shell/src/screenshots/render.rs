@@ -447,11 +447,22 @@ mod tests {
         let shot = find_shot("settings-privacy");
         let dark = render_shot(&shot, ThemeMode::Dark, 1440, 900, None).expect("dark render");
         let light = render_shot(&shot, ThemeMode::Light, 1440, 900, None).expect("light render");
-        assert!(dark.metrics.redacted_regions > 0);
-        assert!(light.metrics.redacted_regions > 0);
+        assert_eq!(dark.metrics.redacted_regions, 0);
+        assert_eq!(light.metrics.redacted_regions, 0);
         assert!(dark.metrics.top_bar_px <= MAX_TOP_BAR_PX);
         assert!(light.metrics.top_bar_px <= MAX_TOP_BAR_PX);
         verify_dual_theme_pair(shot.slug, &dark, &light).expect("dual theme pair");
+
+        let mut redacted_shot = shot;
+        redacted_shot.audit_redaction = true;
+        let dark_redacted =
+            render_shot(&redacted_shot, ThemeMode::Dark, 1440, 900, None).expect("dark redacted");
+        let light_redacted =
+            render_shot(&redacted_shot, ThemeMode::Light, 1440, 900, None).expect("light redacted");
+        assert!(dark_redacted.metrics.redacted_regions >= 1);
+        assert!(light_redacted.metrics.redacted_regions >= 1);
+        verify_dual_theme_pair(redacted_shot.slug, &dark_redacted, &light_redacted)
+            .expect("redacted dual theme pair");
     }
 
     #[test]
@@ -468,15 +479,16 @@ mod tests {
 
     #[test]
     fn settings_privacy_hidpi_2x_invariants_and_redaction() {
-        let shot = find_shot("settings-privacy");
+        let mut shot = find_shot("settings-privacy");
+        shot.audit_redaction = true;
         let dark =
             render_shot_scaled(&shot, ThemeMode::Dark, 1440, 900, 2.0, None).expect("dark 2x");
         let light =
             render_shot_scaled(&shot, ThemeMode::Light, 1440, 900, 2.0, None).expect("light 2x");
         assert_eq!(dark.width, 2880);
         assert_eq!(dark.height, 1800);
-        assert!(dark.metrics.redacted_regions > 0);
-        assert!(light.metrics.redacted_regions > 0);
+        assert!(dark.metrics.redacted_regions >= 1);
+        assert!(light.metrics.redacted_regions >= 1);
         verify_dual_theme_pair(shot.slug, &dark, &light).expect("dual theme pair 2x");
     }
 }

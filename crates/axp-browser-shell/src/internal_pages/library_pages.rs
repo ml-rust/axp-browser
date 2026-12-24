@@ -3,7 +3,7 @@
 use axp_browser_proto::DownloadState;
 
 use crate::chrome::PixelRect;
-use crate::chrome_font_vector::{ChromeFont, measure_text_styled};
+use crate::chrome_font_vector::{ChromeFont, measure_text_styled, vertical_center_text_y};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::VectorPainter;
@@ -19,28 +19,29 @@ const LIBRARY_MAX_W_PX: u32 = 850;
 const BP_MEDIUM_PX: u32 = 1050;
 const BP_STACK_PX: u32 = 840;
 const BP_COMPACT_PX: u32 = 700;
-const HEADER_TOP_PX: u32 = 32;
-const FILTER_H_PX: u32 = 38;
-const FILTER_GAP_Y: u32 = 20;
+const HEADER_TOP_PX: u32 = 44;
+const FILTER_H_PX: u32 = 42;
+const FILTER_GAP_Y: u32 = 22;
+const FILTER_TO_CARD_GAP: u32 = 24;
 const ROW_HEIGHT_PX: u32 = 60;
 const ROW_PAD_X: u32 = 22;
-const NAV_ITEM_H_PX: u32 = 34;
+const NAV_ITEM_H_PX: u32 = 38;
 const CARD_RADIUS: f64 = 15.0;
 const FILTER_RADIUS: f64 = 10.0;
-const SMALL_RADIUS: f64 = 8.0;
+const SMALL_RADIUS: f64 = 10.0;
 const KBD_RADIUS: f64 = 6.0;
 const PILL_RADIUS: f64 = 999.0;
 const SWITCH_W: u32 = 36;
 const SWITCH_H: u32 = 21;
-const NAV_ICON_SIZE: f64 = 16.0;
-const NAV_ICON_STROKE: f64 = 1.75;
+const NAV_ICON_SIZE: f64 = 18.0;
+const NAV_ICON_STROKE: f64 = 1.8;
 
 fn library_route_icon(route_id: &str) -> ChromeIcon {
     match route_id {
         "profiles" => ChromeIcon::Users,
         "spaces" => ChromeIcon::Layers,
         "routes" => ChromeIcon::ExternalLink,
-        "bookmarks" => ChromeIcon::Bookmark,
+        "bookmarks" => ChromeIcon::Star,
         "history" => ChromeIcon::Clock,
         "downloads" => ChromeIcon::Download,
         "reading" => ChromeIcon::BookOpen,
@@ -248,7 +249,7 @@ pub(super) fn build_library_page_styled(
     let inner_x = layout.content_rect.x;
     let inner_w = layout.content_rect.width;
     let header_y = layout.content_rect.y.saturating_add(HEADER_TOP_PX);
-    let header_h = 34u32;
+    let header_h = 36u32;
 
     emit_text(
         &mut scene,
@@ -256,7 +257,7 @@ pub(super) fn build_library_page_styled(
         inner_x,
         header_y,
         inner_w,
-        28.0,
+        30.0,
         ChromeFont::Bold,
         palette.text,
         title,
@@ -278,7 +279,7 @@ pub(super) fn build_library_page_styled(
             f64::from(inner_x.saturating_add(19)),
             f64::from(y) + f64::from(FILTER_H_PX) * 0.5,
             16.0,
-            1.75,
+            1.8,
             palette.text_muted,
         );
     }
@@ -289,19 +290,19 @@ pub(super) fn build_library_page_styled(
         (trimmed, palette.text)
     };
     let filter_text_x = inner_x.saturating_add(38);
-    let filter_text_y = y.saturating_add(FILTER_H_PX.saturating_sub(15) / 2);
+    let filter_text_y = vertical_center_text_y(y, FILTER_H_PX, 14.0, ChromeFont::Regular);
     emit_text(
         &mut scene,
         &mut styled,
         filter_text_x,
         filter_text_y,
         inner_w.saturating_sub(50),
-        13.5,
+        14.0,
         ChromeFont::Regular,
         filter_color,
         filter_text,
     );
-    y = y.saturating_add(FILTER_H_PX.saturating_add(FILTER_GAP_Y));
+    y = y.saturating_add(FILTER_H_PX.saturating_add(FILTER_TO_CARD_GAP));
 
     let bottom = layout
         .content_rect
@@ -452,15 +453,17 @@ fn draw_nav_labels(
     if layout.nav_horizontal {
         let mut x = layout.nav_rect.x.saturating_add(8);
         let right = layout.nav_rect.x.saturating_add(layout.nav_rect.width);
-        let y = layout
-            .nav_rect
-            .y
-            .saturating_add(layout.nav_rect.height.saturating_sub(15) / 2);
+        let y = vertical_center_text_y(
+            layout.nav_rect.y,
+            layout.nav_rect.height,
+            12.5,
+            ChromeFont::Regular,
+        );
         for (id, label) in LIBRARY_ROUTES {
             if x >= right {
                 break;
             }
-            let tw = measure_text_styled(12.5, ChromeFont::Medium, label);
+            let tw = measure_text_styled(12.5, ChromeFont::Regular, label);
             let item_w = tw.saturating_add(20).min(right.saturating_sub(x));
             let active = *id == active_id;
             if active && let Some(p) = painter.as_deref_mut() {
@@ -472,12 +475,7 @@ fn draw_nav_labels(
                 };
                 p.fill_rounded_rect(pill, SMALL_RADIUS, palette.tint);
             }
-            let color = if active { accent } else { palette.text_muted };
-            let font = if active {
-                ChromeFont::SemiBold
-            } else {
-                ChromeFont::Medium
-            };
+            let color = if active { accent } else { palette.text };
             emit_text(
                 scene,
                 styled,
@@ -485,7 +483,7 @@ fn draw_nav_labels(
                 y,
                 item_w.saturating_sub(14),
                 12.5,
-                font,
+                ChromeFont::Regular,
                 color,
                 *label,
             );
@@ -518,7 +516,7 @@ fn draw_nav_labels(
             height: NAV_ITEM_H_PX.saturating_sub(2),
         };
         let active = *id == active_id;
-        let color = if active { accent } else { palette.text_muted };
+        let color = if active { accent } else { palette.text };
         if let Some(p) = painter.as_deref_mut() {
             if active {
                 p.fill_rounded_rect(pill, SMALL_RADIUS, palette.tint);
@@ -526,23 +524,26 @@ fn draw_nav_labels(
             draw_icon(
                 p,
                 library_route_icon(id),
-                f64::from(pill.x.saturating_add(18)),
+                f64::from(pill.x.saturating_add(19)),
                 f64::from(pill.y) + f64::from(pill.height) * 0.5,
                 NAV_ICON_SIZE,
                 NAV_ICON_STROKE,
                 color,
             );
         }
-        let font = if active {
-            ChromeFont::SemiBold
-        } else {
-            ChromeFont::Medium
-        };
-        let text_x = pill.x.saturating_add(36);
-        let text_y = pill.y.saturating_add(pill.height.saturating_sub(15) / 2);
-        let text_w = item_w.saturating_sub(44);
+        let text_x = pill.x.saturating_add(38);
+        let text_y = vertical_center_text_y(pill.y, pill.height, 13.5, ChromeFont::Regular);
+        let text_w = item_w.saturating_sub(46);
         emit_text(
-            scene, styled, text_x, text_y, text_w, 13.0, font, color, *label,
+            scene,
+            styled,
+            text_x,
+            text_y,
+            text_w,
+            13.5,
+            ChromeFont::Regular,
+            color,
+            *label,
         );
         y = y.saturating_add(NAV_ITEM_H_PX);
     }
@@ -574,7 +575,7 @@ fn draw_virtual_rows(
             p.fill_rounded_rect(card, CARD_RADIUS, palette.panel);
             p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
         }
-        let ty = y.saturating_add(60u32.saturating_sub(15) / 2);
+        let ty = vertical_center_text_y(y, 60, 13.5, ChromeFont::Regular);
         emit_text(
             scene,
             styled,
@@ -624,7 +625,6 @@ fn draw_virtual_rows(
                 row_rect,
                 row,
                 palette,
-                accent,
             );
         } else {
             draw_standard_row(
@@ -642,9 +642,9 @@ fn draw_virtual_rows(
             && let Some(p) = painter.as_deref_mut()
         {
             let div = PixelRect {
-                x: x.saturating_add(ROW_PAD_X),
+                x,
                 y: row_rect.y.saturating_add(ROW_HEIGHT_PX).saturating_sub(1),
-                width: w.saturating_sub(ROW_PAD_X * 2),
+                width: w,
                 height: 1,
             };
             p.fill_rounded_rect(div, 0.0, palette.divider);
@@ -659,7 +659,6 @@ fn draw_shortcut_row(
     card: PixelRect,
     row: &LibraryRow,
     palette: &ChromePalette,
-    accent: [u8; 4],
 ) {
     if let Some(p) = painter.as_deref_mut() {
         draw_icon(
@@ -667,9 +666,9 @@ fn draw_shortcut_row(
             ChromeIcon::Keyboard,
             f64::from(card.x.saturating_add(ROW_PAD_X + 9)),
             f64::from(card.y) + f64::from(card.height) * 0.5,
-            17.0,
-            1.75,
-            accent,
+            18.0,
+            1.8,
+            palette.text,
         );
     }
     let mut rx = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
@@ -712,7 +711,7 @@ fn draw_shortcut_row(
         rx = rx.saturating_sub(6);
     }
     let title_x = card.x.saturating_add(ROW_PAD_X + 30);
-    let title_y = card.y.saturating_add(card.height.saturating_sub(16) / 2);
+    let title_y = vertical_center_text_y(card.y, card.height, 14.0, ChromeFont::Regular);
     let title_w = rx.saturating_sub(title_x.saturating_add(12));
     emit_text(
         scene,
@@ -721,7 +720,7 @@ fn draw_shortcut_row(
         title_y,
         title_w,
         14.0,
-        ChromeFont::Medium,
+        ChromeFont::Regular,
         palette.text,
         &row.title,
     );
@@ -738,7 +737,6 @@ fn draw_row_trailing_control(
 ) -> u32 {
     let (palette, accent) = style;
     let right_edge = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
-    let icon_cy = f64::from(card.y) + f64::from(card.height) * 0.5;
     if route_id == "extensions" {
         let on = row.subtitle.contains("Enabled");
         let sw_y = card
@@ -771,19 +769,7 @@ fn draw_row_trailing_control(
     if route_id == "downloads" {
         return draw_download_badge(painter, scene, styled, card, row, style);
     }
-    if let Some(p) = painter {
-        let cx = f64::from(right_edge.saturating_sub(8));
-        draw_icon(
-            p,
-            ChromeIcon::ChevronRight,
-            cx,
-            icon_cy,
-            16.0,
-            1.8,
-            palette.text_muted,
-        );
-    }
-    ROW_PAD_X * 2 + 64
+    ROW_PAD_X * 2 + 30
 }
 
 fn draw_download_badge(
@@ -862,9 +848,9 @@ fn draw_standard_row(
             library_route_icon(route_id),
             icon_cx,
             icon_cy,
-            17.0,
-            1.75,
-            accent,
+            18.0,
+            1.8,
+            palette.text,
         );
     }
     let text_x = card.x.saturating_add(ROW_PAD_X + 30);
@@ -891,7 +877,7 @@ fn draw_standard_row(
         title_y,
         text_w,
         14.0,
-        ChromeFont::Medium,
+        ChromeFont::Regular,
         palette.text,
         &row.title,
     );

@@ -1,7 +1,9 @@
 //! Popover menu positioning, declarative `map.js` specs, nested stack state, and painting.
 
 use crate::chrome::PixelRect;
-use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
+use crate::chrome_font_vector::{
+    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
@@ -33,8 +35,6 @@ const MENU_ROW_H_PX: u32 = 37;
 const MENU_SEP_H_PX: u32 = 9;
 const MENU_FONT_PX: f32 = 13.0;
 const SHORTCUT_FONT_PX: f32 = 11.5;
-const MENU_TEXT_VISUAL_H_PX: u32 = 13;
-const SHORTCUT_VISUAL_H_PX: u32 = 12;
 const MENU_ICON_SIZE: f64 = 16.0;
 const MENU_CHEVRON_SIZE: f64 = 15.0;
 const MENU_ICON_OFFSET_X: u32 = 18;
@@ -464,27 +464,20 @@ fn draw_popover_labels(
     let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
     if header_h > 0 {
         let header_x = rect.x.saturating_add(MENU_HEADER_PAD_X_PX);
-        let header_y =
-            cursor_y.saturating_add(header_h.saturating_sub(MENU_HEADER_FONT_PX as u32) / 2);
-        let header_max_w = rect
-            .width
-            .saturating_sub(MENU_HEADER_PAD_X_PX.saturating_mul(2));
-        draw_text_styled(
-            buf,
-            phys_w,
-            phys_h,
-            scale_u32(header_x, s),
-            scale_u32(header_y, s),
-            scale_u32(header_max_w, s),
+        let header_y = vertical_center_text_y(
+            scale_u32(cursor_y, s),
+            scale_u32(header_h, s),
             MENU_HEADER_FONT_PX * s,
             ChromeFont::Bold,
-            palette.text,
-            spec.title,
+        );
+        let header_max_w = rect.width.saturating_sub(MENU_HEADER_PAD_X_PX * 2);
+        draw_text_styled(
+            buf, phys_w, phys_h, scale_u32(header_x, s), header_y,
+            scale_u32(header_max_w, s), MENU_HEADER_FONT_PX * s,
+            ChromeFont::Bold, palette.text, spec.title,
         );
         cursor_y = cursor_y.saturating_add(header_h);
     }
-    let text_offset_y = (MENU_ROW_H_PX.saturating_sub(MENU_TEXT_VISUAL_H_PX)) / 2;
-    let sc_offset_y = (MENU_ROW_H_PX.saturating_sub(SHORTCUT_VISUAL_H_PX)) / 2;
 
     for row in spec.rows {
         if cursor_y >= rect.y.saturating_add(rect.height) {
@@ -502,7 +495,14 @@ fn draw_popover_labels(
             } => {
                 let text_color = palette.text;
                 let label_x = inner_x.saturating_add(MENU_LABEL_OFFSET_X);
-                let label_y = cursor_y.saturating_add(text_offset_y);
+                let row_y_phys = scale_u32(cursor_y, s);
+                let row_h_phys = scale_u32(MENU_ROW_H_PX, s);
+                let label_y = vertical_center_text_y(
+                    row_y_phys,
+                    row_h_phys,
+                    MENU_FONT_PX * s,
+                    ChromeFont::Regular,
+                );
                 let sc_w_opt =
                     shortcut.map(|sc| measure_text_styled(SHORTCUT_FONT_PX, ChromeFont::Mono, sc));
                 let shortcut_reserve = sc_w_opt.map_or(0, |w| w.saturating_add(16));
@@ -517,10 +517,10 @@ fn draw_popover_labels(
                     phys_w,
                     phys_h,
                     scale_u32(label_x, s),
-                    scale_u32(label_y, s),
+                    label_y,
                     scale_u32(label_max_w, s),
                     MENU_FONT_PX * s,
-                    ChromeFont::Medium,
+                    ChromeFont::Regular,
                     text_color,
                     label,
                 );
@@ -530,13 +530,18 @@ fn draw_popover_labels(
                         .saturating_add(inner_w)
                         .saturating_sub(12)
                         .saturating_sub(sc_w);
-                    let sc_y = cursor_y.saturating_add(sc_offset_y);
+                    let sc_y = vertical_center_text_y(
+                        row_y_phys,
+                        row_h_phys,
+                        SHORTCUT_FONT_PX * s,
+                        ChromeFont::Mono,
+                    );
                     draw_text_styled(
                         buf,
                         phys_w,
                         phys_h,
                         scale_u32(sc_x, s),
-                        scale_u32(sc_y, s),
+                        sc_y,
                         scale_u32(sc_w.saturating_add(4), s),
                         SHORTCUT_FONT_PX * s,
                         ChromeFont::Mono,

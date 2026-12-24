@@ -520,7 +520,7 @@ pub(super) fn build_onboarding_scene_styled(
             &mut styled,
             layout.skip,
             13.5,
-            ChromeFont::Medium,
+            ChromeFont::Regular,
             palette.text_muted,
             SKIP_LABEL,
         );

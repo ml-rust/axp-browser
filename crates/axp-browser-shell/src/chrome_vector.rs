@@ -51,6 +51,7 @@ pub(crate) fn scale_rect(r: PixelRect, scale: f32) -> PixelRect {
 const SHADOW_RGB: [u8; 3] = [0x00, 0x09, 0x13];
 const VEIL_RGB: [u8; 3] = [0x09, 0x14, 0x1e];
 const VEIL_MAX_ALPHA: f32 = 0.36;
+const DEFAULT_SHADOW_MAX_ALPHA: u8 = 235;
 const PATH_TOLERANCE: f64 = 0.1;
 /// Cosine and sine of CSS `140deg` gradient axis `(sin(140°), -cos(140°))`.
 const GRAD_140_DX: f64 = 0.642_787_609_686_539_4;
@@ -61,30 +62,35 @@ struct ShadowLayer {
     y_offset: f64,
     blur: f64,
     peak_alpha: f32,
+    max_alpha: u8,
 }
 
 const OVERLAY_AMBIENT_SHADOW: ShadowLayer = ShadowLayer {
-    y_offset: 14.0,
+    y_offset: 12.0,
     blur: 42.0,
-    peak_alpha: 0.20,
+    peak_alpha: 34.0 / 255.0,
+    max_alpha: 140,
 };
 
 const OVERLAY_KEY_SHADOW: ShadowLayer = ShadowLayer {
     y_offset: 2.0,
     blur: 6.0,
-    peak_alpha: 0.10,
+    peak_alpha: 16.0 / 255.0,
+    max_alpha: 72,
 };
 
 const SOFT_AMBIENT_SHADOW: ShadowLayer = ShadowLayer {
     y_offset: 4.0,
     blur: 14.0,
     peak_alpha: 0.08,
+    max_alpha: DEFAULT_SHADOW_MAX_ALPHA,
 };
 
 const SOFT_KEY_SHADOW: ShadowLayer = ShadowLayer {
     y_offset: 1.0,
     blur: 3.0,
     peak_alpha: 0.04,
+    max_alpha: DEFAULT_SHADOW_MAX_ALPHA,
 };
 
 /// Offscreen `vello_cpu` vector painter that alpha-blends rendered chrome layers into RGBA8.
@@ -190,7 +196,7 @@ impl VectorPainter {
         let y0 = f64::from(rect.y) + half;
         let w = (f64::from(rect.width) - stroke_w).max(0.0);
         let h = (f64::from(rect.height) - stroke_w).max(0.0);
-        let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+        let r = (radius - half).max(0.0).min(w * 0.5).min(h * 0.5);
         let shape = RoundedRect::from_rect(Rect::new(x0, y0, x0 + w, y0 + h), r);
         let path = shape.to_path(PATH_TOLERANCE);
         ctx.set_paint(to_alpha_color(rgba));
@@ -264,8 +270,9 @@ impl VectorPainter {
         if rect.width == 0 || rect.height == 0 || !intensity.is_finite() || intensity <= 0.0 {
             return;
         }
-        let peak = (layer.peak_alpha * intensity.clamp(0.0, 2.5)).clamp(0.0, 0.92);
-        let alpha = (peak * 255.0).round().clamp(0.0, 255.0) as u8;
+        let alpha = (layer.peak_alpha * intensity.clamp(0.0, 2.5) * 255.0)
+            .round()
+            .clamp(0.0, f32::from(layer.max_alpha)) as u8;
         if alpha == 0 {
             return;
         }

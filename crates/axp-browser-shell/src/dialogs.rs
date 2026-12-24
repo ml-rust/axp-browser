@@ -2,7 +2,9 @@
 
 use crate::chrome::PixelRect;
 use crate::chrome_font::GLYPH_ADVANCE;
-use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
+use crate::chrome_font_vector::{
+    ChromeFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
+};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
@@ -593,7 +595,7 @@ fn paint_buttons(
     painter.fill_rounded_rect(
         layout.cancel_btn,
         f64::from(RADIUS_CONTROL_PX),
-        palette.omnibox_bg,
+        palette.panel,
     );
     let (cancel_stroke_w, cancel_stroke_color) = if cancel_focused {
         (1.5, tokens.focus_ring)
@@ -676,10 +678,11 @@ impl PaintBuf<'_> {
         let rect_x = scale_u32(rect.x, self.s);
         let rect_w = scale_u32(rect.width, self.s);
         let tx = rect_x.saturating_add(rect_w.saturating_sub(text_w) / 2);
-        let ty = scale_u32(
-            rect.y
-                .saturating_add(rect.height.saturating_sub(font_px as u32) / 2),
-            self.s,
+        let ty = vertical_center_text_y(
+            scale_u32(rect.y, self.s),
+            scale_u32(rect.height, self.s),
+            font_px * self.s,
+            font,
         );
         draw_text_styled(
             self.buf,
@@ -688,6 +691,38 @@ impl PaintBuf<'_> {
             tx,
             ty,
             rect_w,
+            font_px * self.s,
+            font,
+            color,
+            text,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn label_vcentered(
+        &mut self,
+        x: u32,
+        row_y: u32,
+        row_h: u32,
+        max_w: u32,
+        font_px: f32,
+        font: ChromeFont,
+        color: [u8; 4],
+        text: &str,
+    ) {
+        let ty = vertical_center_text_y(
+            scale_u32(row_y, self.s),
+            scale_u32(row_h, self.s),
+            font_px * self.s,
+            font,
+        );
+        draw_text_styled(
+            self.buf,
+            self.phys_w,
+            self.phys_h,
+            scale_u32(x, self.s),
+            ty,
+            scale_u32(max_w, self.s),
             font_px * self.s,
             font,
             color,
@@ -736,7 +771,7 @@ fn paint_dialog_text(
     pb.label_centered(
         layout.cancel_btn,
         BUTTON_FONT_PX,
-        ChromeFont::Medium,
+        ChromeFont::Regular,
         palette.text,
         CANCEL_LABEL,
     );
@@ -752,7 +787,7 @@ fn paint_dialog_text(
     pb.label_centered(
         layout.primary_btn,
         BUTTON_FONT_PX,
-        ChromeFont::SemiBold,
+        ChromeFont::Bold,
         primary_ink,
         spec.primary_label,
     );
@@ -767,13 +802,12 @@ fn paint_field_labels(
     let mut field_y = layout.fields_y;
     for field in fields {
         if field.kind == DialogFieldKind::Toggle {
-            let label_y = field_y
-                .saturating_add(TOGGLE_ROW_H_PX.saturating_sub(TOGGLE_LABEL_FONT_PX as u32) / 2);
             let label_offset = CHECKBOX_SIZE_PX.saturating_add(CHECKBOX_LABEL_GAP_PX);
             let max_w = layout.inner_w.saturating_sub(label_offset);
-            pb.label(
+            pb.label_vcentered(
                 layout.inner_x.saturating_add(label_offset),
-                label_y,
+                field_y,
+                TOGGLE_ROW_H_PX,
                 max_w,
                 TOGGLE_LABEL_FONT_PX,
                 ChromeFont::Regular,
@@ -804,12 +838,10 @@ fn paint_field_labels(
             } else {
                 12
             };
-            let value_y = field_y
-                .saturating_add(FIELD_LABEL_H_PX)
-                .saturating_add(FIELD_INPUT_H_PX.saturating_sub(FIELD_VALUE_FONT_PX as u32) / 2);
-            pb.label(
+            pb.label_vcentered(
                 layout.inner_x.saturating_add(12),
-                value_y,
+                field_y.saturating_add(FIELD_LABEL_H_PX),
+                FIELD_INPUT_H_PX,
                 layout.inner_w.saturating_sub(12 + trail),
                 FIELD_VALUE_FONT_PX,
                 ChromeFont::Regular,

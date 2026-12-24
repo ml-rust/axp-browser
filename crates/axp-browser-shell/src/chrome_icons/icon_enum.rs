@@ -247,5 +247,5 @@ pub(crate) fn draw_icon(
     let xform =
         Affine::translate((cx, cy)) * Affine::scale(scale) * Affine::translate((-half, -half));
     path.apply_affine(xform);
-    painter.stroke_path(&path, stroke_w, color);
+    painter.stroke_path(&path, stroke_w * scale, color);
 }

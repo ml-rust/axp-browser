@@ -3,7 +3,7 @@
 use axp_browser_proto::SettingsCategory;
 
 use crate::chrome::PixelRect;
-use crate::chrome_font_vector::{ChromeFont, measure_text_styled};
+use crate::chrome_font_vector::{ChromeFont, measure_text_styled, vertical_center_text_y};
 use crate::chrome_icons::{ChromeIcon, draw_browsr_logo, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::VectorPainter;
@@ -24,14 +24,15 @@ const BP_COMPACT: u32 = 840;
 const LIBRARY_MAX_W: u32 = 850;
 const NAV_ITEM_H: u32 = 34;
 const NAV_PAD_X: u32 = 10;
-const HEADER_TOP_Y: u32 = 32;
-const FILTER_H: u32 = 38;
-const FILTER_MARGIN_Y: u32 = 20;
+const HEADER_TOP_Y: u32 = 44;
+const FILTER_H: u32 = 42;
+const FILTER_MARGIN_Y: u32 = 22;
+const FILTER_TO_CARD_GAP: u32 = 24;
 const ROW_H: u32 = 60;
 const ROW_PAD_X: u32 = 22;
 const CARD_RADIUS: f64 = 15.0;
 const FILTER_RADIUS: f64 = 10.0;
-const SMALL_RADIUS: f64 = 8.0;
+const SMALL_RADIUS: f64 = 10.0;
 const PILL_RADIUS: f64 = 999.0;
 const SWITCH_W: u32 = 36;
 const SWITCH_H: u32 = 21;
@@ -39,9 +40,9 @@ const PILL_H: u32 = 26;
 const PILL_PAD_X: u32 = 11;
 const PILL_GAP: u32 = 2;
 const RANGE_TRACK_W: u32 = 156;
-const NAV_ICON_SIZE: f64 = 16.0;
-const NAV_ICON_STROKE: f64 = 1.75;
-const BRAND_LOGO_SIZE: f64 = 28.0;
+const NAV_ICON_SIZE: f64 = 18.0;
+const NAV_ICON_STROKE: f64 = 1.8;
+const BRAND_LOGO_SIZE: f64 = 34.0;
 
 /// Positioned vector text draw op using embedded variable Orlo fonts.
 pub(super) struct StyledLabel {
@@ -108,10 +109,7 @@ pub(super) fn emit_text_centered(
     let s = text.into();
     let tw = measure_text_styled(font_px, font, &s);
     let x = rect.x.saturating_add(rect.width.saturating_sub(tw) / 2);
-    let text_h = (font_px * 1.15).round() as u32;
-    let y = rect
-        .y
-        .saturating_add(rect.height.saturating_sub(text_h) / 2);
+    let y = vertical_center_text_y(rect.y, rect.height, font_px, font);
     let max_w = rect.x.saturating_add(rect.width).saturating_sub(x);
     push_styled(styled, x, y, max_w, font_px, font, color, s.clone());
     scene.text_centered(rect, 1, color, s);
@@ -215,46 +213,35 @@ pub(super) fn draw_rail_brand_header(
     scene: &mut PageScene,
     styled: &mut Vec<StyledLabel>,
     nav: PixelRect,
-    eyebrow: &str,
-    palette: &ChromePalette,
+    _eyebrow: &str,
+    _palette: &ChromePalette,
     accent: [u8; 4],
 ) -> u32 {
     let top = nav.y.saturating_add(18);
-    let pad_x = nav.x.saturating_add(NAV_PAD_X + 6);
+    let pad_x = nav.x.saturating_add(NAV_PAD_X + 8);
     if let Some(p) = painter {
         let logo_cx = f64::from(pad_x) + BRAND_LOGO_SIZE * 0.5;
         let logo_cy = f64::from(top) + BRAND_LOGO_SIZE * 0.5;
         draw_browsr_logo(p, logo_cx, logo_cy, BRAND_LOGO_SIZE);
     }
-    let word_x = pad_x.saturating_add(BRAND_LOGO_SIZE as u32 + 7);
+    let word_x = pad_x.saturating_add(BRAND_LOGO_SIZE as u32 + 5);
     let word_w = nav
         .x
         .saturating_add(nav.width)
         .saturating_sub(word_x.saturating_add(8));
-    let word_y = top.saturating_add(1);
+    let word_y = vertical_center_text_y(top, BRAND_LOGO_SIZE as u32, 26.0, ChromeFont::Bold);
     emit_text(
         scene,
         styled,
         word_x,
         word_y,
         word_w,
-        24.0,
+        26.0,
         ChromeFont::Bold,
         accent,
         "browsr",
     );
-    let eyebrow_y = top.saturating_add(BRAND_LOGO_SIZE as u32 + 12);
-    push_styled(
-        styled,
-        pad_x.saturating_add(2),
-        eyebrow_y,
-        nav.width.saturating_sub(32),
-        10.5,
-        ChromeFont::SemiBold,
-        palette.text_muted,
-        eyebrow,
-    );
-    eyebrow_y.saturating_add(20)
+    top.saturating_add(BRAND_LOGO_SIZE as u32 + 20)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,12 +300,12 @@ fn populate_nav(
             height: NAV_ITEM_H.saturating_sub(2),
         };
         let active = id == active_id;
-        let color = if active { accent } else { palette.text_muted };
+        let color = if active { accent } else { palette.text };
         if let Some(p) = painter.as_deref_mut() {
             if active {
                 p.fill_rounded_rect(r, SMALL_RADIUS, palette.tint);
             }
-            let icon_cx = f64::from(r.x.saturating_add(18));
+            let icon_cx = f64::from(r.x.saturating_add(19));
             let icon_cy = f64::from(r.y) + f64::from(r.height) * 0.5;
             draw_icon(
                 p,
@@ -330,16 +317,19 @@ fn populate_nav(
                 color,
             );
         }
-        let text_x = r.x.saturating_add(36);
-        let text_w = item_w.saturating_sub(44);
-        let font = if active {
-            ChromeFont::SemiBold
-        } else {
-            ChromeFont::Medium
-        };
-        let text_y = r.y.saturating_add(r.height.saturating_sub(15) / 2);
+        let text_x = r.x.saturating_add(38);
+        let text_w = item_w.saturating_sub(46);
+        let text_y = vertical_center_text_y(r.y, r.height, 13.5, ChromeFont::Regular);
         emit_text(
-            scene, styled, text_x, text_y, text_w, 13.0, font, color, title,
+            scene,
+            styled,
+            text_x,
+            text_y,
+            text_w,
+            13.5,
+            ChromeFont::Regular,
+            color,
+            title,
         );
         scene.hit(
             r,
@@ -360,9 +350,9 @@ fn populate_nav_horizontal(
 ) {
     let mut cx = nav.x.saturating_add(8);
     let max_x = nav.x.saturating_add(nav.width);
-    let y = nav.y.saturating_add(nav.height.saturating_sub(15) / 2);
+    let y = vertical_center_text_y(nav.y, nav.height, 12.5, ChromeFont::Regular);
     for &(id, title) in SETTINGS_ROUTES {
-        let tw = measure_text_styled(12.5, ChromeFont::Medium, title);
+        let tw = measure_text_styled(12.5, ChromeFont::Regular, title);
         let w = tw.saturating_add(20);
         if cx.saturating_add(w) > max_x {
             break;
@@ -377,12 +367,7 @@ fn populate_nav_horizontal(
         if active && let Some(p) = painter.as_deref_mut() {
             p.fill_rounded_rect(r, SMALL_RADIUS, palette.tint);
         }
-        let color = if active { accent } else { palette.text_muted };
-        let font = if active {
-            ChromeFont::SemiBold
-        } else {
-            ChromeFont::Medium
-        };
+        let color = if active { accent } else { palette.text };
         emit_text(
             scene,
             styled,
@@ -390,7 +375,7 @@ fn populate_nav_horizontal(
             y,
             tw + 2,
             12.5,
-            font,
+            ChromeFont::Regular,
             color,
             title,
         );
@@ -433,7 +418,7 @@ fn populate_toggle_control(
     palette: &ChromePalette,
     accent: [u8; 4],
 ) {
-    let text_y = row.y.saturating_add(ROW_H.saturating_sub(16) / 2);
+    let text_y = vertical_center_text_y(row.y, ROW_H, 14.0, ChromeFont::Regular);
     let right_edge = row.x.saturating_add(row.width).saturating_sub(ROW_PAD_X);
     let max_w = row.width.saturating_sub(SWITCH_W + ROW_PAD_X * 2 + 16);
     emit_text(
@@ -443,7 +428,7 @@ fn populate_toggle_control(
         text_y,
         max_w,
         14.0,
-        ChromeFont::Medium,
+        ChromeFont::Regular,
         palette.text,
         label,
     );
@@ -486,7 +471,7 @@ fn populate_select_control(
     selected: usize,
     palette: &ChromePalette,
 ) {
-    let text_y = row.y.saturating_add(ROW_H.saturating_sub(16) / 2);
+    let text_y = vertical_center_text_y(row.y, ROW_H, 14.0, ChromeFont::Regular);
     let right_edge = row.x.saturating_add(row.width).saturating_sub(ROW_PAD_X);
     let mut pills: Vec<(usize, &str, u32)> = Vec::with_capacity(options.len());
     let mut total_w = 0u32;
@@ -555,7 +540,7 @@ fn populate_select_control(
         text_y,
         label_w,
         14.0,
-        ChromeFont::Medium,
+        ChromeFont::Regular,
         palette.text,
         label,
     );
@@ -571,7 +556,7 @@ fn populate_row(
     palette: &ChromePalette,
     accent: [u8; 4],
 ) {
-    let text_y = row.y.saturating_add(ROW_H.saturating_sub(16) / 2);
+    let text_y = vertical_center_text_y(row.y, ROW_H, 14.0, ChromeFont::Regular);
     let right_edge = row.x.saturating_add(row.width).saturating_sub(ROW_PAD_X);
     match item {
         SettingControl::Toggle {
@@ -612,7 +597,7 @@ fn populate_row(
                 text_y,
                 max_w,
                 14.0,
-                ChromeFont::Medium,
+                ChromeFont::Regular,
                 palette.text,
                 *label,
             );
@@ -685,16 +670,17 @@ fn populate_range_control(
         text_y,
         label_w,
         14.0,
-        ChromeFont::Medium,
+        ChromeFont::Regular,
         palette.text,
         label,
     );
     let pct_str = format!("{pct}%");
+    let pct_y = vertical_center_text_y(row.y, ROW_H, 12.5, ChromeFont::MonoMedium);
     emit_text(
         scene,
         styled,
         track_x.saturating_add(bar_w.saturating_add(12)),
-        text_y,
+        pct_y,
         36,
         12.5,
         ChromeFont::MonoMedium,
@@ -831,12 +817,12 @@ fn paint_settings_header_and_filter(
         col_box.x,
         col_box.y,
         col_box.width,
-        28.0,
+        30.0,
         ChromeFont::Bold,
         palette.text,
         title,
     );
-    let filter_y = col_box.y.saturating_add(34 + FILTER_MARGIN_Y);
+    let filter_y = col_box.y.saturating_add(36 + FILTER_MARGIN_Y);
     let filter_box = PixelRect {
         x: col_box.x,
         y: filter_y,
@@ -852,7 +838,7 @@ fn paint_settings_header_and_filter(
             f64::from(col_box.x.saturating_add(19)),
             f64::from(filter_y) + f64::from(FILTER_H) * 0.5,
             16.0,
-            1.75,
+            1.8,
             palette.text_muted,
         );
     }
@@ -862,19 +848,19 @@ fn paint_settings_header_and_filter(
         (trimmed_filter, palette.text)
     };
     let filter_text_x = col_box.x.saturating_add(38);
-    let filter_text_y = filter_y.saturating_add(FILTER_H.saturating_sub(15) / 2);
+    let filter_text_y = vertical_center_text_y(filter_y, FILTER_H, 14.0, ChromeFont::Regular);
     emit_text(
         scene,
         styled,
         filter_text_x,
         filter_text_y,
         col_box.width.saturating_sub(50),
-        13.5,
+        14.0,
         ChromeFont::Regular,
         filter_color,
         filter_display,
     );
-    filter_y.saturating_add(FILTER_H + FILTER_MARGIN_Y)
+    filter_y.saturating_add(FILTER_H + FILTER_TO_CARD_GAP)
 }
 
 fn paint_settings_rows(
@@ -917,9 +903,9 @@ fn paint_settings_rows(
             && let Some(p) = painter.as_deref_mut()
         {
             let div = PixelRect {
-                x: col_box.x.saturating_add(ROW_PAD_X),
+                x: col_box.x,
                 y: draw_y.saturating_add(ROW_H).saturating_sub(1),
-                width: col_box.width.saturating_sub(ROW_PAD_X * 2),
+                width: col_box.width,
                 height: 1,
             };
             p.fill_rounded_rect(div, 0.0, palette.divider);
