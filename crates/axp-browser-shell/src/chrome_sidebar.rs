@@ -3,7 +3,7 @@
 use axp_browser_ui::{TOOLBAR_HEIGHT_PX, sidebar_foot_rect, sidebar_space_switcher_rect};
 
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect};
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
+use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, scale_f64, scale_rect, scale_u32};
@@ -13,10 +13,16 @@ use crate::tokens::{ICON_STROKE_PX, RADIUS_CONTROL_PX};
 
 const FOOT_ICONS: [ChromeIcon; 4] = [
     ChromeIcon::LayoutGrid,
-    ChromeIcon::BookOpen,
+    ChromeIcon::Bookmark,
     ChromeIcon::Download,
     ChromeIcon::Settings,
 ];
+
+fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, s: f32) -> u32 {
+    let center_y = (rect.y as f32 + rect.height as f32 * 0.5) * s;
+    let font_phys = font_px_logical * s;
+    (center_y - font_phys * 0.54).round().max(0.0) as u32
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_sidebar_chrome_vector(
@@ -51,6 +57,7 @@ pub(crate) fn paint_sidebar_chrome_vector(
     let expanded = state.sidebar_mode == SidebarMode::VerticalExpanded;
     let ctrl_r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
     if sb.height >= TOOLBAR_HEIGHT_PX {
+        let header_cy = scale_f64(f64::from(sb.y) + f64::from(TOOLBAR_HEIGHT_PX) * 0.5, s);
         let cx = scale_f64(
             if expanded {
                 f64::from(sb.x + sb.width.saturating_sub(24))
@@ -59,12 +66,11 @@ pub(crate) fn paint_sidebar_chrome_vector(
             },
             s,
         );
-        let cy = scale_f64(f64::from(sb.y) + f64::from(TOOLBAR_HEIGHT_PX) * 0.5, s);
         draw_icon(
             painter,
             ChromeIcon::SidebarToggle,
             cx,
-            cy,
+            header_cy,
             scale_f64(18.0, s),
             stroke_w,
             palette.text_muted,
@@ -81,11 +87,20 @@ pub(crate) fn paint_sidebar_chrome_vector(
         stroke_w,
         s,
     );
-    if let Some(pill) = sidebar_new_tab_pill_rect(sb, layout, expanded) {
+    if expanded && layout.new_tab_button.is_non_empty() {
+        let pill = layout.new_tab_button;
         let pr = scale_rect(pill, s);
-        painter.fill_rounded_rect(pr, ctrl_r, palette.raised);
+        let target = ChromeHitTarget::NewTabButton;
+        let fill = if interaction.is_pressed(&target) {
+            palette.press_bg
+        } else if interaction.is_hovered(&target) {
+            palette.hover_bg
+        } else {
+            palette.raised
+        };
+        painter.fill_rounded_rect(pr, ctrl_r, fill);
         let cy = f64::from(pr.y) + f64::from(pr.height) * 0.5;
-        let cx = if expanded && pill.width >= 80 {
+        let cx = if pill.width >= 80 {
             scale_f64(f64::from(pill.x + 18), s)
         } else {
             f64::from(pr.x) + f64::from(pr.width) * 0.5
@@ -163,35 +178,6 @@ fn paint_sidebar_space_switcher(
     }
 }
 
-fn sidebar_new_tab_pill_rect(
-    sb: PixelRect,
-    layout: &ChromeLayout,
-    expanded: bool,
-) -> Option<PixelRect> {
-    if !expanded {
-        return None;
-    }
-    let foot_top = sidebar_foot_rect(sb, expanded, layout.window_w)
-        .map_or(sb.y.saturating_add(sb.height), |r| r.y);
-    let start_y = layout
-        .tab_rects
-        .last()
-        .map_or(sb.y.saturating_add(TOOLBAR_HEIGHT_PX + 51), |(_, r)| {
-            r.y.saturating_add(r.height + 10)
-        });
-    if start_y.saturating_add(38) > foot_top {
-        return None;
-    }
-    let pad_x = 13u32.min(sb.width / 4);
-    let w = sb.width.saturating_sub(pad_x * 2);
-    (w > 0).then_some(PixelRect {
-        x: sb.x.saturating_add(pad_x),
-        y: start_y,
-        width: w,
-        height: 36,
-    })
-}
-
 fn paint_sidebar_foot_vector(
     painter: &mut VectorPainter,
     sb: PixelRect,
@@ -214,7 +200,7 @@ fn paint_sidebar_foot_vector(
             s,
         ),
         0.0,
-        palette.divider,
+        palette.border_hairline,
     );
     let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
     let count = f64::from(FOOT_ICONS.len() as u32);
@@ -291,6 +277,14 @@ fn paint_sidebar_profile_vector(
     }
 }
 
+struct SidebarLabelCtx<'a> {
+    state: &'a ShellState,
+    layout: &'a ChromeLayout,
+    palette: &'a ChromePalette,
+    accent: [u8; 4],
+    s: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_sidebar_chrome_labels(
     buf: &mut [u8],
@@ -303,91 +297,153 @@ pub(crate) fn draw_sidebar_chrome_labels(
     s: f32,
 ) {
     let Some(sb) = layout.sidebar else { return };
+    let ctx = SidebarLabelCtx {
+        state,
+        layout,
+        palette,
+        accent,
+        s,
+    };
     let expanded = state.sidebar_mode == SidebarMode::VerticalExpanded;
-    if expanded
-        && let Some(sw) = sidebar_space_switcher_rect(sb, layout.window_w)
+    if expanded {
+        draw_sidebar_header_labels(buf, cw, ch, sb, &ctx);
+    }
+    draw_sidebar_profile_label(buf, cw, ch, expanded, &ctx);
+}
+
+fn draw_sidebar_header_labels(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    sb: PixelRect,
+    ctx: &SidebarLabelCtx<'_>,
+) {
+    let s = ctx.s;
+    if let Some(sw) = sidebar_space_switcher_rect(sb, ctx.layout.window_w)
         && sw.width >= 96
     {
-        let name = state
+        let name = ctx
+            .state
             .active_workspace()
-            .map_or("Space", |ws| ws.name.as_str());
-        let (tx, ty) = (
-            sw.x.saturating_add(36),
-            sw.y.saturating_add(sw.height.saturating_sub(GLYPH_H) / 2),
-        );
-        draw_text_rgba_scaled(
+            .map_or("Main", |ws| ws.name.as_str());
+        let tx = sw.x.saturating_add(36);
+        draw_text_styled(
             buf,
             cw,
             ch,
             scale_u32(tx, s),
-            scale_u32(ty, s),
+            centered_text_top_y(sw, 13.5, s),
             scale_u32(sw.x.saturating_add(sw.width).saturating_sub(tx + 28), s),
-            s,
-            accent,
+            13.5 * s,
+            ChromeFont::SemiBold,
+            ctx.accent,
             name,
         );
     }
-    if let Some(pill) = sidebar_new_tab_pill_rect(sb, layout, expanded)
-        && pill.width >= 80
-    {
-        let ty = pill
-            .y
-            .saturating_add(pill.height.saturating_sub(GLYPH_H) / 2);
-        draw_text_rgba_scaled(
+    let pill = ctx.layout.new_tab_button;
+    if pill.is_non_empty() && pill.width >= 80 {
+        draw_text_styled(
             buf,
             cw,
             ch,
-            scale_u32(pill.x + 34, s),
-            scale_u32(ty, s),
-            scale_u32(pill.width.saturating_sub(42), s),
-            s,
-            palette.text,
+            scale_u32(pill.x.saturating_add(36), s),
+            centered_text_top_y(pill, 13.0, s),
+            scale_u32(pill.width.saturating_sub(44), s),
+            13.0 * s,
+            ChromeFont::Medium,
+            ctx.palette.text,
             "New tab",
         );
     }
-    let prof = layout.profile_button;
-    if prof.is_non_empty()
-        && let Some(profile) = state.active_profile()
+    if pill.is_non_empty()
+        && let Some((_, first_tab)) = ctx.layout.tab_rects.first()
     {
-        let avatar_d = 27u32.min(prof.height.saturating_sub(6)).max(16);
-        let initial = profile
-            .meta
-            .initials
-            .chars()
-            .next()
-            .map_or_else(|| "P".to_owned(), |c| c.to_ascii_uppercase().to_string());
-        let ax = if expanded && prof.width >= 80 {
-            prof.x + 8 + avatar_d.saturating_sub(6) / 2
-        } else {
-            prof.x + prof.width.saturating_sub(6) / 2
-        };
-        let ay = prof
-            .y
-            .saturating_add(prof.height.saturating_sub(GLYPH_H) / 2);
-        draw_text_rgba_scaled(
-            buf,
-            cw,
-            ch,
-            scale_u32(ax, s),
-            scale_u32(ay, s),
-            scale_u32(avatar_d, s),
-            s,
-            palette.on_accent,
-            &initial,
-        );
-        if expanded && prof.width >= 80 {
-            let nx = prof.x.saturating_add(avatar_d + 16);
-            draw_text_rgba_scaled(
+        let section_top = pill.y.saturating_add(pill.height);
+        let section_h = first_tab.y.saturating_sub(section_top);
+        if section_h >= 16 {
+            let any_pinned = ctx
+                .state
+                .active_workspace()
+                .is_some_and(|ws| ws.tabs.iter().any(|t| t.is_pinned));
+            let label = if any_pinned { "Pinned" } else { "Today" };
+            let section_rect = PixelRect {
+                x: first_tab.x,
+                y: section_top.saturating_add(2),
+                width: first_tab.width,
+                height: section_h.saturating_sub(2),
+            };
+            draw_text_styled(
                 buf,
                 cw,
                 ch,
-                scale_u32(nx, s),
-                scale_u32(ay, s),
-                scale_u32(prof.x.saturating_add(prof.width).saturating_sub(nx + 26), s),
-                s,
-                palette.text,
-                &profile.meta.display_name,
+                scale_u32(first_tab.x.saturating_add(10), s),
+                centered_text_top_y(section_rect, 11.0, s),
+                scale_u32(first_tab.width.saturating_sub(14), s),
+                11.0 * s,
+                ChromeFont::Medium,
+                ctx.palette.text_muted,
+                label,
             );
         }
+    }
+}
+
+fn draw_sidebar_profile_label(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    expanded: bool,
+    ctx: &SidebarLabelCtx<'_>,
+) {
+    let prof = ctx.layout.profile_button;
+    let Some(profile) = ctx.state.active_profile() else {
+        return;
+    };
+    if !prof.is_non_empty() {
+        return;
+    }
+    let s = ctx.s;
+    let avatar_d = 27u32.min(prof.height.saturating_sub(6)).max(16);
+    let initial = profile
+        .meta
+        .initials
+        .chars()
+        .next()
+        .map_or_else(|| "P".to_owned(), |c| c.to_ascii_uppercase().to_string());
+    let avatar_px = 12.5 * s;
+    let initial_w = measure_text_styled(avatar_px, ChromeFont::SemiBold, &initial) as f32;
+    let avatar_center_x = if expanded && prof.width >= 80 {
+        (prof.x as f32 + 8.0 + avatar_d as f32 * 0.5) * s
+    } else {
+        (prof.x as f32 + prof.width as f32 * 0.5) * s
+    };
+    let ax = (avatar_center_x - initial_w * 0.5).round().max(0.0) as u32;
+    let ay = centered_text_top_y(prof, 12.5, s);
+    draw_text_styled(
+        buf,
+        cw,
+        ch,
+        ax,
+        ay,
+        scale_u32(avatar_d, s),
+        avatar_px,
+        ChromeFont::SemiBold,
+        ctx.palette.on_accent,
+        &initial,
+    );
+    if expanded && prof.width >= 80 {
+        let nx = prof.x.saturating_add(avatar_d + 16);
+        draw_text_styled(
+            buf,
+            cw,
+            ch,
+            scale_u32(nx, s),
+            centered_text_top_y(prof, 13.0, s),
+            scale_u32(prof.x.saturating_add(prof.width).saturating_sub(nx + 26), s),
+            13.0 * s,
+            ChromeFont::SemiBold,
+            ctx.palette.text,
+            &profile.meta.display_name,
+        );
     }
 }

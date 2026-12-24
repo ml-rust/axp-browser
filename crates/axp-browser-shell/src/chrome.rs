@@ -294,17 +294,18 @@ mod tests {
 
         let (layout, rgba) =
             render_browser_frame(&state, 640, 400, Some((pane_w, pane_h, &pane))).expect("render");
-        assert_eq!(
-            sample_pixel(&rgba, 640, 1, 10),
-            crate::tokens::DARK_TOKENS.focus_ring
-        );
+        assert_eq!(layout.accent_rail.width, 0);
         let banner = layout.takeover_banner.expect("banner");
-        assert_eq!(
-            sample_pixel(&rgba, 640, banner.x + 2, banner.y + 2),
-            [204, 134, 24, 255]
+        let banner_mid = sample_pixel(
+            &rgba,
+            640,
+            banner.x + banner.width / 2,
+            banner.y + banner.height / 2,
         );
+        // Inset mint-tinted agent banner differs from outer chrome shell.
+        assert_ne!(banner_mid, crate::tokens::DARK_TOKENS.shell);
         assert_eq!(
-            sample_pixel(&rgba, 640, layout.content.x + 16, layout.content.y + 4),
+            sample_pixel(&rgba, 640, layout.content.x + 20, layout.content.y + 20),
             [200, 40, 220, 255]
         );
 

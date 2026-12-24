@@ -3,32 +3,41 @@
 use axp_browser_proto::{ShieldMode, ThemePreference};
 
 use crate::chrome::PixelRect;
+use crate::chrome_font_vector::ChromeFont;
+use crate::chrome_icons::draw_browsr_logo;
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::VectorPainter;
 use crate::model::{ShellState, ThemeMode};
-use crate::tokens::RADIUS_PANEL_PX;
+use crate::tokens::RADIUS_CONTROL_PX;
 
 use super::actions::InternalHitTarget;
+use super::settings_pages::{StyledLabel, emit_text, emit_text_centered};
 use super::widgets::PageScene;
 
-const CARD_MAX_W_PX: u32 = 475;
+const CARD_MAX_W_PX: u32 = 480;
 const CARD_PAD_V_PX: u32 = 32;
 const CARD_PAD_H_PX: u32 = 36;
-const TITLE_H_PX: u32 = 24;
-const TITLE_TO_BODY_GAP_PX: u32 = 16;
-const BODY_H_PX: u32 = 18;
-const DETAIL_TOP_GAP_PX: u32 = 12;
-const DETAIL_H_PX: u32 = 16;
+const BRAND_LOGO_SIZE: f64 = 28.0;
+const BRAND_ROW_H_PX: u32 = 32;
+const BRAND_TO_DOTS_GAP_PX: u32 = 18;
 const DOT_COUNT: usize = 8;
 const DOT_GAP_PX: u32 = 5;
 const DOT_H_PX: u32 = 3;
-const DOTS_TOP_GAP_PX: u32 = 28;
-const DOTS_BOTTOM_GAP_PX: u32 = 28;
+const DOTS_TO_TITLE_GAP_PX: u32 = 24;
+const TITLE_H_PX: u32 = 42;
+const TITLE_TO_BODY_GAP_PX: u32 = 12;
+const BODY_H_PX: u32 = 20;
+const DETAIL_TOP_GAP_PX: u32 = 12;
+const DETAIL_H_PX: u32 = 18;
+const FOOTER_TOP_GAP_PX: u32 = 28;
 const CTA_H_PX: u32 = 40;
-const CTA_MIN_W_PX: u32 = 160;
-const PILL_RADIUS: f64 = 999.0;
+const CTA_MIN_W_PX: u32 = 148;
+const SKIP_W_PX: u32 = 84;
+const FOOTER_BTN_GAP_PX: u32 = 10;
+const CTA_RADIUS_PX: f64 = RADIUS_CONTROL_PX as f64;
 const FROST_ALPHA: u8 = 237; // 93% opacity matching prototype `color-mix(..., 93%, transparent)`.
-const CARD_RADIUS_PX: f64 = RADIUS_PANEL_PX as f64;
+const CARD_RADIUS_PX: f64 = 24.0;
+const SKIP_LABEL: &str = "Skip";
 
 /// Ordered route identifiers for the 8-step first-launch onboarding sequence.
 pub const ONBOARDING_ROUTES: &[&str] = &[
@@ -218,11 +227,20 @@ struct CardLayout {
     card: PixelRect,
     inner_x: u32,
     inner_w: u32,
+    brand_y: u32,
     dots_y: u32,
     title_y: u32,
     body_y: u32,
     detail_y: u32,
+    skip: PixelRect,
     cta: PixelRect,
+}
+
+fn is_dark_palette(palette: &ChromePalette) -> bool {
+    let luma = 0.2126 * f32::from(palette.bg[0])
+        + 0.7152 * f32::from(palette.bg[1])
+        + 0.0722 * f32::from(palette.bg[2]);
+    luma < 128.0
 }
 
 fn compute_card_layout(rect: PixelRect, cta_label: &str, has_detail: bool) -> CardLayout {
@@ -236,19 +254,21 @@ fn compute_card_layout(rect: PixelRect, cta_label: &str, has_detail: bool) -> Ca
         0
     };
     let content_h = CARD_PAD_V_PX
+        .saturating_add(BRAND_ROW_H_PX)
+        .saturating_add(BRAND_TO_DOTS_GAP_PX)
+        .saturating_add(DOT_H_PX)
+        .saturating_add(DOTS_TO_TITLE_GAP_PX)
         .saturating_add(TITLE_H_PX)
         .saturating_add(TITLE_TO_BODY_GAP_PX)
         .saturating_add(BODY_H_PX)
         .saturating_add(detail_extra)
-        .saturating_add(DOTS_TOP_GAP_PX)
-        .saturating_add(DOT_H_PX)
-        .saturating_add(DOTS_BOTTOM_GAP_PX)
+        .saturating_add(FOOTER_TOP_GAP_PX)
         .saturating_add(CTA_H_PX)
         .saturating_add(CARD_PAD_V_PX);
     let card_h = content_h.min(
         rect.height
             .saturating_sub(margin.saturating_mul(2))
-            .max(180),
+            .max(220),
     );
     let card_x = rect.x.saturating_add(rect.width.saturating_sub(card_w) / 2);
     let card_y = rect
@@ -262,39 +282,54 @@ fn compute_card_layout(rect: PixelRect, cta_label: &str, has_detail: bool) -> Ca
     };
     let inner_x = card_x.saturating_add(pad_h);
     let inner_w = card_w.saturating_sub(pad_h.saturating_mul(2));
-    let title_y = card_y.saturating_add(CARD_PAD_V_PX);
+    let brand_y = card_y.saturating_add(CARD_PAD_V_PX);
+    let dots_y = brand_y
+        .saturating_add(BRAND_ROW_H_PX)
+        .saturating_add(BRAND_TO_DOTS_GAP_PX);
+    let title_y = dots_y
+        .saturating_add(DOT_H_PX)
+        .saturating_add(DOTS_TO_TITLE_GAP_PX);
     let body_y = title_y
         .saturating_add(TITLE_H_PX)
         .saturating_add(TITLE_TO_BODY_GAP_PX);
     let detail_y = body_y
         .saturating_add(BODY_H_PX)
         .saturating_add(DETAIL_TOP_GAP_PX);
-    let dots_y = body_y
+    let cta_y = body_y
         .saturating_add(BODY_H_PX)
         .saturating_add(detail_extra)
-        .saturating_add(DOTS_TOP_GAP_PX);
-    let cta_y = dots_y
-        .saturating_add(DOT_H_PX)
-        .saturating_add(DOTS_BOTTOM_GAP_PX);
+        .saturating_add(FOOTER_TOP_GAP_PX);
     let text_w = crate::chrome_font_vector::measure_text_width(cta_label, 1.0).ceil() as u32;
     let cta_w = CTA_MIN_W_PX
         .max(text_w.saturating_add(36))
         .min(inner_w.max(1));
-    let cta_x = inner_x.saturating_add(inner_w.saturating_sub(cta_w) / 2);
+    let cta_x = inner_x.saturating_add(inner_w).saturating_sub(cta_w);
+    let skip_w = SKIP_W_PX.min(inner_w.saturating_sub(cta_w.saturating_add(FOOTER_BTN_GAP_PX)));
+    let skip_x = cta_x
+        .saturating_sub(FOOTER_BTN_GAP_PX)
+        .saturating_sub(skip_w);
     let cta = PixelRect {
         x: cta_x,
         y: cta_y,
         width: cta_w,
         height: CTA_H_PX,
     };
+    let skip = PixelRect {
+        x: skip_x,
+        y: cta_y,
+        width: skip_w,
+        height: CTA_H_PX,
+    };
     CardLayout {
         card,
         inner_x,
         inner_w,
+        brand_y,
         dots_y,
         title_y,
         body_y,
         detail_y,
+        skip,
         cta,
     }
 }
@@ -369,10 +404,19 @@ pub(super) fn paint_onboarding_card(
     let has_detail = step_detail_summary(spec.id, ob).is_some();
     let layout = compute_card_layout(rect, spec.cta_label, has_detail);
 
-    painter.draw_backdrop_veil(rect.width, rect.height, 0.35);
-    painter.draw_shadow_stack(layout.card, CARD_RADIUS_PX, 0.85);
+    let (grad_start, grad_end) = if is_dark_palette(palette) {
+        ([0x0c, 0x22, 0x29, 0xff], [0x13, 0x38, 0x36, 0xff])
+    } else {
+        ([0xdf, 0xf2, 0xee, 0xff], [0xed, 0xf3, 0xf5, 0xff])
+    };
+    painter.fill_linear_gradient_rect(rect, 0.0, grad_start, grad_end);
+    painter.draw_shadow_stack(layout.card, CARD_RADIUS_PX, 1.0);
     painter.fill_rounded_rect(layout.card, CARD_RADIUS_PX, frosted_panel_color(palette));
     painter.stroke_rounded_rect(layout.card, CARD_RADIUS_PX, 1.0, palette.divider);
+
+    let logo_cx = f64::from(layout.inner_x) + BRAND_LOGO_SIZE * 0.5;
+    let logo_cy = f64::from(layout.brand_y) + f64::from(BRAND_ROW_H_PX) * 0.5;
+    draw_browsr_logo(painter, logo_cx, logo_cy, BRAND_LOGO_SIZE);
 
     for (idx, dot) in dot_segment_rects(&layout).into_iter().enumerate() {
         let color = if idx <= spec.index {
@@ -383,20 +427,25 @@ pub(super) fn paint_onboarding_card(
         painter.fill_rounded_rect(dot, f64::from(DOT_H_PX), color);
     }
 
-    painter.fill_rounded_rect(layout.cta, PILL_RADIUS, accent);
+    if layout.skip.width > 0 {
+        painter.stroke_rounded_rect(layout.skip, CTA_RADIUS_PX, 1.0, palette.divider);
+    }
+    painter.fill_rounded_rect(layout.cta, CTA_RADIUS_PX, accent);
 }
 
-/// Build the interactive [`PageScene`] for an onboarding route.
+/// Build the interactive [`PageScene`] and styled Orlo text ops for an onboarding route.
 ///
-/// Renders layout coordinates for a centered `475px` frosted card (`RADIUS_PANEL_PX`),
-/// 8-segment progress dots, step heading/body copy, active option summary, and
-/// centered primary CTA button.
-pub(super) fn build_onboarding_scene(
+/// Renders layout coordinates for a centered `480px` frosted card (`24px` radius),
+/// `22px Bold` `browsr` wordmark beside the `28px` logo, 8-segment progress dots above the
+/// `34px Bold` heading, `14px Regular` muted body copy, active option summary, and
+/// `Skip` + primary CTA buttons.
+pub(super) fn build_onboarding_scene_styled(
     route_id: &str,
     ob: &OnboardingState,
     rect: PixelRect,
     palette: &ChromePalette,
-) -> PageScene {
+    accent: [u8; 4],
+) -> (PageScene, Vec<StyledLabel>) {
     let fallback_id = ONBOARDING_ROUTES
         .get(ob.step_index)
         .copied()
@@ -407,36 +456,97 @@ pub(super) fn build_onboarding_scene(
     let detail = step_detail_summary(spec.id, ob);
     let layout = compute_card_layout(rect, spec.cta_label, detail.is_some());
     let mut scene = PageScene::new();
+    let mut styled = Vec::new();
 
-    let title_rect = PixelRect {
-        x: layout.inner_x,
-        y: layout.title_y,
-        width: layout.inner_w,
-        height: TITLE_H_PX,
-    };
-    scene.text_centered(title_rect, 2, palette.text, spec.title);
+    let wordmark_x = layout
+        .inner_x
+        .saturating_add((BRAND_LOGO_SIZE as u32).saturating_add(10));
+    let wordmark_y = layout
+        .brand_y
+        .saturating_add(BRAND_ROW_H_PX.saturating_sub(24) / 2);
+    emit_text(
+        &mut scene,
+        &mut styled,
+        wordmark_x,
+        wordmark_y,
+        layout.inner_w.saturating_sub(42),
+        22.0,
+        ChromeFont::Bold,
+        accent,
+        "browsr",
+    );
 
-    let body_rect = PixelRect {
-        x: layout.inner_x,
-        y: layout.body_y,
-        width: layout.inner_w,
-        height: BODY_H_PX,
-    };
-    scene.text_centered(body_rect, 1, palette.text_muted, spec.body);
+    emit_text(
+        &mut scene,
+        &mut styled,
+        layout.inner_x,
+        layout.title_y,
+        layout.inner_w,
+        34.0,
+        ChromeFont::Bold,
+        palette.text,
+        spec.title,
+    );
+
+    emit_text(
+        &mut scene,
+        &mut styled,
+        layout.inner_x,
+        layout.body_y,
+        layout.inner_w,
+        14.0,
+        ChromeFont::Regular,
+        palette.text_muted,
+        spec.body,
+    );
 
     if let Some(detail) = detail {
-        let detail_rect = PixelRect {
-            x: layout.inner_x,
-            y: layout.detail_y,
-            width: layout.inner_w,
-            height: DETAIL_H_PX,
-        };
-        scene.text_centered(detail_rect, 1, palette.text, detail);
+        emit_text(
+            &mut scene,
+            &mut styled,
+            layout.inner_x,
+            layout.detail_y,
+            layout.inner_w,
+            13.0,
+            ChromeFont::Regular,
+            palette.text,
+            detail,
+        );
     }
 
-    scene.text_centered(layout.cta, 1, palette.on_accent, spec.cta_label);
+    if layout.skip.width > 0 {
+        emit_text_centered(
+            &mut scene,
+            &mut styled,
+            layout.skip,
+            13.5,
+            ChromeFont::Medium,
+            palette.text_muted,
+            SKIP_LABEL,
+        );
+        scene.hit(layout.skip, InternalHitTarget::StartBrowsing);
+    }
+    emit_text_centered(
+        &mut scene,
+        &mut styled,
+        layout.cta,
+        14.0,
+        ChromeFont::SemiBold,
+        palette.on_accent,
+        spec.cta_label,
+    );
     scene.hit(layout.cta, InternalHitTarget::StartBrowsing);
-    scene
+    (scene, styled)
+}
+
+#[cfg(test)]
+pub(super) fn build_onboarding_scene(
+    route_id: &str,
+    ob: &OnboardingState,
+    rect: PixelRect,
+    palette: &ChromePalette,
+) -> PageScene {
+    build_onboarding_scene_styled(route_id, ob, rect, palette, palette.text).0
 }
 
 #[cfg(test)]
@@ -543,8 +653,8 @@ mod tests {
             assert!(texts.contains(&spec.title), "missing title for {route}");
             assert!(texts.contains(&spec.body), "missing body for {route}");
             assert!(texts.contains(&spec.cta_label), "missing cta for {route}");
-            assert_eq!(scene.hits.len(), 1);
-            let cta = scene.hits[0].rect;
+            assert_eq!(scene.hits.len(), 2);
+            let cta = scene.hits[1].rect;
             assert!(cta.width >= CTA_MIN_W_PX);
             assert!(cta.x + cta.width <= rect.x + rect.width);
             assert!(cta.y + cta.height <= rect.y + rect.height);

@@ -103,10 +103,10 @@ impl SyncBackendOption {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::LocalDir => "LocalDir",
-            Self::WebDav => "WebDav",
-            Self::Http => "Http",
-            Self::LanPairing => "LanPairing",
+            Self::LocalDir => "Local folder",
+            Self::WebDav => "WebDAV",
+            Self::Http => "Self-hosted HTTP",
+            Self::LanPairing => "LAN pairing",
         }
     }
 
@@ -195,7 +195,7 @@ pub(super) fn build_sync_panel(
     paint_option_card(painter.as_deref_mut(), status_card, false, palette, accent);
     let summary = if sync.enabled {
         format!(
-            "E2E Encrypted ({}) - {}",
+            "E2E Encrypted ({}) \u{00b7} {}",
             sync.backend.label(),
             sync.status_text
         )
@@ -235,7 +235,7 @@ pub(super) fn build_sync_panel(
         p.fill_rounded_rect(btn, 8.0, bg);
     }
     let btn_fg = if sync.enabled {
-        [255, 255, 255, 255]
+        palette.on_accent
     } else {
         palette.text_muted
     };
@@ -255,7 +255,7 @@ fn build_sync_backend_cards(
     accent: [u8; 4],
 ) -> u32 {
     scene.text(x, y, w, 1, palette.text_muted, "SYNC BACKEND");
-    y = y.saturating_add(14);
+    y = y.saturating_add(20);
     let gap = 8u32;
     let card_w = w.saturating_sub(gap) / 2;
     let card_h = 48u32;
@@ -348,7 +348,7 @@ pub(super) fn build_downloads_panel(
         palette.text,
         dir_label,
     );
-    scene.text_centered(btn, 1, [255, 255, 255, 255], "Change\u{2026}");
+    scene.text_centered(btn, 1, palette.on_accent, "Change\u{2026}");
     scene.hit(btn, InternalHitTarget::ChangeDownloadDir);
 
     y = card.y.saturating_add(card.height + 12);

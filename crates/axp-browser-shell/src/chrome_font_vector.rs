@@ -1,23 +1,31 @@
-//! Vector chrome text rasterizer backed by embedded `OrloSans-Regular.ttf`,
+//! Vector chrome text rasterizer backed by embedded variable Orlo v1.400 fonts,
 //! `skrifa` glyph outlines, and `vello_cpu` (`u8_pipeline`).
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
-use skrifa::instance::{LocationRef, Size};
+use skrifa::instance::{Location, LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::BezPath;
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
-use crate::chrome_font::{GLYPH_ADVANCE, GLYPH_H, GLYPH_W, glyph_5x7};
+use crate::chrome_font::{GLYPH_ADVANCE, GLYPH_W, glyph_5x7};
 
-/// Embedded OrloSans Regular TrueType font used for desktop chrome labels.
-static ORLO_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/orlo/OrloSans-Regular.ttf");
+/// Embedded variable Orlo Sans (`opsz`, `wght`) TrueType font for UI chrome.
+static ORLO_SANS_VAR: &[u8] = include_bytes!("../assets/fonts/orlo/OrloSans[opsz,wght].ttf");
 
-/// Cached parsed [`FontRef`] for `OrloSans-Regular.ttf`.
-static EMBEDDED_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
+/// Embedded variable Orlo Mono (`wght`) TrueType font for code/tabular chrome.
+static ORLO_MONO_VAR: &[u8] = include_bytes!("../assets/fonts/orlo/OrloMono[wght].ttf");
+
+/// Cached parsed [`FontRef`] for `OrloSans[opsz,wght].ttf`.
+static EMBEDDED_SANS_FONT: LazyLock<Option<FontRef<'static>>> =
+    LazyLock::new(|| FontRef::new(ORLO_SANS_VAR).ok());
+
+/// Cached parsed [`FontRef`] for `OrloMono[wght].ttf`.
+static EMBEDDED_MONO_FONT: LazyLock<Option<FontRef<'static>>> =
+    LazyLock::new(|| FontRef::new(ORLO_MONO_VAR).ok());
 
 thread_local! {
     static RASTER_SCRATCH: RefCell<Option<(RenderContext, Pixmap, Resources)>> =
@@ -27,31 +35,103 @@ thread_local! {
 /// Maximum glyphs rasterized in a single chrome text label.
 const MAX_CHROME_GLYPHS: usize = 512;
 
-/// Return the cached embedded [`FontRef`] for `OrloSans-Regular.ttf`.
-fn embedded_font() -> Option<FontRef<'static>> {
-    EMBEDDED_FONT
-        .get_or_init(|| FontRef::new(ORLO_SANS_REGULAR).ok())
-        .clone()
+/// Font family and weight preset backed by embedded variable Orlo v1.400 fonts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChromeFont {
+    /// Orlo Sans Regular (weight 400).
+    Regular,
+    /// Orlo Sans Medium (weight 500).
+    Medium,
+    /// Orlo Sans SemiBold (weight 600).
+    SemiBold,
+    /// Orlo Sans Bold (weight 700).
+    Bold,
+    /// Orlo Mono Regular (weight 400).
+    Mono,
+    /// Orlo Mono Medium (weight 500).
+    MonoMedium,
 }
 
-/// Measure the rendered advance width of `text` at the given scale factor using
-/// the same `OrloSans-Regular.ttf` metrics and fallback advance as rasterization.
-pub(crate) fn measure_text_width(text: &str, scale: f32) -> f32 {
-    if text.is_empty() {
-        return 0.0;
+impl ChromeFont {
+    /// Returns `true` when this preset selects the monospace face.
+    fn is_mono(self) -> bool {
+        matches!(self, Self::Mono | Self::MonoMedium)
     }
-    let scale_f = if scale.is_finite() && scale > 0.0 {
+
+    /// Returns the CSS/OpenType `wght` axis coordinate for this preset.
+    fn weight(self) -> f32 {
+        match self {
+            Self::Regular | Self::Mono => 400.0,
+            Self::Medium | Self::MonoMedium => 500.0,
+            Self::SemiBold => 600.0,
+            Self::Bold => 700.0,
+        }
+    }
+
+    /// Returns the cached [`FontRef`] backing this preset.
+    fn font_ref(self) -> Option<FontRef<'static>> {
+        if self.is_mono() {
+            EMBEDDED_MONO_FONT.clone()
+        } else {
+            EMBEDDED_SANS_FONT.clone()
+        }
+    }
+
+    /// Computes the normalized variation location for this preset at `font_px`.
+    fn location_for(self, font: &FontRef<'_>, font_px: f32) -> Location {
+        let wght = self.weight();
+        if self.is_mono() {
+            font.axes().location([("wght", wght)])
+        } else {
+            font.axes()
+                .location([("wght", wght), ("opsz", font_px.clamp(8.0, 72.0))])
+        }
+    }
+}
+
+/// Sanitize a pixel font size into a finite positive range.
+fn sanitize_font_px(font_px: f32) -> f32 {
+    if font_px.is_finite() && font_px > 0.0 {
+        font_px.clamp(4.0, 128.0)
+    } else {
+        11.0
+    }
+}
+
+/// Sanitize a HiDPI scale factor into `0.5..=8.0`.
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.5, 8.0)
     } else {
         1.0
-    };
+    }
+}
+
+/// Measure the rendered advance width of `text` using the given [`ChromeFont`] and pixel size.
+pub(crate) fn measure_text_styled(font_px: f32, font: ChromeFont, text: &str) -> u32 {
+    measure_text_internal(font_px, font, text).ceil().max(0.0) as u32
+}
+
+/// Measure the rendered advance width of `text` at the given scale factor using
+/// the same `OrloSans` Regular metrics and fallback advance as rasterization.
+pub(crate) fn measure_text_width(text: &str, scale: f32) -> f32 {
+    let scale_f = sanitize_scale(scale);
+    measure_text_internal(11.0 * scale_f, ChromeFont::Regular, text)
+}
+
+fn measure_text_internal(font_px: f32, style: ChromeFont, text: &str) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let px = sanitize_font_px(font_px);
+    let scale_f = (px / 11.0).clamp(0.5, 12.0);
     let fallback_advance = f64::from(GLYPH_ADVANCE) * f64::from(scale_f);
-    let Some(font) = embedded_font() else {
+    let Some(font) = style.font_ref() else {
         return (text.chars().take(MAX_CHROME_GLYPHS).count() as f64 * fallback_advance) as f32;
     };
-    let font_px = 11.0 * scale_f;
-    let size = Size::new(font_px);
-    let location = LocationRef::default();
+    let size = Size::new(px);
+    let loc_owned = style.location_for(&font, px);
+    let location = LocationRef::from(&loc_owned);
     let charmap = font.charmap();
     let metrics = font.glyph_metrics(size, location);
     let mut width = 0.0f64;
@@ -72,7 +152,30 @@ pub(crate) fn measure_text_width(text: &str, scale: f32) -> f32 {
     width as f32
 }
 
-/// Rasterize `text` with `OrloSans-Regular.ttf` into an RGBA8 buffer starting at `(start_x, start_y)`
+/// Rasterize `text` with the specified [`ChromeFont`] and pixel size into an RGBA8 buffer
+/// starting at `(x, y)`, clipped to `max_width`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_text_styled(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    max_width: u32,
+    font_px: f32,
+    font: ChromeFont,
+    color: [u8; 4],
+    text: &str,
+) {
+    let Some(font_ref) = font.font_ref() else {
+        return;
+    };
+    let _ = draw_text_with_font_rgba(
+        &font_ref, font, buf, width, height, x, y, max_width, font_px, color, text,
+    );
+}
+
+/// Rasterize `text` with `OrloSans` Regular into an RGBA8 buffer starting at `(start_x, start_y)`
 /// using a floating-point HiDPI scale factor.
 ///
 /// Returns `false` if the embedded font cannot be parsed or the target dimensions are empty.
@@ -88,42 +191,62 @@ pub(crate) fn draw_text_vector_rgba_scaled(
     color: [u8; 4],
     text: &str,
 ) -> bool {
-    let Some(font) = embedded_font() else {
+    let Some(font) = ChromeFont::Regular.font_ref() else {
         return false;
     };
+    let font_px = 11.0 * sanitize_scale(scale);
     draw_text_with_font_rgba(
-        &font, buf, canvas_w, canvas_h, start_x, start_y, max_width, scale, color, text,
+        &font,
+        ChromeFont::Regular,
+        buf,
+        canvas_w,
+        canvas_h,
+        start_x,
+        start_y,
+        max_width,
+        font_px,
+        color,
+        text,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_text_with_font_rgba(
     font: &FontRef<'_>,
+    style: ChromeFont,
     buf: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,
     start_x: u32,
     start_y: u32,
     max_width: u32,
-    scale: f32,
+    font_px: f32,
     color: [u8; 4],
     text: &str,
 ) -> bool {
     if text.is_empty() || max_width == 0 || start_x >= canvas_w || start_y >= canvas_h {
         return true;
     }
-    let scale_f = if scale.is_finite() && scale > 0.0 {
-        scale.clamp(0.5, 8.0)
-    } else {
-        1.0
-    };
+    let px = sanitize_font_px(font_px);
+    let scale_f = (px / 11.0).clamp(0.5, 12.0);
     let s = (scale_f.round() as u32).max(1);
-    let font_px = 11.0 * scale_f;
+    let size = Size::new(px);
+    let loc_owned = style.location_for(font, px);
+    let location = LocationRef::from(&loc_owned);
+    let font_metrics = font.metrics(size, location);
+    let ascent = if font_metrics.ascent.is_finite() && font_metrics.ascent > 0.0 {
+        f64::from(font_metrics.ascent)
+    } else {
+        f64::from(px) * 0.8
+    };
+    let descent = if font_metrics.descent.is_finite() {
+        f64::from(font_metrics.descent).abs()
+    } else {
+        f64::from(px) * 0.25
+    };
     let strip_w = max_width.min(canvas_w.saturating_sub(start_x));
-    let strip_h = (((GLYPH_H.saturating_add(7)) as f32 * scale_f)
-        .ceil()
-        .max(1.0) as u32)
-        .min(canvas_h.saturating_sub(start_y));
+    let desired_h = (ascent + descent + 2.0).ceil().max(f64::from(px)) as u32;
+    let strip_h = desired_h.max(1).min(canvas_h.saturating_sub(start_y));
     let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(strip_w), u16::try_from(strip_h)) else {
         return false;
     };
@@ -131,17 +254,10 @@ fn draw_text_with_font_rgba(
         return true;
     }
 
-    let size = Size::new(font_px);
-    let location = LocationRef::default();
     let charmap = font.charmap();
     let metrics = font.glyph_metrics(size, location);
     let outlines = font.outline_glyphs();
-    let font_metrics = font.metrics(size, location);
-    let baseline_y = if font_metrics.ascent.is_finite() && font_metrics.ascent > 0.0 {
-        f64::from(font_metrics.ascent).min(f64::from(strip_h.saturating_sub(1)))
-    } else {
-        f64::from(font_px) * 0.8
-    };
+    let baseline_y = ascent.min(f64::from(strip_h.saturating_sub(1)));
     let fallback_advance = f64::from(GLYPH_ADVANCE) * f64::from(scale_f);
 
     let mut path = BezPath::new();
@@ -450,6 +566,57 @@ mod tests {
         let lit2 = count_lit_pixels(&buf2);
         assert!(lit1 > 0);
         assert!(lit2 > lit1 * 2);
+    }
+
+    #[test]
+    fn styled_weights_and_mono_render_and_measure() {
+        let mut regular = vec![0u8; (200 * 48 * 4) as usize];
+        let mut bold = vec![0u8; (200 * 48 * 4) as usize];
+        let mut mono = vec![0u8; (200 * 48 * 4) as usize];
+        draw_text_styled(
+            &mut regular,
+            200,
+            48,
+            4,
+            4,
+            190,
+            18.0,
+            ChromeFont::Regular,
+            [255, 255, 255, 255],
+            "Hello",
+        );
+        draw_text_styled(
+            &mut bold,
+            200,
+            48,
+            4,
+            4,
+            190,
+            18.0,
+            ChromeFont::Bold,
+            [255, 255, 255, 255],
+            "Hello",
+        );
+        draw_text_styled(
+            &mut mono,
+            200,
+            48,
+            4,
+            4,
+            190,
+            14.0,
+            ChromeFont::Mono,
+            [255, 255, 255, 255],
+            "<div>",
+        );
+        assert!(count_lit_pixels(&regular) > 0);
+        assert!(count_lit_pixels(&bold) > count_lit_pixels(&regular));
+        assert!(count_lit_pixels(&mono) > 0);
+        assert!(measure_text_styled(18.0, ChromeFont::Bold, "Hello") > 0);
+        assert!(
+            measure_text_styled(14.0, ChromeFont::Mono, "iiii")
+                == measure_text_styled(14.0, ChromeFont::Mono, "MMMM")
+        );
     }
 
     #[test]

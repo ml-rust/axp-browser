@@ -3,12 +3,14 @@
 use std::collections::VecDeque;
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
-use crate::chrome_font_vector::{draw_text_vector_rgba_scaled, measure_text_width};
+use crate::chrome_font::GLYPH_H;
+use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
-use crate::tokens::{DARK_TOKENS, ICON_STROKE_PX, LIGHT_TOKENS, RADIUS_PANEL_PX};
+use crate::tokens::{
+    DARK_TOKENS, ICON_STROKE_PX, LIGHT_TOKENS, RADIUS_CONTROL_PX, RADIUS_PANEL_PX,
+};
 
 /// Default display duration for informational toast confirmations in milliseconds (`3.3s`).
 pub const TOAST_DEFAULT_MS: u32 = 3300;
@@ -33,14 +35,15 @@ pub const EXCEPTION_ROUTES: &[&str] = &[
     "agent-error",
 ];
 
-const TOAST_HEIGHT: u32 = 42;
-const TOAST_BOTTOM_MARGIN: u32 = 20;
+const TOAST_HEIGHT: u32 = 44;
+const TOAST_BOTTOM_MARGIN: u32 = 25;
 const TOAST_SIDE_MARGIN: u32 = 16;
-const TOAST_PAD_X: u32 = 14;
+const TOAST_PAD_X: u32 = 16;
 const TOAST_ICON_SIZE: f64 = 16.0;
 const TOAST_ICON_GAP: u32 = 10;
 const TOAST_ACTION_GAP: u32 = 16;
 const TOAST_BORDER_PX: f64 = 1.0;
+const TOAST_FONT_PX: f32 = 13.0;
 
 /// Copy, icon, and recovery action metadata for an exception route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +69,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
         body: "Check your Wi-Fi or cable, then try again.",
         cta_label: "Retry",
         target_route: "reload",
-        icon: ChromeIcon::Globe,
+        icon: ChromeIcon::WifiOff,
     },
     ExceptionSpec {
         id: "dns",
@@ -288,12 +291,16 @@ fn toast_rect(viewport: PixelRect, toast: &ToastItem) -> Option<PixelRect> {
         return None;
     }
 
-    let msg_w = measure_text_width(&toast.message, 1.0).ceil().max(0.0) as u32;
+    let msg_w = measure_text_styled(TOAST_FONT_PX, ChromeFont::Medium, &toast.message);
     let action_w = toast
         .action_label
         .as_deref()
         .map(|label| {
-            TOAST_ACTION_GAP.saturating_add(measure_text_width(label, 1.0).ceil().max(0.0) as u32)
+            TOAST_ACTION_GAP.saturating_add(measure_text_styled(
+                TOAST_FONT_PX,
+                ChromeFont::SemiBold,
+                label,
+            ))
         })
         .unwrap_or(0);
 
@@ -327,20 +334,30 @@ struct ToastTextArgs {
     color: [u8; 4],
 }
 
-fn draw_toast_text(buf: &mut [u8], phys_w: u32, phys_h: u32, args: ToastTextArgs, text: &str) {
+fn draw_toast_styled(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    args: ToastTextArgs,
+    font_px: f32,
+    font: ChromeFont,
+    text: &str,
+) {
     if args.max_w == 0 || text.is_empty() {
         return;
     }
-    let sx = scale_u32(args.x, args.scale);
-    let sy = scale_u32(args.y, args.scale);
-    let sw = scale_u32(args.max_w, args.scale);
-    if !draw_text_vector_rgba_scaled(
-        buf, phys_w, phys_h, sx, sy, sw, args.scale, args.color, text,
-    ) {
-        draw_text_rgba_scaled(
-            buf, phys_w, phys_h, sx, sy, sw, args.scale, args.color, text,
-        );
-    }
+    draw_text_styled(
+        buf,
+        phys_w,
+        phys_h,
+        scale_u32(args.x, args.scale),
+        scale_u32(args.y, args.scale),
+        scale_u32(args.max_w, args.scale),
+        font_px * args.scale,
+        font,
+        args.color,
+        text,
+    );
 }
 
 /// Paint a bottom-center floating toast notification into an RGBA8 frame buffer.
@@ -385,7 +402,7 @@ pub(crate) fn paint_toast(
 
     let text_y = card
         .y
-        .saturating_add(card.height.saturating_sub(GLYPH_H) / 2);
+        .saturating_add(card.height.saturating_sub(TOAST_FONT_PX as u32) / 2);
     let msg_x = card
         .x
         .saturating_add(TOAST_PAD_X)
@@ -400,20 +417,22 @@ pub(crate) fn paint_toast(
         .action_label
         .as_deref()
         .map(|label| {
-            let aw = (measure_text_width(label, 1.0).ceil().max(0.0) as u32)
+            let aw = measure_text_styled(TOAST_FONT_PX, ChromeFont::SemiBold, label)
                 .min(right_edge.saturating_sub(msg_x));
             let ax = right_edge.saturating_sub(aw);
-            draw_toast_text(
+            draw_toast_styled(
                 buf,
                 phys_w,
                 phys_h,
                 ToastTextArgs {
                     x: ax,
                     y: text_y,
-                    max_w: aw,
+                    max_w: aw.saturating_add(4),
                     scale: s,
                     color: accent,
                 },
+                TOAST_FONT_PX,
+                ChromeFont::SemiBold,
                 label,
             );
             aw.saturating_add(TOAST_ACTION_GAP)
@@ -423,7 +442,7 @@ pub(crate) fn paint_toast(
     let msg_max_w = right_edge
         .saturating_sub(msg_x)
         .saturating_sub(action_reserve);
-    draw_toast_text(
+    draw_toast_styled(
         buf,
         phys_w,
         phys_h,
@@ -434,23 +453,24 @@ pub(crate) fn paint_toast(
             scale: s,
             color: palette.text,
         },
+        TOAST_FONT_PX,
+        ChromeFont::Medium,
         &toast.message,
     );
 }
 
-const EXC_CARD_MAX_W: u32 = 480;
-const EXC_CARD_MAX_H: u32 = 280;
-const EXC_CARD_PAD_X: u32 = 36;
-const EXC_CARD_PAD_Y: u32 = 32;
-const EXC_BADGE_SIZE: u32 = 48;
+const EXC_STACK_MAX_W: u32 = 520;
+const EXC_BADGE_SIZE: u32 = 44;
 const EXC_ICON_SIZE: f64 = 22.0;
+const EXC_TITLE_FONT_PX: f32 = 26.0;
+const EXC_BODY_FONT_PX: f32 = 14.0;
+const EXC_BTN_FONT_PX: f32 = 13.5;
 const EXC_BTN_H: u32 = 38;
 const EXC_BTN_PAD_X: u32 = 20;
 const EXC_BTN_GAP: u32 = 12;
-const EXC_PILL_RADIUS: f64 = 999.0;
+const EXC_BADGE_RADIUS: f64 = 12.0;
 
-struct ExceptionCardLayout {
-    card: PixelRect,
+struct ExceptionStackLayout {
     badge: PixelRect,
     inner_x: u32,
     inner_w: u32,
@@ -460,72 +480,74 @@ struct ExceptionCardLayout {
     secondary_btn: PixelRect,
 }
 
+fn semantic_exception_color(id: &str, palette: &ChromePalette, accent: [u8; 4]) -> [u8; 4] {
+    let luma = 0.2126 * f32::from(palette.bg[0])
+        + 0.7152 * f32::from(palette.bg[1])
+        + 0.0722 * f32::from(palette.bg[2]);
+    let tokens = if luma < 128.0 {
+        &DARK_TOKENS
+    } else {
+        &LIGHT_TOKENS
+    };
+    match id {
+        "offline" | "timeout" | "blocked" | "recovery" | "download-error" => tokens.warning,
+        "crash" | "oom" | "invalid" | "extension-error" | "agent-error" | "dns" => tokens.danger,
+        _ => accent,
+    }
+}
+
 fn compute_exception_layout(
     viewport: PixelRect,
     cta_label: &str,
     secondary_label: &str,
-) -> ExceptionCardLayout {
-    let card_w = viewport.width.saturating_sub(48).clamp(240, EXC_CARD_MAX_W);
-    let card_h = viewport
-        .height
-        .saturating_sub(48)
-        .clamp(200, EXC_CARD_MAX_H);
-    let card = PixelRect {
-        x: viewport
-            .x
-            .saturating_add(viewport.width.saturating_sub(card_w) / 2),
-        y: viewport
-            .y
-            .saturating_add(viewport.height.saturating_sub(card_h) / 2),
-        width: card_w,
-        height: card_h,
-    };
-    let inner_x = card.x.saturating_add(EXC_CARD_PAD_X);
-    let inner_w = card.width.saturating_sub(EXC_CARD_PAD_X.saturating_mul(2));
+) -> ExceptionStackLayout {
+    let inner_w = viewport
+        .width
+        .saturating_sub(56)
+        .clamp(220, EXC_STACK_MAX_W);
+    let inner_x = viewport
+        .x
+        .saturating_add(viewport.width.saturating_sub(inner_w) / 2);
+    let stack_h = EXC_BADGE_SIZE
+        .saturating_add(20)
+        .saturating_add(34)
+        .saturating_add(12)
+        .saturating_add(24)
+        .saturating_add(26)
+        .saturating_add(EXC_BTN_H);
+    let top_y = viewport
+        .y
+        .saturating_add(viewport.height.saturating_sub(stack_h) / 2);
     let badge = PixelRect {
-        x: card
-            .x
-            .saturating_add(card.width.saturating_sub(EXC_BADGE_SIZE) / 2),
-        y: card.y.saturating_add(EXC_CARD_PAD_Y),
+        x: inner_x,
+        y: top_y,
         width: EXC_BADGE_SIZE,
         height: EXC_BADGE_SIZE,
     };
     let title_y = badge.y.saturating_add(EXC_BADGE_SIZE).saturating_add(20);
-    let body_y = title_y
-        .saturating_add(GLYPH_H.saturating_mul(2))
-        .saturating_add(14);
-    let btn_y = card
-        .y
-        .saturating_add(card.height)
-        .saturating_sub(EXC_CARD_PAD_Y.saturating_add(EXC_BTN_H));
-    let primary_w = (measure_text_width(cta_label, 1.0).ceil().max(0.0) as u32)
+    let body_y = title_y.saturating_add(34).saturating_add(10);
+    let btn_y = body_y.saturating_add(24).saturating_add(26);
+    let primary_w = measure_text_styled(EXC_BTN_FONT_PX, ChromeFont::SemiBold, cta_label)
         .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
         .clamp(96, inner_w);
-    let secondary_w = (measure_text_width(secondary_label, 1.0).ceil().max(0.0) as u32)
+    let secondary_w = measure_text_styled(EXC_BTN_FONT_PX, ChromeFont::Medium, secondary_label)
         .saturating_add(EXC_BTN_PAD_X.saturating_mul(2))
         .clamp(96, inner_w);
-    let total_btn_w = primary_w
-        .saturating_add(EXC_BTN_GAP)
-        .saturating_add(secondary_w);
-    let start_x = card
-        .x
-        .saturating_add(card.width.saturating_sub(total_btn_w) / 2);
     let primary_btn = PixelRect {
-        x: start_x,
+        x: inner_x,
         y: btn_y,
         width: primary_w,
         height: EXC_BTN_H,
     };
     let secondary_btn = PixelRect {
-        x: start_x
+        x: inner_x
             .saturating_add(primary_w)
             .saturating_add(EXC_BTN_GAP),
         y: btn_y,
         width: secondary_w,
         height: EXC_BTN_H,
     };
-    ExceptionCardLayout {
-        card,
+    ExceptionStackLayout {
         badge,
         inner_x,
         inner_w,
@@ -536,8 +558,9 @@ fn compute_exception_layout(
     }
 }
 
-/// Paint a full centered exception page (icon badge, title, detail copy, and primary/secondary
-/// action buttons) for any [`ExceptionSpec`] route inside `viewport`.
+/// Paint a borderless left-aligned exception page (tinted semantic icon badge, `26px Bold`
+/// title, `14px Regular` muted subtitle, and `10px`-radius primary/secondary action buttons)
+/// for any [`ExceptionSpec`] route inside `viewport`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_exception_page(
     buf: &mut [u8],
@@ -555,53 +578,58 @@ pub(crate) fn paint_exception_page(
     let secondary_label = "Go back";
     let layout = compute_exception_layout(viewport, spec.cta_label, secondary_label);
     let s = clamp_scale_factor(scale);
-    let radius = f64::from(RADIUS_PANEL_PX);
+    let btn_radius = f64::from(RADIUS_CONTROL_PX);
+    let sem_color = semantic_exception_color(spec.id, palette, accent);
 
     let mut painter = VectorPainter::new(phys_w, phys_h);
     painter.set_scale(s);
-    painter.draw_shadow_stack(layout.card, radius, 0.75);
-    painter.fill_rounded_rect(layout.card, radius, palette.tab_active_bg);
-    painter.stroke_rounded_rect(layout.card, radius, 1.0, palette.divider);
 
-    let badge_tint = [accent[0], accent[1], accent[2], 36];
-    painter.fill_rounded_rect(layout.badge, EXC_PILL_RADIUS, badge_tint);
-    painter.stroke_rounded_rect(layout.badge, EXC_PILL_RADIUS, 1.0, accent);
     let icon_cx = f64::from(layout.badge.x) + f64::from(layout.badge.width) * 0.5;
     let icon_cy = f64::from(layout.badge.y) + f64::from(layout.badge.height) * 0.5;
-    draw_icon(
-        &mut painter,
-        spec.icon,
-        icon_cx,
-        icon_cy,
-        EXC_ICON_SIZE,
-        f64::from(ICON_STROKE_PX),
-        accent,
-    );
+    if spec.id == "offline" {
+        draw_icon(
+            &mut painter,
+            ChromeIcon::WifiOff,
+            icon_cx,
+            icon_cy,
+            f64::from(EXC_BADGE_SIZE),
+            f64::from(ICON_STROKE_PX),
+            sem_color,
+        );
+    } else {
+        let badge_tint = [sem_color[0], sem_color[1], sem_color[2], 32];
+        painter.fill_rounded_rect(layout.badge, EXC_BADGE_RADIUS, badge_tint);
+        draw_icon(
+            &mut painter,
+            spec.icon,
+            icon_cx,
+            icon_cy,
+            EXC_ICON_SIZE,
+            f64::from(ICON_STROKE_PX),
+            sem_color,
+        );
+    }
 
-    painter.fill_rounded_rect(layout.primary_btn, EXC_PILL_RADIUS, accent);
-    painter.fill_rounded_rect(layout.secondary_btn, EXC_PILL_RADIUS, palette.omnibox_bg);
-    painter.stroke_rounded_rect(layout.secondary_btn, EXC_PILL_RADIUS, 1.0, palette.divider);
+    painter.fill_rounded_rect(layout.primary_btn, btn_radius, accent);
+    painter.stroke_rounded_rect(layout.secondary_btn, btn_radius, 1.0, palette.divider);
     painter.render_into_rgba(buf, phys_w, phys_h);
 
-    let title_args = ToastTextArgs {
-        x: layout.inner_x,
-        y: layout.title_y,
-        max_w: layout.inner_w,
-        scale: s,
-        color: palette.text,
-    };
-    draw_text_rgba_scaled(
+    draw_toast_styled(
         buf,
         phys_w,
         phys_h,
-        scale_u32(title_args.x, s),
-        scale_u32(title_args.y, s),
-        scale_u32(title_args.max_w, s),
-        2.0 * s,
-        title_args.color,
+        ToastTextArgs {
+            x: layout.inner_x,
+            y: layout.title_y,
+            max_w: layout.inner_w,
+            scale: s,
+            color: palette.text,
+        },
+        EXC_TITLE_FONT_PX,
+        ChromeFont::Bold,
         spec.title,
     );
-    draw_toast_text(
+    draw_toast_styled(
         buf,
         phys_w,
         phys_h,
@@ -612,6 +640,8 @@ pub(crate) fn paint_exception_page(
             scale: s,
             color: palette.text_muted,
         },
+        EXC_BODY_FONT_PX,
+        ChromeFont::Regular,
         spec.body,
     );
 
@@ -622,6 +652,7 @@ pub(crate) fn paint_exception_page(
         layout.primary_btn,
         s,
         palette.on_accent,
+        ChromeFont::SemiBold,
         spec.cta_label,
     );
     draw_centered_button_label(
@@ -631,10 +662,12 @@ pub(crate) fn paint_exception_page(
         layout.secondary_btn,
         s,
         palette.text,
+        ChromeFont::Medium,
         secondary_label,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_centered_button_label(
     buf: &mut [u8],
     phys_w: u32,
@@ -642,25 +675,28 @@ fn draw_centered_button_label(
     rect: PixelRect,
     scale: f32,
     color: [u8; 4],
+    font: ChromeFont,
     label: &str,
 ) {
-    let text_w =
-        (measure_text_width(label, 1.0).ceil().max(0.0) as u32).min(rect.width.saturating_sub(8));
-    let x = rect.x.saturating_add(rect.width.saturating_sub(text_w) / 2);
-    let y = rect
-        .y
-        .saturating_add(rect.height.saturating_sub(GLYPH_H) / 2);
-    draw_toast_text(
+    let text_w = measure_text_styled(EXC_BTN_FONT_PX * scale, font, label);
+    let rect_x = scale_u32(rect.x, scale);
+    let rect_w = scale_u32(rect.width, scale);
+    let tx = rect_x.saturating_add(rect_w.saturating_sub(text_w) / 2);
+    let ty = scale_u32(
+        rect.y
+            .saturating_add(rect.height.saturating_sub(GLYPH_H.max(14)) / 2),
+        scale,
+    );
+    draw_text_styled(
         buf,
         phys_w,
         phys_h,
-        ToastTextArgs {
-            x,
-            y,
-            max_w: text_w,
-            scale,
-            color,
-        },
+        tx,
+        ty,
+        rect_w,
+        EXC_BTN_FONT_PX * scale,
+        font,
+        color,
         label,
     );
 }
@@ -674,6 +710,7 @@ mod tests {
         ChromePalette {
             bg: DARK_TOKENS.shell,
             sidebar_bg: DARK_TOKENS.shell,
+            sidebar_top: DARK_TOKENS.shell,
             omnibox_bg: DARK_TOKENS.panel,
             input_bg: DARK_TOKENS.canvas,
             input_border: DARK_TOKENS.separator,
@@ -681,18 +718,17 @@ mod tests {
             tint: DARK_TOKENS.tint,
             on_accent: DARK_TOKENS.on_accent,
             info: DARK_TOKENS.info,
-            tab_bg: DARK_TOKENS.shell,
             tab_active_bg: DARK_TOKENS.panel,
             hover_bg: DARK_TOKENS.hover,
             press_bg: DARK_TOKENS.raised,
             divider: DARK_TOKENS.separator,
+            border_hairline: DARK_TOKENS.separator,
             text: DARK_TOKENS.ink,
             text_muted: DARK_TOKENS.secondary,
             tls_ok: DARK_TOKENS.success,
             tls_warn: DARK_TOKENS.warning,
             banner_bg: DARK_TOKENS.warning,
             banner_text: DARK_TOKENS.on_accent,
-            banner_pill_bg: DARK_TOKENS.panel,
             content_bg: DARK_TOKENS.canvas,
             overlay_bg: DARK_TOKENS.panel,
             overlay_border: DARK_TOKENS.separator,

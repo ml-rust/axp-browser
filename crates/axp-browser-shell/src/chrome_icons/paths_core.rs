@@ -1,156 +1,10 @@
-//! Crisp `24x24` stroke vector icons for browser chrome matching `Browsr-Studio.html`.
+//! Core `24x24` stroke vector icon paths for browser chrome navigation and toolbars.
 
-use vello_cpu::kurbo::{Affine, BezPath, Circle, RoundedRect, Shape};
-use vello_cpu::peniko::Fill;
+use vello_cpu::kurbo::{BezPath, Circle, RoundedRect, Shape};
 
-use crate::chrome_vector::VectorPainter;
+use super::icon_enum::ICON_TOLERANCE;
 
-const ICON_VIEWBOX: f64 = 24.0;
-const ICON_TOLERANCE: f64 = 0.1;
-const LOGO_VIEWBOX_MIN_X: f64 = 52.5;
-const LOGO_VIEWBOX_MIN_Y: f64 = 31.0;
-const LOGO_VIEWBOX_SIZE: f64 = 360.0;
-const LOGO_BOWL_RGBA: [u8; 4] = [0x02, 0x7c, 0x92, 0xff];
-const LOGO_TURN_RGBA: [u8; 4] = [0x08, 0xdb, 0xa1, 0xff];
-const LOGO_STEM_RGBA: [u8; 4] = [0x21, 0xf2, 0xbd, 0xff];
-
-/// Vector chrome icon identifiers from the Browsr `24x24` icon set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChromeIcon {
-    /// Navigate back arrow.
-    Back,
-    /// Navigate forward arrow.
-    Forward,
-    /// Reload circular arrow.
-    Reload,
-    /// Filled privacy shield.
-    Shield,
-    /// Outlined privacy shield.
-    ShieldOutline,
-    /// Toggle vertical sidebar rail.
-    SidebarToggle,
-    /// Split active view into panes.
-    SplitPane,
-    /// Open a new tab (`+`).
-    NewTab,
-    /// Close tab or dismiss overlay (`×`).
-    Close,
-    /// Search magnifying glass.
-    Search,
-    /// Downward chevron.
-    ChevronDown,
-    /// Upward chevron.
-    ChevronUp,
-    /// Leftward chevron.
-    ChevronLeft,
-    /// Rightward chevron.
-    ChevronRight,
-    /// Stacked up/down chevrons.
-    ChevronsUpDown,
-    /// Settings gear.
-    Settings,
-    /// Light theme sun.
-    Sun,
-    /// Dark theme moon.
-    Moon,
-    /// Checkmark indicator.
-    Check,
-    /// Home house outline.
-    Home,
-    /// Globe / web indicator.
-    Globe,
-    /// Bookmark star.
-    Star,
-    /// Extensions puzzle piece.
-    Puzzle,
-    /// Horizontal overflow ellipsis.
-    Ellipsis,
-    /// Grid layout switcher.
-    LayoutGrid,
-    /// Open book / reading mode.
-    BookOpen,
-    /// Downloads arrow and tray.
-    Download,
-    /// Pin tab or panel.
-    Pin,
-    /// Wallpaper / mountain landscape.
-    Mountain,
-    /// Screenshot / camera.
-    Camera,
-    /// Open folder.
-    FolderOpen,
-    /// Text document / page.
-    FileText,
-    /// Activity / performance pulse.
-    Activity,
-    /// Horizontal adjustment sliders.
-    SlidersHorizontal,
-}
-
-/// Build the canonical `24x24` `kurbo::BezPath` for `icon`.
-#[must_use]
-pub(crate) fn icon_path(icon: ChromeIcon) -> BezPath {
-    match icon {
-        ChromeIcon::Back => build_back(),
-        ChromeIcon::Forward => build_forward(),
-        ChromeIcon::Reload => build_reload(),
-        ChromeIcon::Shield => build_shield(),
-        ChromeIcon::ShieldOutline => build_shield_outline(),
-        ChromeIcon::SidebarToggle => build_sidebar_toggle(),
-        ChromeIcon::SplitPane => build_split_pane(),
-        ChromeIcon::NewTab => build_new_tab(),
-        ChromeIcon::Close => build_close(),
-        ChromeIcon::Search => build_search(),
-        ChromeIcon::ChevronDown => build_chevron_down(),
-        ChromeIcon::ChevronUp => build_chevron_up(),
-        ChromeIcon::ChevronLeft => build_chevron_left(),
-        ChromeIcon::ChevronRight => build_chevron_right(),
-        ChromeIcon::ChevronsUpDown => build_chevrons_up_down(),
-        ChromeIcon::Settings => build_settings(),
-        ChromeIcon::Sun => build_sun(),
-        ChromeIcon::Moon => build_moon(),
-        ChromeIcon::Check => build_check(),
-        ChromeIcon::Home => build_home(),
-        ChromeIcon::Globe => build_globe(),
-        ChromeIcon::Star => build_star(),
-        ChromeIcon::Puzzle => build_puzzle(),
-        ChromeIcon::Ellipsis => build_ellipsis(),
-        ChromeIcon::LayoutGrid => build_layout_grid(),
-        ChromeIcon::BookOpen => build_book_open(),
-        ChromeIcon::Download => build_download(),
-        ChromeIcon::Pin => build_pin(),
-        ChromeIcon::Mountain => build_mountain(),
-        ChromeIcon::Camera => build_camera(),
-        ChromeIcon::FolderOpen => build_folder_open(),
-        ChromeIcon::FileText => build_file_text(),
-        ChromeIcon::Activity => build_activity(),
-        ChromeIcon::SlidersHorizontal => build_sliders_horizontal(),
-    }
-}
-
-/// Draw `icon` centered at `(cx, cy)` scaled to `size` pixels.
-pub(crate) fn draw_icon(
-    painter: &mut VectorPainter,
-    icon: ChromeIcon,
-    cx: f64,
-    cy: f64,
-    size: f64,
-    stroke_w: f64,
-    color: [u8; 4],
-) {
-    if size <= 0.0 || stroke_w <= 0.0 || color[3] == 0 {
-        return;
-    }
-    let scale = size / ICON_VIEWBOX;
-    let half = ICON_VIEWBOX * 0.5;
-    let mut path = icon_path(icon);
-    let xform =
-        Affine::translate((cx, cy)) * Affine::scale(scale) * Affine::translate((-half, -half));
-    path.apply_affine(xform);
-    painter.stroke_path(&path, stroke_w, color);
-}
-
-fn build_back() -> BezPath {
+pub(super) fn build_back() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((19.0, 12.0));
     p.line_to((5.0, 12.0));
@@ -160,7 +14,7 @@ fn build_back() -> BezPath {
     p
 }
 
-fn build_forward() -> BezPath {
+pub(super) fn build_forward() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((5.0, 12.0));
     p.line_to((19.0, 12.0));
@@ -170,7 +24,7 @@ fn build_forward() -> BezPath {
     p
 }
 
-fn build_reload() -> BezPath {
+pub(super) fn build_reload() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((20.0, 12.0));
     p.curve_to((20.0, 16.42), (16.42, 20.0), (12.0, 20.0));
@@ -183,54 +37,29 @@ fn build_reload() -> BezPath {
     p
 }
 
-fn build_shield() -> BezPath {
-    let mut p = BezPath::new();
-    p.move_to((12.0, 3.0));
-    p.line_to((19.5, 6.0));
-    p.line_to((19.5, 11.8));
-    p.curve_to((19.5, 16.1), (16.3, 19.6), (12.0, 21.0));
-    p.curve_to((7.7, 19.6), (4.5, 16.1), (4.5, 11.8));
-    p.line_to((4.5, 6.0));
-    p.close_path();
-    p.move_to((9.2, 12.0));
-    p.line_to((11.2, 14.0));
+pub(super) fn build_shield() -> BezPath {
+    let mut p = build_shield_outline();
+    p.move_to((9.0, 12.0));
+    p.line_to((11.0, 14.0));
     p.line_to((15.0, 10.0));
     p
 }
 
-fn build_sidebar_toggle() -> BezPath {
-    let mut p = BezPath::new();
-    p.move_to((5.0, 5.0));
-    p.line_to((19.0, 5.0));
-    p.line_to((20.0, 6.0));
-    p.line_to((20.0, 18.0));
-    p.line_to((19.0, 19.0));
-    p.line_to((5.0, 19.0));
-    p.line_to((4.0, 18.0));
-    p.line_to((4.0, 6.0));
-    p.close_path();
-    p.move_to((9.5, 5.0));
-    p.line_to((9.5, 19.0));
+pub(super) fn build_sidebar_toggle() -> BezPath {
+    let mut p = RoundedRect::new(3.0, 3.0, 21.0, 21.0, 2.0).to_path(ICON_TOLERANCE);
+    p.move_to((9.0, 3.0));
+    p.line_to((9.0, 21.0));
     p
 }
 
-fn build_split_pane() -> BezPath {
-    let mut p = BezPath::new();
-    p.move_to((5.0, 5.0));
-    p.line_to((19.0, 5.0));
-    p.line_to((20.0, 6.0));
-    p.line_to((20.0, 18.0));
-    p.line_to((19.0, 19.0));
-    p.line_to((5.0, 19.0));
-    p.line_to((4.0, 18.0));
-    p.line_to((4.0, 6.0));
-    p.close_path();
-    p.move_to((12.0, 5.0));
-    p.line_to((12.0, 19.0));
+pub(super) fn build_split_pane() -> BezPath {
+    let mut p = RoundedRect::new(3.0, 3.0, 21.0, 21.0, 2.0).to_path(ICON_TOLERANCE);
+    p.move_to((12.0, 3.0));
+    p.line_to((12.0, 21.0));
     p
 }
 
-fn build_new_tab() -> BezPath {
+pub(super) fn build_new_tab() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((12.0, 5.0));
     p.line_to((12.0, 19.0));
@@ -239,7 +68,7 @@ fn build_new_tab() -> BezPath {
     p
 }
 
-fn build_close() -> BezPath {
+pub(super) fn build_close() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((6.0, 6.0));
     p.line_to((18.0, 18.0));
@@ -248,14 +77,14 @@ fn build_close() -> BezPath {
     p
 }
 
-fn build_search() -> BezPath {
-    let mut p = Circle::new((11.0, 11.0), 6.5).to_path(ICON_TOLERANCE);
-    p.move_to((15.8, 15.8));
-    p.line_to((20.0, 20.0));
+pub(super) fn build_search() -> BezPath {
+    let mut p = Circle::new((11.0, 11.0), 8.0).to_path(ICON_TOLERANCE);
+    p.move_to((21.0, 21.0));
+    p.line_to((16.66, 16.66));
     p
 }
 
-fn build_chevron_down() -> BezPath {
+pub(super) fn build_chevron_down() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((6.0, 9.0));
     p.line_to((12.0, 15.0));
@@ -263,7 +92,7 @@ fn build_chevron_down() -> BezPath {
     p
 }
 
-fn build_chevron_right() -> BezPath {
+pub(super) fn build_chevron_right() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((9.0, 6.0));
     p.line_to((15.0, 12.0));
@@ -271,7 +100,7 @@ fn build_chevron_right() -> BezPath {
     p
 }
 
-fn build_settings() -> BezPath {
+pub(super) fn build_settings() -> BezPath {
     let mut p = Circle::new((12.0, 12.0), 3.2).to_path(ICON_TOLERANCE);
     let outer = Circle::new((12.0, 12.0), 7.2).to_path(ICON_TOLERANCE);
     p.extend(outer.elements().iter().copied());
@@ -284,8 +113,8 @@ fn build_settings() -> BezPath {
     p
 }
 
-fn build_sun() -> BezPath {
-    let mut p = Circle::new((12.0, 12.0), 4.2).to_path(ICON_TOLERANCE);
+pub(super) fn build_sun() -> BezPath {
+    let mut p = Circle::new((12.0, 12.0), 4.0).to_path(ICON_TOLERANCE);
     for i in 0..8u8 {
         let angle = f64::from(i) * std::f64::consts::FRAC_PI_4;
         let (sin, cos) = angle.sin_cos();
@@ -295,7 +124,7 @@ fn build_sun() -> BezPath {
     p
 }
 
-fn build_moon() -> BezPath {
+pub(super) fn build_moon() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((19.5, 14.5));
     p.curve_to((18.3, 18.0), (14.9, 20.4), (11.1, 20.0));
@@ -307,7 +136,7 @@ fn build_moon() -> BezPath {
     p
 }
 
-fn build_check() -> BezPath {
+pub(super) fn build_check() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((5.0, 12.5));
     p.line_to((10.0, 17.5));
@@ -315,86 +144,7 @@ fn build_check() -> BezPath {
     p
 }
 
-/// Draw the official 3-path Browsr Flow logo centered at `(cx, cy)` scaled to `size` pixels.
-pub(crate) fn draw_browsr_logo(painter: &mut VectorPainter, cx: f64, cy: f64, size: f64) {
-    if size <= 0.0 || !size.is_finite() {
-        return;
-    }
-    let scale = size / LOGO_VIEWBOX_SIZE;
-    let center_x = LOGO_VIEWBOX_MIN_X + LOGO_VIEWBOX_SIZE * 0.5;
-    let center_y = LOGO_VIEWBOX_MIN_Y + LOGO_VIEWBOX_SIZE * 0.5;
-    let xform = Affine::translate((cx, cy))
-        * Affine::scale(scale)
-        * Affine::translate((-center_x, -center_y));
-
-    let mut bowl = build_logo_bowl();
-    bowl.apply_affine(xform);
-    painter.fill_path(&bowl, Fill::EvenOdd, LOGO_BOWL_RGBA);
-
-    let mut turn = build_logo_turn();
-    turn.apply_affine(xform);
-    painter.fill_path(&turn, Fill::EvenOdd, LOGO_TURN_RGBA);
-
-    let mut stem = build_logo_stem();
-    stem.apply_affine(xform);
-    painter.fill_path(&stem, Fill::EvenOdd, LOGO_STEM_RGBA);
-}
-
-/// Rasterize the Browsr Flow logo into a `64x64` transparent RGBA8 window icon.
-#[must_use]
-pub(crate) fn build_browsr_window_icon() -> Option<winit::window::Icon> {
-    const ICON_DIM: u32 = 64;
-    let mut painter = VectorPainter::new(ICON_DIM, ICON_DIM);
-    draw_browsr_logo(&mut painter, 32.0, 32.0, 58.0);
-    let rgba = painter.render_to_rgba();
-    winit::window::Icon::from_rgba(rgba, ICON_DIM, ICON_DIM).ok()
-}
-
-fn build_logo_bowl() -> BezPath {
-    let mut p = BezPath::new();
-    p.move_to((105.0, 279.0));
-    p.line_to((110.0, 168.0));
-    p.line_to((198.0, 162.0));
-    p.curve_to((260.0, 162.0), (359.0, 185.0), (360.0, 254.0));
-    p.curve_to((360.0, 325.0), (306.0, 378.0), (230.0, 378.0));
-    p.curve_to((160.0, 378.0), (105.0, 343.0), (105.0, 279.0));
-    p.close_path();
-    p.move_to((181.0, 218.0));
-    p.curve_to((198.0, 208.0), (216.0, 204.0), (233.0, 204.0));
-    p.curve_to((263.0, 204.0), (282.0, 226.0), (282.0, 257.0));
-    p.curve_to((282.0, 287.0), (260.0, 310.0), (230.0, 310.0));
-    p.curve_to((201.0, 310.0), (181.0, 289.0), (181.0, 260.0));
-    p.close_path();
-    p
-}
-
-fn build_logo_turn() -> BezPath {
-    let mut p = BezPath::new();
-    p.move_to((180.5, 218.3));
-    p.line_to((180.5, 146.0));
-    p.curve_to((208.0, 134.0), (228.0, 131.0), (242.0, 131.0));
-    p.curve_to((309.0, 131.0), (360.0, 182.0), (360.0, 254.0));
-    p.line_to((360.0, 260.0));
-    p.curve_to((353.0, 222.0), (312.0, 198.0), (267.0, 198.0));
-    p.curve_to((234.0, 198.0), (202.0, 206.0), (180.5, 218.3));
-    p.close_path();
-    p
-}
-
-fn build_logo_stem() -> BezPath {
-    let mut p = BezPath::new();
-    p.move_to((105.0, 279.0));
-    p.line_to((106.0, 99.0));
-    p.curve_to((106.0, 68.0), (131.0, 44.0), (162.0, 44.0));
-    p.curve_to((185.0, 44.0), (202.0, 60.0), (202.0, 84.0));
-    p.line_to((202.0, 135.0));
-    p.curve_to((202.0, 196.0), (113.0, 235.0), (107.0, 299.0));
-    p.quad_to((105.0, 291.0), (105.0, 279.0));
-    p.close_path();
-    p
-}
-
-fn build_home() -> BezPath {
+pub(super) fn build_home() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((3.0, 10.5));
     p.line_to((12.0, 3.0));
@@ -410,7 +160,7 @@ fn build_home() -> BezPath {
     p
 }
 
-fn build_chevrons_up_down() -> BezPath {
+pub(super) fn build_chevrons_up_down() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((7.0, 15.0));
     p.line_to((12.0, 20.0));
@@ -421,7 +171,7 @@ fn build_chevrons_up_down() -> BezPath {
     p
 }
 
-fn build_chevron_up() -> BezPath {
+pub(super) fn build_chevron_up() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((18.0, 15.0));
     p.line_to((12.0, 9.0));
@@ -429,7 +179,7 @@ fn build_chevron_up() -> BezPath {
     p
 }
 
-fn build_chevron_left() -> BezPath {
+pub(super) fn build_chevron_left() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((15.0, 18.0));
     p.line_to((9.0, 12.0));
@@ -437,7 +187,7 @@ fn build_chevron_left() -> BezPath {
     p
 }
 
-fn build_globe() -> BezPath {
+pub(super) fn build_globe() -> BezPath {
     let mut p = Circle::new((12.0, 12.0), 10.0).to_path(ICON_TOLERANCE);
     p.move_to((12.0, 2.0));
     p.curve_to((6.7, 7.57), (6.7, 16.43), (12.0, 22.0));
@@ -447,7 +197,7 @@ fn build_globe() -> BezPath {
     p
 }
 
-fn build_star() -> BezPath {
+pub(super) fn build_star() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((11.53, 2.29));
     p.curve_to((11.61, 2.11), (11.8, 2.0), (12.0, 2.0));
@@ -478,7 +228,7 @@ fn build_star() -> BezPath {
     p
 }
 
-fn build_puzzle() -> BezPath {
+pub(super) fn build_puzzle() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((15.39, 4.39));
     p.curve_to((15.65, 4.65), (16.02, 4.74), (16.37, 4.65));
@@ -528,7 +278,7 @@ fn build_puzzle() -> BezPath {
     p
 }
 
-fn build_ellipsis() -> BezPath {
+pub(super) fn build_ellipsis() -> BezPath {
     let mut p = Circle::new((5.0, 12.0), 1.0).to_path(ICON_TOLERANCE);
     for cx in [12.0, 19.0] {
         let dot = Circle::new((cx, 12.0), 1.0).to_path(ICON_TOLERANCE);
@@ -537,7 +287,7 @@ fn build_ellipsis() -> BezPath {
     p
 }
 
-fn build_layout_grid() -> BezPath {
+pub(super) fn build_layout_grid() -> BezPath {
     let mut p = RoundedRect::new(3.0, 3.0, 10.0, 10.0, 1.0).to_path(ICON_TOLERANCE);
     for (x, y) in [(14.0, 3.0), (14.0, 14.0), (3.0, 14.0)] {
         let cell = RoundedRect::new(x, y, x + 7.0, y + 7.0, 1.0).to_path(ICON_TOLERANCE);
@@ -546,7 +296,7 @@ fn build_layout_grid() -> BezPath {
     p
 }
 
-fn build_book_open() -> BezPath {
+pub(super) fn build_book_open() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((12.0, 7.0));
     p.line_to((12.0, 21.0));
@@ -568,7 +318,7 @@ fn build_book_open() -> BezPath {
     p
 }
 
-fn build_download() -> BezPath {
+pub(super) fn build_download() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((12.0, 15.0));
     p.line_to((12.0, 3.0));
@@ -584,7 +334,7 @@ fn build_download() -> BezPath {
     p
 }
 
-fn build_pin() -> BezPath {
+pub(super) fn build_pin() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((12.0, 17.0));
     p.line_to((12.0, 22.0));
@@ -612,7 +362,7 @@ fn build_pin() -> BezPath {
     p
 }
 
-fn build_mountain() -> BezPath {
+pub(super) fn build_mountain() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((8.0, 3.0));
     p.line_to((12.0, 11.0));
@@ -623,7 +373,7 @@ fn build_mountain() -> BezPath {
     p
 }
 
-fn build_camera() -> BezPath {
+pub(super) fn build_camera() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((14.0, 4.0));
     p.curve_to((14.73, 4.0), (15.41, 4.4), (15.76, 5.05));
@@ -647,7 +397,7 @@ fn build_camera() -> BezPath {
     p
 }
 
-fn build_folder_open() -> BezPath {
+pub(super) fn build_folder_open() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((6.0, 14.0));
     p.line_to((7.5, 11.1));
@@ -671,7 +421,7 @@ fn build_folder_open() -> BezPath {
     p
 }
 
-fn build_file_text() -> BezPath {
+pub(super) fn build_file_text() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((6.0, 22.0));
     p.curve_to((4.9, 22.0), (4.0, 21.1), (4.0, 20.0));
@@ -697,7 +447,7 @@ fn build_file_text() -> BezPath {
     p
 }
 
-fn build_activity() -> BezPath {
+pub(super) fn build_activity() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((22.0, 12.0));
     p.line_to((19.52, 12.0));
@@ -714,7 +464,7 @@ fn build_activity() -> BezPath {
     p
 }
 
-fn build_shield_outline() -> BezPath {
+pub(super) fn build_shield_outline() -> BezPath {
     let mut p = BezPath::new();
     p.move_to((20.0, 13.0));
     p.curve_to((20.0, 18.0), (16.5, 20.5), (12.34, 21.95));
@@ -730,7 +480,7 @@ fn build_shield_outline() -> BezPath {
     p
 }
 
-fn build_sliders_horizontal() -> BezPath {
+pub(super) fn build_sliders_horizontal() -> BezPath {
     let mut p = BezPath::new();
     for (x1, y1, x2, y2) in [
         (10.0, 5.0, 3.0, 5.0),

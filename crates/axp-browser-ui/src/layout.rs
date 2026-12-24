@@ -20,10 +20,13 @@ pub const CANVAS_INSET_PX: u32 = 8;
 const TAB_STRIP_HEIGHT: u32 = 43;
 const MAX_VISIBLE_PROFILE_ROWS: usize = 8;
 
-const ACCENT_RAIL_W: u32 = 4;
-const TAKEOVER_BANNER_H: u32 = 28;
-const TAB_PILL_H: u32 = 34;
-const TAB_PILL_GAP: u32 = 4;
+const ACCENT_RAIL_W: u32 = 0;
+const TAKEOVER_BANNER_H: u32 = 38;
+const TAB_PILL_H: u32 = 38;
+const TAB_PILL_GAP: u32 = 2;
+const NEW_TAB_PILL_H: u32 = 36;
+const NEW_TAB_TOP_GAP: u32 = 6;
+const SECTION_LABEL_H: u32 = 22;
 const TOOLBAR_BTN_GAP: u32 = 8;
 const TOOLBAR_BTN_PAD_X: u32 = 10;
 const LAYOUT_TOGGLE_W: u32 = 64;
@@ -149,11 +152,7 @@ pub fn split_handle_rect(panes: &[(u64, PixelRect)]) -> Option<PixelRect> {
 /// Compute non-overlapping chrome and pane rectangles for the given layout input and window size.
 #[must_use]
 pub fn compute_chrome_layout(input: &LayoutInput, width: u32, height: u32) -> ChromeLayout {
-    let rail_w = if input.sidebar_mode == SidebarMode::TopTabStrip {
-        0
-    } else {
-        ACCENT_RAIL_W.min(width)
-    };
+    let rail_w = ACCENT_RAIL_W;
     let accent_rail = PixelRect {
         x: 0,
         y: 0,
@@ -547,7 +546,37 @@ fn layout_vertical_sidebar(
         Some(PixelRect::ZERO)
     };
 
-    let top_offset = if sidebar_space_switcher_rect(sidebar, window_w).is_some() {
+    let space_sw = sidebar_space_switcher_rect(sidebar, window_w);
+    let new_tab_button = if expanded
+        && inner_w > 0
+        && let Some(sw) = space_sw
+    {
+        let nt_y =
+            sw.y.saturating_add(sw.height)
+                .saturating_add(NEW_TAB_TOP_GAP);
+        let max_y = sidebar_foot_rect(sidebar, expanded, window_w)
+            .map_or(sidebar.y.saturating_add(height), |f| f.y);
+        if nt_y.saturating_add(NEW_TAB_PILL_H) <= max_y {
+            PixelRect {
+                x: sidebar.x.saturating_add(pad_x),
+                y: nt_y,
+                width: inner_w,
+                height: NEW_TAB_PILL_H,
+            }
+        } else {
+            PixelRect::ZERO
+        }
+    } else {
+        PixelRect::ZERO
+    };
+
+    let top_offset = if new_tab_button.is_non_empty() {
+        new_tab_button
+            .y
+            .saturating_sub(sidebar.y)
+            .saturating_add(new_tab_button.height)
+            .saturating_add(SECTION_LABEL_H)
+    } else if space_sw.is_some() {
         TOOLBAR_HEIGHT_PX
             .saturating_add(SPACE_SWITCHER_H)
             .saturating_add(SIDEBAR_TABLIST_TOP_GAP)
@@ -563,19 +592,6 @@ fn layout_vertical_sidebar(
     };
 
     let tab_rects = layout_vertical_tab_pills(sidebar, tabs, top_offset, bottom_limit, pad_x);
-    let new_tab_button = if expanded && sb_w >= 80 && height >= TOOLBAR_HEIGHT_PX {
-        PixelRect {
-            x: sidebar
-                .x
-                .saturating_add(sidebar.width)
-                .saturating_sub(pad_x.saturating_add(28)),
-            y: sidebar.y.saturating_add((TOOLBAR_HEIGHT_PX - 28) / 2),
-            width: 28,
-            height: 28,
-        }
-    } else {
-        PixelRect::ZERO
-    };
     SidebarLayout {
         sidebar: Some(sidebar),
         top_tab_strip: None,

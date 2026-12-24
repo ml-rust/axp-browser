@@ -4,15 +4,14 @@ use axp_browser_present::validate_canvas_budget;
 
 use crate::ai_drawer::draw_ai_drawer;
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect, compute_chrome_layout};
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
-use crate::chrome_font_vector::measure_text_width;
+use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_overlays::{OverlayPaintCtx, draw_overlays, paint_takeover_pill_vector};
+use crate::chrome_overlays::{OverlayPaintCtx, draw_overlays};
 use crate::chrome_overlays_extra::draw_profile_switcher_popover;
 use crate::chrome_sidebar::{draw_sidebar_chrome_labels, paint_sidebar_chrome_vector};
 use crate::chrome_toolbar::{draw_omnibox_labels, paint_omnibox_vector, paint_split_handle_vector};
 use crate::chrome_vector::{
-    VectorPainter, blit_web_pane, clamp_scale_factor, draw_split_dividers, fill_rect, lerp_rgba,
+    VectorPainter, blit_web_pane, clamp_scale_factor, clip_rounded_corners_rgba, fill_rect,
     scale_f64, scale_rect, scale_u32,
 };
 use crate::error::ShellError;
@@ -21,20 +20,27 @@ use crate::internal_pages::{is_internal_url, render_internal_page};
 use crate::model::{ShellState, SidebarMode, TabItem, ThemeMode};
 use crate::tokens::{CANVAS_RADIUS_PX, ICON_STROKE_PX, RADIUS_CONTROL_PX, tokens_for_theme};
 
-const SPLIT_DIVIDER_PX: u32 = 2;
+const SPLIT_CARD_RADIUS_PX: f32 = 12.0;
+
+fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, s: f32) -> u32 {
+    let center_y = (rect.y as f32 + rect.height as f32 * 0.5) * s;
+    let font_phys = font_px_logical * s;
+    (center_y - font_phys * 0.54).round().max(0.0) as u32
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ChromePalette {
     pub(crate) bg: [u8; 4],
     pub(crate) sidebar_bg: [u8; 4],
+    pub(crate) sidebar_top: [u8; 4],
     pub(crate) omnibox_bg: [u8; 4],
     pub(crate) input_bg: [u8; 4],
     pub(crate) input_border: [u8; 4],
+    pub(crate) border_hairline: [u8; 4],
     pub(crate) raised: [u8; 4],
     pub(crate) tint: [u8; 4],
     pub(crate) on_accent: [u8; 4],
     pub(crate) info: [u8; 4],
-    pub(crate) tab_bg: [u8; 4],
     pub(crate) tab_active_bg: [u8; 4],
     pub(crate) hover_bg: [u8; 4],
     pub(crate) press_bg: [u8; 4],
@@ -45,7 +51,6 @@ pub(crate) struct ChromePalette {
     pub(crate) tls_warn: [u8; 4],
     pub(crate) banner_bg: [u8; 4],
     pub(crate) banner_text: [u8; 4],
-    pub(crate) banner_pill_bg: [u8; 4],
     pub(crate) content_bg: [u8; 4],
     pub(crate) overlay_bg: [u8; 4],
     pub(crate) overlay_border: [u8; 4],
@@ -53,46 +58,42 @@ pub(crate) struct ChromePalette {
 
 fn resolve_palette(theme: ThemeMode) -> ChromePalette {
     let t = tokens_for_theme(theme);
-    let (tls_ok, tls_warn, banner_bg, banner_text, banner_pill_bg, press_bg) = match theme {
+    let (tls_warn, banner_bg, banner_text, press_bg) = match theme {
         ThemeMode::Light => (
-            [22, 150, 78, 255],
             [188, 120, 24, 255],
             [236, 178, 56, 255],
             [30, 24, 12, 255],
-            [255, 248, 228, 255],
             [0xcd, 0xda, 0xdd, 0xff],
         ),
         ThemeMode::Dark | ThemeMode::System => (
-            [56, 198, 118, 255],
             [232, 164, 52, 255],
             [204, 134, 24, 255],
             [24, 18, 8, 255],
-            [42, 30, 12, 255],
             [0x1f, 0x28, 0x30, 0xff],
         ),
     };
     ChromePalette {
         bg: t.shell,
         sidebar_bg: t.shell,
-        omnibox_bg: t.panel,
+        sidebar_top: t.panel,
+        omnibox_bg: t.shell,
         input_bg: t.canvas,
         input_border: t.separator,
+        border_hairline: t.border_hairline,
         raised: t.raised,
         tint: t.tint,
         on_accent: t.on_accent,
         info: t.info,
-        tab_bg: t.shell,
         tab_active_bg: t.panel,
         hover_bg: t.hover,
         press_bg,
         divider: t.separator,
         text: t.ink,
         text_muted: t.secondary,
-        tls_ok,
+        tls_ok: t.focus_ring,
         tls_warn,
         banner_bg,
         banner_text,
-        banner_pill_bg,
         content_bg: t.canvas,
         overlay_bg: [t.panel[0], t.panel[1], t.panel[2], 244],
         overlay_border: t.separator,
@@ -155,15 +156,6 @@ pub fn render_browser_frame_scaled(
         height: phys_height,
     };
     fill_rect(&mut buf, phys_width, phys_height, full, palette.bg);
-    if layout.accent_rail.width > 0 {
-        fill_rect(
-            &mut buf,
-            phys_width,
-            phys_height,
-            scale_rect(layout.accent_rail, s),
-            accent,
-        );
-    }
 
     let overlay_ctx = OverlayPaintCtx {
         state,
@@ -212,15 +204,8 @@ fn paint_chrome_vector_pass(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &Over
     );
     chrome_vec.render_into_rgba(buf, phys_w, phys_h);
     if let Some(banner) = ctx.layout.takeover_banner {
-        fill_rect(
-            buf,
-            phys_w,
-            phys_h,
-            scale_rect(banner, s),
-            ctx.palette.banner_bg,
-        );
         let mut banner_vec = VectorPainter::new(phys_w, phys_h);
-        paint_takeover_pill_vector(&mut banner_vec, banner, ctx.palette, s);
+        paint_takeover_banner_vector(&mut banner_vec, banner, ctx.palette, ctx.accent, s);
         banner_vec.render_into_rgba(buf, phys_w, phys_h);
     }
 
@@ -255,7 +240,7 @@ fn paint_chrome_vector_pass(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &Over
         s,
     );
     if let Some(banner) = ctx.layout.takeover_banner {
-        draw_takeover_banner_labels(buf, phys_w, phys_h, banner, ctx.palette, s);
+        draw_takeover_banner_labels(buf, phys_w, phys_h, banner, ctx.palette, ctx.accent, s);
     }
 }
 
@@ -270,49 +255,64 @@ fn paint_content_and_overlays(
     let palette = ctx.palette;
     let s = ctx.scale;
     let content_phys = scale_rect(layout.content, s);
-    fill_rect(buf, phys_w, phys_h, content_phys, palette.content_bg);
-    if ctx
-        .state
-        .active_tab()
-        .is_some_and(|t| is_internal_url(&t.url))
-    {
-        render_internal_page(
-            buf,
-            phys_w,
-            phys_h,
-            ctx.state,
-            layout.content,
-            palette,
-            ctx.accent,
-            s,
-        );
-    } else if let Some((pw, ph, rgba)) = web_pane {
-        blit_web_pane(buf, phys_w, phys_h, content_phys, pw, ph, rgba);
-    }
-    let mut frame_vec = VectorPainter::new(phys_w, phys_h);
-    if !paint_split_handle_vector(&mut frame_vec, &layout.panes, palette, s) {
-        let panes_phys: Vec<(u64, PixelRect)> = layout
-            .panes
-            .iter()
-            .map(|(id, rect)| (*id, scale_rect(*rect, s)))
-            .collect();
-        draw_split_dividers(
+    let is_split = layout.panes.len() > 1;
+    if is_split {
+        fill_rect(buf, phys_w, phys_h, content_phys, palette.bg);
+        for (_, pane_rect) in &layout.panes {
+            let pane_phys = scale_rect(*pane_rect, s);
+            fill_rect(buf, phys_w, phys_h, pane_phys, palette.content_bg);
+            if ctx
+                .state
+                .active_tab()
+                .is_some_and(|t| is_internal_url(&t.url))
+            {
+                render_internal_page(
+                    buf, phys_w, phys_h, ctx.state, *pane_rect, palette, ctx.accent, s,
+                );
+            } else if let Some((pw, ph, rgba)) = web_pane {
+                blit_web_pane(buf, phys_w, phys_h, pane_phys, pw, ph, rgba);
+            }
+            clip_rounded_corners_rgba(
+                buf,
+                phys_w,
+                phys_h,
+                pane_phys,
+                SPLIT_CARD_RADIUS_PX * s,
+                palette.bg,
+            );
+        }
+        let mut frame_vec = VectorPainter::new(phys_w, phys_h);
+        paint_split_handle_vector(&mut frame_vec, &layout.panes, palette, s);
+        frame_vec.render_into_rgba(buf, phys_w, phys_h);
+    } else {
+        fill_rect(buf, phys_w, phys_h, content_phys, palette.content_bg);
+        if ctx
+            .state
+            .active_tab()
+            .is_some_and(|t| is_internal_url(&t.url))
+        {
+            render_internal_page(
+                buf,
+                phys_w,
+                phys_h,
+                ctx.state,
+                layout.content,
+                palette,
+                ctx.accent,
+                s,
+            );
+        } else if let Some((pw, ph, rgba)) = web_pane {
+            blit_web_pane(buf, phys_w, phys_h, content_phys, pw, ph, rgba);
+        }
+        clip_rounded_corners_rgba(
             buf,
             phys_w,
             phys_h,
             content_phys,
-            &panes_phys,
-            palette.divider,
-            scale_u32(SPLIT_DIVIDER_PX, s).max(1),
+            CANVAS_RADIUS_PX * s,
+            palette.bg,
         );
     }
-    frame_vec.stroke_rounded_rect(
-        content_phys,
-        scale_f64(f64::from(CANVAS_RADIUS_PX), s),
-        scale_f64(1.0, s),
-        palette.divider,
-    );
-    frame_vec.render_into_rgba(buf, phys_w, phys_h);
 
     draw_overlays(buf, phys_w, phys_h, ctx);
     draw_profile_switcher_popover(buf, phys_w, phys_h, ctx);
@@ -439,67 +439,179 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
     }
 }
 
+fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
+    let inset_x = 8u32.min(banner.width / 8);
+    let top_gap = 1u32.min(banner.height / 4);
+    let vertical_trim = 4u32.min(banner.height / 2);
+    PixelRect {
+        x: banner.x.saturating_add(inset_x),
+        y: banner.y.saturating_add(top_gap),
+        width: banner.width.saturating_sub(inset_x.saturating_mul(2)),
+        height: banner.height.saturating_sub(vertical_trim).max(1),
+    }
+}
+
+fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, PixelRect) {
+    let px = 13.5 * s;
+    let take_text_w =
+        (measure_text_styled(px, ChromeFont::SemiBold, "Take over") as f32 / s).ceil() as u32;
+    let pause_w = (measure_text_styled(px, ChromeFont::SemiBold, "Pause") as f32 / s).ceil() as u32;
+    let act_w =
+        (measure_text_styled(px, ChromeFont::SemiBold, "Activity") as f32 / s).ceil() as u32;
+    let take_w = take_text_w.saturating_add(32);
+    let take_h = 30u32.min(bar.height.saturating_sub(4)).max(20);
+    let take_y = bar.y.saturating_add(bar.height.saturating_sub(take_h) / 2);
+    let right = bar.x.saturating_add(bar.width).saturating_sub(8);
+    let gap = 16u32;
+
+    let take_rect = PixelRect {
+        x: right.saturating_sub(take_w),
+        y: take_y,
+        width: take_w,
+        height: take_h,
+    };
+    let pause_rect = PixelRect {
+        x: take_rect.x.saturating_sub(gap.saturating_add(pause_w)),
+        y: take_y,
+        width: pause_w,
+        height: take_h,
+    };
+    let act_rect = PixelRect {
+        x: pause_rect.x.saturating_sub(gap.saturating_add(act_w)),
+        y: take_y,
+        width: act_w,
+        height: take_h,
+    };
+    (act_rect, pause_rect, take_rect)
+}
+
+fn paint_takeover_banner_vector(
+    painter: &mut VectorPainter,
+    banner: PixelRect,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+    s: f32,
+) {
+    let bar = takeover_bar_rect(banner);
+    if !bar.is_non_empty() {
+        return;
+    }
+    let bar_phys = scale_rect(bar, s);
+    let bar_r = scale_f64(12.0, s);
+    let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    painter.fill_rounded_rect(bar_phys, bar_r, palette.tint);
+    let cy = f64::from(bar_phys.y) + f64::from(bar_phys.height) * 0.5;
+    draw_icon(
+        painter,
+        ChromeIcon::Activity,
+        scale_f64(f64::from(bar.x.saturating_add(18)), s),
+        cy,
+        scale_f64(16.0, s),
+        stroke_w,
+        accent,
+    );
+
+    if bar.width >= 360 && bar.height >= 24 {
+        let (_, _, take_rect) = takeover_action_rects(bar, s);
+        let btn_r = scale_f64(10.0, s);
+        painter.fill_rounded_rect(scale_rect(take_rect, s), btn_r, accent);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_label(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    rect: PixelRect,
+    font: ChromeFont,
+    color: [u8; 4],
+    label: &str,
+    s: f32,
+) {
+    let px = 13.5 * s;
+    let tw = measure_text_styled(px, font, label) as f32;
+    let lx = ((rect.x as f32 + rect.width as f32 * 0.5) * s - tw * 0.5)
+        .round()
+        .max(0.0) as u32;
+    draw_text_styled(
+        buf,
+        cw,
+        ch,
+        lx,
+        centered_text_top_y(rect, 13.5, s),
+        scale_u32(rect.width, s),
+        px,
+        font,
+        color,
+        label,
+    );
+}
+
 fn draw_takeover_banner_labels(
     buf: &mut [u8],
     cw: u32,
     ch: u32,
     banner: PixelRect,
     palette: &ChromePalette,
+    accent: [u8; 4],
     s: f32,
 ) {
-    let font_phys = 11.0 * s;
-    let baseline_y =
-        |r: PixelRect| (r.y as f32 * s) + ((r.height as f32 * s) + font_phys * 0.72) * 0.5;
-    let text_top_y = |r: PixelRect| (baseline_y(r) - font_phys * 0.82).round().max(0.0) as u32;
-
-    let max_w = if banner.width >= 120 {
-        banner.width.saturating_sub(116)
-    } else {
-        banner.width.saturating_sub(24)
-    };
-    draw_text_rgba_scaled(
+    let bar = takeover_bar_rect(banner);
+    if !bar.is_non_empty() {
+        return;
+    }
+    let show_actions = bar.width >= 360 && bar.height >= 24;
+    let actions = show_actions.then(|| takeover_action_rects(bar, s));
+    let reserved_right = actions.map_or(20, |(act_rect, _, _)| {
+        bar.x
+            .saturating_add(bar.width)
+            .saturating_sub(act_rect.x)
+            .saturating_add(16)
+    });
+    let max_w = bar.width.saturating_sub(36 + reserved_right);
+    draw_text_styled(
         buf,
         cw,
         ch,
-        scale_u32(banner.x.saturating_add(12), s),
-        text_top_y(banner),
+        scale_u32(bar.x.saturating_add(34), s),
+        centered_text_top_y(bar, 13.5, s),
         scale_u32(max_w, s),
-        s,
-        palette.banner_text,
-        "AGENT ACTIVE",
+        13.5 * s,
+        ChromeFont::SemiBold,
+        accent,
+        "Local assistant · Active",
     );
-
-    if banner.width >= 120 && banner.height >= 16 {
-        let pill_w = 88u32.min(banner.width.saturating_sub(16));
-        let pill_h = banner.height.saturating_sub(6).max(12);
-        let pill = PixelRect {
-            x: banner
-                .x
-                .saturating_add(banner.width)
-                .saturating_sub(pill_w.saturating_add(10)),
-            y: banner
-                .y
-                .saturating_add(banner.height.saturating_sub(pill_h) / 2),
-            width: pill_w,
-            height: pill_h,
-        };
-        let label = "Take over";
-        let pill_phys_x = pill.x as f32 * s;
-        let pill_phys_w = pill.width as f32 * s;
-        let label_w = measure_text_width(label, s);
-        let label_x = (pill_phys_x + (pill_phys_w - label_w).max(0.0) * 0.5)
-            .round()
-            .max(0.0) as u32;
-        draw_text_rgba_scaled(
+    if let Some((act_rect, pause_rect, take_rect)) = actions {
+        draw_pill_label(
             buf,
             cw,
             ch,
-            label_x,
-            text_top_y(pill),
-            pill_phys_w.ceil().max(1.0) as u32,
+            take_rect,
+            ChromeFont::SemiBold,
+            palette.on_accent,
+            "Take over",
             s,
-            palette.text,
-            label,
+        );
+        draw_pill_label(
+            buf,
+            cw,
+            ch,
+            pause_rect,
+            ChromeFont::SemiBold,
+            accent,
+            "Pause",
+            s,
+        );
+        draw_pill_label(
+            buf,
+            cw,
+            ch,
+            act_rect,
+            ChromeFont::SemiBold,
+            accent,
+            "Activity",
+            s,
         );
     }
 }
@@ -545,8 +657,10 @@ fn paint_chrome_containers(
 ) {
     if let Some(container_rect) = layout.sidebar.or(layout.top_tab_strip) {
         let cr_phys = scale_rect(container_rect, s);
-        fill_rect(buf, cw, ch, cr_phys, palette.sidebar_bg);
         if layout.sidebar.is_some() {
+            let mut sb_vec = VectorPainter::new(cw, ch);
+            sb_vec.fill_linear_gradient_rect(cr_phys, 0.0, palette.sidebar_top, palette.sidebar_bg);
+            sb_vec.render_into_rgba(buf, cw, ch);
             let line_w = scale_u32(1, s).max(1);
             let right_line = PixelRect {
                 x: cr_phys
@@ -557,21 +671,13 @@ fn paint_chrome_containers(
                 height: cr_phys.height,
             };
             fill_rect(buf, cw, ch, right_line, palette.divider);
+        } else {
+            fill_rect(buf, cw, ch, cr_phys, palette.sidebar_bg);
         }
     }
     if layout.omnibox.width > 0 && layout.omnibox.height > 0 {
         let bar_phys = scale_rect(layout.omnibox, s);
         fill_rect(buf, cw, ch, bar_phys, palette.omnibox_bg);
-        let line_h = scale_u32(1, s).max(1);
-        let bottom_line = PixelRect {
-            x: bar_phys.x,
-            y: bar_phys
-                .y
-                .saturating_add(bar_phys.height.saturating_sub(line_h)),
-            width: bar_phys.width,
-            height: line_h,
-        };
-        fill_rect(buf, cw, ch, bottom_line, palette.divider);
     }
 }
 
@@ -631,28 +737,23 @@ fn paint_tabs_vector(
         let icon_cx = if compact {
             f64::from(pr.x) + f64::from(pr.width) * 0.5
         } else {
-            scale_f64(f64::from(rect.x.saturating_add(16)), s)
+            scale_f64(f64::from(rect.x.saturating_add(17)), s)
         };
         draw_icon(
             painter,
             icon,
             icon_cx,
             cy,
-            scale_f64(15.0, s),
+            scale_f64(16.0, s),
             stroke_w,
             icon_color,
         );
 
-        if !compact && rect.width >= 76 {
+        if !compact && rect.width >= 76 && interaction.is_hovered(&target) {
             let close_cx = scale_f64(
                 f64::from(rect.x.saturating_add(rect.width).saturating_sub(14)),
                 s,
             );
-            let close_color = if is_active {
-                accent
-            } else {
-                lerp_rgba(palette.text_muted, palette.tab_bg, 0.35)
-            };
             draw_icon(
                 painter,
                 ChromeIcon::Close,
@@ -660,7 +761,7 @@ fn paint_tabs_vector(
                 cy,
                 scale_f64(12.0, s),
                 stroke_w,
-                close_color,
+                palette.text_muted,
             );
         }
     }
@@ -706,25 +807,27 @@ fn draw_single_tab_label(
     accent: [u8; 4],
     s: f32,
 ) {
-    let text_x = rect.x.saturating_add(30);
-    let text_y = rect
-        .y
-        .saturating_add(rect.height.saturating_sub(GLYPH_H) / 2);
-    let right_pad = if rect.width >= 76 { 24 } else { 6 };
+    let text_x = rect.x.saturating_add(34);
+    let right_pad = if rect.width >= 76 { 24 } else { 8 };
     let max_w = rect
         .x
         .saturating_add(rect.width)
         .saturating_sub(text_x)
         .saturating_sub(right_pad);
-    let color = if is_active { accent } else { palette.text };
-    draw_text_rgba_scaled(
+    let (color, font) = if is_active {
+        (accent, ChromeFont::Medium)
+    } else {
+        (palette.text, ChromeFont::Regular)
+    };
+    draw_text_styled(
         buf,
         cw,
         ch,
         scale_u32(text_x, s),
-        scale_u32(text_y, s),
+        centered_text_top_y(rect, 13.0, s),
         scale_u32(max_w, s),
-        s,
+        13.0 * s,
+        font,
         color,
         &tab.title,
     );

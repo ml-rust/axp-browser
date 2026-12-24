@@ -78,20 +78,20 @@ const ROUTING_ROWS: &[MenuRowKind] = &[
 
 const MENU_ROWS: &[MenuRowKind] = &[
     act(ChromeIcon::NewTab, "New tab", "new", Some("Ctrl T")),
-    act(ChromeIcon::Home, "New window", "home", None),
+    act(ChromeIcon::AppWindow, "New window", "home", None),
     act(ChromeIcon::Moon, "Private window", "private", None),
     SEP,
-    sub(ChromeIcon::Activity, "History", "history-pop"),
+    sub(ChromeIcon::Clock, "History", "history-pop"),
     act(ChromeIcon::Download, "Downloads", "downloads", None),
     sub(ChromeIcon::Star, "Bookmarks", "bookmark-menu"),
     act(ChromeIcon::Puzzle, "Extensions", "extensions-pop", None),
-    sub(ChromeIcon::Search, "Zoom", "zoom"),
+    sub(ChromeIcon::ZoomIn, "Zoom", "zoom"),
     act(ChromeIcon::FileText, "Print", "print", None),
     act(ChromeIcon::Search, "Find in page", "find", Some("Ctrl F")),
     SEP,
-    sub(ChromeIcon::LayoutGrid, "More tools", "submenu"),
+    sub(ChromeIcon::Layers, "More tools", "submenu"),
     act(ChromeIcon::Settings, "Settings", "general", None),
-    act(ChromeIcon::Globe, "About browsr", "about", None),
+    act(ChromeIcon::Info, "About browsr", "about", None),
 ];
 
 const TAB_MENU_ROWS: &[MenuRowKind] = &[

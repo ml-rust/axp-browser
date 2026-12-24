@@ -1,31 +1,54 @@
 //! Modal dialog state machine, focus-trap navigation, safe `Enter` handling, and painting.
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_ADVANCE, GLYPH_H, draw_text_rgba_scaled};
+use crate::chrome_font::GLYPH_ADVANCE;
+use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
+use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
 pub use crate::dialog_specs::{
     DIALOG_IDS, DialogFieldKind, DialogFieldSpec, DialogSafety, DialogSpec, dialog_spec,
 };
-use crate::tokens::{DARK_TOKENS, LIGHT_TOKENS, RADIUS_CONTROL_PX, RADIUS_PANEL_PX, ThemeTokens};
+use crate::tokens::{DARK_TOKENS, ICON_STROKE_PX, LIGHT_TOKENS, RADIUS_CONTROL_PX, ThemeTokens};
 
 const DIALOG_WIDTH_PX: u32 = 440;
 const DIALOG_MARGIN_PX: u32 = 16;
-const DIALOG_PAD_PX: u32 = 24;
-const TITLE_FONT_PX: f32 = 18.0;
-const BASE_FONT_PX: f32 = 11.0;
-const TITLE_LINE_H_PX: u32 = 26;
-const BODY_LINE_H_PX: u32 = 16;
-const SECTION_GAP_PX: u32 = 12;
-const FIELD_LABEL_H_PX: u32 = 14;
-const FIELD_INPUT_H_PX: u32 = 34;
-const FIELD_ROW_GAP_PX: u32 = 10;
-const BUTTON_H_PX: u32 = 36;
+const DIALOG_PAD_PX: u32 = 28;
+const DIALOG_CARD_RADIUS_PX: f64 = 18.0;
+const TITLE_FONT_PX: f32 = 22.0;
+const BODY_FONT_PX: f32 = 14.0;
+const FIELD_LABEL_FONT_PX: f32 = 12.5;
+const TOGGLE_LABEL_FONT_PX: f32 = 14.0;
+const FIELD_VALUE_FONT_PX: f32 = 13.5;
+const BUTTON_FONT_PX: f32 = 14.0;
+const TITLE_LINE_H_PX: u32 = 28;
+const BODY_LINE_H_PX: u32 = 22;
+const BODY_GAP_PX: u32 = 8;
+const SECTION_GAP_PX: u32 = 14;
+const FIELD_LABEL_H_PX: u32 = 18;
+const FIELD_INPUT_H_PX: u32 = 42;
+const TOGGLE_ROW_H_PX: u32 = 34;
+const FIELD_ROW_GAP_PX: u32 = 8;
+const CHECKBOX_SIZE_PX: u32 = 16;
+const CHECKBOX_RADIUS_PX: f64 = 4.0;
+const CHECKBOX_LABEL_GAP_PX: u32 = 12;
+const CHECKBOX_ICON_SIZE: f64 = 11.0;
+const TOP_ICON_Y_PX: u32 = 26;
+const LEADING_ICON_SIZE: f64 = 24.0;
+const LEADING_ICON_GAP_PX: u32 = 14;
+const SELECT_CHEVRON_SIZE: f64 = 14.0;
+const BUTTON_H_PX: u32 = 40;
 const BUTTON_GAP_PX: u32 = 10;
 const BUTTON_PAD_X_PX: u32 = 18;
-const BUTTON_TEXT_VISUAL_H_PX: u32 = 10;
 const CANCEL_LABEL: &str = "Cancel";
 const FOCUS_STROKE_PX: f64 = 2.0;
+const DARK_INPUT_BG: [u8; 4] = [0x12, 0x18, 0x20, 0xff];
+const CHECK_ACCENT_LIGHT: [u8; 4] = [0x0a, 0x7d, 0x66, 0xff];
+const CHECK_ACCENT_DARK: [u8; 4] = [0x4e, 0xf7, 0xcf, 0xff];
+const DANGER_FILL_LIGHT: [u8; 4] = [0xb9, 0x1c, 0x48, 0xff];
+const DANGER_FILL_DARK: [u8; 4] = [0xf8, 0x71, 0x71, 0xff];
+const DANGER_INK_LIGHT: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
+const DANGER_INK_DARK: [u8; 4] = [0x1a, 0x06, 0x0a, 0xff];
 
 /// Outcome produced when a user confirms or cancels a modal dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,9 +211,12 @@ const fn initial_focus_slot(safety: DialogSafety, field_count: usize) -> usize {
     }
 }
 
+fn is_dark_palette(palette: &ChromePalette) -> bool {
+    u32::from(palette.bg[0]) + u32::from(palette.bg[1]) + u32::from(palette.bg[2]) < 384
+}
+
 fn resolve_tokens(palette: &ChromePalette) -> &'static ThemeTokens {
-    let sum = u32::from(palette.bg[0]) + u32::from(palette.bg[1]) + u32::from(palette.bg[2]);
-    if sum < 384 {
+    if is_dark_palette(palette) {
         &DARK_TOKENS
     } else {
         &LIGHT_TOKENS
@@ -219,27 +245,42 @@ fn wrap_lines(text: &str, max_chars: usize) -> Vec<String> {
     lines
 }
 
-fn measure_card_height(body_line_count: usize, field_count: usize) -> u32 {
-    let mut h = DIALOG_PAD_PX.saturating_mul(2);
+fn field_row_height(kind: DialogFieldKind) -> u32 {
+    if kind == DialogFieldKind::Toggle {
+        TOGGLE_ROW_H_PX
+    } else {
+        FIELD_LABEL_H_PX.saturating_add(FIELD_INPUT_H_PX)
+    }
+}
+
+fn measure_card_height(body_line_count: usize, fields: &[DialogFieldSpec], has_icon: bool) -> u32 {
+    let top_h = if has_icon {
+        TOP_ICON_Y_PX + LEADING_ICON_SIZE as u32 + LEADING_ICON_GAP_PX
+    } else {
+        DIALOG_PAD_PX
+    };
+    let mut h = top_h.saturating_add(DIALOG_PAD_PX);
     h = h.saturating_add(TITLE_LINE_H_PX);
     if body_line_count > 0 {
         h = h
-            .saturating_add(SECTION_GAP_PX / 2)
+            .saturating_add(BODY_GAP_PX)
             .saturating_add((body_line_count as u32).saturating_mul(BODY_LINE_H_PX));
     }
-    if field_count > 0 {
-        let row_h = FIELD_LABEL_H_PX.saturating_add(FIELD_INPUT_H_PX);
-        h = h
-            .saturating_add(SECTION_GAP_PX)
-            .saturating_add((field_count as u32).saturating_mul(row_h))
-            .saturating_add(((field_count - 1) as u32).saturating_mul(FIELD_ROW_GAP_PX));
+    if !fields.is_empty() {
+        h = h.saturating_add(SECTION_GAP_PX);
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                h = h.saturating_add(FIELD_ROW_GAP_PX);
+            }
+            h = h.saturating_add(field_row_height(field.kind));
+        }
     }
-    h.saturating_add(SECTION_GAP_PX + 4)
+    h.saturating_add(SECTION_GAP_PX + 6)
         .saturating_add(BUTTON_H_PX)
 }
 
 fn button_width(label: &str) -> u32 {
-    let text_w = crate::chrome_font_vector::measure_text_width(label, 1.0).ceil() as u32;
+    let text_w = measure_text_styled(BUTTON_FONT_PX, ChromeFont::SemiBold, label);
     text_w
         .saturating_add(BUTTON_PAD_X_PX.saturating_mul(2))
         .max(84)
@@ -257,15 +298,21 @@ struct DialogLayout {
     body_lines: Vec<String>,
 }
 
-fn compute_dialog_layout(viewport: PixelRect, spec: &DialogSpec) -> DialogLayout {
+fn compute_dialog_layout(
+    viewport: PixelRect,
+    spec: &DialogSpec,
+    safety: DialogSafety,
+) -> DialogLayout {
+    let has_icon = safety == DialogSafety::Destructive;
     let max_w = viewport
         .width
         .saturating_sub(DIALOG_MARGIN_PX.saturating_mul(2));
     let card_w = DIALOG_WIDTH_PX.min(max_w.max(1));
     let inner_w = card_w.saturating_sub(DIALOG_PAD_PX.saturating_mul(2));
-    let max_chars = (inner_w / GLYPH_ADVANCE.max(1)) as usize;
+    let approx_char_w = (GLYPH_ADVANCE.max(1) as f32 * (BODY_FONT_PX / 11.0)).round() as u32;
+    let max_chars = (inner_w / approx_char_w.max(1)) as usize;
     let body_lines = wrap_lines(spec.body, max_chars);
-    let card_h = measure_card_height(body_lines.len(), spec.fields.len()).min(
+    let card_h = measure_card_height(body_lines.len(), spec.fields, has_icon).min(
         viewport
             .height
             .saturating_sub(DIALOG_MARGIN_PX.saturating_mul(2))
@@ -286,10 +333,14 @@ fn compute_dialog_layout(viewport: PixelRect, spec: &DialogSpec) -> DialogLayout
     };
 
     let inner_x = card.x.saturating_add(DIALOG_PAD_PX);
-    let title_y = card.y.saturating_add(DIALOG_PAD_PX);
+    let title_y = card.y.saturating_add(if has_icon {
+        TOP_ICON_Y_PX + LEADING_ICON_SIZE as u32 + LEADING_ICON_GAP_PX
+    } else {
+        DIALOG_PAD_PX
+    });
     let body_y = title_y
         .saturating_add(TITLE_LINE_H_PX)
-        .saturating_add(SECTION_GAP_PX / 2);
+        .saturating_add(BODY_GAP_PX);
     let body_h = (body_lines.len() as u32).saturating_mul(BODY_LINE_H_PX);
     let fields_y = body_y.saturating_add(body_h).saturating_add(SECTION_GAP_PX);
 
@@ -351,31 +402,44 @@ pub(crate) fn paint_modal_dialog(
         return;
     };
     let safety = state.safety_override.unwrap_or(spec.safety);
+    let dark = is_dark_palette(palette);
     let tokens = resolve_tokens(palette);
-    let layout = compute_dialog_layout(viewport, &spec);
+    let layout = compute_dialog_layout(viewport, &spec, safety);
     let s = clamp_scale_factor(scale);
 
     let mut painter = VectorPainter::new(phys_w, phys_h);
     painter.set_scale(s);
 
-    // Translucent backdrop scrim blocking parent interaction visually.
-    painter.fill_rounded_rect(viewport, 0.0, tokens.scrim);
+    // Strong translucent backdrop scrim blocking parent interaction visually.
+    painter.draw_backdrop_veil_rect(viewport, tokens.scrim);
 
-    // Centered 440px panel card with drop shadow and hairline divider stroke.
-    painter.draw_shadow_stack(layout.card, f64::from(RADIUS_PANEL_PX), 1.0);
-    painter.fill_rounded_rect(layout.card, f64::from(RADIUS_PANEL_PX), palette.omnibox_bg);
-    painter.stroke_rounded_rect(
-        layout.card,
-        f64::from(RADIUS_PANEL_PX),
-        1.0,
-        palette.divider,
-    );
+    // Centered 440px panel card with airy shadow stack and crisp 1px border.
+    let shadow_intensity = if dark { 2.4 } else { 1.0 };
+    painter.draw_shadow_stack(layout.card, DIALOG_CARD_RADIUS_PX, shadow_intensity);
+    painter.fill_rounded_rect(layout.card, DIALOG_CARD_RADIUS_PX, palette.omnibox_bg);
+    painter.stroke_rounded_rect(layout.card, DIALOG_CARD_RADIUS_PX, 1.0, palette.divider);
+
+    if safety == DialogSafety::Destructive {
+        let icon_cx = f64::from(layout.inner_x) + LEADING_ICON_SIZE * 0.5;
+        let icon_cy =
+            f64::from(layout.card.y.saturating_add(TOP_ICON_Y_PX)) + LEADING_ICON_SIZE * 0.5;
+        draw_icon(
+            &mut painter,
+            ChromeIcon::AlertTriangle,
+            icon_cx,
+            icon_cy,
+            LEADING_ICON_SIZE,
+            f64::from(ICON_STROKE_PX),
+            tokens.focus_ring,
+        );
+    }
 
     paint_field_boxes(
         &mut painter,
         &layout,
         spec.fields,
         state.focused_index,
+        dark,
         palette,
         tokens,
     );
@@ -385,6 +449,7 @@ pub(crate) fn paint_modal_dialog(
         spec.fields.len(),
         state.focused_index,
         safety,
+        dark,
         palette,
         tokens,
     );
@@ -396,74 +461,122 @@ pub(crate) fn paint_modal_dialog(
         phys_h,
         s,
     };
-    paint_dialog_text(&mut pb, &layout, &spec, safety, palette, tokens);
+    paint_dialog_text(&mut pb, &layout, &spec, safety, dark, palette, tokens);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_field_boxes(
     painter: &mut VectorPainter,
     layout: &DialogLayout,
     fields: &[DialogFieldSpec],
     focused_index: usize,
+    dark: bool,
     palette: &ChromePalette,
     tokens: &ThemeTokens,
 ) {
+    let input_bg = if dark {
+        DARK_INPUT_BG
+    } else {
+        palette.omnibox_bg
+    };
+    let check_accent = if dark {
+        CHECK_ACCENT_DARK
+    } else {
+        CHECK_ACCENT_LIGHT
+    };
     let mut y = layout.fields_y;
     for (idx, field) in fields.iter().enumerate() {
-        let input_y = y.saturating_add(FIELD_LABEL_H_PX);
-        let input_rect = PixelRect {
-            x: layout.inner_x,
-            y: input_y,
-            width: layout.inner_w,
-            height: FIELD_INPUT_H_PX,
-        };
-        painter.fill_rounded_rect(input_rect, f64::from(RADIUS_CONTROL_PX), palette.input_bg);
-        let (stroke_w, stroke_color) = if idx == focused_index {
-            (FOCUS_STROKE_PX, tokens.focus_ring)
-        } else {
-            (1.0, palette.input_border)
-        };
-        painter.stroke_rounded_rect(
-            input_rect,
-            f64::from(RADIUS_CONTROL_PX),
-            stroke_w,
-            stroke_color,
-        );
         if field.kind == DialogFieldKind::Toggle {
-            let knob_x = if field.default_value == "true" {
-                input_rect.x.saturating_add(22)
+            let is_on = field.default_value == "true";
+            let cb = PixelRect {
+                x: layout.inner_x,
+                y: y.saturating_add(TOGGLE_ROW_H_PX.saturating_sub(CHECKBOX_SIZE_PX) / 2),
+                width: CHECKBOX_SIZE_PX,
+                height: CHECKBOX_SIZE_PX,
+            };
+            if is_on {
+                painter.fill_rounded_rect(cb, CHECKBOX_RADIUS_PX, check_accent);
+                let cx = f64::from(cb.x) + f64::from(cb.width) * 0.5;
+                let cy = f64::from(cb.y) + f64::from(cb.height) * 0.5;
+                draw_icon(
+                    painter,
+                    ChromeIcon::Check,
+                    cx,
+                    cy,
+                    CHECKBOX_ICON_SIZE,
+                    f64::from(ICON_STROKE_PX),
+                    palette.on_accent,
+                );
             } else {
-                input_rect.x.saturating_add(8)
+                let cb_border = if dark {
+                    palette.divider
+                } else {
+                    [0x94, 0xa3, 0xb8, 0xff]
+                };
+                painter.fill_rounded_rect(cb, CHECKBOX_RADIUS_PX, palette.omnibox_bg);
+                painter.stroke_rounded_rect(cb, CHECKBOX_RADIUS_PX, 1.25, cb_border);
+            }
+            if idx == focused_index {
+                painter.stroke_rounded_rect(
+                    PixelRect {
+                        x: cb.x.saturating_sub(2),
+                        y: cb.y.saturating_sub(2),
+                        width: cb.width.saturating_add(4),
+                        height: cb.height.saturating_add(4),
+                    },
+                    CHECKBOX_RADIUS_PX + 2.0,
+                    1.5,
+                    tokens.focus_ring,
+                );
+            }
+        } else {
+            let input_y = y.saturating_add(FIELD_LABEL_H_PX);
+            let input_rect = PixelRect {
+                x: layout.inner_x,
+                y: input_y,
+                width: layout.inner_w,
+                height: FIELD_INPUT_H_PX,
             };
-            let track = PixelRect {
-                x: input_rect.x.saturating_add(8),
-                y: input_rect.y.saturating_add(9),
-                width: 30,
-                height: 16,
-            };
-            let track_fill = if field.default_value == "true" {
-                tokens.focus_ring
+            painter.fill_rounded_rect(input_rect, f64::from(RADIUS_CONTROL_PX), input_bg);
+            let (stroke_w, stroke_color) = if idx == focused_index {
+                (FOCUS_STROKE_PX, tokens.focus_ring)
             } else {
-                palette.divider
+                (1.0, palette.divider)
             };
-            painter.fill_rounded_rect(track, 8.0, track_fill);
-            let knob = PixelRect {
-                x: knob_x,
-                y: input_rect.y.saturating_add(11),
-                width: 12,
-                height: 12,
-            };
-            painter.fill_rounded_rect(knob, 6.0, tokens.on_accent);
+            painter.stroke_rounded_rect(
+                input_rect,
+                f64::from(RADIUS_CONTROL_PX),
+                stroke_w,
+                stroke_color,
+            );
+            if field.kind == DialogFieldKind::Select {
+                let cx = f64::from(input_rect.x.saturating_add(input_rect.width)) - 18.0;
+                let cy = f64::from(input_rect.y) + f64::from(input_rect.height) * 0.5;
+                draw_icon(
+                    painter,
+                    ChromeIcon::ChevronDown,
+                    cx,
+                    cy,
+                    SELECT_CHEVRON_SIZE,
+                    f64::from(ICON_STROKE_PX),
+                    palette.text_muted,
+                );
+            }
         }
-        y = y.saturating_add(FIELD_LABEL_H_PX + FIELD_INPUT_H_PX + FIELD_ROW_GAP_PX);
+        y = y
+            .saturating_add(field_row_height(field.kind))
+            .saturating_add(FIELD_ROW_GAP_PX);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_buttons(
     painter: &mut VectorPainter,
     layout: &DialogLayout,
     field_count: usize,
     focused_index: usize,
     safety: DialogSafety,
+    dark: bool,
     palette: &ChromePalette,
     tokens: &ThemeTokens,
 ) {
@@ -473,22 +586,26 @@ fn paint_buttons(
     painter.fill_rounded_rect(
         layout.cancel_btn,
         f64::from(RADIUS_CONTROL_PX),
-        palette.raised,
+        palette.omnibox_bg,
     );
-    let (cancel_sw, cancel_sc) = if cancel_focused {
-        (FOCUS_STROKE_PX, tokens.focus_ring)
+    let (cancel_stroke_w, cancel_stroke_color) = if cancel_focused {
+        (1.5, tokens.focus_ring)
     } else {
         (1.0, palette.divider)
     };
     painter.stroke_rounded_rect(
         layout.cancel_btn,
         f64::from(RADIUS_CONTROL_PX),
-        cancel_sw,
-        cancel_sc,
+        cancel_stroke_w,
+        cancel_stroke_color,
     );
 
     let primary_fill = if safety == DialogSafety::Destructive {
-        tokens.danger
+        if dark {
+            DANGER_FILL_DARK
+        } else {
+            DANGER_FILL_LIGHT
+        }
     } else {
         tokens.focus_ring
     };
@@ -515,60 +632,57 @@ struct PaintBuf<'a> {
 }
 
 impl PaintBuf<'_> {
-    fn label(&mut self, x: u32, y: u32, max_w: u32, color: [u8; 4], text: &str) {
-        draw_text_rgba_scaled(
-            self.buf,
-            self.phys_w,
-            self.phys_h,
-            scale_u32(x, self.s),
-            scale_u32(y, self.s),
-            scale_u32(max_w, self.s),
-            self.s,
-            color,
-            text,
-        );
-    }
-
-    fn label_scaled(
+    #[allow(clippy::too_many_arguments)]
+    fn label(
         &mut self,
         x: u32,
         y: u32,
         max_w: u32,
-        text_scale: f32,
+        font_px: f32,
+        font: ChromeFont,
         color: [u8; 4],
         text: &str,
     ) {
-        draw_text_rgba_scaled(
+        draw_text_styled(
             self.buf,
             self.phys_w,
             self.phys_h,
             scale_u32(x, self.s),
             scale_u32(y, self.s),
             scale_u32(max_w, self.s),
-            self.s * text_scale,
+            font_px * self.s,
+            font,
             color,
             text,
         );
     }
 
-    fn label_centered(&mut self, rect: PixelRect, color: [u8; 4], text: &str) {
-        let text_w = crate::chrome_font_vector::measure_text_width(text, self.s);
-        let rect_x = rect.x as f32 * self.s;
-        let rect_w = rect.width as f32 * self.s;
-        let tx = (rect_x + (rect_w - text_w).max(0.0) * 0.5).round().max(0.0) as u32;
+    fn label_centered(
+        &mut self,
+        rect: PixelRect,
+        font_px: f32,
+        font: ChromeFont,
+        color: [u8; 4],
+        text: &str,
+    ) {
+        let text_w = measure_text_styled(font_px * self.s, font, text);
+        let rect_x = scale_u32(rect.x, self.s);
+        let rect_w = scale_u32(rect.width, self.s);
+        let tx = rect_x.saturating_add(rect_w.saturating_sub(text_w) / 2);
         let ty = scale_u32(
             rect.y
-                .saturating_add(rect.height.saturating_sub(BUTTON_TEXT_VISUAL_H_PX) / 2),
+                .saturating_add(rect.height.saturating_sub(font_px as u32) / 2),
             self.s,
         );
-        draw_text_rgba_scaled(
+        draw_text_styled(
             self.buf,
             self.phys_w,
             self.phys_h,
             tx,
             ty,
-            rect_w.ceil().max(1.0) as u32,
-            self.s,
+            rect_w,
+            font_px * self.s,
+            font,
             color,
             text,
         );
@@ -580,33 +694,61 @@ fn paint_dialog_text(
     layout: &DialogLayout,
     spec: &DialogSpec,
     safety: DialogSafety,
+    dark: bool,
     palette: &ChromePalette,
     tokens: &ThemeTokens,
 ) {
-    let title_color = if safety == DialogSafety::Destructive {
-        tokens.danger
-    } else {
-        palette.text
-    };
-    let title_scale = TITLE_FONT_PX / BASE_FONT_PX;
-    pb.label_scaled(
+    let title_y = layout
+        .title_y
+        .saturating_add(TITLE_LINE_H_PX.saturating_sub(TITLE_FONT_PX as u32) / 2);
+    pb.label(
         layout.inner_x,
-        layout.title_y,
+        title_y,
         layout.inner_w,
-        title_scale,
-        title_color,
+        TITLE_FONT_PX,
+        ChromeFont::Bold,
+        palette.text,
         spec.title,
     );
     for (idx, line) in layout.body_lines.iter().enumerate() {
         let y = layout
             .body_y
             .saturating_add((idx as u32).saturating_mul(BODY_LINE_H_PX));
-        pb.label(layout.inner_x, y, layout.inner_w, palette.text_muted, line);
+        pb.label(
+            layout.inner_x,
+            y,
+            layout.inner_w,
+            BODY_FONT_PX,
+            ChromeFont::Regular,
+            palette.text_muted,
+            line,
+        );
     }
     paint_field_labels(pb, layout, spec.fields, palette);
 
-    pb.label_centered(layout.cancel_btn, palette.text, CANCEL_LABEL);
-    pb.label_centered(layout.primary_btn, tokens.on_accent, spec.primary_label);
+    pb.label_centered(
+        layout.cancel_btn,
+        BUTTON_FONT_PX,
+        ChromeFont::Medium,
+        palette.text,
+        CANCEL_LABEL,
+    );
+    let primary_ink = if safety == DialogSafety::Destructive {
+        if dark {
+            DANGER_INK_DARK
+        } else {
+            DANGER_INK_LIGHT
+        }
+    } else {
+        tokens.on_accent
+    };
+    pb.label_centered(
+        layout.primary_btn,
+        BUTTON_FONT_PX,
+        ChromeFont::SemiBold,
+        primary_ink,
+        spec.primary_label,
+    );
 }
 
 fn paint_field_labels(
@@ -617,47 +759,60 @@ fn paint_field_labels(
 ) {
     let mut field_y = layout.fields_y;
     for field in fields {
-        pb.label(
-            layout.inner_x,
-            field_y,
-            layout.inner_w,
-            palette.text_muted,
-            field.label,
-        );
-        let value_text = match field.kind {
-            DialogFieldKind::Password => "••••••••",
-            DialogFieldKind::Select => field
-                .default_value
-                .split(',')
-                .next()
-                .unwrap_or(field.default_value),
-            DialogFieldKind::Toggle => {
-                if field.default_value == "true" {
-                    "On"
-                } else {
-                    "Off"
-                }
-            }
-            DialogFieldKind::Text => field.default_value,
-        };
-        let value_x = layout
-            .inner_x
-            .saturating_add(if field.kind == DialogFieldKind::Toggle {
-                46
+        if field.kind == DialogFieldKind::Toggle {
+            let label_y = field_y
+                .saturating_add(TOGGLE_ROW_H_PX.saturating_sub(TOGGLE_LABEL_FONT_PX as u32) / 2);
+            let label_offset = CHECKBOX_SIZE_PX.saturating_add(CHECKBOX_LABEL_GAP_PX);
+            let max_w = layout.inner_w.saturating_sub(label_offset);
+            pb.label(
+                layout.inner_x.saturating_add(label_offset),
+                label_y,
+                max_w,
+                TOGGLE_LABEL_FONT_PX,
+                ChromeFont::Regular,
+                palette.text,
+                field.label,
+            );
+        } else {
+            pb.label(
+                layout.inner_x,
+                field_y,
+                layout.inner_w,
+                FIELD_LABEL_FONT_PX,
+                ChromeFont::Medium,
+                palette.text_muted,
+                field.label,
+            );
+            let value_text = match field.kind {
+                DialogFieldKind::Password => "••••••••",
+                DialogFieldKind::Select => field
+                    .default_value
+                    .split(',')
+                    .next()
+                    .unwrap_or(field.default_value),
+                DialogFieldKind::Text | DialogFieldKind::Toggle => field.default_value,
+            };
+            let trail = if field.kind == DialogFieldKind::Select {
+                34
             } else {
-                10
-            });
-        let value_y = field_y
-            .saturating_add(FIELD_LABEL_H_PX)
-            .saturating_add((FIELD_INPUT_H_PX.saturating_sub(GLYPH_H)) / 2);
-        pb.label(
-            value_x,
-            value_y,
-            layout.inner_w.saturating_sub(56),
-            palette.text,
-            value_text,
-        );
-        field_y = field_y.saturating_add(FIELD_LABEL_H_PX + FIELD_INPUT_H_PX + FIELD_ROW_GAP_PX);
+                12
+            };
+            let value_y = field_y
+                .saturating_add(FIELD_LABEL_H_PX)
+                .saturating_add(FIELD_INPUT_H_PX.saturating_sub(FIELD_VALUE_FONT_PX as u32) / 2);
+            pb.label(
+                layout.inner_x.saturating_add(12),
+                value_y,
+                layout.inner_w.saturating_sub(12 + trail),
+                FIELD_VALUE_FONT_PX,
+                ChromeFont::Regular,
+                palette.text,
+                value_text,
+            );
+        }
+        field_y = field_y
+            .saturating_add(field_row_height(field.kind))
+            .saturating_add(FIELD_ROW_GAP_PX);
     }
 }
 
@@ -670,6 +825,7 @@ mod tests {
         ChromePalette {
             bg: t.shell,
             sidebar_bg: t.shell,
+            sidebar_top: t.shell,
             omnibox_bg: t.panel,
             input_bg: t.canvas,
             input_border: t.separator,
@@ -677,18 +833,17 @@ mod tests {
             tint: t.tint,
             on_accent: t.on_accent,
             info: t.info,
-            tab_bg: t.raised,
             tab_active_bg: t.panel,
             hover_bg: t.hover,
             press_bg: t.raised,
             divider: t.separator,
+            border_hairline: t.separator,
             text: t.ink,
             text_muted: t.secondary,
             tls_ok: t.success,
             tls_warn: t.warning,
             banner_bg: t.warning,
             banner_text: t.ink,
-            banner_pill_bg: t.raised,
             content_bg: t.canvas,
             overlay_bg: t.panel,
             overlay_border: t.separator,

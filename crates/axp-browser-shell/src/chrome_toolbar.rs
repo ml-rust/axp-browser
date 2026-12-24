@@ -3,13 +3,19 @@
 use axp_browser_ui::split_handle_rect;
 
 use crate::chrome::{ChromeHitTarget, ChromeLayout, PixelRect};
-use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
+use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, lerp_rgba, scale_f64, scale_rect, scale_u32};
 use crate::interaction::UiInteractionState;
 use crate::model::ShellState;
-use crate::tokens::{ICON_STROKE_PX, RADIUS_CONTROL_PX};
+use crate::tokens::{ICON_STROKE_PX, OMNIBOX_RADIUS_PX, RADIUS_CONTROL_PX};
+
+fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, s: f32) -> u32 {
+    let center_y = (rect.y as f32 + rect.height as f32 * 0.5) * s;
+    let font_phys = font_px_logical * s;
+    (center_y - font_phys * 0.54).round().max(0.0) as u32
+}
 
 const NAV_GROUP_W: u32 = 108;
 const RIGHT_GROUP_W: u32 = 112;
@@ -75,7 +81,8 @@ pub(crate) fn paint_omnibox_vector(
     };
     paint_address_pill_vector(painter, state, box_rect, palette, accent, interaction, s);
     if bar.width >= 320 {
-        paint_toolbar_right_group(painter, bar, right_anchor, palette, s);
+        let split_active = layout.panes.len() > 1;
+        paint_toolbar_right_group(painter, bar, right_anchor, palette, accent, split_active, s);
     }
     if show_top_profile {
         paint_profile_button_vector(
@@ -104,16 +111,12 @@ fn paint_address_pill_vector(
     let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
     let box_phys = scale_rect(box_rect, s);
     let focus_t = interaction.omnibox_focus_t.clamp(0.0, 1.0);
-    let r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
+    let r = scale_f64(f64::from(OMNIBOX_RADIUS_PX), s);
     painter.fill_rounded_rect(box_phys, r, palette.raised);
-    if focus_t > 0.01 {
-        let border = lerp_rgba(palette.input_border, accent, focus_t);
-        painter.stroke_rounded_rect(
-            box_phys,
-            r,
-            scale_f64(1.0 + 0.75 * f64::from(focus_t), s),
-            border,
-        );
+    if state.omnibox.focused {
+        let alpha = if focus_t > 0.01 { focus_t } else { 1.0 };
+        let border = lerp_rgba(palette.raised, accent, alpha);
+        painter.stroke_rounded_rect(box_phys, r, scale_f64(2.0, s), border);
     }
     let active_url = state.active_tab().map_or("", |t| t.url.as_str());
     let is_home =
@@ -161,10 +164,13 @@ fn paint_toolbar_right_group(
     bar: PixelRect,
     right_anchor: u32,
     palette: &ChromePalette,
+    accent: [u8; 4],
+    split_active: bool,
     s: f32,
 ) {
     let cy = scale_f64(f64::from(bar.y) + f64::from(bar.height) * 0.5, s);
     let stroke_w = scale_f64(f64::from(ICON_STROKE_PX), s);
+    let ctrl_r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
     let icons = [
         ChromeIcon::SplitPane,
         ChromeIcon::Puzzle,
@@ -172,7 +178,18 @@ fn paint_toolbar_right_group(
     ];
     for (idx, icon) in icons.into_iter().enumerate() {
         let offset = (icons.len() - idx) as u32 * 34 - 16;
-        let cx = scale_f64(f64::from(right_anchor.saturating_sub(offset)), s);
+        let cx_logical = right_anchor.saturating_sub(offset);
+        let cx = scale_f64(f64::from(cx_logical), s);
+        let is_active_split = icon == ChromeIcon::SplitPane && split_active;
+        if is_active_split {
+            let pill = PixelRect {
+                x: cx_logical.saturating_sub(16),
+                y: bar.y.saturating_add(bar.height.saturating_sub(32) / 2),
+                width: 32,
+                height: 32,
+            };
+            painter.fill_rounded_rect(scale_rect(pill, s), ctrl_r, palette.tint);
+        }
         draw_icon(
             painter,
             icon,
@@ -180,7 +197,11 @@ fn paint_toolbar_right_group(
             cy,
             scale_f64(ICON_SIZE_MD, s),
             stroke_w,
-            palette.text_muted,
+            if is_active_split {
+                accent
+            } else {
+                palette.text_muted
+            },
         );
     }
 }
@@ -280,23 +301,21 @@ pub(crate) fn draw_omnibox_labels(
     s: f32,
 ) {
     if box_rect.width > 56 {
-        let text_x = box_rect.x.saturating_add(30);
-        let text_y = box_rect
-            .y
-            .saturating_add(box_rect.height.saturating_sub(GLYPH_H) / 2);
+        let text_x = box_rect.x.saturating_add(32);
         let max_w = box_rect
             .x
             .saturating_add(box_rect.width)
             .saturating_sub(text_x)
             .saturating_sub(30);
-        draw_text_rgba_scaled(
+        draw_text_styled(
             buf,
             cw,
             ch,
             scale_u32(text_x, s),
-            scale_u32(text_y, s),
+            centered_text_top_y(box_rect, 13.0, s),
             scale_u32(max_w, s),
-            s,
+            13.0 * s,
+            ChromeFont::Regular,
             palette.text,
             &state.omnibox.text,
         );
@@ -308,37 +327,38 @@ pub(crate) fn draw_omnibox_labels(
     {
         let prof = layout.profile_button;
         let badge = top_profile_badge_rect(prof);
-        let by = badge
-            .y
-            .saturating_add(badge.height.saturating_sub(GLYPH_H) / 2);
-        draw_text_rgba_scaled(
+        let init_px = 11.5 * s;
+        let init_w =
+            measure_text_styled(init_px, ChromeFont::SemiBold, &profile.meta.initials) as f32;
+        let badge_cx = (badge.x as f32 + badge.width as f32 * 0.5) * s;
+        let bx = (badge_cx - init_w * 0.5).round().max(0.0) as u32;
+        draw_text_styled(
             buf,
             cw,
             ch,
-            scale_u32(badge.x.saturating_add(4), s),
-            scale_u32(by, s),
-            scale_u32(badge.width.saturating_sub(6), s),
-            s,
+            bx,
+            centered_text_top_y(badge, 11.5, s),
+            scale_u32(badge.width, s),
+            init_px,
+            ChromeFont::SemiBold,
             palette.on_accent,
             &profile.meta.initials,
         );
         let name_x = badge.x.saturating_add(badge.width).saturating_add(8);
-        let ty = prof
-            .y
-            .saturating_add(prof.height.saturating_sub(GLYPH_H) / 2);
         let max_w = prof
             .x
             .saturating_add(prof.width)
             .saturating_sub(name_x)
             .saturating_sub(22);
-        draw_text_rgba_scaled(
+        draw_text_styled(
             buf,
             cw,
             ch,
             scale_u32(name_x, s),
-            scale_u32(ty, s),
+            centered_text_top_y(prof, 13.0, s),
             scale_u32(max_w, s),
-            s,
+            13.0 * s,
+            ChromeFont::SemiBold,
             palette.text,
             &profile.meta.display_name,
         );

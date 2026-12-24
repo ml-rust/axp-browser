@@ -3,13 +3,13 @@
 use axp_browser_proto::DownloadState;
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::GLYPH_H;
-use crate::chrome_font_vector::measure_text_width;
+use crate::chrome_font_vector::{ChromeFont, measure_text_styled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::VectorPainter;
 use crate::model::ShellState;
 
+use super::settings_pages::{StyledLabel, draw_rail_brand_header, emit_text, emit_text_centered};
 use super::widgets::PageScene;
 
 const NAV_WIDE_PX: u32 = 230;
@@ -23,12 +23,50 @@ const HEADER_TOP_PX: u32 = 32;
 const FILTER_H_PX: u32 = 38;
 const FILTER_GAP_Y: u32 = 20;
 const ROW_HEIGHT_PX: u32 = 60;
-const ROW_GAP_PX: u32 = 10;
+const ROW_PAD_X: u32 = 22;
 const NAV_ITEM_H_PX: u32 = 34;
-const CARD_RADIUS: f64 = 10.0;
+const CARD_RADIUS: f64 = 15.0;
+const FILTER_RADIUS: f64 = 10.0;
 const SMALL_RADIUS: f64 = 8.0;
 const KBD_RADIUS: f64 = 6.0;
 const PILL_RADIUS: f64 = 999.0;
+const SWITCH_W: u32 = 36;
+const SWITCH_H: u32 = 21;
+const NAV_ICON_SIZE: f64 = 16.0;
+const NAV_ICON_STROKE: f64 = 1.75;
+
+fn library_route_icon(route_id: &str) -> ChromeIcon {
+    match route_id {
+        "profiles" => ChromeIcon::Users,
+        "spaces" => ChromeIcon::Layers,
+        "routes" => ChromeIcon::ExternalLink,
+        "bookmarks" => ChromeIcon::Bookmark,
+        "history" => ChromeIcon::Clock,
+        "downloads" => ChromeIcon::Download,
+        "reading" => ChromeIcon::BookOpen,
+        "extensions" => ChromeIcon::Puzzle,
+        "passwords" => ChromeIcon::Key,
+        "addresses" => ChromeIcon::CreditCard,
+        "sessions" => ChromeIcon::Folder,
+        "groups" => ChromeIcon::Layers,
+        "tasks" => ChromeIcon::Activity,
+        "shortcuts" => ChromeIcon::Keyboard,
+        "about" => ChromeIcon::Info,
+        _ => ChromeIcon::Folder,
+    }
+}
+
+fn filter_placeholder(route_id: &str) -> &'static str {
+    match route_id {
+        "bookmarks" => "Search bookmarks",
+        "history" => "Search history",
+        "downloads" => "Search downloads",
+        "extensions" => "Search extensions",
+        "passwords" => "Search passwords",
+        "shortcuts" => "Search shortcuts",
+        _ => "Filter this list",
+    }
+}
 
 /// All 15 library and management routes defined by the browser prototype.
 pub const LIBRARY_ROUTES: &[(&str, &str)] = &[
@@ -157,6 +195,7 @@ pub fn build_library_rows(route_id: &str, state: &ShellState, filter: &str) -> V
 }
 
 /// Build a responsive, virtualized [`PageScene`] for a library route.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(super) fn build_library_page_scene(
@@ -166,10 +205,30 @@ pub(super) fn build_library_page_scene(
     scroll_y: u32,
     rect: PixelRect,
     palette: &ChromePalette,
-    mut painter: Option<&mut VectorPainter>,
+    painter: Option<&mut VectorPainter>,
     accent: [u8; 4],
 ) -> PageScene {
+    build_library_page_styled(
+        route_id, state, filter, scroll_y, rect, palette, painter, accent,
+    )
+    .0
+}
+
+/// Build a responsive, virtualized [`PageScene`] and styled Orlo text ops for a library route.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(super) fn build_library_page_styled(
+    route_id: &str,
+    state: &ShellState,
+    filter: &str,
+    scroll_y: u32,
+    rect: PixelRect,
+    palette: &ChromePalette,
+    mut painter: Option<&mut VectorPainter>,
+    accent: [u8; 4],
+) -> (PageScene, Vec<StyledLabel>) {
     let mut scene = PageScene::new();
+    let mut styled = Vec::new();
     let layout = compute_manager_layout(rect);
     let title = route_title(route_id);
     let rows = build_library_rows(route_id, state, filter);
@@ -178,6 +237,7 @@ pub(super) fn build_library_page_scene(
     draw_nav_labels(
         painter.as_deref_mut(),
         &mut scene,
+        &mut styled,
         layout,
         route_id,
         palette,
@@ -185,35 +245,22 @@ pub(super) fn build_library_page_scene(
     );
 
     let pad = layout.padding;
-    let inner_x = layout.content_rect.x.saturating_add(pad);
-    let inner_w = layout
-        .content_rect
-        .width
-        .saturating_sub(pad.saturating_mul(2));
+    let inner_x = layout.content_rect.x;
+    let inner_w = layout.content_rect.width;
     let header_y = layout.content_rect.y.saturating_add(HEADER_TOP_PX);
-    let header_h = GLYPH_H.saturating_mul(2).max(26);
+    let header_h = 34u32;
 
-    let count_label = format!("{} items", rows.len());
-    let badge_w = (measure_text_width(&count_label, 1.0).ceil() as u32).saturating_add(20);
-    let badge = PixelRect {
-        x: inner_x.saturating_add(inner_w).saturating_sub(badge_w),
-        y: header_y.saturating_add(header_h.saturating_sub(24) / 2),
-        width: badge_w,
-        height: 24,
-    };
-    if let Some(p) = painter.as_deref_mut() {
-        p.fill_rounded_rect(badge, PILL_RADIUS, palette.raised);
-        p.stroke_rounded_rect(badge, PILL_RADIUS, 1.0, palette.divider);
-    }
-    scene.text(
+    emit_text(
+        &mut scene,
+        &mut styled,
         inner_x,
         header_y,
-        inner_w.saturating_sub(badge_w.saturating_add(16)),
-        2,
+        inner_w,
+        28.0,
+        ChromeFont::Bold,
         palette.text,
         title,
     );
-    scene.text_centered(badge, 1, palette.text_muted, count_label);
 
     let mut y = header_y.saturating_add(header_h.saturating_add(FILTER_GAP_Y));
     let filter_box = PixelRect {
@@ -223,21 +270,34 @@ pub(super) fn build_library_page_scene(
         height: FILTER_H_PX,
     };
     if let Some(p) = painter.as_deref_mut() {
-        p.fill_rounded_rect(filter_box, SMALL_RADIUS, palette.omnibox_bg);
-        p.stroke_rounded_rect(filter_box, SMALL_RADIUS, 1.0, palette.divider);
+        p.fill_rounded_rect(filter_box, FILTER_RADIUS, palette.bg);
+        p.stroke_rounded_rect(filter_box, FILTER_RADIUS, 1.0, palette.divider);
+        draw_icon(
+            p,
+            ChromeIcon::Search,
+            f64::from(inner_x.saturating_add(19)),
+            f64::from(y) + f64::from(FILTER_H_PX) * 0.5,
+            16.0,
+            1.75,
+            palette.text_muted,
+        );
     }
     let trimmed = filter.trim();
     let (filter_text, filter_color) = if trimmed.is_empty() {
-        ("Filter...", palette.text_muted)
+        (filter_placeholder(route_id), palette.text_muted)
     } else {
         (trimmed, palette.text)
     };
-    let filter_text_y = y.saturating_add(FILTER_H_PX.saturating_sub(GLYPH_H) / 2);
-    scene.text(
-        inner_x.saturating_add(14),
+    let filter_text_x = inner_x.saturating_add(38);
+    let filter_text_y = y.saturating_add(FILTER_H_PX.saturating_sub(15) / 2);
+    emit_text(
+        &mut scene,
+        &mut styled,
+        filter_text_x,
         filter_text_y,
-        inner_w.saturating_sub(28),
-        1,
+        inner_w.saturating_sub(50),
+        13.5,
+        ChromeFont::Regular,
         filter_color,
         filter_text,
     );
@@ -251,10 +311,20 @@ pub(super) fn build_library_page_scene(
     let list_h = bottom.saturating_sub(y);
 
     draw_virtual_rows(
-        painter, &mut scene, route_id, &rows, inner_x, y, inner_w, list_h, scroll_y, palette,
+        painter,
+        &mut scene,
+        &mut styled,
+        route_id,
+        &rows,
+        inner_x,
+        y,
+        inner_w,
+        list_h,
+        scroll_y,
+        palette,
         accent,
     );
-    scene
+    (scene, styled)
 }
 
 fn paint_content_backdrop(
@@ -282,7 +352,7 @@ fn paint_content_backdrop(
         }
     };
     p.fill_rounded_rect(body, 0.0, palette.content_bg);
-    p.fill_rounded_rect(layout.nav_rect, 0.0, palette.bg);
+    p.fill_rounded_rect(layout.nav_rect, 0.0, palette.omnibox_bg);
     if layout.nav_horizontal {
         let div = PixelRect {
             x: layout.nav_rect.x,
@@ -313,10 +383,13 @@ fn paint_content_backdrop(
 fn compute_manager_layout(rect: PixelRect) -> ManagerLayout {
     if rect.width <= BP_STACK_PX {
         let nav_h = NAV_STRIP_H_PX.min(rect.height);
-        let padding = if rect.width <= BP_COMPACT_PX { 14 } else { 20 };
+        let padding: u32 = if rect.width <= BP_COMPACT_PX { 14 } else { 20 };
         let content_y = rect.y.saturating_add(nav_h);
         let content_h = rect.height.saturating_sub(nav_h);
-        let width = rect.width.min(LIBRARY_MAX_W_PX);
+        let width = rect
+            .width
+            .saturating_sub(padding.saturating_mul(2))
+            .min(LIBRARY_MAX_W_PX);
         let x = rect.x.saturating_add(rect.width.saturating_sub(width) / 2);
         return ManagerLayout {
             nav_rect: PixelRect {
@@ -345,7 +418,7 @@ fn compute_manager_layout(rect: PixelRect) -> ManagerLayout {
     let clamped_nav_w = nav_w.min(rect.width);
     let rem_x = rect.x.saturating_add(clamped_nav_w);
     let rem_w = rect.width.saturating_sub(clamped_nav_w);
-    let lib_w = rem_w.min(LIBRARY_MAX_W_PX);
+    let lib_w = rem_w.saturating_sub(64).min(LIBRARY_MAX_W_PX);
     let lib_x = rem_x.saturating_add(rem_w.saturating_sub(lib_w) / 2);
 
     ManagerLayout {
@@ -366,9 +439,11 @@ fn compute_manager_layout(rect: PixelRect) -> ManagerLayout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_nav_labels(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
     layout: ManagerLayout,
     active_id: &str,
     palette: &ChromePalette,
@@ -380,13 +455,13 @@ fn draw_nav_labels(
         let y = layout
             .nav_rect
             .y
-            .saturating_add(layout.nav_rect.height.saturating_sub(GLYPH_H) / 2);
+            .saturating_add(layout.nav_rect.height.saturating_sub(15) / 2);
         for (id, label) in LIBRARY_ROUTES {
             if x >= right {
                 break;
             }
-            let item_w = ((measure_text_width(label, 1.0).ceil() as u32).saturating_add(18))
-                .min(right.saturating_sub(x));
+            let tw = measure_text_styled(12.5, ChromeFont::Medium, label);
+            let item_w = tw.saturating_add(20).min(right.saturating_sub(x));
             let active = *id == active_id;
             if active && let Some(p) = painter.as_deref_mut() {
                 let pill = PixelRect {
@@ -398,56 +473,76 @@ fn draw_nav_labels(
                 p.fill_rounded_rect(pill, SMALL_RADIUS, palette.tint);
             }
             let color = if active { accent } else { palette.text_muted };
-            scene.text(
-                x.saturating_add(9),
+            let font = if active {
+                ChromeFont::SemiBold
+            } else {
+                ChromeFont::Medium
+            };
+            emit_text(
+                scene,
+                styled,
+                x.saturating_add(10),
                 y,
                 item_w.saturating_sub(14),
-                1,
+                12.5,
+                font,
                 color,
                 *label,
             );
-            x = x.saturating_add(item_w.saturating_add(6));
+            x = x.saturating_add(item_w.saturating_add(4));
         }
         return;
     }
 
     let x = layout.nav_rect.x.saturating_add(10);
     let item_w = layout.nav_rect.width.saturating_sub(20);
-    let mut y = layout.nav_rect.y.saturating_add(20);
-    let bottom = layout.nav_rect.y.saturating_add(layout.nav_rect.height);
-    scene.text(
-        x.saturating_add(10),
-        y,
-        item_w.saturating_sub(16),
-        1,
-        palette.text,
-        "Library",
+    let mut y = draw_rail_brand_header(
+        painter.as_deref_mut(),
+        scene,
+        styled,
+        layout.nav_rect,
+        "LIBRARY",
+        palette,
+        accent,
     );
-    y = y.saturating_add(GLYPH_H.saturating_add(16));
+    let bottom = layout.nav_rect.y.saturating_add(layout.nav_rect.height);
 
     for (id, label) in LIBRARY_ROUTES {
         if y.saturating_add(NAV_ITEM_H_PX) > bottom {
             break;
         }
+        let pill = PixelRect {
+            x,
+            y: y.saturating_add(1),
+            width: item_w,
+            height: NAV_ITEM_H_PX.saturating_sub(2),
+        };
         let active = *id == active_id;
-        if active && let Some(p) = painter.as_deref_mut() {
-            let pill = PixelRect {
-                x,
-                y: y.saturating_add(2),
-                width: item_w,
-                height: NAV_ITEM_H_PX.saturating_sub(4),
-            };
-            p.fill_rounded_rect(pill, SMALL_RADIUS, palette.tint);
-        }
         let color = if active { accent } else { palette.text_muted };
-        let text_y = y.saturating_add(NAV_ITEM_H_PX.saturating_sub(GLYPH_H) / 2);
-        scene.text(
-            x.saturating_add(10),
-            text_y,
-            item_w.saturating_sub(20),
-            1,
-            color,
-            *label,
+        if let Some(p) = painter.as_deref_mut() {
+            if active {
+                p.fill_rounded_rect(pill, SMALL_RADIUS, palette.tint);
+            }
+            draw_icon(
+                p,
+                library_route_icon(id),
+                f64::from(pill.x.saturating_add(18)),
+                f64::from(pill.y) + f64::from(pill.height) * 0.5,
+                NAV_ICON_SIZE,
+                NAV_ICON_STROKE,
+                color,
+            );
+        }
+        let font = if active {
+            ChromeFont::SemiBold
+        } else {
+            ChromeFont::Medium
+        };
+        let text_x = pill.x.saturating_add(36);
+        let text_y = pill.y.saturating_add(pill.height.saturating_sub(15) / 2);
+        let text_w = item_w.saturating_sub(44);
+        emit_text(
+            scene, styled, text_x, text_y, text_w, 13.0, font, color, *label,
         );
         y = y.saturating_add(NAV_ITEM_H_PX);
     }
@@ -457,6 +552,7 @@ fn draw_nav_labels(
 fn draw_virtual_rows(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
     route_id: &str,
     rows: &[LibraryRow],
     x: u32,
@@ -478,45 +574,80 @@ fn draw_virtual_rows(
             p.fill_rounded_rect(card, CARD_RADIUS, palette.omnibox_bg);
             p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
         }
-        scene.text(
-            x.saturating_add(16),
-            y.saturating_add(60u32.saturating_sub(GLYPH_H) / 2),
-            w.saturating_sub(32),
-            1,
+        let ty = y.saturating_add(60u32.saturating_sub(15) / 2);
+        emit_text(
+            scene,
+            styled,
+            x.saturating_add(ROW_PAD_X),
+            ty,
+            w.saturating_sub(ROW_PAD_X * 2),
+            13.5,
+            ChromeFont::Regular,
             palette.text_muted,
             "No matching items",
         );
         return;
     }
 
-    let card_h = ROW_HEIGHT_PX.saturating_sub(ROW_GAP_PX);
     let slice = compute_virtual_slice(rows.len(), list_h, ROW_HEIGHT_PX, scroll_y);
-    for (offset_idx, row) in rows[slice.start..slice.end].iter().enumerate() {
+    let visible = &rows[slice.start..slice.end];
+    if visible.is_empty() {
+        return;
+    }
+    let card_h = (visible.len() as u32).saturating_mul(ROW_HEIGHT_PX);
+    let card = PixelRect {
+        x,
+        y,
+        width: w,
+        height: card_h,
+    };
+    if let Some(p) = painter.as_deref_mut() {
+        p.fill_rounded_rect(card, CARD_RADIUS, palette.omnibox_bg);
+        p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
+    }
+    let last_idx = visible.len().saturating_sub(1);
+    for (offset_idx, row) in visible.iter().enumerate() {
         let raw_y = (offset_idx as u32)
             .saturating_mul(ROW_HEIGHT_PX)
             .saturating_sub(slice.first_row_y_offset);
-        let card = PixelRect {
+        let row_rect = PixelRect {
             x,
             y: y.saturating_add(raw_y),
             width: w,
-            height: card_h,
+            height: ROW_HEIGHT_PX,
         };
-        if let Some(p) = painter.as_deref_mut() {
-            p.fill_rounded_rect(card, CARD_RADIUS, palette.omnibox_bg);
-            p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
-        }
         if route_id == "shortcuts" {
-            draw_shortcut_row(painter.as_deref_mut(), scene, card, row, palette);
-        } else {
-            draw_standard_row(
+            draw_shortcut_row(
                 painter.as_deref_mut(),
                 scene,
-                route_id,
-                card,
+                styled,
+                row_rect,
                 row,
                 palette,
                 accent,
             );
+        } else {
+            draw_standard_row(
+                painter.as_deref_mut(),
+                scene,
+                styled,
+                route_id,
+                row_rect,
+                row,
+                palette,
+                accent,
+            );
+        }
+        if offset_idx < last_idx
+            && let Some(p) = painter.as_deref_mut()
+        {
+            let div = PixelRect {
+                x: x.saturating_add(ROW_PAD_X),
+                y: row_rect.y.saturating_add(ROW_HEIGHT_PX).saturating_sub(1),
+                width: w.saturating_sub(ROW_PAD_X * 2),
+                height: 1,
+            };
+            p.fill_rounded_rect(div, 0.0, palette.divider);
         }
     }
 }
@@ -524,18 +655,31 @@ fn draw_virtual_rows(
 fn draw_shortcut_row(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
     card: PixelRect,
     row: &LibraryRow,
     palette: &ChromePalette,
+    accent: [u8; 4],
 ) {
-    let mut rx = card.x.saturating_add(card.width).saturating_sub(16);
+    if let Some(p) = painter.as_deref_mut() {
+        draw_icon(
+            p,
+            ChromeIcon::Keyboard,
+            f64::from(card.x.saturating_add(ROW_PAD_X + 9)),
+            f64::from(card.y) + f64::from(card.height) * 0.5,
+            17.0,
+            1.75,
+            accent,
+        );
+    }
+    let mut rx = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
     let chip_h = 24u32;
     let chip_y = card
         .y
         .saturating_add(card.height.saturating_sub(chip_h) / 2);
     for token in row.subtitle.split_whitespace().rev() {
-        let chip_w = (measure_text_width(token, 1.0).ceil() as u32).saturating_add(14);
-        if rx < card.x.saturating_add(chip_w.saturating_add(120)) {
+        let chip_w = measure_text_styled(12.0, ChromeFont::MonoMedium, token).saturating_add(16);
+        if rx < card.x.saturating_add(chip_w.saturating_add(160)) {
             break;
         }
         rx = rx.saturating_sub(chip_w);
@@ -546,92 +690,223 @@ fn draw_shortcut_row(
             height: chip_h,
         };
         if let Some(p) = painter.as_deref_mut() {
+            let bezel = PixelRect {
+                x: chip.x,
+                y: chip.y.saturating_add(1),
+                width: chip.width,
+                height: chip.height,
+            };
+            p.fill_rounded_rect(bezel, KBD_RADIUS, palette.divider);
             p.fill_rounded_rect(chip, KBD_RADIUS, palette.raised);
             p.stroke_rounded_rect(chip, KBD_RADIUS, 1.0, palette.divider);
         }
-        scene.text_centered(chip, 1, palette.text, token);
+        emit_text_centered(
+            scene,
+            styled,
+            chip,
+            12.0,
+            ChromeFont::MonoMedium,
+            palette.text,
+            token,
+        );
         rx = rx.saturating_sub(6);
     }
-    scene.text(
-        card.x.saturating_add(16),
-        card.y
-            .saturating_add(card.height.saturating_sub(GLYPH_H) / 2),
-        rx.saturating_sub(card.x.saturating_add(24)),
-        1,
+    let title_x = card.x.saturating_add(ROW_PAD_X + 30);
+    let title_y = card.y.saturating_add(card.height.saturating_sub(16) / 2);
+    let title_w = rx.saturating_sub(title_x.saturating_add(12));
+    emit_text(
+        scene,
+        styled,
+        title_x,
+        title_y,
+        title_w,
+        14.0,
+        ChromeFont::Medium,
         palette.text,
         &row.title,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_standard_row(
+fn draw_row_trailing_control(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
+    route_id: &str,
+    card: PixelRect,
+    row: &LibraryRow,
+    style: (&ChromePalette, [u8; 4]),
+) -> u32 {
+    let (palette, accent) = style;
+    let right_edge = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
+    let icon_cy = f64::from(card.y) + f64::from(card.height) * 0.5;
+    if route_id == "extensions" {
+        let on = row.subtitle.contains("Enabled");
+        let sw_y = card
+            .y
+            .saturating_add(card.height.saturating_sub(SWITCH_H) / 2);
+        let sw = PixelRect {
+            x: right_edge.saturating_sub(SWITCH_W),
+            y: sw_y,
+            width: SWITCH_W,
+            height: SWITCH_H,
+        };
+        if let Some(p) = painter {
+            let track = if on { accent } else { palette.divider };
+            p.fill_rounded_rect(sw, PILL_RADIUS, track);
+            let knob_x = if on {
+                sw.x.saturating_add(sw.width).saturating_sub(10)
+            } else {
+                sw.x.saturating_add(10)
+            };
+            let knob = if on {
+                palette.on_accent
+            } else {
+                palette.omnibox_bg
+            };
+            p.fill_circle(
+                f64::from(knob_x),
+                f64::from(sw.y) + f64::from(sw.height) * 0.5,
+                7.5,
+                knob,
+            );
+        }
+        return SWITCH_W.saturating_add(ROW_PAD_X * 2 + 44);
+    }
+    if route_id == "downloads" {
+        return draw_download_badge(painter, scene, styled, card, row, style);
+    }
+    if let Some(p) = painter {
+        let cx = f64::from(right_edge.saturating_sub(8));
+        draw_icon(
+            p,
+            ChromeIcon::ChevronRight,
+            cx,
+            icon_cy,
+            16.0,
+            1.8,
+            palette.text_muted,
+        );
+    }
+    ROW_PAD_X * 2 + 64
+}
+
+fn draw_download_badge(
+    painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
+    card: PixelRect,
+    row: &LibraryRow,
+    style: (&ChromePalette, [u8; 4]),
+) -> u32 {
+    let (palette, accent) = style;
+    let text_x = card.x.saturating_add(ROW_PAD_X + 30);
+    let right_edge = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
+    let active = row.target_route == "download-progress";
+    let badge_label = if active { "Active" } else { "Done" };
+    let (bg, fg) = if active {
+        (palette.raised, palette.text_muted)
+    } else {
+        (palette.tint, accent)
+    };
+    let bw = measure_text_styled(11.5, ChromeFont::SemiBold, badge_label).saturating_add(18);
+    let by = card.y.saturating_add(card.height.saturating_sub(22) / 2);
+    let badge = PixelRect {
+        x: right_edge.saturating_sub(bw),
+        y: by,
+        width: bw,
+        height: 22,
+    };
+    if let Some(p) = painter {
+        p.fill_rounded_rect(badge, PILL_RADIUS, bg);
+        if active {
+            p.stroke_rounded_rect(badge, PILL_RADIUS, 1.0, palette.divider);
+            let bar_w = badge.x.saturating_sub(text_x.saturating_add(16));
+            let bar = PixelRect {
+                x: text_x,
+                y: card.y.saturating_add(46),
+                width: bar_w,
+                height: 3,
+            };
+            p.fill_rounded_rect(bar, PILL_RADIUS, palette.divider);
+            let fill = PixelRect {
+                width: (bar.width * 52) / 100,
+                ..bar
+            };
+            p.fill_rounded_rect(fill, PILL_RADIUS, accent);
+        }
+    }
+    emit_text_centered(
+        scene,
+        styled,
+        badge,
+        11.5,
+        ChromeFont::SemiBold,
+        fg,
+        badge_label,
+    );
+    bw.saturating_add(ROW_PAD_X * 2 + 44)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_standard_row(
+    mut painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
     route_id: &str,
     card: PixelRect,
     row: &LibraryRow,
     palette: &ChromePalette,
     accent: [u8; 4],
 ) {
-    let text_x = card.x.saturating_add(16);
-    let right_pad = if route_id == "extensions" || route_id == "downloads" {
-        let (badge_label, bg, fg) = if route_id == "extensions" {
-            if row.subtitle.contains("Enabled") {
-                ("Enabled", accent, palette.on_accent)
-            } else {
-                ("Disabled", palette.raised, palette.text_muted)
-            }
-        } else if row.target_route == "file-info" {
-            ("Done", palette.tint, accent)
-        } else {
-            ("Active", palette.raised, palette.text_muted)
-        };
-        let bw = (measure_text_width(badge_label, 1.0).ceil() as u32).saturating_add(18);
-        let badge = PixelRect {
-            x: card
-                .x
-                .saturating_add(card.width)
-                .saturating_sub(16u32.saturating_add(bw)),
-            y: card.y.saturating_add(card.height.saturating_sub(22) / 2),
-            width: bw,
-            height: 22,
-        };
-        if let Some(p) = painter {
-            p.fill_rounded_rect(badge, PILL_RADIUS, bg);
-            if bg == palette.raised {
-                p.stroke_rounded_rect(badge, PILL_RADIUS, 1.0, palette.divider);
-            }
-        }
-        scene.text_centered(badge, 1, fg, badge_label);
-        bw.saturating_add(44)
-    } else {
-        if let Some(p) = painter {
-            draw_icon(
-                p,
-                ChromeIcon::ChevronRight,
-                f64::from(card.x.saturating_add(card.width).saturating_sub(20)),
-                f64::from(card.y) + f64::from(card.height) * 0.5,
-                12.0,
-                1.5,
-                palette.text_muted,
-            );
-        }
-        44
-    };
+    let icon_cx = f64::from(card.x.saturating_add(ROW_PAD_X + 9));
+    let icon_cy = f64::from(card.y) + f64::from(card.height) * 0.5;
+    if let Some(p) = painter.as_deref_mut() {
+        draw_icon(
+            p,
+            library_route_icon(route_id),
+            icon_cx,
+            icon_cy,
+            17.0,
+            1.75,
+            accent,
+        );
+    }
+    let text_x = card.x.saturating_add(ROW_PAD_X + 30);
+    let right_pad = draw_row_trailing_control(
+        painter,
+        scene,
+        styled,
+        route_id,
+        card,
+        row,
+        (palette, accent),
+    );
     let text_w = card.width.saturating_sub(right_pad);
-    scene.text(
+    let is_active_download = route_id == "downloads" && row.target_route == "download-progress";
+    let (title_y, sub_y) = if is_active_download {
+        (card.y.saturating_add(10), card.y.saturating_add(28))
+    } else {
+        (card.y.saturating_add(12), card.y.saturating_add(32))
+    };
+    emit_text(
+        scene,
+        styled,
         text_x,
-        card.y.saturating_add(10),
+        title_y,
         text_w,
-        1,
+        14.0,
+        ChromeFont::Medium,
         palette.text,
         &row.title,
     );
-    scene.text(
+    emit_text(
+        scene,
+        styled,
         text_x,
-        card.y.saturating_add(28),
+        sub_y,
         text_w,
-        1,
+        12.5,
+        ChromeFont::Regular,
         palette.text_muted,
         &row.subtitle,
     );
@@ -665,7 +940,7 @@ fn profile_rows(state: &ShellState) -> Vec<LibraryRow> {
         .enumerate()
         .map(|(idx, profile)| {
             let subtitle = if profile.meta.id == state.active_profile_id {
-                format!("Current - {} spaces", profile.workspaces.len())
+                format!("Current \u{00b7} {} spaces", profile.workspaces.len())
             } else {
                 format!("{} spaces", profile.workspaces.len())
             };
@@ -747,7 +1022,7 @@ fn bookmark_rows(state: &ShellState) -> Vec<LibraryRow> {
         .enumerate()
         .map(|(idx, entry)| {
             let subtitle = match &entry.folder {
-                Some(folder) if !folder.is_empty() => format!("{folder} - {}", entry.url),
+                Some(folder) if !folder.is_empty() => format!("{folder} \u{00b7} {}", entry.url),
                 _ => entry.url.clone(),
             };
             LibraryRow {
@@ -781,12 +1056,16 @@ fn download_rows(state: &ShellState) -> Vec<LibraryRow> {
         .map(|entry| {
             let progress = match entry.total_bytes {
                 Some(total) if total > 0 => format!(
-                    "{} - {} of {}",
+                    "{} \u{00b7} {} of {}",
                     entry.status,
                     format_bytes(entry.bytes_received),
                     format_bytes(total)
                 ),
-                _ => format!("{} - {}", entry.status, format_bytes(entry.bytes_received)),
+                _ => format!(
+                    "{} \u{00b7} {}",
+                    entry.status,
+                    format_bytes(entry.bytes_received)
+                ),
             };
             let target = match entry.state {
                 DownloadState::InProgress | DownloadState::Queued | DownloadState::Paused => {
@@ -822,7 +1101,7 @@ fn extension_rows(state: &ShellState) -> Vec<LibraryRow> {
             make_row(
                 format!("ext:{}", ext.id),
                 ext.name.clone(),
-                format!("v{} - {status}", ext.version),
+                format!("v{} \u{00b7} {status}", ext.version),
                 "extension-detail",
             )
         })
@@ -874,7 +1153,7 @@ fn session_rows(state: &ShellState) -> Vec<LibraryRow> {
         make_row(
             "session:current",
             "Current session",
-            format!("{tab_count} tabs - {profile_name}"),
+            format!("{tab_count} tabs \u{00b7} {profile_name}"),
             "restore",
         ),
         make_row(
@@ -913,7 +1192,7 @@ fn task_rows(state: &ShellState) -> Vec<LibraryRow> {
     let mut rows = vec![make_row(
         "task:browser",
         "Browser",
-        "Shell process - Active",
+        "Shell process \u{00b7} Active",
         "process",
     )];
     for profile in &state.profiles {
@@ -927,7 +1206,7 @@ fn task_rows(state: &ShellState) -> Vec<LibraryRow> {
                 rows.push(make_row(
                     format!("task:tab:{}", tab.tab_id),
                     title,
-                    format!("{} - {}", ws.name, tab.url),
+                    format!("{} \u{00b7} {}", ws.name, tab.url),
                     "process",
                 ));
             }
@@ -942,7 +1221,12 @@ fn shortcut_rows() -> Vec<LibraryRow> {
         make_row("key:copy-url", "Copy page URL", "Ctrl Shift C", "edit-key"),
         make_row("key:pin", "Toggle pin", "Ctrl D", "edit-key"),
         make_row("key:sidebar", "Toggle sidebar", "Ctrl Shift S", "edit-key"),
-        make_row("key:profile", "Switch profile", "Alt 1-9", "edit-key"),
+        make_row(
+            "key:profile",
+            "Switch profile",
+            "Alt 1\u{2013}9",
+            "edit-key",
+        ),
         make_row("key:palette", "Command palette", "Ctrl K", "edit-key"),
     ]
 }

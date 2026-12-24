@@ -2,7 +2,7 @@
 
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Cap, Circle, Join, Rect, RoundedRect, Shape, Stroke};
-use vello_cpu::peniko::{Fill, ImageAlphaType};
+use vello_cpu::peniko::{Fill, Gradient, ImageAlphaType};
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
 use crate::chrome::PixelRect;
@@ -48,11 +48,49 @@ pub(crate) fn scale_rect(r: PixelRect, scale: f32) -> PixelRect {
     }
 }
 
-const SHADOW_RGB: [u8; 3] = [0x00, 0x16, 0x22];
-const SHADOW_BASE_ALPHA: f32 = 6.0 / 255.0;
+const SHADOW_RGB: [u8; 3] = [0x00, 0x09, 0x13];
 const VEIL_RGB: [u8; 3] = [0x09, 0x14, 0x1e];
 const VEIL_MAX_ALPHA: f32 = 0.36;
 const PATH_TOLERANCE: f64 = 0.1;
+/// Cosine and sine of CSS `140deg` gradient axis `(sin(140°), -cos(140°))`.
+const GRAD_140_DX: f64 = 0.642_787_609_686_539_4;
+const GRAD_140_DY: f64 = 0.766_044_443_118_978;
+
+/// Parameters for one Gaussian-attenuated quadratic-falloff shadow pass.
+struct ShadowLayer {
+    steps: u8,
+    y_offset: f64,
+    blur: f64,
+    peak_alpha: f32,
+}
+
+const OVERLAY_AMBIENT_SHADOW: ShadowLayer = ShadowLayer {
+    steps: 12,
+    y_offset: 12.0,
+    blur: 26.0,
+    peak_alpha: 0.075,
+};
+
+const OVERLAY_KEY_SHADOW: ShadowLayer = ShadowLayer {
+    steps: 4,
+    y_offset: 2.0,
+    blur: 6.0,
+    peak_alpha: 0.04,
+};
+
+const SOFT_AMBIENT_SHADOW: ShadowLayer = ShadowLayer {
+    steps: 10,
+    y_offset: 6.0,
+    blur: 14.0,
+    peak_alpha: 0.07,
+};
+
+const SOFT_KEY_SHADOW: ShadowLayer = ShadowLayer {
+    steps: 3,
+    y_offset: 1.0,
+    blur: 3.0,
+    peak_alpha: 0.04,
+};
 
 /// Offscreen `vello_cpu` vector painter that alpha-blends rendered chrome layers into RGBA8.
 pub(crate) struct VectorPainter {
@@ -170,30 +208,111 @@ impl VectorPainter {
         self.has_ops = true;
     }
 
-    /// Paint a 7-pass soft drop shadow stack behind a rounded surface.
+    /// Fill an axis-aligned rectangle with a solid or translucent RGBA8 color.
+    pub(crate) fn fill_rect_alpha(&mut self, rect: PixelRect, color: [u8; 4]) {
+        self.fill_rounded_rect(rect, 0.0, color);
+    }
+
+    /// Fill an axis-aligned rounded rectangle with a diagonal (`140deg`) linear gradient.
+    pub(crate) fn fill_linear_gradient_rect(
+        &mut self,
+        rect: PixelRect,
+        radius: f64,
+        top_left: [u8; 4],
+        bottom_right: [u8; 4],
+    ) {
+        if rect.width == 0 || rect.height == 0 || (top_left[3] == 0 && bottom_right[3] == 0) {
+            return;
+        }
+        let x0 = f64::from(rect.x);
+        let y0 = f64::from(rect.y);
+        let w = f64::from(rect.width);
+        let h = f64::from(rect.height);
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let cx = x0 + hw;
+        let cy = y0 + hh;
+        let half_proj = hw * GRAD_140_DX + hh * GRAD_140_DY;
+        let start = (cx - GRAD_140_DX * half_proj, cy - GRAD_140_DY * half_proj);
+        let end = (cx + GRAD_140_DX * half_proj, cy + GRAD_140_DY * half_proj);
+        let stops = [
+            (0.0_f32, to_alpha_color(top_left)),
+            (1.0_f32, to_alpha_color(bottom_right)),
+        ];
+        let gradient = Gradient::new_linear(start, end).with_stops(stops.as_slice());
+        let r = radius.max(0.0).min(hw).min(hh);
+        let path =
+            RoundedRect::from_rect(Rect::new(x0, y0, x0 + w, y0 + h), r).to_path(PATH_TOLERANCE);
+        self.fill_path_gradient(&path, Fill::NonZero, gradient);
+    }
+
+    /// Paint a silky two-stop elevation shadow matching `--shadow-overlay`
+    /// (`0 12px 28px` ambient + `0 2px 6px` key) using quadratic alpha falloff.
     pub(crate) fn draw_shadow_stack(&mut self, rect: PixelRect, radius: f64, intensity: f32) {
-        if rect.width == 0 || rect.height == 0 || !intensity.is_finite() || intensity <= 0.0 {
+        self.draw_shadow_layer(rect, radius, intensity, OVERLAY_AMBIENT_SHADOW);
+        self.draw_shadow_layer(rect, radius, intensity, OVERLAY_KEY_SHADOW);
+    }
+
+    /// Paint a softer two-stop card/rail elevation shadow (`0 6px 18px` ambient + `0 1px 3px` key).
+    pub(crate) fn draw_soft_shadow(&mut self, rect: PixelRect, radius: f64, intensity: f32) {
+        self.draw_shadow_layer(rect, radius, intensity, SOFT_AMBIENT_SHADOW);
+        self.draw_shadow_layer(rect, radius, intensity, SOFT_KEY_SHADOW);
+    }
+
+    fn draw_shadow_layer(
+        &mut self,
+        rect: PixelRect,
+        radius: f64,
+        intensity: f32,
+        layer: ShadowLayer,
+    ) {
+        if rect.width == 0
+            || rect.height == 0
+            || layer.steps == 0
+            || !intensity.is_finite()
+            || intensity <= 0.0
+        {
             return;
         }
-        let alpha_f = (SHADOW_BASE_ALPHA * intensity.clamp(0.0, 4.0)).clamp(0.0, 1.0);
-        let alpha = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
-        if alpha == 0 {
+        let peak = (layer.peak_alpha * intensity.clamp(0.0, 2.5)).clamp(0.0, 0.92);
+        if peak <= 0.001 {
             return;
         }
-        let rgba = [SHADOW_RGB[0], SHADOW_RGB[1], SHADOW_RGB[2], alpha];
+        let steps_f = f64::from(layer.steps);
+        let mut weight_sum = 0.0_f64;
+        for step in 1..=layer.steps {
+            let t = (f64::from(step) - 0.5) / steps_f;
+            let one_minus_t = 1.0 - t;
+            weight_sum += one_minus_t * one_minus_t;
+        }
+        if weight_sum <= 0.0 {
+            return;
+        }
         let base_x = f64::from(rect.x);
         let base_y = f64::from(rect.y);
         let base_w = f64::from(rect.width);
         let base_h = f64::from(rect.height);
-        for step in (1u8..=7).rev() {
-            let j = f64::from(step);
+        let base_r = radius.max(0.0);
+        let remain = 1.0 - f64::from(peak);
+
+        for step in (1..=layer.steps).rev() {
+            let t = (f64::from(step) - 0.5) / steps_f;
+            let one_minus_t = 1.0 - t;
+            let w = one_minus_t * one_minus_t;
+            let alpha_f = 1.0 - remain.powf(w / weight_sum);
+            let alpha = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let spread = layer.blur * t;
+            let oy = layer.y_offset * (0.25 + 0.75 * (1.0 - t * 0.35));
             self.fill_rounded_rect_f64(
-                base_x - j * 1.5,
-                base_y - j * 0.7 + 4.0,
-                base_w + j * 3.0,
-                base_h + j * 2.2,
-                radius.max(0.0) + j,
-                rgba,
+                base_x - spread,
+                base_y + oy - spread * 0.65,
+                base_w + spread * 2.0,
+                base_h + spread * 1.65,
+                base_r + spread * 0.8,
+                [SHADOW_RGB[0], SHADOW_RGB[1], SHADOW_RGB[2], alpha],
             );
         }
     }
@@ -231,6 +350,11 @@ impl VectorPainter {
         self.has_ops = true;
     }
 
+    /// Draw a translucent backdrop veil scoped to `rect` using the caller-supplied RGBA8 `color`.
+    pub(crate) fn draw_backdrop_veil_rect(&mut self, rect: PixelRect, color: [u8; 4]) {
+        self.fill_rect_alpha(rect, color);
+    }
+
     /// Draw a translucent full-window backdrop veil (`#09141e` at `alpha * 0.36`).
     pub(crate) fn draw_backdrop_veil(&mut self, width: u32, height: u32, alpha: f32) {
         if width == 0 || height == 0 || !alpha.is_finite() || alpha <= 0.0 {
@@ -242,12 +366,13 @@ impl VectorPainter {
         if a == 0 {
             return;
         }
-        self.fill_rounded_rect_f64(
-            0.0,
-            0.0,
-            f64::from(width),
-            f64::from(height),
-            0.0,
+        self.draw_backdrop_veil_rect(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
             [VEIL_RGB[0], VEIL_RGB[1], VEIL_RGB[2], a],
         );
     }
@@ -270,15 +395,17 @@ impl VectorPainter {
         self.has_ops = true;
     }
 
-    /// Fill a `kurbo::BezPath` using the requested fill rule.
-    pub(crate) fn fill_path(&mut self, path: &BezPath, fill_rule: Fill, rgba: [u8; 4]) {
-        if rgba[3] == 0 {
-            return;
-        }
+    /// Fill a `kurbo::BezPath` with a `vello_cpu::peniko::Gradient` (linear, radial, or sweep).
+    pub(crate) fn fill_path_gradient(
+        &mut self,
+        path: &BezPath,
+        fill_rule: Fill,
+        gradient: Gradient,
+    ) {
         let Some(ctx) = self.ctx.as_mut() else {
             return;
         };
-        ctx.set_paint(to_alpha_color(rgba));
+        ctx.set_paint(gradient);
         ctx.set_fill_rule(fill_rule);
         ctx.fill_path(path);
         ctx.set_fill_rule(Fill::NonZero);
@@ -415,6 +542,70 @@ pub(crate) fn fill_rect(buf: &mut [u8], cw: u32, ch: u32, rect: PixelRect, color
     }
 }
 
+/// Anti-alias the four outer corners of `rect` inside an RGBA8 buffer to `radius`,
+/// blending pixels outside the rounded shape toward `outside_bg`.
+pub(crate) fn clip_rounded_corners_rgba(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    rect: PixelRect,
+    radius: f32,
+    outside_bg: [u8; 4],
+) {
+    if !radius.is_finite() || radius <= 0.0 || rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let max_r = (rect.width.min(rect.height) as f32) * 0.5;
+    let r = radius.min(max_r);
+    let span = r.ceil().max(1.0) as u32;
+    let x0 = rect.x;
+    let y0 = rect.y;
+    let x1 = rect.x.saturating_add(rect.width);
+    let y1 = rect.y.saturating_add(rect.height);
+    let stride = buf_w as usize;
+
+    let corners = [
+        (x0, y0, x0 as f32 + r, y0 as f32 + r),
+        (x1.saturating_sub(span), y0, x1 as f32 - r, y0 as f32 + r),
+        (x0, y1.saturating_sub(span), x0 as f32 + r, y1 as f32 - r),
+        (
+            x1.saturating_sub(span),
+            y1.saturating_sub(span),
+            x1 as f32 - r,
+            y1 as f32 - r,
+        ),
+    ];
+
+    for (sx, sy, cx, cy) in corners {
+        let py_end = sy.saturating_add(span).min(buf_h);
+        let px_end = sx.saturating_add(span).min(buf_w);
+        for py in sy.min(buf_h)..py_end {
+            let dy = (py as f32 + 0.5) - cy;
+            let row_base = (py as usize).saturating_mul(stride);
+            for px in sx.min(buf_w)..px_end {
+                let dx = (px as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt() - r;
+                let out_cov = (dist + 0.5).clamp(0.0, 1.0);
+                if out_cov <= 0.0 {
+                    continue;
+                }
+                let idx = row_base.saturating_add(px as usize).saturating_mul(4);
+                let Some(idx_end) = idx.checked_add(4) else {
+                    continue;
+                };
+                if let Some(dst) = buf.get_mut(idx..idx_end) {
+                    if out_cov >= 1.0 {
+                        dst.copy_from_slice(&outside_bg);
+                    } else {
+                        let cur = [dst[0], dst[1], dst[2], dst[3]];
+                        dst.copy_from_slice(&lerp_rgba(cur, outside_bg, out_cov));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Copy an RGBA8 web pane frame into `content`, clipping to canvas bounds.
 pub(crate) fn blit_web_pane(
     dst: &mut [u8],
@@ -446,54 +637,6 @@ pub(crate) fn blit_web_pane(
             dst_row.copy_from_slice(src_row);
         } else {
             break;
-        }
-    }
-}
-
-pub(crate) fn draw_split_dividers(
-    buf: &mut [u8],
-    cw: u32,
-    ch: u32,
-    content: PixelRect,
-    panes: &[(u64, PixelRect)],
-    divider: [u8; 4],
-    thickness: u32,
-) {
-    if panes.len() <= 1 {
-        return;
-    }
-    let c_right = content.x.saturating_add(content.width);
-    let c_bottom = content.y.saturating_add(content.height);
-    for (_, rect) in panes {
-        let rx = rect.x.saturating_add(rect.width);
-        if rx < c_right {
-            fill_rect(
-                buf,
-                cw,
-                ch,
-                PixelRect {
-                    x: rx.saturating_sub(thickness / 2),
-                    y: rect.y,
-                    width: thickness,
-                    height: rect.height,
-                },
-                divider,
-            );
-        }
-        let by = rect.y.saturating_add(rect.height);
-        if by < c_bottom {
-            fill_rect(
-                buf,
-                cw,
-                ch,
-                PixelRect {
-                    x: rect.x,
-                    y: by.saturating_sub(thickness / 2),
-                    width: rect.width,
-                    height: thickness,
-                },
-                divider,
-            );
         }
     }
 }

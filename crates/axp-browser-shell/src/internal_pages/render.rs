@@ -6,20 +6,21 @@ use axp_browser_proto::{
 
 use crate::chrome::PixelRect;
 use crate::chrome_font::{GLYPH_H, draw_text_rgba_scaled};
+use crate::chrome_font_vector::{ChromeFont, draw_text_styled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{
-    VectorPainter, clamp_scale_factor, fill_rect, lerp_rgba, scale_rect, scale_u32,
-};
+use crate::chrome_vector::{VectorPainter, clamp_scale_factor, fill_rect, scale_rect, scale_u32};
 use crate::exceptions::{exception_spec, paint_exception_page};
 use crate::model::ShellState;
 
 use super::actions::InternalHitTarget;
-use super::library_pages::{LIBRARY_ROUTES, build_library_page_scene};
+use super::library_pages::{LIBRARY_ROUTES, build_library_page_styled};
 use super::managers::build_manager_scene;
-use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene, paint_onboarding_card};
+use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled, paint_onboarding_card};
 use super::privacy_panel::build_privacy_panel;
-use super::settings_pages::build_settings_route_scene;
+use super::settings_pages::{
+    StyledLabel, build_settings_route_styled, draw_rail_brand_header, push_styled,
+};
 use super::settings_specs::SETTINGS_ROUTES;
 use super::sync_settings::{SYNC_SETTINGS_URL, build_downloads_panel, build_sync_panel};
 use super::widgets::{
@@ -29,7 +30,26 @@ use super::widgets::{
 
 const CARD_RADIUS: f64 = 12.0;
 const SMALL_RADIUS: f64 = 8.0;
-const RAIL_W: u32 = 200;
+const RAIL_W: u32 = 230;
+
+fn category_icon(cat: SettingsCategory) -> ChromeIcon {
+    match cat {
+        SettingsCategory::Appearance => ChromeIcon::Palette,
+        SettingsCategory::Search => ChromeIcon::Search,
+        SettingsCategory::ContentBlocking => ChromeIcon::Shield,
+        SettingsCategory::PrivacySecurity => ChromeIcon::Lock,
+        SettingsCategory::Profiles => ChromeIcon::Users,
+        SettingsCategory::AgentAxp => ChromeIcon::Bot,
+        SettingsCategory::Sync => ChromeIcon::RotateCcw,
+        SettingsCategory::Downloads => ChromeIcon::Download,
+    }
+}
+
+struct RenderedInternalPage {
+    scene: PageScene,
+    styled: Vec<StyledLabel>,
+    legacy_heading: Option<(u32, u32, u32, &'static str)>,
+}
 
 /// Render the active `browsr://` screen inside logical `content_rect`.
 #[allow(clippy::too_many_arguments)]
@@ -47,73 +67,210 @@ pub(crate) fn render_internal_page(
         return;
     };
     let s = clamp_scale_factor(scale);
-    fill_rect(buf, cw, ch, scale_rect(content_rect, s), palette.bg);
+    fill_rect(buf, cw, ch, scale_rect(content_rect, s), palette.content_bg);
+    if let Some(route_id) = url.strip_prefix("browsr://")
+        && let Some(spec) = exception_spec(route_id)
+    {
+        paint_exception_page(buf, cw, ch, content_rect, s, spec, palette, accent);
+        return;
+    }
     let mut painter = VectorPainter::new(cw, ch);
     painter.set_scale(s);
+    let Some(page) =
+        dispatch_internal_route(url, &mut painter, state, content_rect, palette, accent)
+    else {
+        return;
+    };
+    painter.render_into_rgba(buf, cw, ch);
+    paint_internal_page_labels(buf, cw, ch, page, palette, s);
+}
+
+fn dispatch_internal_route(
+    url: &str,
+    painter: &mut VectorPainter,
+    state: &ShellState,
+    content_rect: PixelRect,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) -> Option<RenderedInternalPage> {
     let mut scene = PageScene::new();
+    let mut styled: Vec<StyledLabel> = Vec::new();
+    let mut legacy_heading: Option<(u32, u32, u32, &'static str)> = None;
 
     if url == SETTINGS_URL || url == SYNC_SETTINGS_URL {
-        build_settings_scene(
-            Some(&mut painter),
+        build_settings_scene_styled(
+            Some(painter),
             &mut scene,
+            &mut styled,
             state,
             content_rect,
             palette,
             accent,
         );
-    } else if let Some(route_id) = url.strip_prefix("browsr://") {
-        if let Some(spec) = exception_spec(route_id) {
-            paint_exception_page(buf, cw, ch, content_rect, s, spec, palette, accent);
-            return;
-        } else if ONBOARDING_ROUTES.contains(&route_id) {
+        let rail_w = RAIL_W.min(content_rect.width / 3);
+        let main_x = content_rect.x.saturating_add(rail_w).saturating_add(36);
+        let main_w = content_rect
+            .width
+            .saturating_sub(rail_w)
+            .saturating_sub(72)
+            .min(850);
+        let active_cat = if url == SYNC_SETTINGS_URL {
+            SettingsCategory::Sync
+        } else {
+            state.active_settings_category
+        };
+        legacy_heading = Some((
+            main_x,
+            content_rect.y.saturating_add(28),
+            main_w,
+            active_cat.label(),
+        ));
+    } else {
+        let route_id = url.strip_prefix("browsr://")?;
+        if ONBOARDING_ROUTES.contains(&route_id) {
             paint_onboarding_card(
-                &mut painter,
+                painter,
                 route_id,
                 &state.onboarding,
                 content_rect,
                 palette,
                 accent,
             );
-            scene = build_onboarding_scene(route_id, &state.onboarding, content_rect, palette);
+            let (sc, st) = build_onboarding_scene_styled(
+                route_id,
+                &state.onboarding,
+                content_rect,
+                palette,
+                accent,
+            );
+            scene = sc;
+            styled = st;
         } else if SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id) {
-            scene = build_settings_route_scene(
+            let (sc, st) = build_settings_route_styled(
                 route_id,
                 state,
                 "",
                 0,
                 content_rect,
                 palette,
-                Some(&mut painter),
+                Some(painter),
                 accent,
             );
+            scene = sc;
+            styled = st;
         } else if LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id) {
-            scene = build_library_page_scene(
+            let (sc, st) = build_library_page_styled(
                 route_id,
                 state,
                 "",
                 0,
                 content_rect,
                 palette,
-                Some(&mut painter),
+                Some(painter),
                 accent,
             );
+            scene = sc;
+            styled = st;
         } else if !build_manager_scene(
             url,
-            Some(&mut painter),
+            Some(painter),
             &mut scene,
             state,
             content_rect,
             palette,
             accent,
         ) {
-            return;
+            return None;
         }
-    } else {
-        return;
     }
 
-    painter.render_into_rgba(buf, cw, ch);
-    for op in scene.labels {
+    Some(RenderedInternalPage {
+        scene,
+        styled,
+        legacy_heading,
+    })
+}
+
+fn paint_internal_page_labels(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    page: RenderedInternalPage,
+    palette: &ChromePalette,
+    s: f32,
+) {
+    if page.legacy_heading.is_none() && !page.styled.is_empty() {
+        for op in page.styled {
+            draw_text_styled(
+                buf,
+                cw,
+                ch,
+                scale_u32(op.x, s),
+                scale_u32(op.y, s),
+                scale_u32(op.max_w, s),
+                op.font_px * s,
+                op.font,
+                op.color,
+                &op.text,
+            );
+        }
+        return;
+    }
+    for op in &page.styled {
+        draw_text_styled(
+            buf,
+            cw,
+            ch,
+            scale_u32(op.x, s),
+            scale_u32(op.y, s),
+            scale_u32(op.max_w, s),
+            op.font_px * s,
+            op.font,
+            op.color,
+            &op.text,
+        );
+    }
+    if let Some((hx, hy, hw, heading)) = page.legacy_heading {
+        let mut h_ops = Vec::new();
+        push_styled(
+            &mut h_ops,
+            hx,
+            hy,
+            hw,
+            28.0,
+            ChromeFont::Bold,
+            palette.text,
+            heading,
+        );
+        for op in h_ops {
+            draw_text_styled(
+                buf,
+                cw,
+                ch,
+                scale_u32(op.x, s),
+                scale_u32(op.y, s),
+                scale_u32(op.max_w, s),
+                op.font_px * s,
+                op.font,
+                op.color,
+                &op.text,
+            );
+        }
+    }
+    for op in page.scene.labels {
+        if let Some((_, _, _, heading)) = page.legacy_heading
+            && op.text == heading
+            && op.scale >= 2
+        {
+            continue;
+        }
+        if page
+            .styled
+            .iter()
+            .any(|st| st.x == op.x && st.y == op.y && st.text == op.text)
+        {
+            continue;
+        }
         draw_text_rgba_scaled(
             buf,
             cw,
@@ -129,8 +286,22 @@ pub(crate) fn render_internal_page(
 }
 
 pub(super) fn build_settings_scene(
+    painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    state: &ShellState,
+    rect: PixelRect,
+    palette: &ChromePalette,
+    accent: [u8; 4],
+) {
+    let mut styled = Vec::new();
+    build_settings_scene_styled(painter, scene, &mut styled, state, rect, palette, accent);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_settings_scene_styled(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
     state: &ShellState,
     rect: PixelRect,
     palette: &ChromePalette,
@@ -154,21 +325,22 @@ pub(super) fn build_settings_scene(
     build_settings_nav_rail(
         painter.as_deref_mut(),
         scene,
+        styled,
         active_cat,
         rail,
         palette,
         accent,
     );
 
-    let main_x = rect.x.saturating_add(rail_w).saturating_add(28);
+    let main_x = rect.x.saturating_add(rail_w).saturating_add(36);
     let main_w = rect
         .width
         .saturating_sub(rail_w)
-        .saturating_sub(56)
-        .min(640);
-    let main_y = rect.y.saturating_add(24);
+        .saturating_sub(72)
+        .min(850);
+    let main_y = rect.y.saturating_add(28);
     scene.text(main_x, main_y, main_w, 2, palette.text, active_cat.label());
-    let body_y = main_y.saturating_add(32);
+    let body_y = main_y.saturating_add(44);
 
     match active_cat {
         SettingsCategory::Appearance => {
@@ -215,6 +387,7 @@ pub(super) fn build_settings_scene(
 fn build_settings_nav_rail(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
     active_cat: SettingsCategory,
     rail: PixelRect,
     palette: &ChromePalette,
@@ -230,65 +403,49 @@ fn build_settings_nav_rail(
         p.fill_rounded_rect_f64(div_x, ry, 1.0, rh, 0.0, palette.divider);
     }
 
-    let mut ry = rail.y.saturating_add(24);
-    scene.text(
-        rail.x.saturating_add(16),
-        ry,
-        rail.width.saturating_sub(24),
-        2,
-        palette.text,
-        "Settings",
+    let mut ry = draw_rail_brand_header(
+        painter.as_deref_mut(),
+        scene,
+        styled,
+        rail,
+        "SETTINGS",
+        palette,
+        accent,
     );
-    ry = ry.saturating_add(32);
 
     for &cat in SettingsCategory::ALL {
         let row = PixelRect {
-            x: rail.x.saturating_add(8),
+            x: rail.x.saturating_add(10),
             y: ry,
-            width: rail.width.saturating_sub(16),
+            width: rail.width.saturating_sub(20),
             height: 34,
         };
         let selected = active_cat == cat;
-        if let Some(p) = painter.as_deref_mut()
-            && selected
-        {
-            p.fill_rounded_rect(
-                row,
-                SMALL_RADIUS,
-                lerp_rgba(palette.omnibox_bg, accent, 0.16),
-            );
-            let bar = PixelRect {
-                x: row.x,
-                y: row.y.saturating_add(7),
-                width: 3,
-                height: 20,
-            };
-            p.fill_rounded_rect(bar, 1.5, accent);
+        let color = if selected { accent } else { palette.text_muted };
+        if let Some(p) = painter.as_deref_mut() {
+            if selected {
+                p.fill_rounded_rect(row, SMALL_RADIUS, palette.tint);
+            }
             draw_icon(
                 p,
-                ChromeIcon::ChevronRight,
-                f64::from(row.x.saturating_add(row.width).saturating_sub(14)),
+                category_icon(cat),
+                f64::from(row.x.saturating_add(18)),
                 f64::from(row.y) + f64::from(row.height) * 0.5,
-                12.0,
-                1.5,
-                accent,
+                16.0,
+                1.75,
+                color,
             );
         }
-        let color = if selected {
-            palette.text
-        } else {
-            palette.text_muted
-        };
         scene.text(
-            row.x.saturating_add(12),
+            row.x.saturating_add(36),
             row.y.saturating_add(row.height.saturating_sub(GLYPH_H) / 2),
-            row.width.saturating_sub(32),
+            row.width.saturating_sub(44),
             1,
             color,
             cat.label(),
         );
         scene.hit(row, InternalHitTarget::SelectSettingsCategory(cat));
-        ry = ry.saturating_add(38);
+        ry = ry.saturating_add(36);
     }
 }
 

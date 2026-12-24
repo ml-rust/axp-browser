@@ -1,11 +1,13 @@
 //! Popover menu positioning, declarative `map.js` specs, nested stack state, and painting.
 
 use crate::chrome::PixelRect;
-use crate::chrome_font::draw_text_rgba_scaled;
+use crate::chrome_font_vector::{ChromeFont, draw_text_styled, measure_text_styled};
 use crate::chrome_icons::{ChromeIcon, draw_icon};
 use crate::chrome_paint::ChromePalette;
 use crate::chrome_vector::{VectorPainter, clamp_scale_factor, scale_u32};
-use crate::tokens::{ICON_STROKE_PX, RADIUS_CONTROL_PX, RADIUS_PANEL_PX};
+use crate::tokens::{
+    DARK_TOKENS, ICON_STROKE_PX, LIGHT_TOKENS, RADIUS_CONTROL_PX, RADIUS_PANEL_PX,
+};
 
 /// Separation between an invoking control and its popover menu in logical pixels.
 pub const POPOVER_GAP_PX: u32 = 6;
@@ -22,16 +24,45 @@ pub const POPOVER_MIN_W_PX: u32 = 265;
 /// Maximum popover menu width in logical pixels.
 pub const POPOVER_MAX_W_PX: u32 = 296;
 
-const MENU_PAD_PX: u32 = 6;
-const MENU_ROW_H_PX: u32 = 34;
+const MENU_PAD_PX: u32 = 7;
+const MENU_HEADER_H_PX: u32 = 34;
+const MENU_HEADER_FONT_PX: f32 = 13.5;
+const MENU_HEADER_PAD_X_PX: u32 = 14;
+const MENU_ACTIVE_STROKE_PX: f64 = 1.5;
+const MENU_ROW_H_PX: u32 = 37;
 const MENU_SEP_H_PX: u32 = 9;
-const MENU_TEXT_VISUAL_H_PX: u32 = 10;
-const MENU_ICON_SIZE: f64 = 15.0;
-const MENU_CHEVRON_SIZE: f64 = 14.0;
+const MENU_FONT_PX: f32 = 13.0;
+const SHORTCUT_FONT_PX: f32 = 11.5;
+const MENU_TEXT_VISUAL_H_PX: u32 = 13;
+const SHORTCUT_VISUAL_H_PX: u32 = 12;
+const MENU_ICON_SIZE: f64 = 16.0;
+const MENU_CHEVRON_SIZE: f64 = 15.0;
 const MENU_ICON_OFFSET_X: u32 = 18;
-const MENU_LABEL_OFFSET_X: u32 = 34;
+const MENU_LABEL_OFFSET_X: u32 = 36;
 const MENU_TRAIL_PAD_X: u32 = 24;
-const SHORTCUT_CHAR_W_PX: u32 = 6;
+
+fn menu_header_height(spec: &MenuSpec) -> u32 {
+    if spec.title.is_empty() || spec.id == "tooltip" {
+        0
+    } else {
+        MENU_HEADER_H_PX
+    }
+}
+
+fn is_dark_palette(palette: &ChromePalette) -> bool {
+    let luma = 0.2126 * f32::from(palette.bg[0])
+        + 0.7152 * f32::from(palette.bg[1])
+        + 0.0722 * f32::from(palette.bg[2]);
+    luma < 128.0
+}
+
+fn accent_for_palette(palette: &ChromePalette) -> [u8; 4] {
+    if is_dark_palette(palette) {
+        DARK_TOKENS.focus_ring
+    } else {
+        LIGHT_TOKENS.focus_ring
+    }
+}
 
 /// Logical-pixel bounding rectangle of the control that invokes a popover menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,7 +314,9 @@ fn first_action_index(menu_id: &str) -> usize {
 
 /// Compute logical `(width, height)` for a popover menu from its declarative [`MenuSpec`].
 pub(crate) fn measure_menu(spec: &MenuSpec) -> (u32, u32) {
-    let mut h = MENU_PAD_PX.saturating_mul(2);
+    let mut h = MENU_PAD_PX
+        .saturating_mul(2)
+        .saturating_add(menu_header_height(spec));
     for row in spec.rows {
         h = h.saturating_add(match row {
             MenuRowKind::Action { .. } => MENU_ROW_H_PX,
@@ -296,7 +329,7 @@ pub(crate) fn measure_menu(spec: &MenuSpec) -> (u32, u32) {
 /// Paint a popover menu card into an RGBA8 buffer at HiDPI `scale`.
 ///
 /// Uses `RADIUS_PANEL_PX` (`16.0`), `panel` background (`palette.omnibox_bg`), `divider` border,
-/// and highlights the selected row with `palette.tint` fill and `palette.info` accent stroke.
+/// a bold header row, and highlights the selected row with a `1.5px` `accent` outline.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_popover_menu(
     buf: &mut [u8],
@@ -312,16 +345,27 @@ pub(crate) fn paint_popover_menu(
         return;
     }
     let s = clamp_scale_factor(scale);
+    let dark = is_dark_palette(palette);
+    let accent = accent_for_palette(palette);
+    let sep_color = if dark {
+        [0x4a, 0x5e, 0x70, 0xff]
+    } else {
+        palette.divider
+    };
+    let shadow_intensity = if dark { 2.4 } else { 1.0 };
     let mut painter = VectorPainter::new(phys_w, phys_h);
     painter.set_scale(s);
 
-    painter.draw_shadow_stack(rect, f64::from(RADIUS_PANEL_PX), 1.0);
+    painter.draw_shadow_stack(rect, f64::from(RADIUS_PANEL_PX), shadow_intensity);
     painter.fill_rounded_rect(rect, f64::from(RADIUS_PANEL_PX), palette.omnibox_bg);
     painter.stroke_rounded_rect(rect, f64::from(RADIUS_PANEL_PX), 1.0, palette.divider);
 
     let inner_x = rect.x.saturating_add(MENU_PAD_PX);
     let inner_w = rect.width.saturating_sub(MENU_PAD_PX.saturating_mul(2));
-    let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
+    let mut cursor_y = rect
+        .y
+        .saturating_add(MENU_PAD_PX)
+        .saturating_add(menu_header_height(spec));
 
     for (idx, row) in spec.rows.iter().enumerate() {
         if cursor_y >= rect.y.saturating_add(rect.height) {
@@ -336,7 +380,7 @@ pub(crate) fn paint_popover_menu(
                     width: inner_w.saturating_sub(12),
                     height: 1,
                 };
-                painter.fill_rounded_rect(sep_rect, 0.5, palette.divider);
+                painter.fill_rounded_rect(sep_rect, 0.5, sep_color);
                 cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX);
             }
             MenuRowKind::Action { icon, submenu, .. } => {
@@ -348,14 +392,18 @@ pub(crate) fn paint_popover_menu(
                 };
                 let is_active = idx == selected_idx;
                 let fg = if is_active {
-                    painter.fill_rounded_rect(row_rect, f64::from(RADIUS_CONTROL_PX), palette.tint);
+                    painter.fill_rounded_rect(
+                        row_rect,
+                        f64::from(RADIUS_CONTROL_PX),
+                        palette.omnibox_bg,
+                    );
                     painter.stroke_rounded_rect(
                         row_rect,
                         f64::from(RADIUS_CONTROL_PX),
-                        1.0,
-                        palette.info,
+                        MENU_ACTIVE_STROKE_PX,
+                        accent,
                     );
-                    palette.info
+                    palette.text
                 } else {
                     palette.text_muted
                 };
@@ -385,7 +433,17 @@ pub(crate) fn paint_popover_menu(
         }
     }
     painter.render_into_rgba(buf, phys_w, phys_h);
-    draw_popover_labels(buf, phys_w, phys_h, rect, s, spec, selected_idx, palette);
+    draw_popover_labels(
+        buf,
+        phys_w,
+        phys_h,
+        rect,
+        s,
+        spec,
+        selected_idx,
+        palette,
+        accent,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,15 +454,39 @@ fn draw_popover_labels(
     rect: PixelRect,
     s: f32,
     spec: &MenuSpec,
-    selected_idx: usize,
+    _selected_idx: usize,
     palette: &ChromePalette,
+    _accent: [u8; 4],
 ) {
     let inner_x = rect.x.saturating_add(MENU_PAD_PX);
     let inner_w = rect.width.saturating_sub(MENU_PAD_PX.saturating_mul(2));
+    let header_h = menu_header_height(spec);
     let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
+    if header_h > 0 {
+        let header_x = rect.x.saturating_add(MENU_HEADER_PAD_X_PX);
+        let header_y =
+            cursor_y.saturating_add(header_h.saturating_sub(MENU_HEADER_FONT_PX as u32) / 2);
+        let header_max_w = rect
+            .width
+            .saturating_sub(MENU_HEADER_PAD_X_PX.saturating_mul(2));
+        draw_text_styled(
+            buf,
+            phys_w,
+            phys_h,
+            scale_u32(header_x, s),
+            scale_u32(header_y, s),
+            scale_u32(header_max_w, s),
+            MENU_HEADER_FONT_PX * s,
+            ChromeFont::Bold,
+            palette.text,
+            spec.title,
+        );
+        cursor_y = cursor_y.saturating_add(header_h);
+    }
     let text_offset_y = (MENU_ROW_H_PX.saturating_sub(MENU_TEXT_VISUAL_H_PX)) / 2;
+    let sc_offset_y = (MENU_ROW_H_PX.saturating_sub(SHORTCUT_VISUAL_H_PX)) / 2;
 
-    for (idx, row) in spec.rows.iter().enumerate() {
+    for row in spec.rows {
         if cursor_y >= rect.y.saturating_add(rect.height) {
             break;
         }
@@ -418,51 +500,46 @@ fn draw_popover_labels(
                 submenu,
                 ..
             } => {
-                let is_active = idx == selected_idx;
-                let text_color = if is_active {
-                    palette.info
-                } else {
-                    palette.text
-                };
+                let text_color = palette.text;
                 let label_x = inner_x.saturating_add(MENU_LABEL_OFFSET_X);
                 let label_y = cursor_y.saturating_add(text_offset_y);
-                let shortcut_reserve = shortcut.map_or(0, |sc| {
-                    (sc.chars().count() as u32)
-                        .saturating_mul(SHORTCUT_CHAR_W_PX)
-                        .saturating_add(14)
-                });
+                let sc_w_opt =
+                    shortcut.map(|sc| measure_text_styled(SHORTCUT_FONT_PX, ChromeFont::Mono, sc));
+                let shortcut_reserve = sc_w_opt.map_or(0, |w| w.saturating_add(16));
                 let trail_reserve =
-                    if submenu { MENU_TRAIL_PAD_X } else { 10 }.saturating_add(shortcut_reserve);
+                    if submenu { MENU_TRAIL_PAD_X } else { 12 }.saturating_add(shortcut_reserve);
                 let label_max_w = inner_w
                     .saturating_sub(MENU_LABEL_OFFSET_X)
                     .saturating_sub(trail_reserve);
 
-                draw_text_rgba_scaled(
+                draw_text_styled(
                     buf,
                     phys_w,
                     phys_h,
                     scale_u32(label_x, s),
                     scale_u32(label_y, s),
                     scale_u32(label_max_w, s),
-                    s,
+                    MENU_FONT_PX * s,
+                    ChromeFont::Medium,
                     text_color,
                     label,
                 );
 
-                if let Some(sc) = shortcut {
-                    let sc_w = (sc.chars().count() as u32).saturating_mul(SHORTCUT_CHAR_W_PX);
+                if let (Some(sc), Some(sc_w)) = (shortcut, sc_w_opt) {
                     let sc_x = inner_x
                         .saturating_add(inner_w)
-                        .saturating_sub(10)
+                        .saturating_sub(12)
                         .saturating_sub(sc_w);
-                    draw_text_rgba_scaled(
+                    let sc_y = cursor_y.saturating_add(sc_offset_y);
+                    draw_text_styled(
                         buf,
                         phys_w,
                         phys_h,
                         scale_u32(sc_x, s),
-                        scale_u32(label_y, s),
-                        scale_u32(sc_w.saturating_add(6), s),
-                        s,
+                        scale_u32(sc_y, s),
+                        scale_u32(sc_w.saturating_add(4), s),
+                        SHORTCUT_FONT_PX * s,
+                        ChromeFont::Mono,
                         palette.text_muted,
                         sc,
                     );
@@ -627,6 +704,7 @@ mod tests {
         let palette = ChromePalette {
             bg,
             sidebar_bg: bg,
+            sidebar_top: bg,
             omnibox_bg: bg,
             input_bg: bg,
             input_border: fg,
@@ -634,18 +712,17 @@ mod tests {
             tint: bg,
             on_accent: bg,
             info: fg,
-            tab_bg: bg,
             tab_active_bg: bg,
             hover_bg: bg,
             press_bg: bg,
             divider: fg,
+            border_hairline: fg,
             text: fg,
             text_muted: fg,
             tls_ok: fg,
             tls_warn: fg,
             banner_bg: bg,
             banner_text: fg,
-            banner_pill_bg: bg,
             content_bg: bg,
             overlay_bg: bg,
             overlay_border: fg,
