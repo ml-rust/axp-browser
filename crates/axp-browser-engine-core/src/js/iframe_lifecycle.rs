@@ -23,7 +23,8 @@ use crate::js::iframe::{
     get_or_create_child_window, lookup_frame_origin, read_doc_id, swap_active_doc,
 };
 use crate::js::iframe_globals::{
-    enter_child_frame_globals, record_decl_globals, sync_window_globals_to_child,
+    enter_child_frame_globals, record_added_child_globals, record_decl_globals,
+    snapshot_global_names, sync_window_globals_to_child,
 };
 pub(crate) use crate::js::iframe_globals::{restore_window_globals, swap_window_globals};
 use crate::js::iframe_nav::extract_top_level_decls;
@@ -493,9 +494,11 @@ pub(crate) fn eval_child_script_in_context(
     source: &str,
 ) -> EcmaResult<JsValue> {
     let decl_names = extract_top_level_decls(source);
-    let (_, _, mut saved) = enter_child_frame_globals(vm, iframe_slot, generation)?;
+    let (child_win, _, mut saved) = enter_child_frame_globals(vm, iframe_slot, generation)?;
+    let globals_before = snapshot_global_names(vm);
     record_decl_globals(vm, &mut saved, &decl_names);
     let result = vm.eval_source(source);
+    record_added_child_globals(vm, iframe_slot, child_win, &globals_before);
     sync_window_globals_to_child(vm, &saved);
     let _ = vm.drain_microtasks();
     restore_window_globals(vm, saved);
@@ -609,6 +612,7 @@ pub(crate) fn dispatch_iframe_lifecycle_and_load(
         }
         Ok(())
     })();
+    let _ = vm.drain_microtasks();
     restore_window_globals(vm, saved);
     restore_gc_roots(vm, mark);
     res?;

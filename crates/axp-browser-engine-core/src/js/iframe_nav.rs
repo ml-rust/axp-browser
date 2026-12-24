@@ -505,10 +505,11 @@ fn call_in_frame_context(
     }
     let target_doc = get_prop(vm, data.target_win, "document")?;
     let target_loc = get_prop(vm, data.target_win, "location")?;
+    let target_win_val = wrap_frame_window_proxy(vm, data.target_win, data.target_doc_id)?;
     let saved = swap_window_globals(
         vm,
         data.target_doc_id,
-        JsValue::from_handle(data.target_win),
+        target_win_val,
         target_doc,
         target_loc,
     )?;
@@ -546,10 +547,11 @@ fn frame_proxy_fn_construct(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     let construct_fn = vm.get_property(reflect, "construct")?;
     let target_doc = get_prop(vm, data.target_win, "document")?;
     let target_loc = get_prop(vm, data.target_win, "location")?;
+    let target_win_val = wrap_frame_window_proxy(vm, data.target_win, data.target_doc_id)?;
     let saved = swap_window_globals(
         vm,
         data.target_doc_id,
-        JsValue::from_handle(data.target_win),
+        target_win_val,
         target_doc,
         target_loc,
     )?;

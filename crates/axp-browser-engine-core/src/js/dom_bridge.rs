@@ -363,14 +363,18 @@ pub(crate) fn install_dom_globals(
     install_custom_elements_api(vm, window_obj)?;
     install_window_extras(vm, window_obj)?;
     install_extended_web_apis(vm, window_obj, document_obj)?;
-
+    vm.set_global("globalThis", JsValue::from_handle(window_obj));
+    crate::js::iframe_globals::record_builtin_global_names(vm, window_obj)?;
     let win_proxy = wrap_global_window_proxy(vm, window_obj)?;
     let win_val = JsValue::from_handle(win_proxy);
+    let doc_val = JsValue::from_handle(document_obj);
+    let loc_val = vm.get_global("location").unwrap_or_else(js_undef);
+    crate::js::iframe_globals::record_parent_window_handles(vm, win_val, doc_val, loc_val);
     for name in ["window", "parent", "top", "self", "globalThis"] {
         set_prop(vm, window_obj, name, win_val)?;
         vm.set_global(name, win_val);
     }
-    vm.set_global("document", JsValue::from_handle(document_obj));
+    vm.set_global("document", doc_val);
     vm.register_host_fn(
         "scrollTo",
         Box::new(|vm, args| window_scroll_to(vm, js_undef(), args)),

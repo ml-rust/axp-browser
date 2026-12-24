@@ -659,9 +659,9 @@ fn dispatch_three_phase(
     }
     let result = (|| -> EcmaResult<bool> {
         let current_active_doc = with_bridge(vm, |s| s.active_doc)?;
-        let saved = if let Some(doc_id) = handle.doc_id
-            && current_active_doc != Some(doc_id)
-        {
+        let saved = if current_active_doc == handle.doc_id {
+            None
+        } else if let Some(doc_id) = handle.doc_id {
             let frame_gen = with_bridge(vm, |s| s.child_frames.get(&doc_id).map(|c| c.generation))?
                 .unwrap_or(0);
             let child_win = get_or_create_child_window(vm, doc_id, frame_gen)?;
@@ -675,6 +675,10 @@ fn dispatch_three_phase(
                 JsValue::from_handle(child_doc),
                 child_loc,
             )?)
+        } else if let Some((p_win, p_doc, p_loc)) =
+            crate::js::iframe_globals::parent_window_handles(vm)
+        {
+            Some(swap_window_globals(vm, None, p_win, p_doc, p_loc)?)
         } else {
             None
         };

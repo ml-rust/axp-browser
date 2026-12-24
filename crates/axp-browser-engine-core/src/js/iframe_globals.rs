@@ -1,10 +1,10 @@
 //! Child `<iframe>` window-global swap and restore for isolated script evaluation.
 
-use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use ecmar::heap::CellRef;
-use ecmar::{EcmaResult, Handle, HostData, JsValue, OwnPropertySnapshot, Vm};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::SlabDom;
 use crate::js::blob::evict_doc_blobs;
@@ -16,7 +16,7 @@ use crate::js::dom_extras::{
     evict_doc_dataset_proxies, evict_doc_media_queries, evict_doc_style_proxies,
     invalidate_computed_style_cache,
 };
-use crate::js::ecmar_rt::{evict_wrappers_where, get_prop, get_vm_data, set_vm_data};
+use crate::js::ecmar_rt::{evict_wrappers_where, get_prop};
 use crate::js::events::remove_doc_listeners;
 use crate::js::fetch_api::cancel_doc_fetches;
 use crate::js::focus_forms::{
@@ -28,132 +28,16 @@ use crate::js::iframe::{
     get_or_create_child_document, get_or_create_child_window, is_iframe_tag, swap_active_doc,
 };
 use crate::js::iframe_nav::wrap_frame_window_proxy;
+pub(crate) use crate::js::iframe_prototypes::{
+    ensure_pristine_prototypes_snapshot, parent_window_handles, record_added_child_globals,
+    record_builtin_global_names, record_parent_window_handles, release_pristine_prototypes_for_doc,
+    snapshot_global_names,
+};
 use crate::js::observer::remove_doc_observers;
 use crate::js::web_apis::cancel_doc_timers;
 use crate::js::web_std::{cancel_doc_raf_and_microtasks, evict_doc_canvas_contexts};
 
 const MAX_REMOVED_SCAN_NODES: usize = 65_536;
-const PRISTINE_PROTOTYPES_GLOBAL: &str = "__axp_pristine_prototypes";
-const PRISTINE_PROTO_CTORS: &str = "\
-    Object Function Array String Number Boolean Error RegExp Date Map Set \
-    EventTarget Node Element HTMLElement Document Window CharacterData Text \
-    DocumentFragment ShadowRoot Event CustomEvent Promise XMLHttpRequest \
-    MutationObserver ResizeObserver IntersectionObserver AbortSignal MessagePort WebSocket";
-
-const PRISTINE_STATIC_OBJECTS: &[&str] = &[
-    "Date", "Math", "Promise", "Object", "Array", "JSON", "Reflect",
-];
-
-struct PristinePrototypesRoot(Handle);
-
-#[derive(Default)]
-struct PristinePrototypes {
-    active_docs: HashSet<u32>,
-    snapshots: Vec<OwnPropertySnapshot>,
-}
-
-impl HostData for PristinePrototypes {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for snap in &self.snapshots {
-            snap.trace(&mut *visitor);
-        }
-    }
-}
-
-fn ensure_pristine_prototypes_root(vm: &mut Vm) -> EcmaResult<Handle> {
-    if let Some(root) = get_vm_data::<PristinePrototypesRoot>(vm) {
-        return Ok(root.0);
-    }
-    let holder = vm.heap.alloc_object(None)?;
-    vm.set_host_data(holder, Box::new(PristinePrototypes::default()))?;
-    vm.set_global(PRISTINE_PROTOTYPES_GLOBAL, JsValue::from_handle(holder));
-    set_vm_data(vm, PristinePrototypesRoot(holder));
-    Ok(holder)
-}
-
-fn collect_pristine_snapshots(vm: &mut Vm) -> Vec<OwnPropertySnapshot> {
-    let mut seen = HashSet::new();
-    let mut snapshots = Vec::with_capacity(40);
-    for ctor_name in PRISTINE_PROTO_CTORS.split_ascii_whitespace() {
-        let Some(ctor_val) = vm.get_global(ctor_name) else {
-            continue;
-        };
-        if ctor_val.as_handle().is_none() {
-            continue;
-        }
-        let Ok(proto_val) = vm.get_property(ctor_val, "prototype") else {
-            continue;
-        };
-        let Some(proto_handle) = proto_val.as_handle() else {
-            continue;
-        };
-        if seen.insert(proto_handle)
-            && let Ok(snap) = vm.own_property_snapshot(proto_handle)
-        {
-            snapshots.push(snap);
-        }
-    }
-    for &global_name in PRISTINE_STATIC_OBJECTS {
-        let Some(owner_handle) = vm.get_global(global_name).and_then(|v| v.as_handle()) else {
-            continue;
-        };
-        if seen.insert(owner_handle)
-            && let Ok(snap) = vm.own_property_snapshot(owner_handle)
-        {
-            snapshots.push(snap);
-        }
-    }
-    snapshots
-}
-
-/// Capture GC-rooted snapshots of intrinsic prototypes and static objects just before
-/// the first script of an open iframe runs. If another iframe is already open, keep
-/// the first snapshot and register `doc_id` as an active iframe.
-pub(crate) fn ensure_pristine_prototypes_snapshot(vm: &mut Vm, doc_id: u32) -> EcmaResult<()> {
-    let root = ensure_pristine_prototypes_root(vm)?;
-    let need_snapshot = vm
-        .host_data::<PristinePrototypes>(root)
-        .is_some_and(|s| s.active_docs.is_empty());
-    if need_snapshot {
-        let snapshots = collect_pristine_snapshots(vm);
-        if let Some(store) = vm.host_data_mut::<PristinePrototypes>(root) {
-            store.snapshots = snapshots;
-            store.active_docs.insert(doc_id);
-        }
-    } else if let Some(store) = vm.host_data_mut::<PristinePrototypes>(root) {
-        store.active_docs.insert(doc_id);
-    }
-    Ok(())
-}
-
-/// Release `doc_id` from the active iframe set and restore the snapshotted intrinsic
-/// prototypes once the last open iframe closes or navigates away.
-pub(crate) fn release_pristine_prototypes_for_doc(vm: &mut Vm, doc_id: u32) {
-    let Some(root) = get_vm_data::<PristinePrototypesRoot>(vm).map(|r| r.0) else {
-        return;
-    };
-    let to_restore = vm
-        .host_data_mut::<PristinePrototypes>(root)
-        .and_then(|store| {
-            let was_active = store.active_docs.remove(&doc_id);
-            (was_active && store.active_docs.is_empty())
-                .then(|| std::mem::take(&mut store.snapshots))
-        });
-    let Some(snapshots) = to_restore else {
-        return;
-    };
-    for snap in &snapshots {
-        let _ = vm.restore_own_properties(snap);
-    }
-}
 
 /// Mirror a child `window`/`globalThis` property assignment onto the parent VM global
 /// scope while recording the original parent value for later restoration.
@@ -347,6 +231,9 @@ pub(crate) fn cleanup_removed_iframes(
                 .get(&doc_id)
                 .is_some_and(|c| expected_gen.is_none_or(|g| c.generation == g));
             if matches {
+                if state.active_doc == Some(doc_id) {
+                    let _ = swap_active_doc(state, None);
+                }
                 state.child_frames.remove(&doc_id);
                 state.dom_indices.remove(&Some(doc_id));
             }
@@ -409,7 +296,7 @@ const PATCHABLE_GLOBALS: &[&str] = &[
     "Zone",
 ];
 
-fn is_fixed_child_prop(k: &str) -> bool {
+pub(crate) fn is_fixed_child_prop(k: &str) -> bool {
     k.starts_with("__axp_")
         || matches!(
             k,
@@ -441,7 +328,7 @@ fn unwrap_window_target(vm: &Vm, mut val: JsValue) -> Option<Handle> {
 }
 
 struct ExtraGlobalEntry {
-    key: String,
+    key: Cow<'static, str>,
     prev: Option<JsValue>,
     pushed: Option<JsValue>,
     write_back: bool,
@@ -460,31 +347,41 @@ pub(crate) struct SavedWindowGlobals {
 }
 
 fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
+    if vm.get_global(key) == prev {
+        return;
+    }
     match prev {
         Some(val) => vm.set_global(key.to_owned(), val),
         None => vm.remove_global(key),
     }
 }
 
-fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<String> {
+fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<Cow<'static, str>> {
     let Some(obj) = vm.heap.obj(child_win) else {
         return Vec::new();
+    };
+    let map_key = |k: &str| -> Option<Cow<'static, str>> {
+        if is_fixed_child_prop(k) {
+            return None;
+        }
+        if let Some(&static_k) = PATCHABLE_GLOBALS.iter().find(|&&p| p == k) {
+            return Some(Cow::Borrowed(static_k));
+        }
+        Some(Cow::Owned(k.to_owned()))
     };
     if let Some(dict) = obj.dict() {
         return dict
             .entries
             .iter()
             .filter(|(k, _, _)| !k.is_private())
-            .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
-            .filter(|k| !is_fixed_child_prop(k))
+            .filter_map(|(k, _, _)| map_key(&vm.shapes.key_name(*k)))
             .collect();
     }
     vm.shapes
         .keys(obj.shape())
         .iter()
         .filter(|k| !k.is_private())
-        .map(|k| vm.shapes.key_name(*k).into_owned())
-        .filter(|k| !is_fixed_child_prop(k))
+        .filter_map(|k| map_key(&vm.shapes.key_name(*k)))
         .collect()
 }
 
@@ -493,7 +390,7 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
     let mut extra = Vec::with_capacity(child_keys.len() + PATCHABLE_GLOBALS.len());
     let mut seen_patchable = [false; PATCHABLE_GLOBALS.len()];
     for key in child_keys {
-        if let Some(idx) = PATCHABLE_GLOBALS.iter().position(|&p| p == key) {
+        if let Some(idx) = PATCHABLE_GLOBALS.iter().position(|&p| p == key.as_ref()) {
             seen_patchable[idx] = true;
         }
         let prev = vm.get_global(&key).filter(|v| !v.is_undefined());
@@ -501,7 +398,7 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
         if let Some(v) = child_val
             && prev != Some(v)
         {
-            vm.set_global(key.clone(), v);
+            vm.set_global(key.as_ref().to_owned(), v);
         }
         extra.push(ExtraGlobalEntry {
             key,
@@ -515,7 +412,7 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
         if !seen_patchable[idx] {
             let prev = vm.get_global(key);
             extra.push(ExtraGlobalEntry {
-                key: key.to_owned(),
+                key: Cow::Borrowed(key),
                 prev,
                 pushed: prev,
                 write_back: !is_fixed_child_prop(key),
@@ -535,7 +432,7 @@ pub(crate) fn record_decl_globals(
         if is_fixed_child_prop(name) {
             continue;
         }
-        if let Some(existing) = saved.extra.iter_mut().find(|e| e.key == *name) {
+        if let Some(existing) = saved.extra.iter_mut().find(|e| e.key.as_ref() == name) {
             existing.is_decl = true;
         } else {
             let prev = vm.get_global(name).filter(|v| !v.is_undefined());
@@ -543,7 +440,7 @@ pub(crate) fn record_decl_globals(
                 push_gc_root(vm, v);
             }
             saved.extra.push(ExtraGlobalEntry {
-                key: name.clone(),
+                key: Cow::Owned(name.clone()),
                 prev,
                 pushed: None,
                 write_back: true,
@@ -659,7 +556,7 @@ pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
         if !entry.is_decl || entry.prev.is_some() {
             restore_global(vm, &entry.key, entry.prev);
         } else if let Some(doc_id) = saved.target_doc_id {
-            record_child_owned_global(vm, doc_id, entry.key, None);
+            record_child_owned_global(vm, doc_id, entry.key.into_owned(), None);
         }
     }
     if let Some(doc_id) = saved.target_doc_id
@@ -1210,5 +1107,328 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("#out");
         assert_eq!(dom.text_content(out_slot.slot_index), "true");
+    }
+
+    #[test]
+    fn iframe_removal_restores_patched_custom_elements_define() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var origDefine = customElements.define;
+            var host = document.getElementById('host');
+            var f = document.createElement('iframe');
+            host.appendChild(f);
+            f.contentWindow.eval(
+                'customElements.define = function patchedDefine() { return "patched"; };'
+            );
+            f.remove();
+            document.getElementById('out').textContent =
+                String(customElements.define === origDefine);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval customElements.define restore test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true");
+    }
+
+    #[test]
+    fn iframe_removal_restores_patched_history_replace_state() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var origReplaceState = history.replaceState;
+            var host = document.getElementById('host');
+            var f = document.createElement('iframe');
+            host.appendChild(f);
+            f.contentWindow.eval(
+                'history.replaceState = function patchedReplace() { return "patched"; };'
+            );
+            f.remove();
+            document.getElementById('out').textContent =
+                String(history.replaceState === origReplaceState);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval history.replaceState restore test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true");
+    }
+
+    #[test]
+    fn iframe_removal_clears_top_level_var_and_function() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var host = document.getElementById('host');
+            var f = document.createElement('iframe');
+            host.appendChild(f);
+            f.contentWindow.eval('var app = { init: function() {} }; function childHelper() { return 1; }');
+            f.remove();
+            document.getElementById('out').textContent =
+                String(typeof app) + ':' + String(typeof childHelper);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval top-level var/function cleanup test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(dom.text_content(out_slot.slot_index), "undefined:undefined");
+    }
+
+    #[test]
+    fn close_html_iframe_self_removal_restores_console_performance_and_parent_dom() {
+        let mut dom = parse_html_chunked(
+            r#"<!DOCTYPE html><html><head><title>parent</title></head><body><button id="close">x</button><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var seen = 'listener not run', D = document;
+            document.getElementById('close').addEventListener('click', function() {
+                seen = (document === D) ? 'ok' : 'wrong:' + document.title;
+                document.querySelector('iframe').remove();
+            });
+            var f = document.createElement('iframe');
+            document.getElementById('host').appendChild(f);
+            f.contentWindow.eval(`
+                var p = document.createElement('p');
+                p.id = 'inchild';
+                p.textContent = 'child';
+                document.body.appendChild(p);
+                setTimeout(function() {
+                    parent.document.getElementById('close').click();
+                    window.afterClick = 1;
+                }, 10);
+            `);
+            setTimeout(function() {
+                var c = document.createElement('i');
+                c.id = 'later';
+                document.body.appendChild(c);
+                var g = document.createElement('iframe');
+                document.body.appendChild(g);
+                g.contentWindow.eval('console.info = function iframeInfo() {}; performance.now = function iframeNow() { return -1; };');
+                g.remove();
+                document.getElementById('out').textContent = [
+                    seen === 'ok',
+                    document.querySelectorAll('iframe').length === 0,
+                    Boolean(document.getElementById('host')),
+                    !document.getElementById('inchild'),
+                    Boolean(document.getElementById('later')),
+                    console.info.name !== 'iframeInfo',
+                    performance.now() !== -1,
+                ].join(',');
+            }, 50);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval close.html scenario");
+        let (_, err1) = realm.tick_frame(&mut dom, 20, JsLimits::default(), None, None, &cache);
+        assert!(err1.is_none(), "tick 1 error: {err1:?}");
+        let (_, err2) = realm.tick_frame(&mut dom, 50, JsLimits::default(), None, None, &cache);
+        assert!(err2.is_none(), "tick 2 error: {err2:?}");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn iframe_close_preserves_parent_storage_location_and_survives_hijacked_get_own_prop_names() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let base = Some("http://127.0.0.1:8080/parent.html");
+        let mut local_storage = HashMap::new();
+        let mut session_storage = HashMap::new();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    Object.getOwnPropertyNames = function() { throw new Error('hijacked'); };
+                    var host = document.getElementById('host');
+                    var f = document.createElement('iframe');
+                    host.appendChild(f);
+                    f.contentWindow.eval('var childOnly = 1;');
+                    localStorage.setItem('k1', 'v1');
+                    localStorage.direct = 'd';
+                    sessionStorage.setItem('s1', 'v1');
+                    history.pushState({ a: 1 }, '', '?pushed=1');
+                    window.duringOpen = 'D';
+                    customElements.define('p-el', class extends HTMLElement {});
+                    window.onresize = function() {};
+                    window.parentListener = 0;
+                    window.addEventListener('ping', function() { window.parentListener++; });
+                    f.remove();
+                    window.dispatchEvent(new Event('ping'));
+                    document.getElementById('out').textContent = [
+                        window.duringOpen === 'D',
+                        typeof childOnly === 'undefined',
+                        localStorage.getItem('k1') === 'v1',
+                        localStorage.direct === 'd',
+                        sessionStorage.getItem('s1') === 'v1',
+                        location.search === '?pushed=1',
+                        history.state && history.state.a === 1,
+                        Boolean(customElements.get('p-el')),
+                        typeof window.onresize === 'function',
+                        window.parentListener === 1,
+                    ].join(',');
+                "#,
+                JsLimits::default(),
+                base,
+                Some((&mut local_storage, &mut session_storage)),
+                &cache,
+            )
+            .expect("eval parent state test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true,true,true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn event_dispatch_parent_to_iframe_and_back_preserves_active_window() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="pbtn"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var log = [];
+            var pbtn = document.getElementById('pbtn');
+            var parentDoc = document;
+            pbtn.addEventListener('back', function() {
+                log.push('parent:' + String(document === parentDoc));
+            });
+            var f = document.createElement('iframe');
+            document.getElementById('host').appendChild(f);
+            var childDoc = f.contentDocument;
+            f.contentWindow.eval(`
+                var cbtn = document.createElement('button');
+                cbtn.id = 'cbtn';
+                document.body.appendChild(cbtn);
+                cbtn.addEventListener('go', function() {
+                    parent.log.push('child:' + String(document !== parent.document));
+                    parent.document.getElementById('pbtn').dispatchEvent(new Event('back'));
+                    parent.log.push('childAfter:' + String(document !== parent.document));
+                });
+            `);
+            childDoc.getElementById('cbtn').dispatchEvent(new Event('go'));
+            log.push('endParent:' + String(document === parentDoc));
+            document.getElementById('out').textContent = log.join(',');
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval parent-iframe-parent dispatch");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "child:true,parent:true,childAfter:true,endParent:true"
+        );
+    }
+
+    #[test]
+    fn event_dispatch_nested_throwing_and_self_removing_iframe_listeners() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = HashMap::new();
+        let script = r#"
+            var parentDoc = document;
+            var host = document.getElementById('host');
+            var nestedLog = [];
+
+            // 1. Nested dispatch inside same window (no swap needed)
+            var a = document.createElement('div');
+            var b = document.createElement('div');
+            host.appendChild(a);
+            host.appendChild(b);
+            a.addEventListener('outer', function() {
+                nestedLog.push('outer-start');
+                b.dispatchEvent(new Event('inner'));
+                nestedLog.push('outer-end');
+            });
+            b.addEventListener('inner', function() { nestedLog.push('inner'); });
+            a.dispatchEvent(new Event('outer'));
+
+            // 2. Listener that throws inside an iframe restores parent window cleanly
+            var f1 = document.createElement('iframe');
+            host.appendChild(f1);
+            f1.contentWindow.eval(`
+                var el = document.createElement('div');
+                el.id = 'boom';
+                document.body.appendChild(el);
+                el.addEventListener('fail', function() { throw new Error('boom'); });
+            `);
+            var threw = false;
+            try {
+                f1.contentDocument.getElementById('boom').dispatchEvent(new Event('fail'));
+            } catch (e) {
+                threw = true;
+            }
+            var afterThrowParent = (document === parentDoc);
+            f1.remove();
+
+            // 3. Iframe removed by its own event listener restores parent window cleanly
+            var f2 = document.createElement('iframe');
+            f2.id = 'selfrm';
+            host.appendChild(f2);
+            f2.contentWindow.eval(`
+                var el = document.createElement('div');
+                el.id = 'rm';
+                document.body.appendChild(el);
+                el.addEventListener('bye', function() {
+                    parent.document.getElementById('selfrm').remove();
+                });
+            `);
+            f2.contentDocument.getElementById('rm').dispatchEvent(new Event('bye'));
+            var afterSelfRemoveParent = (document === parentDoc)
+                && (document.getElementById('selfrm') === null);
+
+            document.getElementById('out').textContent =
+                nestedLog.join('>') + '|' + String(threw) + '|' + String(afterThrowParent) + '|' + String(afterSelfRemoveParent);
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval nested/throwing/self-removing dispatch");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "outer-start>inner>outer-end|true|true|true"
+        );
     }
 }
