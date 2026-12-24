@@ -3,11 +3,12 @@
 use axp_browser_proto::{SETTINGS_URL, SettingsCategory};
 
 use crate::model::ShellState;
-use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::VectorPainter;
 
 use super::actions::InternalHitTarget;
+pub(super) use super::sync_settings_paint::build_sync_panel;
+use super::sync_settings_paint::rect;
 use super::widgets::{PageScene, build_toggle_row, paint_option_card};
 
 /// Deep-link URL targeting the encrypted sync settings panel.
@@ -146,156 +147,6 @@ impl Default for SyncSettingsUiState {
     }
 }
 
-/// Build the vector scene for `SettingsCategory::Sync` / `browsr://settings#sync`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_sync_panel(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ShellPalette,
-    accent: [u8; 4],
-) {
-    let sync = &state.sync_ui;
-    y = build_toggle_row(
-        painter.as_deref_mut(),
-        scene,
-        PixelRect {
-            x,
-            y,
-            width: w,
-            height: 38,
-        },
-        "Enable E2E encrypted sync (opt-in)",
-        sync.enabled,
-        InternalHitTarget::ToggleSyncEnabled,
-        palette,
-        accent,
-    );
-    y = y.saturating_add(16);
-    y = build_sync_backend_cards(
-        painter.as_deref_mut(),
-        scene,
-        sync.backend,
-        x,
-        y,
-        w,
-        palette,
-        accent,
-    );
-
-    let status_card = PixelRect {
-        x,
-        y,
-        width: w,
-        height: 54,
-    };
-    paint_option_card(painter.as_deref_mut(), status_card, false, palette, accent);
-    let summary = if sync.enabled {
-        format!(
-            "E2E Encrypted ({}) \u{00b7} {}",
-            sync.backend.label(),
-            sync.status_text
-        )
-    } else {
-        "E2E Encrypted Sync disabled (account-free, opt-in)".to_owned()
-    };
-    scene.text(
-        status_card.x.saturating_add(14),
-        status_card.y.saturating_add(13),
-        status_card.width.saturating_sub(28),
-        1,
-        palette.text,
-        summary,
-    );
-    scene.text(
-        status_card.x.saturating_add(14),
-        status_card.y.saturating_add(31),
-        status_card.width.saturating_sub(28),
-        1,
-        palette.text_muted,
-        format!("Manual sync runs: {}", sync.sync_now_count),
-    );
-    y = status_card.y.saturating_add(status_card.height + 16);
-
-    let btn = PixelRect {
-        x,
-        y,
-        width: 120,
-        height: 34,
-    };
-    if let Some(p) = painter {
-        let bg = if sync.enabled {
-            accent
-        } else {
-            palette.hover_bg
-        };
-        p.fill_rounded_rect(btn, 8.0, bg);
-    }
-    let btn_fg = if sync.enabled {
-        palette.on_accent
-    } else {
-        palette.text_muted
-    };
-    scene.text_centered(btn, 1, btn_fg, "Sync Now");
-    scene.hit(btn, InternalHitTarget::SyncNow);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_sync_backend_cards(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    selected: SyncBackendOption,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ShellPalette,
-    accent: [u8; 4],
-) -> u32 {
-    scene.text(x, y, w, 1, palette.text_muted, "SYNC BACKEND");
-    y = y.saturating_add(20);
-    let gap = 8u32;
-    let card_w = w.saturating_sub(gap) / 2;
-    let card_h = 48u32;
-    for (idx, &opt) in SyncBackendOption::ALL.iter().enumerate() {
-        let col = (idx as u32) % 2;
-        let row = (idx as u32) / 2;
-        let card = PixelRect {
-            x: x.saturating_add(col.saturating_mul(card_w.saturating_add(gap))),
-            y: y.saturating_add(row.saturating_mul(card_h.saturating_add(gap))),
-            width: card_w,
-            height: card_h,
-        };
-        paint_option_card(
-            painter.as_deref_mut(),
-            card,
-            selected == opt,
-            palette,
-            accent,
-        );
-        scene.text(
-            card.x.saturating_add(12),
-            card.y.saturating_add(11),
-            card.width.saturating_sub(24),
-            1,
-            palette.text,
-            opt.label(),
-        );
-        scene.text(
-            card.x.saturating_add(12),
-            card.y.saturating_add(27),
-            card.width.saturating_sub(24),
-            1,
-            palette.text_muted,
-            opt.description(),
-        );
-        scene.hit(card, InternalHitTarget::SelectSyncBackend(opt));
-    }
-    y.saturating_add(card_h.saturating_mul(2).saturating_add(gap + 18))
-}
-
 /// Build the vector scene for `SettingsCategory::Downloads`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_downloads_panel(
@@ -314,35 +165,30 @@ pub(super) fn build_downloads_panel(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("Default system Downloads folder");
-    let card = PixelRect {
-        x,
-        y,
-        width: w,
-        height: 62,
-    };
+    let card = rect(x, y, w, 62);
     paint_option_card(painter.as_deref_mut(), card, false, palette, accent);
     let btn_w = 88u32;
     let btn_h = 30u32;
-    let btn = PixelRect {
-        x: card.x.saturating_add(card.width).saturating_sub(btn_w + 12),
-        y: card.y.saturating_add(card.height.saturating_sub(btn_h) / 2),
-        width: btn_w,
-        height: btn_h,
-    };
+    let btn = rect(
+        card.x + card.width.saturating_sub(btn_w + 12),
+        card.y + (card.height - btn_h) / 2,
+        btn_w,
+        btn_h,
+    );
     if let Some(p) = painter.as_deref_mut() {
         p.fill_rounded_rect(btn, 6.0, accent);
     }
     scene.text(
-        card.x.saturating_add(14),
-        card.y.saturating_add(12),
+        card.x + 14,
+        card.y + 12,
         card.width.saturating_sub(btn_w + 34),
         1,
         palette.text_muted,
         "DOWNLOAD LOCATION",
     );
     scene.text(
-        card.x.saturating_add(14),
-        card.y.saturating_add(32),
+        card.x + 14,
+        card.y + 32,
         card.width.saturating_sub(btn_w + 34),
         1,
         palette.text,
@@ -355,12 +201,7 @@ pub(super) fn build_downloads_panel(
     build_toggle_row(
         painter,
         scene,
-        PixelRect {
-            x,
-            y,
-            width: w,
-            height: 44,
-        },
+        rect(x, y, w, 44),
         "Ask where to save each file before downloading",
         state.settings.ask_download_location,
         InternalHitTarget::ToggleAskDownloadLocation,

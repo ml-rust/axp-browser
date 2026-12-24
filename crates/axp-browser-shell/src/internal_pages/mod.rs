@@ -12,6 +12,7 @@ mod render;
 mod settings_pages;
 mod settings_specs;
 mod sync_settings;
+mod sync_settings_paint;
 mod welcome;
 mod widgets;
 

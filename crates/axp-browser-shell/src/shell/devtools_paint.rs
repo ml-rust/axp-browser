@@ -7,7 +7,10 @@ use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::{VectorPainter, fill_rect, scale_rect, scale_u32};
 
-const DEVTOOLS_ROW_H: u32 = 22;
+const DEVTOOLS_ROW_H: u32 = 20;
+const DOM_INDENT_STEP_PX: u32 = 10;
+const DOM_BASE_X_PX: u32 = 22;
+const DOM_CHEVRON_X_PX: u32 = 14;
 
 pub(crate) struct SyntaxColors {
     bracket: [u8; 4],
@@ -202,9 +205,14 @@ fn draw_dom_node_row(
     syn: &SyntaxColors,
 ) {
     let (pane_x, row_y, max_x) = row;
-    let ty = row_y.saturating_add(DEVTOOLS_ROW_H.saturating_sub(12) / 2);
-    let indent = u32::from(node.depth.min(8)).saturating_mul(16);
-    let mut x = pane_x.saturating_add(28).saturating_add(indent);
+    let ty = crate::shell::font_vector::vertical_center_text_y(
+        row_y,
+        DEVTOOLS_ROW_H,
+        12.0,
+        UiFont::Mono,
+    );
+    let indent = u32::from(node.depth.min(8)).saturating_mul(DOM_INDENT_STEP_PX);
+    let mut x = pane_x.saturating_add(DOM_BASE_X_PX).saturating_add(indent);
     let bracket = SpanStyle {
         font_px: 12.0,
         font: UiFont::Mono,
@@ -268,15 +276,19 @@ pub(crate) fn draw_dom_tree_pane(
         }
         let has_children = nodes.get(vis_i + 1).is_some_and(|n| n.depth > node.depth);
         if has_children {
-            let indent = u32::from(node.depth.min(8)).saturating_mul(16);
-            let cx = f64::from(pane.x.saturating_add(16).saturating_add(indent));
+            let indent = u32::from(node.depth.min(8)).saturating_mul(DOM_INDENT_STEP_PX);
+            let cx = f64::from(
+                pane.x
+                    .saturating_add(DOM_CHEVRON_X_PX)
+                    .saturating_add(indent),
+            );
             let cy = f64::from(row_y) + f64::from(DEVTOOLS_ROW_H) * 0.5;
             draw_icon(
                 &mut chevrons,
                 UiIcon::ChevronDown,
                 cx,
                 cy,
-                11.0,
+                10.0,
                 1.5,
                 palette.text_muted,
             );

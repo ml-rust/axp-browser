@@ -82,24 +82,26 @@ fn dispatch_internal_route(
             palette,
             accent,
         );
-        let rail_w = RAIL_W.min(content_rect.width / 3);
-        let main_x = content_rect.x.saturating_add(rail_w).saturating_add(36);
-        let main_w = content_rect
-            .width
-            .saturating_sub(rail_w)
-            .saturating_sub(72)
-            .min(850);
         let active_cat = if url == SYNC_SETTINGS_URL {
             SettingsCategory::Sync
         } else {
             state.active_settings_category
         };
-        legacy_heading = Some((
-            main_x,
-            content_rect.y.saturating_add(28),
-            main_w,
-            active_cat.label(),
-        ));
+        if active_cat != SettingsCategory::Sync && active_cat != SettingsCategory::PrivacySecurity {
+            let rail_w = RAIL_W.min(content_rect.width / 3);
+            let main_x = content_rect.x.saturating_add(rail_w).saturating_add(36);
+            let main_w = content_rect
+                .width
+                .saturating_sub(rail_w)
+                .saturating_sub(72)
+                .min(860);
+            legacy_heading = Some((
+                main_x,
+                content_rect.y.saturating_add(28),
+                main_w,
+                active_cat.label(),
+            ));
+        }
     } else {
         let route_id = url.strip_prefix("browsr://")?;
         if ONBOARDING_ROUTES.contains(&route_id) {

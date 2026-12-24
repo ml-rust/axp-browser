@@ -3,14 +3,14 @@
 use axp_browser_proto::{FilterListKind, SettingsCategory, ShieldMode, ThemePreference};
 
 use crate::model::ShellState;
-use crate::shell::font_bitmap::GLYPH_H;
+use crate::shell::font_vector::{UiFont, vertical_center_text_y};
 use crate::shell::icons::{UiIcon, draw_icon};
 use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::VectorPainter;
 
 use super::actions::InternalHitTarget;
-use super::manager_ui::{StyledLabel, draw_rail_brand_header};
+use super::manager_ui::{StyledLabel, draw_rail_brand_header, emit_text};
 use super::settings_pages::build_settings_route_styled;
 use super::sync_settings::{SYNC_SETTINGS_URL, build_downloads_panel, build_sync_panel};
 use super::widgets::{
@@ -75,9 +75,11 @@ pub(super) fn build_settings_scene_styled(
         .width
         .saturating_sub(rail_w)
         .saturating_sub(72)
-        .min(850);
+        .min(860);
     let main_y = rect.y.saturating_add(28);
-    scene.text(main_x, main_y, main_w, 2, palette.text, active_cat.label());
+    if active_cat != SettingsCategory::Sync {
+        scene.text(main_x, main_y, main_w, 2, palette.text, active_cat.label());
+    }
     let body_y = main_y.saturating_add(44);
 
     match active_cat {
@@ -113,7 +115,15 @@ pub(super) fn build_settings_scene_styled(
         }
         SettingsCategory::Sync => {
             build_sync_panel(
-                painter, scene, state, main_x, body_y, main_w, palette, accent,
+                painter,
+                scene,
+                styled,
+                state,
+                main_x,
+                rect.y.saturating_add(30),
+                main_w,
+                palette,
+                accent,
             );
         }
         SettingsCategory::Downloads => {
@@ -176,11 +186,20 @@ fn build_settings_nav_rail(
                 color,
             );
         }
-        scene.text(
+        let label_font = if selected {
+            UiFont::Medium
+        } else {
+            UiFont::Regular
+        };
+        let label_y = vertical_center_text_y(row.y, row.height, 13.5, label_font);
+        emit_text(
+            scene,
+            styled,
             row.x.saturating_add(36),
-            row.y.saturating_add(row.height.saturating_sub(GLYPH_H) / 2),
+            label_y,
             row.width.saturating_sub(44),
-            1,
+            13.5,
+            label_font,
             color,
             cat.label(),
         );
