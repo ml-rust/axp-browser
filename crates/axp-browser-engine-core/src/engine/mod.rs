@@ -40,6 +40,6 @@ pub use find_in_page::FindInPageResult;
 pub use frame_tree::{EngineFrameTree, FrameTreeNode, FrameTreeSnapshot};
 pub use ime::ImeTraceEvent;
 #[allow(unused_imports)]
-pub(crate) use port_table::{MessagePortTable, PortEntry, PortOwner, entangled_peer_id};
+pub(crate) use port_table::{MessagePortTable, PortEntry, PortOwner};
 pub use renderer::CoreRenderer;
 pub use repl::{ConsoleEvalResult, MAX_REPL_EXPR_BYTES, MAX_REPL_RESULT_BYTES};

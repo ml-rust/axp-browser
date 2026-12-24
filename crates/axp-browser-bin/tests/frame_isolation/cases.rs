@@ -1692,3 +1692,69 @@ var r='IN top.title='+t(()=>top.document.title)+' topv='+t(()=>top.topv)+' paren
     srv_a.abort();
     srv_b.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_u_p_bidirectional_cross_process_ports() {
+    let u_p_html = r#"<!doctype html><title>PT</title><body><script>
+var P_o=[],P_h=location.search.slice(1);function D(x){if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}
+var P_f=document.createElement('iframe');P_f.src='http://'+P_h+'/u_pc.html';document.body.appendChild(P_f);
+onmessage=function(e){if(e.data=='childport'){var q=e.ports[0];q.onmessage=m=>P_o.push('from child channel: '+m.data);q.postMessage('hi-on-child-channel');
+var c=new MessageChannel;c.port1.onmessage=m=>P_o.push('from parent channel: '+m.data);P_f.contentWindow.postMessage('parentport','*',[c.port2]);c.port1.postMessage('hi-on-parent-channel')}else P_o.push('msg '+e.data)};
+setTimeout(()=>D(P_o.join('\n')||'nothing'),1500);
+</script>"#;
+    let u_pc_html = r#"<!doctype html><body><script>
+var C_c=new MessageChannel;C_c.port1.onmessage=m=>C_c.port1.postMessage('childside got '+m.data);
+onmessage=function(e){if(e.data=='parentport'){let p=e.ports[0];p.onmessage=m=>p.postMessage('childside2 got '+m.data)}};
+parent.postMessage('childport','*',[C_c.port2]);
+</script>"#;
+
+    let (origin_a, _port_a, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/u_p.html" {
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                u_p_html.to_owned(),
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+    let (_origin_b, port_b, srv_b) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/u_pc.html" {
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                u_pc_html.to_owned(),
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+
+    for host_param in [format!("127.0.0.1:{port_b}"), format!("localhost:{port_b}")] {
+        let url = format!("{origin_a}/u_p.html?{host_param}");
+        let label = host_param.clone();
+        assert_both_modes_check(&url, 3_500, move |mode, text| {
+            assert!(
+                text.contains("from child channel: childside got hi-on-child-channel"),
+                "u_p.html?{label} {mode}: missing child channel reply in:\n{text}"
+            );
+            assert!(
+                text.contains("from parent channel: childside2 got hi-on-parent-channel"),
+                "u_p.html?{label} {mode}: missing parent channel reply in:\n{text}"
+            );
+            assert!(
+                !text.contains("msg parentport"),
+                "u_p.html?{label} {mode}: parent received its own parentport message in:\n{text}"
+            );
+        })
+        .await;
+    }
+
+    srv_a.abort();
+    srv_b.abort();
+}

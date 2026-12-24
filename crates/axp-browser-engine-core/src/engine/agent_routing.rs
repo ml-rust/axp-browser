@@ -527,19 +527,31 @@ pub(super) fn drain_agent_messages(
                 ),
                 CrossAgentMessage::PortMessage {
                     port_id,
+                    peer_id,
                     payload,
                     transferred_port_ids,
+                    transferred_port_peers,
                 } => {
-                    if let Some((target_owner, peer_id, msg_payload, msg_ports)) = frame
-                        .port_table
-                        .enqueue_for_peer(port_id, payload, transferred_port_ids)
-                    {
+                    if let Some((
+                        target_owner,
+                        resolved_peer_id,
+                        msg_payload,
+                        msg_ports,
+                        msg_peers,
+                    )) = frame.port_table.enqueue_for_peer(
+                        port_id,
+                        peer_id,
+                        payload,
+                        transferred_port_ids,
+                        transferred_port_peers,
+                    ) {
                         let forwarded = deliver_port_message_to_owner(
                             frame,
                             &target_owner,
-                            peer_id,
+                            resolved_peer_id,
                             msg_payload,
                             msg_ports.clone(),
+                            msg_peers,
                             limits,
                             fetch_cache,
                             local_storage,

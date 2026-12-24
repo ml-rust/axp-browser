@@ -22,17 +22,26 @@ pub(super) fn register_outbound_ports(
 ) -> HashSet<u64> {
     let mut forwarded = HashSet::new();
     for msg in msgs {
-        let ids = match msg {
-            CrossAgentMessage::PostMessage { port_ids, .. } => port_ids.as_slice(),
+        let (ids, peers) = match msg {
+            CrossAgentMessage::PostMessage {
+                port_ids,
+                port_peers,
+                ..
+            } => (port_ids.as_slice(), port_peers.as_slice()),
             CrossAgentMessage::PortMessage {
                 transferred_port_ids,
+                transferred_port_peers,
                 ..
-            } => transferred_port_ids.as_slice(),
+            } => (
+                transferred_port_ids.as_slice(),
+                transferred_port_peers.as_slice(),
+            ),
             _ => continue,
         };
-        for &pid in ids {
+        for (idx, &pid) in ids.iter().enumerate() {
             if pid != 0 {
-                port_table.ensure_registered(pid, sender_owner.clone());
+                let peer_id = peers.get(idx).copied().unwrap_or(0);
+                port_table.ensure_registered(pid, peer_id, sender_owner.clone());
                 port_table.begin_transfer(pid);
                 forwarded.insert(pid);
             }
@@ -48,6 +57,7 @@ pub(super) fn deliver_port_message_to_owner(
     port_id: u64,
     payload: SerializedValue,
     transferred_port_ids: Vec<u64>,
+    transferred_port_peers: Vec<u64>,
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
@@ -75,6 +85,7 @@ pub(super) fn deliver_port_message_to_owner(
                 port_id,
                 payload,
                 transferred_port_ids,
+                transferred_port_peers,
                 child_limits,
                 (!child_url.is_empty()).then_some(child_url),
                 Arc::clone(fetch_cache),
@@ -112,6 +123,7 @@ pub(super) fn deliver_port_message_to_owner(
                 port_id,
                 payload,
                 transferred_port_ids,
+                transferred_port_peers,
                 limits,
                 Some(url),
                 Arc::clone(fetch_cache),
@@ -154,13 +166,14 @@ pub(super) fn complete_transferred_ports(
         let queued = frame
             .port_table
             .complete_transfer(pid, target_owner.clone());
-        for (q_payload, q_transferred) in queued {
+        for (q_payload, q_transferred, q_transferred_peers) in queued {
             let nested_forwarded = deliver_port_message_to_owner(
                 frame,
                 target_owner,
                 pid,
                 q_payload,
                 q_transferred.clone(),
+                q_transferred_peers,
                 limits,
                 fetch_cache,
                 local_storage,
@@ -203,6 +216,7 @@ pub(super) fn handle_post_message_msg(
         target_origin,
         payload,
         port_ids,
+        port_peers,
     } = msg
     else {
         return;
@@ -218,11 +232,12 @@ pub(super) fn handle_post_message_msg(
         .key_for_frame(source_frame_id)
         .cloned()
         .map_or(PortOwner::TopAgent, PortOwner::ChildAgent);
-    for &pid in &port_ids {
+    for (idx, &pid) in port_ids.iter().enumerate() {
         if pid != 0 {
+            let peer_id = port_peers.get(idx).copied().unwrap_or(0);
             frame
                 .port_table
-                .ensure_registered(pid, sender_owner.clone());
+                .ensure_registered(pid, peer_id, sender_owner.clone());
             frame.port_table.begin_transfer(pid);
         }
     }
@@ -244,6 +259,7 @@ pub(super) fn handle_post_message_msg(
             target_origin,
             payload,
             port_ids.clone(),
+            port_peers,
             child_origin,
             child_opaque,
             child_url,
@@ -262,6 +278,7 @@ pub(super) fn handle_post_message_msg(
             target_origin,
             payload,
             port_ids.clone(),
+            port_peers,
             limits,
             fetch_cache,
             local_storage,
@@ -295,6 +312,7 @@ fn deliver_post_message_to_child(
     target_origin: String,
     payload: SerializedValue,
     port_ids: Vec<u64>,
+    port_peers: Vec<u64>,
     child_origin: String,
     child_opaque: bool,
     child_url: String,
@@ -326,6 +344,7 @@ fn deliver_post_message_to_child(
             target_origin,
             payload,
             port_ids,
+            port_peers,
             child_limits,
             primary_url.or(Some(child_url)),
             Arc::clone(fetch_cache),
@@ -370,6 +389,7 @@ fn deliver_post_message_to_top(
     target_origin: String,
     payload: SerializedValue,
     port_ids: Vec<u64>,
+    port_peers: Vec<u64>,
     limits: JsLimits,
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
@@ -390,6 +410,7 @@ fn deliver_post_message_to_top(
             target_origin,
             payload,
             port_ids,
+            port_peers,
             limits,
             Some(url),
             Arc::clone(fetch_cache),

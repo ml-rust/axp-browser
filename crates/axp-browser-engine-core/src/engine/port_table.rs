@@ -6,7 +6,7 @@ use super::agent_pool::AgentKey;
 use crate::js::SerializedValue;
 
 /// Queued port message awaiting delivery after transfer completes.
-pub(crate) type QueuedPortMessage = (SerializedValue, Vec<u64>);
+pub(crate) type QueuedPortMessage = (SerializedValue, Vec<u64>, Vec<u64>);
 
 /// Agent currently owning a transferred or registered `MessagePort`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -33,21 +33,6 @@ pub(crate) struct PortEntry {
     pub(crate) in_transit: bool,
     /// Messages sent to this port while it was in transit, in FIFO order.
     pub(crate) queued: VecDeque<QueuedPortMessage>,
-}
-
-/// Return the entangled peer identifier for a pair-allocated `port_id`.
-///
-/// Port pairs are allocated as `(2k + 1, 2k + 2)` starting at 1, so each endpoint
-/// uniquely determines its peer without storing cross-agent references.
-#[must_use]
-pub(crate) fn entangled_peer_id(port_id: u64) -> u64 {
-    if port_id == 0 {
-        0
-    } else if port_id % 2 == 1 {
-        port_id.saturating_add(1)
-    } else {
-        port_id.saturating_sub(1)
-    }
 }
 
 /// Engine-owned table routing `MessagePort` messages across origin agents.
@@ -86,13 +71,26 @@ impl MessagePortTable {
         });
     }
 
-    /// Ensure `port_id` and its entangled peer are registered with initial `owner`.
-    pub(crate) fn ensure_registered(&mut self, port_id: u64, owner: PortOwner) {
+    /// Ensure `port_id` and its explicit `peer_id` are registered with initial `owner`.
+    pub(crate) fn ensure_registered(&mut self, port_id: u64, peer_id: u64, owner: PortOwner) {
         if port_id == 0 || self.entries.contains_key(&port_id) {
             return;
         }
-        let peer_id = entangled_peer_id(port_id);
-        self.register_pair(port_id, peer_id, owner);
+        if peer_id != 0 {
+            self.register_pair(port_id, peer_id, owner);
+        } else {
+            self.entries.insert(
+                port_id,
+                PortEntry {
+                    port_id,
+                    peer_id: 0,
+                    owner,
+                    closed: false,
+                    in_transit: false,
+                    queued: VecDeque::new(),
+                },
+            );
+        }
     }
 
     /// Mark `port_id` as in transit so messages sent to it queue in FIFO order.
@@ -126,26 +124,38 @@ impl MessagePortTable {
     /// Route a message sent from `sender_port_id` to its entangled peer.
     ///
     /// Drops the message when the peer is closed or unknown, queues it when the peer is
-    /// in transit, and otherwise returns `(peer_owner, peer_id, payload, transferred_port_ids)`.
+    /// in transit, and otherwise returns
+    /// `(peer_owner, peer_id, payload, transferred_port_ids, transferred_port_peers)`.
     pub(crate) fn enqueue_for_peer(
         &mut self,
         sender_port_id: u64,
+        explicit_peer_id: u64,
         payload: SerializedValue,
         transferred_port_ids: Vec<u64>,
-    ) -> Option<(PortOwner, u64, SerializedValue, Vec<u64>)> {
+        transferred_port_peers: Vec<u64>,
+    ) -> Option<(PortOwner, u64, SerializedValue, Vec<u64>, Vec<u64>)> {
         let peer_id = self
             .entries
             .get(&sender_port_id)
-            .map_or_else(|| entangled_peer_id(sender_port_id), |e| e.peer_id);
+            .map(|e| e.peer_id)
+            .filter(|&p| p != 0)
+            .unwrap_or(explicit_peer_id);
         let peer = self.entries.get_mut(&peer_id)?;
         if peer.closed {
             return None;
         }
         if peer.in_transit {
-            peer.queued.push_back((payload, transferred_port_ids));
+            peer.queued
+                .push_back((payload, transferred_port_ids, transferred_port_peers));
             return None;
         }
-        Some((peer.owner.clone(), peer_id, payload, transferred_port_ids))
+        Some((
+            peer.owner.clone(),
+            peer_id,
+            payload,
+            transferred_port_ids,
+            transferred_port_peers,
+        ))
     }
 
     /// Mark `port_id` closed and drop any queued messages targeting it.
@@ -173,6 +183,14 @@ impl MessagePortTable {
     pub(crate) fn owner_of(&self, port_id: u64) -> Option<&PortOwner> {
         self.entries.get(&port_id).map(|e| &e.owner)
     }
+
+    /// Return the registered peer port identifier for `port_id`, if known.
+    pub(crate) fn peer_of(&self, port_id: u64) -> Option<u64> {
+        self.entries
+            .get(&port_id)
+            .map(|e| e.peer_id)
+            .filter(|&p| p != 0)
+    }
 }
 
 #[cfg(test)]
@@ -193,12 +211,12 @@ mod tests {
         table.begin_transfer(2);
         assert!(
             table
-                .enqueue_for_peer(1, SerializedValue::null(), vec![])
+                .enqueue_for_peer(1, 2, SerializedValue::null(), vec![], vec![])
                 .is_none()
         );
         assert!(
             table
-                .enqueue_for_peer(1, SerializedValue::null(), vec![3])
+                .enqueue_for_peer(1, 2, SerializedValue::null(), vec![3], vec![4])
                 .is_none()
         );
 
@@ -207,10 +225,11 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].1, Vec::<u64>::new());
         assert_eq!(drained[1].1, vec![3]);
+        assert_eq!(drained[1].2, vec![4]);
         assert_eq!(table.owner_of(2), Some(&target));
 
         let live = table
-            .enqueue_for_peer(1, SerializedValue::null(), vec![])
+            .enqueue_for_peer(1, 2, SerializedValue::null(), vec![], vec![])
             .expect("deliver directly after transfer");
         assert_eq!(live.0, target);
         assert_eq!(live.1, 2);
@@ -225,7 +244,7 @@ mod tests {
         table.begin_transfer(2);
         assert!(
             table
-                .enqueue_for_peer(1, SerializedValue::null(), vec![])
+                .enqueue_for_peer(1, 2, SerializedValue::null(), vec![], vec![])
                 .is_none()
         );
         table.complete_transfer(2, child_b.clone());
@@ -234,12 +253,12 @@ mod tests {
         table.close_agent_ports(&child_b);
         assert!(
             table
-                .enqueue_for_peer(1, SerializedValue::null(), vec![])
+                .enqueue_for_peer(1, 2, SerializedValue::null(), vec![], vec![])
                 .is_none()
         );
 
         let still_open = table
-            .enqueue_for_peer(3, SerializedValue::null(), vec![])
+            .enqueue_for_peer(3, 4, SerializedValue::null(), vec![], vec![])
             .expect("unrelated agent port stays open");
         assert_eq!(still_open.0, child_c);
         assert_eq!(still_open.1, 4);
@@ -247,17 +266,38 @@ mod tests {
         table.close_port(4);
         assert!(
             table
-                .enqueue_for_peer(3, SerializedValue::null(), vec![])
+                .enqueue_for_peer(3, 4, SerializedValue::null(), vec![], vec![])
                 .is_none()
         );
     }
 
     #[test]
-    fn entangled_peer_id_matches_pair_allocation() {
-        assert_eq!(entangled_peer_id(1), 2);
-        assert_eq!(entangled_peer_id(2), 1);
-        assert_eq!(entangled_peer_id(99), 100);
-        assert_eq!(entangled_peer_id(100), 99);
-        assert_eq!(entangled_peer_id(0), 0);
+    fn explicit_non_adjacent_peer_ids_route_bidirectionally() {
+        let mut table = MessagePortTable::new();
+        let child = PortOwner::ChildAgent(key("https://b.example"));
+        table.register_pair(100, 999, PortOwner::TopAgent);
+        assert_eq!(table.peer_of(100), Some(999));
+        assert_eq!(table.peer_of(999), Some(100));
+
+        table.begin_transfer(999);
+        assert!(
+            table
+                .enqueue_for_peer(100, 0, SerializedValue::null(), vec![], vec![])
+                .is_none()
+        );
+        let drained = table.complete_transfer(999, child.clone());
+        assert_eq!(drained.len(), 1);
+
+        let to_child = table
+            .enqueue_for_peer(100, 0, SerializedValue::null(), vec![], vec![])
+            .expect("100 routes to explicit peer 999");
+        assert_eq!(to_child.0, child);
+        assert_eq!(to_child.1, 999);
+
+        let to_top = table
+            .enqueue_for_peer(999, 0, SerializedValue::null(), vec![], vec![])
+            .expect("999 routes to explicit peer 100");
+        assert_eq!(to_top.0, PortOwner::TopAgent);
+        assert_eq!(to_top.1, 100);
     }
 }

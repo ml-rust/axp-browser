@@ -22,15 +22,21 @@ pub enum WireCrossProcessMessage {
         payload_json: String,
         /// Transferred `MessagePort` identifiers accompanying this message.
         port_ids: Vec<u64>,
+        /// Entangled peer port identifiers aligned index-for-index with `port_ids`.
+        port_peers: Vec<u64>,
     },
     /// Cross-process `MessagePort.postMessage` delivery.
     PortMessage {
-        /// Originating port identifier.
+        /// Originating port identifier (or destination port identifier on host-to-renderer delivery).
         port_id: u64,
+        /// Entangled peer port identifier for `port_id`.
+        peer_id: u64,
         /// Structured-clone JSON payload.
         payload_json: String,
         /// Transferred `MessagePort` identifiers accompanying this message.
         transferred_port_ids: Vec<u64>,
+        /// Entangled peer port identifiers aligned index-for-index with `transferred_port_ids`.
+        transferred_port_peers: Vec<u64>,
     },
     /// Cross-process `location.href = url` or `location.replace(url)` navigation request.
     Navigate {

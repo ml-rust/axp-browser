@@ -450,6 +450,7 @@ impl FrameJsRealm {
         target_origin: &str,
         payload: &crate::js::web_std::SerializedValue,
         port_ids: &[u64],
+        port_peers: &[u64],
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
@@ -479,6 +480,7 @@ impl FrameJsRealm {
                 target_origin,
                 payload,
                 port_ids,
+                port_peers,
             )
             .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
@@ -500,6 +502,7 @@ impl FrameJsRealm {
         port_id: u64,
         payload: &crate::js::web_std::SerializedValue,
         transferred_port_ids: &[u64],
+        transferred_port_peers: &[u64],
         limits: JsLimits,
         base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
@@ -526,6 +529,7 @@ impl FrameJsRealm {
                 port_id,
                 payload,
                 transferred_port_ids,
+                transferred_port_peers,
             )
             .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;

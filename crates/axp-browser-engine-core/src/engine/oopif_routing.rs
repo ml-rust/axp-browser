@@ -49,6 +49,7 @@ pub(super) fn cross_agent_to_wire(msg: &CrossAgentMessage) -> WireCrossProcessMe
             target_origin,
             payload,
             port_ids,
+            port_peers,
             ..
         } => WireCrossProcessMessage::PostMessage {
             target_frame_id: *target_frame_id,
@@ -57,15 +58,20 @@ pub(super) fn cross_agent_to_wire(msg: &CrossAgentMessage) -> WireCrossProcessMe
             target_origin: target_origin.clone(),
             payload_json: payload.to_wire_json(),
             port_ids: port_ids.clone(),
+            port_peers: port_peers.clone(),
         },
         CrossAgentMessage::PortMessage {
             port_id,
+            peer_id,
             payload,
             transferred_port_ids,
+            transferred_port_peers,
         } => WireCrossProcessMessage::PortMessage {
             port_id: *port_id,
+            peer_id: *peer_id,
             payload_json: payload.to_wire_json(),
             transferred_port_ids: transferred_port_ids.clone(),
+            transferred_port_peers: transferred_port_peers.clone(),
         },
         CrossAgentMessage::Navigate {
             target_frame_id,
@@ -122,10 +128,12 @@ pub(super) fn maybe_queue_remote_cross_agent_msg(
         CrossAgentMessage::FrameLoaded {
             parent_frame_id, ..
         } => frame.frame_tree.is_remote_frame(*parent_frame_id),
-        CrossAgentMessage::PortMessage { port_id, .. } => {
-            let peer = super::port_table::entangled_peer_id(*port_id);
+        CrossAgentMessage::PortMessage {
+            port_id, peer_id, ..
+        } => {
+            let resolved_peer = frame.port_table.peer_of(*port_id).unwrap_or(*peer_id);
             frame.port_table.owner_of(*port_id).is_none()
-                && frame.port_table.owner_of(peer).is_none()
+                && frame.port_table.owner_of(resolved_peer).is_none()
         }
     };
     if !target_remote {
@@ -323,6 +331,7 @@ impl CoreRenderer {
                 target_origin,
                 payload_json,
                 port_ids,
+                port_peers,
             } => {
                 let effective_target = if target_frame_id == frame_id {
                     frame.frame_tree.current_doc_frame_id()
@@ -339,6 +348,7 @@ impl CoreRenderer {
                     target_origin,
                     payload,
                     port_ids,
+                    port_peers,
                     limits,
                     &fetch_cache,
                     &mut outbound,
@@ -346,14 +356,17 @@ impl CoreRenderer {
             }
             WireCrossProcessMessage::PortMessage {
                 port_id,
+                peer_id: _,
                 payload_json,
                 transferred_port_ids,
+                transferred_port_peers,
             } => deliver_remote_port_message(
                 frame,
                 local_storage,
                 port_id,
                 &payload_json,
                 transferred_port_ids,
+                transferred_port_peers,
                 limits,
                 fetch_cache,
                 &mut outbound,
@@ -428,6 +441,7 @@ impl CoreRenderer {
         target_origin: String,
         payload: SerializedValue,
         port_ids: Vec<u64>,
+        port_peers: Vec<u64>,
         limits: JsLimits,
         fetch_cache: &Arc<super::frame_state::FetchCacheMap>,
         outbound: &mut Vec<CrossAgentMessage>,
@@ -451,6 +465,7 @@ impl CoreRenderer {
                 target_origin,
                 payload,
                 port_ids,
+                port_peers,
                 limits,
                 Some(url),
                 Arc::clone(fetch_cache),
@@ -555,6 +570,7 @@ fn deliver_remote_port_message(
     port_id: u64,
     payload_json: &str,
     transferred_port_ids: Vec<u64>,
+    transferred_port_peers: Vec<u64>,
     limits: JsLimits,
     fetch_cache: Arc<super::frame_state::FetchCacheMap>,
     outbound: &mut Vec<CrossAgentMessage>,
@@ -572,6 +588,7 @@ fn deliver_remote_port_message(
             port_id,
             payload,
             transferred_port_ids,
+            transferred_port_peers,
             limits,
             Some(url),
             fetch_cache,

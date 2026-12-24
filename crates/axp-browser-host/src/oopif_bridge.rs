@@ -137,8 +137,9 @@ pub(super) struct BridgeState {
     pub(super) parent_urls: HashMap<u64, String>,
     pub(super) parent_pids: HashMap<u64, u32>,
     pub(super) port_owners: HashMap<u64, u64>,
+    pub(super) port_peers: HashMap<u64, u64>,
     pub(super) port_in_transit: HashSet<u64>,
-    pub(super) port_queues: HashMap<u64, VecDeque<(String, Vec<u64>)>>,
+    pub(super) port_queues: HashMap<u64, VecDeque<(String, Vec<u64>, Vec<u64>)>>,
     next_child_frame_id: u64,
     next_synthetic_pid: u32,
 }
@@ -160,6 +161,7 @@ impl BridgeState {
             parent_urls: HashMap::new(),
             parent_pids: HashMap::new(),
             port_owners: HashMap::new(),
+            port_peers: HashMap::new(),
             port_in_transit: HashSet::new(),
             port_queues: HashMap::new(),
             next_child_frame_id: FIRST_OOPIF_FRAME_ID,
@@ -430,6 +432,62 @@ impl OopifProcessPoolBridge {
         final_url: &str,
         html: &str,
     ) -> Result<Option<OopifFrameBinding>, HostError> {
+        self.route_and_commit_child_inner(
+            tab_id,
+            parent_frame_id,
+            iframe_slot,
+            iframe_size,
+            parent_url,
+            raw_url,
+            final_url,
+            html,
+            None,
+        )
+        .await
+    }
+
+    /// Route and commit a cross-site child, pushing its lightweight placeholder into the
+    /// parent renderer before delivering any initial cross-process messages from the child.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route_and_commit_child_with_placeholder(
+        &self,
+        tab_id: u64,
+        parent_frame_id: u64,
+        iframe_slot: u32,
+        iframe_size: Option<(u32, u32)>,
+        parent_url: &str,
+        raw_url: &str,
+        final_url: &str,
+        html: &str,
+        placeholder_item: &crate::socket_adapter::FetchedSubresource,
+    ) -> Result<Option<OopifFrameBinding>, HostError> {
+        self.route_and_commit_child_inner(
+            tab_id,
+            parent_frame_id,
+            iframe_slot,
+            iframe_size,
+            parent_url,
+            raw_url,
+            final_url,
+            html,
+            Some(placeholder_item),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_and_commit_child_inner(
+        &self,
+        tab_id: u64,
+        parent_frame_id: u64,
+        iframe_slot: u32,
+        iframe_size: Option<(u32, u32)>,
+        parent_url: &str,
+        raw_url: &str,
+        final_url: &str,
+        html: &str,
+        placeholder_item: Option<&crate::socket_adapter::FetchedSubresource>,
+    ) -> Result<Option<OopifFrameBinding>, HostError> {
         let profile_id = self.state.lock().await.profile_id.clone();
         let OopifRouteDecision::CrossSiteOopif { key, .. } =
             classify_child_frame_site(&profile_id, parent_url, final_url)?
@@ -521,6 +579,25 @@ impl OopifProcessPoolBridge {
             final_url,
             renderer_pid,
         )?;
+        if let Some(item) = placeholder_item
+            && let Some(parent_adapter) = self
+                .state
+                .lock()
+                .await
+                .parent_adapters
+                .get(&parent_frame_id)
+                .cloned()
+        {
+            parent_adapter
+                .push_oopif_placeholder(
+                    parent_frame_id,
+                    item,
+                    child_frame_id,
+                    &binding.origin,
+                    binding.iframe_slot,
+                )
+                .await;
+        }
         let mut to_route = sibling_updates;
         to_route.extend(child_outbound);
         to_route.push(WireCrossProcessMessage::FrameLoaded {

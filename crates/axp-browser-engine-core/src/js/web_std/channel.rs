@@ -4,11 +4,11 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::engine::{CrossAgentMessage, entangled_peer_id};
+use crate::engine::CrossAgentMessage;
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_accessor, define_method, define_readonly_prop,
@@ -29,12 +29,14 @@ use super::structured_clone_ser::serialize_for_transfer_with_ports;
 const MAX_PORT_QUEUE: usize = 4096;
 const MAX_PORT_LISTENERS: usize = 256;
 
-static NEXT_PORT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PORT_SEQ: AtomicU32 = AtomicU32::new(1);
 
-/// Allocate a globally unique entangled `(port1_id, port2_id)` pair starting at 1.
+/// Allocate a process-scoped globally unique entangled `(port1_id, port2_id)` pair.
 pub(super) fn alloc_port_pair_ids() -> (u64, u64) {
-    let base = NEXT_PORT_ID.fetch_add(2, Ordering::Relaxed);
-    (base, base.saturating_add(1))
+    let pid = u64::from(std::process::id()) << 32;
+    let seq1 = NEXT_PORT_SEQ.fetch_add(2, Ordering::Relaxed);
+    let seq2 = seq1.wrapping_add(1);
+    (pid | u64::from(seq1), pid | u64::from(seq2))
 }
 
 struct PortMsgEntry {
@@ -146,7 +148,7 @@ struct MessagePortInner {
     started: Cell<bool>,
     onmessage: Option<PortListener>,
     listeners: Vec<PortListener>,
-    remote_inbox: Vec<(SerializedValue, Vec<u64>)>,
+    remote_inbox: Vec<(SerializedValue, Vec<u64>, Vec<u64>)>,
     drain_scheduled: Cell<bool>,
 }
 
@@ -251,14 +253,20 @@ pub(super) fn complete_port_transfer(vm: &mut Vm, src: Handle, dst: Handle) {
 }
 
 /// Message queued for a remote port transferred across agents.
-pub(super) type QueuedRemotePortMessage = (u64, SerializedValue, Vec<u64>);
+pub(crate) struct BufferedPortMessage {
+    pub(crate) port_id: u64,
+    pub(crate) peer_id: u64,
+    pub(crate) payload: SerializedValue,
+    pub(crate) transferred_port_ids: Vec<u64>,
+    pub(crate) transferred_port_peers: Vec<u64>,
+}
 
 /// Prepare `port_handle` for cross-agent transfer, neutering it locally and draining
 /// any messages already buffered for it in exact FIFO order.
 pub(super) fn prepare_port_for_cross_agent_transfer(
     vm: &mut Vm,
     port_handle: Handle,
-) -> EcmaResult<(u64, Vec<QueuedRemotePortMessage>)> {
+) -> EcmaResult<(u64, u64, Vec<BufferedPortMessage>)> {
     let extracted = vm.host_data::<MessagePortData>(port_handle).and_then(|d| {
         let mut inner = d.inner.try_borrow_mut().ok()?;
         let port_id = inner.port_id;
@@ -276,7 +284,7 @@ pub(super) fn prepare_port_for_cross_agent_transfer(
         Some((port_id, peer_id, local_peer, inbox))
     });
     let Some((port_id, peer_id, local_peer, inbox)) = extracted else {
-        return Ok((0, Vec::new()));
+        return Ok((0, 0, Vec::new()));
     };
     unregister_port_by_id(vm, port_id);
     if let Some(peer_h) = local_peer
@@ -286,14 +294,15 @@ pub(super) fn prepare_port_for_cross_agent_transfer(
         inner.peer = None;
         inner.entangled_remote.set(true);
     }
-    let sender_peer_id = if peer_id != 0 {
-        peer_id
-    } else {
-        entangled_peer_id(port_id)
-    };
     let mut buffered = Vec::with_capacity(inbox.len());
-    for (payload, transferred) in inbox {
-        buffered.push((sender_peer_id, payload, transferred));
+    for (payload, transferred, transferred_peers) in inbox {
+        buffered.push(BufferedPortMessage {
+            port_id: peer_id,
+            peer_id: port_id,
+            payload,
+            transferred_port_ids: transferred,
+            transferred_port_peers: transferred_peers,
+        });
     }
     let local_entries: Vec<(JsValue, Vec<Handle>)> = get_vm_data::<MessagePortQueueRoot>(vm)
         .copied()
@@ -314,26 +323,38 @@ pub(super) fn prepare_port_for_cross_agent_transfer(
         .unwrap_or_default();
     for (data, ports) in local_entries {
         let mut transferred = Vec::with_capacity(ports.len());
+        let mut transferred_peers = Vec::with_capacity(ports.len());
         let mut nested_buffered = Vec::new();
         for p in ports {
-            let (pid, mut nb) = prepare_port_for_cross_agent_transfer(vm, p)?;
+            let (pid, p_peer, mut nb) = prepare_port_for_cross_agent_transfer(vm, p)?;
             if pid != 0 {
                 transferred.push(pid);
+                transferred_peers.push(p_peer);
             }
             nested_buffered.append(&mut nb);
         }
         let ser = serialize_for_transfer_with_ports(vm, data, js_undef())?;
-        buffered.push((sender_peer_id, ser.payload, transferred));
+        buffered.push(BufferedPortMessage {
+            port_id: peer_id,
+            peer_id: port_id,
+            payload: ser.payload,
+            transferred_port_ids: transferred,
+            transferred_port_peers: transferred_peers,
+        });
         buffered.extend(nested_buffered);
     }
-    Ok((port_id, buffered))
+    Ok((port_id, peer_id, buffered))
 }
 
-/// Materialize fresh `MessagePort` JS objects for transferred cross-agent `port_ids`.
-pub(crate) fn materialize_remote_ports(vm: &mut Vm, port_ids: &[u64]) -> EcmaResult<Vec<Handle>> {
+/// Materialize fresh `MessagePort` JS objects for transferred cross-agent `(port_ids, port_peers)`.
+pub(crate) fn materialize_remote_ports(
+    vm: &mut Vm,
+    port_ids: &[u64],
+    port_peers: &[u64],
+) -> EcmaResult<Vec<Handle>> {
     let mut handles = Vec::with_capacity(port_ids.len());
-    for &port_id in port_ids {
-        let peer_id = entangled_peer_id(port_id);
+    for (idx, &port_id) in port_ids.iter().enumerate() {
+        let peer_id = port_peers.get(idx).copied().unwrap_or(0);
         let obj = build_message_port(vm, port_id, peer_id)?;
         if let Some(d) = vm.host_data::<MessagePortData>(obj)
             && let Ok(inner) = d.inner.try_borrow()
@@ -352,6 +373,7 @@ pub(crate) fn deliver_remote_port_message(
     port_id: u64,
     payload: &SerializedValue,
     transferred_port_ids: &[u64],
+    transferred_port_peers: &[u64],
 ) -> EcmaResult<()> {
     let port_opt = get_vm_data::<MessagePortQueueRoot>(vm)
         .copied()
@@ -382,15 +404,23 @@ pub(crate) fn deliver_remote_port_message(
         return Ok(());
     }
     if ready_now && inbox_empty {
-        return dispatch_remote_port_payload(vm, port_handle, payload, transferred_port_ids);
+        return dispatch_remote_port_payload(
+            vm,
+            port_handle,
+            payload,
+            transferred_port_ids,
+            transferred_port_peers,
+        );
     }
     if let Some(d) = vm.host_data::<MessagePortData>(port_handle)
         && let Ok(mut inner) = d.inner.try_borrow_mut()
         && inner.remote_inbox.len() < MAX_PORT_QUEUE
     {
-        inner
-            .remote_inbox
-            .push((payload.clone(), transferred_port_ids.to_vec()));
+        inner.remote_inbox.push((
+            payload.clone(),
+            transferred_port_ids.to_vec(),
+            transferred_port_peers.to_vec(),
+        ));
         if needs_drain {
             inner.drain_scheduled.set(true);
         }
@@ -406,6 +436,7 @@ fn dispatch_remote_port_payload(
     port_handle: Handle,
     payload: &SerializedValue,
     transferred_port_ids: &[u64],
+    transferred_port_peers: &[u64],
 ) -> EcmaResult<()> {
     let mark = save_gc_roots(vm);
     let res = (|| -> EcmaResult<()> {
@@ -413,7 +444,7 @@ fn dispatch_remote_port_payload(
         push_gc_root(vm, peer_val);
         let data = deserialize_value(vm, payload)?;
         push_gc_root(vm, data);
-        let ports = materialize_remote_ports(vm, transferred_port_ids)?;
+        let ports = materialize_remote_ports(vm, transferred_port_ids, transferred_port_peers)?;
         for &p in &ports {
             push_gc_root(vm, JsValue::from_handle(p));
         }
@@ -451,10 +482,10 @@ fn drain_remote_inbox_for_port(vm: &mut Vm, port_handle: Handle) -> EcmaResult<J
             }
             Some(inner.remote_inbox.remove(0))
         });
-        let Some((payload, transferred)) = next else {
+        let Some((payload, transferred, transferred_peers)) = next else {
             return Ok(js_undef());
         };
-        dispatch_remote_port_payload(vm, port_handle, &payload, &transferred)?;
+        dispatch_remote_port_payload(vm, port_handle, &payload, &transferred, &transferred_peers)?;
     }
 }
 
@@ -634,9 +665,14 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         if inner.closed.get() || inner.detached.get() {
             return None;
         }
-        Some((inner.port_id, inner.peer, inner.entangled_remote.get()))
+        Some((
+            inner.port_id,
+            inner.peer_id,
+            inner.peer,
+            inner.entangled_remote.get(),
+        ))
     });
-    let Some((port_id, peer_opt, is_remote)) = state else {
+    let Some((port_id, peer_id, peer_opt, is_remote)) = state else {
         return Ok(js_undef());
     };
     if is_remote {
@@ -645,15 +681,19 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
             st.outbound_agent_messages
                 .push(CrossAgentMessage::PortMessage {
                     port_id,
+                    peer_id,
                     payload: ser.payload,
                     transferred_port_ids: ser.port_ids,
+                    transferred_port_peers: ser.port_peers,
                 });
-            for (peer_id, buf_payload, buf_transferred) in ser.buffered_port_messages {
+            for buf in ser.buffered_port_messages {
                 st.outbound_agent_messages
                     .push(CrossAgentMessage::PortMessage {
-                        port_id: peer_id,
-                        payload: buf_payload,
-                        transferred_port_ids: buf_transferred,
+                        port_id: buf.port_id,
+                        peer_id: buf.peer_id,
+                        payload: buf.payload,
+                        transferred_port_ids: buf.transferred_port_ids,
+                        transferred_port_peers: buf.transferred_port_peers,
                     });
             }
         })?;

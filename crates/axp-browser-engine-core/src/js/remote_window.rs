@@ -299,13 +299,16 @@ fn queue_cross_agent_post_message(
                 target_origin,
                 payload: ser.payload,
                 port_ids: ser.port_ids,
+                port_peers: ser.port_peers,
             });
-        for (peer_id, buf_payload, buf_transferred) in ser.buffered_port_messages {
+        for buf in ser.buffered_port_messages {
             st.outbound_agent_messages
                 .push(CrossAgentMessage::PortMessage {
-                    port_id: peer_id,
-                    payload: buf_payload,
-                    transferred_port_ids: buf_transferred,
+                    port_id: buf.port_id,
+                    peer_id: buf.peer_id,
+                    payload: buf.payload,
+                    transferred_port_ids: buf.transferred_port_ids,
+                    transferred_port_peers: buf.transferred_port_peers,
                 });
         }
     })?;

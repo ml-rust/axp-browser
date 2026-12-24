@@ -82,6 +82,7 @@ pub(crate) fn deliver_remote_message(
     target_origin: &str,
     payload: &crate::js::web_std::SerializedValue,
     port_ids: &[u64],
+    port_peers: &[u64],
 ) -> EcmaResult<()> {
     let (target_doc_id, target_current_origin, source_local_doc) = with_bridge(vm, |st| {
         let doc_opt = st
@@ -128,7 +129,7 @@ pub(crate) fn deliver_remote_message(
             None => crate::js::remote_window::get_or_create_remote_window(vm, source_frame_id)?,
         };
         push_gc_root(vm, source);
-        let port_handles = crate::js::web_std::materialize_remote_ports(vm, port_ids)?;
+        let port_handles = crate::js::web_std::materialize_remote_ports(vm, port_ids, port_peers)?;
         for &p in &port_handles {
             push_gc_root(vm, JsValue::from_handle(p));
         }

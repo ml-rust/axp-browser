@@ -84,16 +84,6 @@ impl BridgeState {
     }
 }
 
-fn entangled_peer(port_id: u64) -> u64 {
-    if port_id == 0 {
-        0
-    } else if port_id % 2 == 1 {
-        port_id.saturating_add(1)
-    } else {
-        port_id.saturating_sub(1)
-    }
-}
-
 impl OopifProcessPoolBridge {
     /// Register the parent renderer adapter for cross-process message delivery.
     pub async fn register_parent_adapter(&self, parent_frame_id: u64, adapter: SocketPairAdapter) {
@@ -159,10 +149,12 @@ impl OopifProcessPoolBridge {
                 target_origin,
                 payload_json,
                 port_ids,
+                port_peers,
                 ..
             } => {
-                for &pid in &port_ids {
-                    mark_port_in_transit(&mut state, pid, sender_fid);
+                for (idx, &pid) in port_ids.iter().enumerate() {
+                    let peer_id = port_peers.get(idx).copied().unwrap_or(0);
+                    mark_port_in_transit(&mut state, pid, peer_id, sender_fid);
                 }
                 let (adapter, remote_fid) = state.adapter_for_frame(target_frame_id)?;
                 Some((
@@ -175,36 +167,51 @@ impl OopifProcessPoolBridge {
                         target_origin,
                         payload_json,
                         port_ids: port_ids.clone(),
+                        port_peers,
                     },
                     port_ids,
                 ))
             }
             WireCrossProcessMessage::PortMessage {
                 port_id,
+                peer_id,
                 payload_json,
                 transferred_port_ids,
+                transferred_port_peers,
             } => {
-                let peer_id = entangled_peer(port_id);
-                for &pid in &transferred_port_ids {
-                    mark_port_in_transit(&mut state, pid, sender_fid);
-                }
-                if state.port_in_transit.contains(&peer_id) {
-                    state
-                        .port_queues
-                        .entry(peer_id)
-                        .or_default()
-                        .push_back((payload_json, transferred_port_ids));
+                register_port_pair(&mut state, port_id, peer_id);
+                let resolved_peer = state
+                    .port_peers
+                    .get(&port_id)
+                    .copied()
+                    .filter(|&p| p != 0)
+                    .unwrap_or(peer_id);
+                if resolved_peer == 0 {
                     return None;
                 }
-                let owner_fid = state.port_owners.get(&peer_id).copied()?;
+                for (idx, &pid) in transferred_port_ids.iter().enumerate() {
+                    let t_peer = transferred_port_peers.get(idx).copied().unwrap_or(0);
+                    mark_port_in_transit(&mut state, pid, t_peer, sender_fid);
+                }
+                if state.port_in_transit.contains(&resolved_peer) {
+                    state
+                        .port_queues
+                        .entry(resolved_peer)
+                        .or_default()
+                        .push_back((payload_json, transferred_port_ids, transferred_port_peers));
+                    return None;
+                }
+                let owner_fid = state.port_owners.get(&resolved_peer).copied()?;
                 let (adapter, remote_fid) = state.adapter_for_frame(owner_fid)?;
                 Some((
                     adapter,
                     remote_fid,
                     WireCrossProcessMessage::PortMessage {
-                        port_id: peer_id,
+                        port_id: resolved_peer,
+                        peer_id: port_id,
                         payload_json,
                         transferred_port_ids: transferred_port_ids.clone(),
+                        transferred_port_peers,
                     },
                     transferred_port_ids,
                 ))
@@ -247,13 +254,16 @@ impl OopifProcessPoolBridge {
             state.port_in_transit.remove(&pid);
             state.port_owners.insert(pid, new_owner_fid);
             if let Some(q) = state.port_queues.remove(&pid) {
-                for (payload_json, transferred_port_ids) in q {
+                let sender_peer_id = state.port_peers.get(&pid).copied().unwrap_or(0);
+                for (payload_json, transferred_port_ids, transferred_port_peers) in q {
                     out.push((
                         new_owner_fid,
                         WireCrossProcessMessage::PortMessage {
-                            port_id: entangled_peer(pid),
+                            port_id: sender_peer_id,
+                            peer_id: pid,
                             payload_json,
                             transferred_port_ids,
+                            transferred_port_peers,
                         },
                     ));
                 }
@@ -663,13 +673,21 @@ impl OopifProcessPoolBridge {
     }
 }
 
-fn mark_port_in_transit(state: &mut BridgeState, pid: u64, sender_fid: u64) {
+fn register_port_pair(state: &mut BridgeState, pid: u64, peer_id: u64) {
+    if pid != 0 && peer_id != 0 {
+        state.port_peers.entry(pid).or_insert(peer_id);
+        state.port_peers.entry(peer_id).or_insert(pid);
+    }
+}
+
+fn mark_port_in_transit(state: &mut BridgeState, pid: u64, peer_id: u64, sender_fid: u64) {
     if pid != 0 {
+        register_port_pair(state, pid, peer_id);
         state.port_owners.entry(pid).or_insert(sender_fid);
-        state
-            .port_owners
-            .entry(entangled_peer(pid))
-            .or_insert(sender_fid);
+        let resolved_peer = state.port_peers.get(&pid).copied().unwrap_or(peer_id);
+        if resolved_peer != 0 {
+            state.port_owners.entry(resolved_peer).or_insert(sender_fid);
+        }
         state.port_in_transit.insert(pid);
     }
 }

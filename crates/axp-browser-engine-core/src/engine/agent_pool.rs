@@ -32,12 +32,15 @@ pub(crate) enum CrossAgentMessage {
         target_origin: String,
         payload: SerializedValue,
         port_ids: Vec<u64>,
+        port_peers: Vec<u64>,
     },
     /// Cross-agent `MessagePort.postMessage` delivery.
     PortMessage {
         port_id: u64,
+        peer_id: u64,
         payload: SerializedValue,
         transferred_port_ids: Vec<u64>,
+        transferred_port_peers: Vec<u64>,
     },
     /// Cross-agent `location.href = url` or `location.replace(url)` navigation request.
     Navigate {

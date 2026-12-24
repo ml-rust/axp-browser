@@ -8,7 +8,7 @@ use crate::js::blob::BlobData;
 use crate::js::ecmar_rt::{arg, get_prop, js_str, js_undef};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 
-use super::channel::{is_message_port, prepare_port_for_cross_agent_transfer};
+use super::channel::{BufferedPortMessage, is_message_port, prepare_port_for_cross_agent_transfer};
 use super::structured_clone::{
     BrandKind, SNode, SStr, SVal, SerializedValue, call_h, clone_err, detect_error_kind,
     ensure_helpers, inspect_brand, is_non_cloneable_global, parse_transfer_list, read_array_extras,
@@ -16,12 +16,13 @@ use super::structured_clone::{
 };
 use super::structured_clone_direct::structured_clone_with_transfer;
 
-/// Serialized payload plus transferred `MessagePort` ids and any buffered messages drained
-/// from those ports in FIFO order.
+/// Serialized payload plus transferred `MessagePort` `(port_id, peer_id)` pairs
+/// and any buffered messages drained from those ports in FIFO order.
 pub(crate) struct CrossAgentSerialized {
     pub(crate) payload: SerializedValue,
     pub(crate) port_ids: Vec<u64>,
-    pub(crate) buffered_port_messages: Vec<(u64, SerializedValue, Vec<u64>)>,
+    pub(crate) port_peers: Vec<u64>,
+    pub(crate) buffered_port_messages: Vec<BufferedPortMessage>,
 }
 
 enum SerTarget {
@@ -440,11 +441,13 @@ fn serialize_for_transfer_inner(
         vm.detach_array_buffer(JsValue::from_handle(th))?;
     }
     let mut port_ids = Vec::with_capacity(transfers.ports.len());
+    let mut port_peers = Vec::with_capacity(transfers.ports.len());
     let mut buffered_port_messages = Vec::new();
     for ph in transfers.ports {
-        let (pid, mut buffered) = prepare_port_for_cross_agent_transfer(vm, ph)?;
+        let (pid, peer_id, mut buffered) = prepare_port_for_cross_agent_transfer(vm, ph)?;
         if pid != 0 {
             port_ids.push(pid);
+            port_peers.push(peer_id);
         }
         buffered_port_messages.append(&mut buffered);
     }
@@ -454,6 +457,7 @@ fn serialize_for_transfer_inner(
             nodes: ser.nodes,
         },
         port_ids,
+        port_peers,
         buffered_port_messages,
     })
 }

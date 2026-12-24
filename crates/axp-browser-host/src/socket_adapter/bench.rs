@@ -536,7 +536,7 @@ impl SocketPairAdapter {
             let tab_id = self.frame_tab_id(frame_id).await;
             let html = std::str::from_utf8(&item.body).unwrap_or("");
             let iframe_slot = item.iframe_slot.unwrap_or(0);
-            match Box::pin(bridge.route_and_commit_child(
+            match Box::pin(bridge.route_and_commit_child_with_placeholder(
                 tab_id,
                 frame_id,
                 iframe_slot,
@@ -545,27 +545,11 @@ impl SocketPairAdapter {
                 &item.raw_url,
                 &child_url,
                 html,
+                item,
             ))
             .await
             {
-                Ok(Some(binding)) => {
-                    // Single execution: send only a lightweight placeholder to the parent renderer.
-                    let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-                    let mut h = build_subresource_headers(item, frame_id);
-                    h.push(("content-type".to_owned(), "text/html".to_owned()));
-                    h.push((
-                        "x-axp-oopif-frame-id".to_owned(),
-                        binding.child_frame_id.to_string(),
-                    ));
-                    h.push(("x-axp-oopif-origin".to_owned(), binding.origin.clone()));
-                    h.push((
-                        "x-axp-oopif-slot".to_owned(),
-                        binding.iframe_slot.to_string(),
-                    ));
-                    let placeholder = b"<!doctype html><body></body>";
-                    let _ = self
-                        .push_subresource_with_headers(sid, 200, h, placeholder)
-                        .await;
+                Ok(Some(_binding)) => {
                     return true;
                 }
                 Ok(None) => {}
