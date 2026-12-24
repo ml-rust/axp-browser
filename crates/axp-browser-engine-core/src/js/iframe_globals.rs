@@ -338,10 +338,15 @@ const PATCHABLE_GLOBALS: &[&str] = &[
     "EventTarget",
     "addEventListener",
     "removeEventListener",
+    "onmessage",
+    "onload",
     "onerror",
     "onunhandledrejection",
     "Zone",
 ];
+
+const CHILD_EVENT_HANDLER_GLOBALS: &[&str] =
+    &["onmessage", "onload", "onerror", "onunhandledrejection"];
 
 pub(crate) fn is_fixed_child_prop(k: &str) -> bool {
     k.starts_with("__axp_")
@@ -434,13 +439,18 @@ fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<Cow<'static, str>> 
 
 fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> {
     let child_keys = collect_child_win_keys(vm, child_win);
+    let root_win =
+        crate::js::ecmar_rt::get_vm_data::<crate::js::dom_bridge::RootWindowRef>(vm).map(|r| r.0);
     let mut extra = Vec::with_capacity(child_keys.len() + PATCHABLE_GLOBALS.len());
     let mut seen_patchable = [false; PATCHABLE_GLOBALS.len()];
     for key in child_keys {
         if let Some(idx) = PATCHABLE_GLOBALS.iter().position(|&p| p == key.as_ref()) {
             seen_patchable[idx] = true;
         }
-        let prev = vm.get_global(&key).filter(|v| !v.is_undefined());
+        let prev = vm
+            .get_global(&key)
+            .or_else(|| root_win.and_then(|rw| get_prop(vm, rw, &key).ok()))
+            .filter(|v| !v.is_undefined());
         let child_val = get_prop(vm, child_win, &key).ok();
         if let Some(v) = child_val
             && prev != Some(v)
@@ -458,10 +468,19 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
     for (idx, &key) in PATCHABLE_GLOBALS.iter().enumerate() {
         if !seen_patchable[idx] {
             let prev = vm.get_global(key);
+            let pushed = if CHILD_EVENT_HANDLER_GLOBALS.contains(&key) {
+                let null_val = JsValue::null();
+                if prev != Some(null_val) {
+                    vm.set_global(key.to_owned(), null_val);
+                }
+                Some(null_val)
+            } else {
+                prev
+            };
             extra.push(ExtraGlobalEntry {
                 key: Cow::Borrowed(key),
                 prev,
-                pushed: prev,
+                pushed,
                 write_back: !is_fixed_child_prop(key),
                 is_decl: false,
             });

@@ -301,6 +301,7 @@ pub(crate) fn extract_top_level_decls(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let mut out = Vec::new();
     let (mut i, mut brace, mut paren, mut bracket) = (0usize, 0usize, 0usize, 0usize);
+    let (mut in_var_decl, mut expect_var_ident) = (false, false);
     while i < bytes.len() {
         skip_ws_and_comments(bytes, &mut i);
         let Some(&b) = bytes.get(i) else { break };
@@ -312,32 +313,56 @@ pub(crate) fn extract_top_level_decls(source: &str) -> Vec<String> {
             i = (i + 1).min(bytes.len());
             continue;
         }
+        let at_top = brace == 0 && paren == 0 && bracket == 0;
         match b {
             b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                if brace == 0 && paren == 0 && bracket == 0 {
+                    in_var_decl = false;
+                    expect_var_ident = false;
+                }
+            }
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
             b'[' => bracket += 1,
             b']' => bracket = bracket.saturating_sub(1),
+            b';' if at_top => {
+                in_var_decl = false;
+                expect_var_ident = false;
+            }
+            b',' if at_top && in_var_decl => {
+                expect_var_ident = true;
+            }
             _ if is_ident_start(b) => {
                 if let Some(word) = read_ident(bytes, &mut i) {
-                    if brace == 0
-                        && paren == 0
-                        && bracket == 0
-                        && matches!(
+                    if at_top {
+                        if matches!(
                             word.as_str(),
                             "var" | "let" | "const" | "function" | "class"
-                        )
-                    {
-                        skip_ws_and_comments(bytes, &mut i);
-                        if word == "function" && bytes.get(i) == Some(&b'*') {
-                            i += 1;
-                            skip_ws_and_comments(bytes, &mut i);
-                        }
-                        if let Some(name) = read_ident(bytes, &mut i)
-                            && !out.contains(&name)
-                        {
-                            out.push(name);
+                        ) {
+                            if matches!(word.as_str(), "var" | "let" | "const") {
+                                in_var_decl = true;
+                                expect_var_ident = true;
+                            } else {
+                                in_var_decl = false;
+                                expect_var_ident = false;
+                                skip_ws_and_comments(bytes, &mut i);
+                                if word == "function" && bytes.get(i) == Some(&b'*') {
+                                    i += 1;
+                                    skip_ws_and_comments(bytes, &mut i);
+                                }
+                                if let Some(name) = read_ident(bytes, &mut i)
+                                    && !out.contains(&name)
+                                {
+                                    out.push(name);
+                                }
+                            }
+                        } else if in_var_decl && expect_var_ident {
+                            if !out.contains(&word) {
+                                out.push(word);
+                            }
+                            expect_var_ident = false;
                         }
                     }
                     continue;

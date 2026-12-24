@@ -889,3 +889,114 @@ async fn kill_and_verify_child_crash(
         "parent iframe slot must render Site process crashed error document"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_isolation_t_site_multiple_same_other_origin_iframes() {
+    let child_html = r#"<!doctype html><title>C</title><body><i id=c>child</i><script>
+var id=location.search.slice(1),got=[],n=0;function R(k,f){var r;try{r=f()}catch(e){r=e.name}got.push(k+'='+r)}
+R('origin',()=>location.origin);R('ref',()=>document.referrer);R('ls',()=>{localStorage.setItem('cc','1');return localStorage.getItem('k')});R('cookie',()=>document.cookie);
+R('pdoc',()=>parent.document.title);R('pvar',()=>parent.secretVar);R('len',()=>parent.length);R('top===parent',()=>top===parent);R('fe',()=>window.frameElement);
+Array.prototype.push2=1;(0,eval)('var leaked=1');leaked2=2;
+onmessage=function(e){if(e.data&&e.data.ping!==undefined){e.source.postMessage({pong:e.data.ping,id:id,src:e.source===parent,org:e.origin,m:e.data.m instanceof Map},e.origin);if(e.ports[0]){e.ports[0].onmessage=x=>e.ports[0].postMessage('P'+x.data)}}};
+var raf=0;requestAnimationFrame(function(){raf++});
+fetch('/cookie').then(r=>r.text()).catch(e=>'ERR'+e).then(t=>{got.push('fetch='+t.slice(0,40));setTimeout(()=>{got.push('raf='+raf);got.push('w='+innerWidth);parent.postMessage({ready:id,got:got.join('; ')},'*')},50)});
+</script>"#;
+    let (origin_b, _pb, srv_b) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        match p {
+            "/t_child.html" => (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                child_html.to_owned(),
+            ),
+            "/cookie" => (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                "ok".to_owned(),
+            ),
+            _ => ("404 Not Found".to_owned(), vec![], "nf".to_owned()),
+        }
+    })
+    .await;
+    let ob = origin_b.clone();
+    let (origin_a, _pa, srv_a) = spawn_http_router_headers(move |path, _req| {
+        let p = path.split('?').next().unwrap_or("/");
+        if p == "/t_site.html" {
+            let body = format!(
+                r#"<!doctype html><title>PT</title><body><b id=secret>PRIVATE</b><script>
+var secretVar='SV',o=[],ready={{}},pong=[],port=[],loads=0;
+localStorage.setItem('k','LS');document.cookie='pc=1';
+function D(x){{if(document.getElementById('done'))return;var p=document.createElement('div');p.id='done';p.textContent=x;document.body.appendChild(p)}}
+var fr=['1','1','2'].map(i=>{{var f=document.createElement('iframe');f.onload=()=>loads++;f.src='{ob}/t_child.html?'+i;document.body.appendChild(f);return f}});
+var cnt=0;onmessage=function(e){{if(e.data.ready){{cnt++;var i=fr.findIndex(f=>f.contentWindow===e.source);o.push('ready '+i+' id='+e.data.ready+' org='+e.origin+' :: '+e.data.got);
+if(cnt==3){{fr.forEach((f,j)=>{{for(var q=0;q<20;q++)f.contentWindow.postMessage({{ping:q,m:new Map([[1,2]])}},'*');var c=new MessageChannel;c.port1.onmessage=m=>port.push(j+m.data);f.contentWindow.postMessage({{ping:99}},'*',[c.port2]);for(q=0;q<3;q++)c.port1.postMessage(q)}})}}}}
+if(e.data.pong!==undefined){{pong.push(fr.findIndex(f=>f.contentWindow===e.source)+':'+e.data.pong);if(pong.length==1)o.push('pong '+JSON.stringify(e.data))}}}};
+setTimeout(fin,8000);var iv=setInterval(()=>{{if(pong.length>=63&&port.length>=9)fin()}},50);
+function fin(){{clearInterval(iv);o.push('pongs='+pong.length+' order='+[0,1,2].map(i=>pong.filter(p=>p[0]==i).map(p=>p.slice(2)).join()==[...Array(20).keys(),99].join())+' ports='+port.sort().join());
+o.push('loads='+loads+' leaked='+typeof leaked+','+typeof leaked2+','+[].push2+' cw='+(()=>{{try{{return fr[0].contentWindow.document.title}}catch(e){{return e.name}}}})()+' cd='+fr[0].contentDocument+' len='+window.length+' ls='+localStorage.getItem('cc')+' ck='+document.cookie);D(o.join('\n'))}}
+</script>"#
+            );
+            (
+                "200 OK".to_owned(),
+                vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                body,
+            )
+        } else {
+            ("404 Not Found".to_owned(), vec![], "nf".to_owned())
+        }
+    })
+    .await;
+
+    assert_both_modes_check(&format!("{origin_a}/t_site.html"), 10, |mode, out| {
+        assert!(
+            out.contains("ready 0 id=1 ")
+                && out.contains("ready 1 id=1 ")
+                && out.contains("ready 2 id=2 "),
+            "{mode}: expected 3 isolated ready lines with ids 1,1,2, got:\n{out}"
+        );
+        assert!(
+            out.contains("top===parent=true"),
+            "{mode}: top===parent must be true, got:\n{out}"
+        );
+        assert!(
+            out.contains("fe=null"),
+            "{mode}: frameElement must be null, got:\n{out}"
+        );
+        assert!(
+            out.contains("pdoc=SecurityError"),
+            "{mode}: parent.document must throw SecurityError, got:\n{out}"
+        );
+        assert!(
+            out.contains("pvar=SecurityError"),
+            "{mode}: parent.secretVar must throw SecurityError, got:\n{out}"
+        );
+        assert!(
+            out.contains("len=3"),
+            "{mode}: parent.length must be 3, got:\n{out}"
+        );
+        assert!(
+            out.contains("pongs=63"),
+            "{mode}: expected pongs=63, got:\n{out}"
+        );
+        assert!(
+            out.contains("order=true,true,true"),
+            "{mode}: expected order=true,true,true, got:\n{out}"
+        );
+        assert!(
+            out.contains("ports=0P0,0P1,0P2,1P0,1P1,1P2,2P0,2P1,2P2"),
+            "{mode}: expected 9 ordered port replies, got:\n{out}"
+        );
+        assert!(
+            out.contains("loads=3"),
+            "{mode}: expected loads=3, got:\n{out}"
+        );
+        assert!(
+            out.contains("leaked=undefined,undefined,undefined"),
+            "{mode}: child globals leaked into parent, got:\n{out}"
+        );
+    })
+    .await;
+
+    srv_a.abort();
+    srv_b.abort();
+}

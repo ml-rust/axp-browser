@@ -236,6 +236,10 @@ pub(super) fn run_child_agent_initial_scripts(
         let before_ls = agent.local_storage.clone();
         let turn_state = take_agent_turn_state(agent, &parent_tree);
         let is_primary = spawned_new || child_frame_id == agent.primary_frame_id;
+        let primary_url = agent
+            .docs
+            .get(&agent.primary_frame_id)
+            .map(|d| d.url.clone());
         let (returned, outcome, err) = if is_primary {
             agent.actor.eval_document_scripts(
                 turn_state,
@@ -260,7 +264,7 @@ pub(super) fn run_child_agent_initial_scripts(
                 scripts,
                 module_entries,
                 child_limits,
-                Some(iframe_url.to_owned()),
+                primary_url.or_else(|| Some(iframe_url.to_owned())),
                 Arc::clone(fetch_cache),
                 module_sources,
                 import_map,

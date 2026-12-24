@@ -417,7 +417,12 @@ fn child_window_get_frame_element(
 ) -> EcmaResult<JsValue> {
     let h = require_same_origin_child_win(vm, this, "frameElement")?;
     let same_origin = with_bridge(vm, |st| {
-        st.is_same_origin_docs(Some(h.doc_id), h.parent_doc_id)
+        let parent_is_local = st
+            .frame_tree
+            .frame_id_for_doc(Some(h.doc_id))
+            .and_then(|fid| st.frame_tree.parent_of(fid))
+            .is_some_and(|pfid| st.frame_tree.is_local_frame(pfid));
+        parent_is_local && st.is_same_origin_docs(Some(h.doc_id), h.parent_doc_id)
     })?;
     if !same_origin {
         return Ok(js_null());

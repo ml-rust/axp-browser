@@ -312,6 +312,10 @@ fn deliver_post_message_to_child(
     let farbling_seed = frame.js_farbling_seed;
     let mut ls_snap = None;
     let forwarded = if let Some(agent) = frame.agent_pool.get_agent_mut(&key) {
+        let primary_url = agent
+            .docs
+            .get(&agent.primary_frame_id)
+            .map(|d| d.url.clone());
         let before_ls = agent.local_storage.clone();
         let turn_state = take_agent_turn_state(agent, &parent_tree);
         let (returned, outcome, err) = agent.actor.deliver_remote_message(
@@ -323,7 +327,7 @@ fn deliver_post_message_to_child(
             payload,
             port_ids,
             child_limits,
-            Some(child_url),
+            primary_url.or(Some(child_url)),
             Arc::clone(fetch_cache),
             module_sources,
             raf_mode,
