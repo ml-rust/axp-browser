@@ -130,6 +130,10 @@ pub enum Command {
         /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
         #[arg(long)]
         browser_headers: bool,
+        /// Measure `performance.now()` using the JS thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`).
+        #[cfg(feature = "bench-cpu-clock")]
+        #[arg(long)]
+        cpu_clock: bool,
     },
     /// Run as an out-of-process renderer child bound to an inherited IPC descriptor.
     RendererChild {
@@ -577,6 +581,8 @@ fn dispatch_render_cmd(command: Command) -> ExitCode {
             allow_degraded_sandbox,
             proxy,
             browser_headers,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock,
         } => crate::bench_url::run_bench_url(crate::bench_url::BenchUrlOptions {
             url,
             click,
@@ -587,6 +593,8 @@ fn dispatch_render_cmd(command: Command) -> ExitCode {
             allow_degraded_sandbox,
             proxy,
             browser_headers,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock,
         }),
         other => dispatch_media(other),
     }
@@ -1313,6 +1321,8 @@ mod tests {
                 allow_degraded_sandbox: false,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
+                #[cfg(feature = "bench-cpu-clock")]
+                cpu_clock: false,
             }
         );
 

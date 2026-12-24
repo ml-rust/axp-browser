@@ -1,5 +1,8 @@
 //! Monotonic `performance` API (`now`, `timeOrigin`, and User Timing marks/measures).
 
+#[cfg(feature = "bench-cpu-clock")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
@@ -10,6 +13,24 @@ use crate::js::ecmar_rt::{
 };
 
 const MAX_PERF_ENTRIES: usize = 1_024;
+
+#[cfg(feature = "bench-cpu-clock")]
+static CPU_CLOCK_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable thread CPU time (`CLOCK_THREAD_CPUTIME_ID`) for `performance.now()`.
+///
+/// When enabled, `performance.now()`, `performance.mark()`, and `performance.measure()`
+/// report the JS thread's CPU time in milliseconds relative to the baseline captured on
+/// that JS thread. Timers, `requestAnimationFrame`, and `Date.now()` remain unchanged.
+#[cfg(feature = "bench-cpu-clock")]
+pub fn set_performance_cpu_clock_enabled(enabled: bool) {
+    CPU_CLOCK_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[cfg(feature = "bench-cpu-clock")]
+fn is_cpu_clock_enabled() -> bool {
+    CPU_CLOCK_ENABLED.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Debug)]
 struct PerfEntry {
@@ -22,11 +43,22 @@ struct PerfEntry {
 #[derive(Default)]
 struct PerformanceStore {
     entries: Vec<PerfEntry>,
+    #[cfg(feature = "bench-cpu-clock")]
+    start_cpu_ns: Option<u64>,
 }
 
 /// Register `performance` on `window` and global scope.
 pub(crate) fn install_performance_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    set_vm_data(vm, PerformanceStore::default());
+    let store = PerformanceStore {
+        entries: Vec::new(),
+        #[cfg(feature = "bench-cpu-clock")]
+        start_cpu_ns: if is_cpu_clock_enabled() {
+            axp_browser_ipc::current_thread_cpu_time_ns()
+        } else {
+            None
+        },
+    };
+    set_vm_data(vm, store);
 
     let perf_obj = alloc_object(vm)?;
     define_accessor(
@@ -66,8 +98,26 @@ fn perf_get_time_origin(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaR
     Ok(js_num(origin))
 }
 
+#[cfg(feature = "bench-cpu-clock")]
+fn performance_now_ms(vm: &mut Vm) -> EcmaResult<f64> {
+    if is_cpu_clock_enabled()
+        && let Some(now) = axp_browser_ipc::current_thread_cpu_time_ns()
+    {
+        let store = get_vm_data_mut::<PerformanceStore>(vm)
+            .ok_or_else(|| type_error("performance store not initialized"))?;
+        let start = *store.start_cpu_ns.get_or_insert(now);
+        return Ok(now.saturating_sub(start) as f64 / 1_000_000.0);
+    }
+    with_bridge(vm, |state| state.elapsed_ms())
+}
+
+#[cfg(not(feature = "bench-cpu-clock"))]
+fn performance_now_ms(vm: &mut Vm) -> EcmaResult<f64> {
+    with_bridge(vm, |state| state.elapsed_ms())
+}
+
 fn perf_now(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let elapsed = with_bridge(vm, |state| state.elapsed_ms())?;
+    let elapsed = performance_now_ms(vm)?;
     Ok(js_num(elapsed))
 }
 
@@ -107,7 +157,7 @@ fn perf_mark(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let name = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "performance mark name")?;
-    let start_time = with_bridge(vm, |state| state.elapsed_ms())?;
+    let start_time = performance_now_ms(vm)?;
     let entry = PerfEntry {
         name,
         entry_type: "mark",
@@ -130,9 +180,9 @@ fn perf_measure(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     let end_time = match arg_opt_str(vm, args, 2) {
         Some(mark_name) => match find_mark_time(vm, &mark_name)? {
             Some(t) => t,
-            None => with_bridge(vm, |state| state.elapsed_ms())?,
+            None => performance_now_ms(vm)?,
         },
-        None => with_bridge(vm, |state| state.elapsed_ms())?,
+        None => performance_now_ms(vm)?,
     };
     let entry = PerfEntry {
         name,
@@ -459,5 +509,52 @@ mod tests {
         );
         assert_eq!(text_by_id(&dom_bench, "out"), "150000");
         assert_eq!(JsLimits::benchmark().raf_mode, RafMode::Faithful);
+    }
+
+    #[cfg(feature = "bench-cpu-clock")]
+    #[test]
+    fn cpu_clock_ignores_sleep_and_advances_on_busy_loop() {
+        use std::time::Duration;
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                super::set_performance_cpu_clock_enabled(false);
+            }
+        }
+
+        let _guard = ResetGuard;
+        super::set_performance_cpu_clock_enabled(true);
+
+        let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+        let mut realm = crate::js::FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        let limits = JsLimits::benchmark();
+
+        let eval_f64 = |realm: &mut crate::js::FrameJsRealm, dom: &mut SlabDom, expr: &str| {
+            let (_out, res) = realm.eval_script_with_value(dom, expr, limits, None, None, &cache);
+            let s = res.unwrap_or_else(|e| panic!("eval `{expr}` failed: {e:?}"));
+            s.parse::<f64>()
+                .unwrap_or_else(|e| panic!("parse `{s}` as f64 failed: {e}"))
+        };
+
+        let t0 = eval_f64(&mut realm, &mut dom, "performance.now()");
+        std::thread::sleep(Duration::from_millis(60));
+        let t1 = eval_f64(&mut realm, &mut dom, "performance.now()");
+        let sleep_delta = t1 - t0;
+        assert!(
+            sleep_delta >= 0.0 && sleep_delta < 20.0,
+            "expected sleep delta in [0, 20) ms, got {sleep_delta} (t0={t0}, t1={t1})"
+        );
+
+        let t2 = eval_f64(
+            &mut realm,
+            &mut dom,
+            "(function(){ let s = 0; for (let i = 0; i < 200000; i++) { s += i; } return s > 0 ? performance.now() : -1; })()",
+        );
+        assert!(
+            t2 > t1,
+            "expected busy JS loop to advance CPU clock monotonically (t1={t1}, t2={t2})"
+        );
     }
 }

@@ -2,6 +2,8 @@
 //! wire types shared between `axp-browser-host` and sandboxed renderers.
 
 mod codec;
+#[cfg(feature = "bench-cpu-clock")]
+mod cpu_clock;
 mod error;
 #[cfg(target_os = "linux")]
 mod font_slab;
@@ -29,6 +31,8 @@ pub use codec::{
     decode_checked_patch, decode_checked_request, decode_checked_response, encode_checked_patch,
     encode_checked_request, encode_checked_response,
 };
+#[cfg(feature = "bench-cpu-clock")]
+pub use cpu_clock::current_thread_cpu_time_ns;
 pub use error::IpcError;
 #[cfg(target_os = "linux")]
 pub use font_slab::{

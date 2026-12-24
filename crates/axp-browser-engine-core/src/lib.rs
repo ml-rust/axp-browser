@@ -67,6 +67,8 @@ pub use images::{
     DEFAULT_IMAGE_CACHE_BYTES, DecodedImage, DecodedImageCache, ImageDimensions, MAX_IMAGE_DIM,
     decode_image_rgba, probe_image_dimensions,
 };
+#[cfg(feature = "bench-cpu-clock")]
+pub use js::set_performance_cpu_clock_enabled;
 pub use js::{
     AutoplayDecision, AutoplayState, EcmarDomOutcome, EcmarEvalReport, FarblingSeed, FrameJsRealm,
     ImportMap, IsolatedWorldOutcome, JsEngineKind, JsLimits, JsPendingFetch, JsRunOutcome,

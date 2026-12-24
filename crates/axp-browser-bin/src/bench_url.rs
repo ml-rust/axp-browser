@@ -58,6 +58,9 @@ pub struct BenchUrlOptions {
     pub proxy: Option<String>,
     /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
     pub browser_headers: bool,
+    /// Measure `performance.now()` using the JS thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`).
+    #[cfg(feature = "bench-cpu-clock")]
+    pub cpu_clock: bool,
 }
 
 /// Run the `axp-browser bench-url` CLI subcommand.
@@ -99,6 +102,24 @@ pub fn run_bench_url(opts: BenchUrlOptions) -> ExitCode {
 
 /// Drive a benchmark URL through `SocketPairAdapter` in opt-in benchmark mode.
 pub async fn bench_url_async(opts: BenchUrlOptions) -> Result<BenchUrlReport, String> {
+    #[cfg(feature = "bench-cpu-clock")]
+    struct CpuClockGuard(bool);
+    #[cfg(feature = "bench-cpu-clock")]
+    impl Drop for CpuClockGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                axp_browser_engine_core::set_performance_cpu_clock_enabled(false);
+            }
+        }
+    }
+    #[cfg(feature = "bench-cpu-clock")]
+    let _cpu_clock_guard = {
+        if opts.cpu_clock {
+            axp_browser_engine_core::set_performance_cpu_clock_enabled(true);
+        }
+        CpuClockGuard(opts.cpu_clock)
+    };
+
     let started = Instant::now();
     let deadline = started + Duration::from_secs(opts.timeout_secs.max(1));
 
@@ -502,6 +523,8 @@ mod tests {
             allow_degraded_sandbox: false,
             proxy: None,
             browser_headers: false,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock: false,
         })
         .await
         .expect("bench_url start");
@@ -519,6 +542,8 @@ mod tests {
             allow_degraded_sandbox: false,
             proxy: None,
             browser_headers: false,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock: false,
         })
         .await
         .expect("bench_url redirect loop");

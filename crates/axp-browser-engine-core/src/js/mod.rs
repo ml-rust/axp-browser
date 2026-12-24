@@ -96,6 +96,8 @@ pub use modules::{
     ImportMap, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher,
     same_origin_or_cors,
 };
+#[cfg(feature = "bench-cpu-clock")]
+pub use performance::set_performance_cpu_clock_enabled;
 pub use realm::FrameJsRealm;
 pub(crate) use runtime::collect_script_items;
 #[cfg(test)]

@@ -73,6 +73,8 @@ pub(super) async fn run_bench_url_done(url: &str, timeout_secs: u64) -> String {
         allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
+        #[cfg(feature = "bench-cpu-clock")]
+        cpu_clock: false,
     })
     .await
     .unwrap_or_else(|e| panic!("bench-url failed for {url}: {e}"));

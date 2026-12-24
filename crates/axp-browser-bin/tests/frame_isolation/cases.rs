@@ -1181,6 +1181,8 @@ setTimeout(function(){
         allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
+        #[cfg(feature = "bench-cpu-clock")]
+        cpu_clock: false,
     })
     .await
     .expect("bench-url t_heap.html?obj");
@@ -1202,6 +1204,8 @@ setTimeout(function(){
         allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
+        #[cfg(feature = "bench-cpu-clock")]
+        cpu_clock: false,
     })
     .await
     .expect("bench-url oom.html");

@@ -55,6 +55,7 @@ sync = ["axp-browser-host/sync"]
 wasm = ["axp-browser-engine-core/wasm"]
 ecmar-jit = ["axp-browser-engine-core/ecmar-jit"]
 webrtc = ["axp-browser-present/webrtc"]
+bench-cpu-clock = ["axp-browser-engine-core/bench-cpu-clock"]
 
 [lints]
 workspace = true

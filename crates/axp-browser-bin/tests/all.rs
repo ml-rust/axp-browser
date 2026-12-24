@@ -5494,6 +5494,8 @@ async fn bench_mode_defer_script_click_and_tick_loop_updates_score() -> TestResu
         allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
+        #[cfg(feature = "bench-cpu-clock")]
+        cpu_clock: false,
     })
     .await?;
     assert_eq!(report.status, "ok");
