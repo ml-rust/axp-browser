@@ -83,7 +83,7 @@ pub(crate) fn devtools_studio_shots() -> Vec<ShowcaseShot> {
         ShowcaseShot {
             slug: "devtools-emulation",
             title: "DevTools Device Emulation",
-            alt: "Browsr DevTools Elements view with mobile device emulation frame and Computed styles",
+            alt: "Browsr DevTools single-view Device Toolbar and bezel-free mobile reflow canvas with Computed styles",
             fixture: FixtureKind::HeroEditorial,
             min_viewport_area_ratio: DEVTOOLS_MIN_VIEWPORT_RATIO,
             min_web_pane_fidelity: 0.0,

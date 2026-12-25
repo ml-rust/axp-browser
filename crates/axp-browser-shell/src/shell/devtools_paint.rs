@@ -9,7 +9,8 @@ use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::{VectorPainter, fill_rect, scale_rect, scale_u32};
 
-pub(crate) use crate::shell::devtools_styles::{draw_device_emulation_banner, draw_styles_pane};
+pub(crate) use crate::shell::devtools_emulation::draw_device_emulation_banner;
+pub(crate) use crate::shell::devtools_styles::draw_styles_pane;
 
 const DEVTOOLS_ROW_H: u32 = 20;
 const DOM_INDENT_STEP_PX: u32 = 10;

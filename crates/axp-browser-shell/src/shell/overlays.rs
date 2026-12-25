@@ -58,7 +58,17 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
                 height: layout.content.height.saturating_sub(dock.height),
             };
             let syn = syntax_colors(palette, accent);
-            draw_device_emulation_banner(buf, cw, ch, above, palette, accent, &syn, s);
+            draw_device_emulation_banner(
+                buf,
+                cw,
+                ch,
+                above,
+                &state.devtools,
+                palette,
+                accent,
+                &syn,
+                s,
+            );
         }
         draw_devtools_dock(
             buf,

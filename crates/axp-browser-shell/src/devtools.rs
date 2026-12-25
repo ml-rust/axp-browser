@@ -21,6 +21,12 @@ pub struct DevToolsState {
     pub console_drawer_open: bool,
     /// Whether the mobile device emulation frame is active over the page viewport.
     pub device_emulation: bool,
+    /// Whether device emulation displays side-by-side desktop and mobile comparison mode.
+    pub compare_split: bool,
+    /// Active network throttling preset label in the device emulation toolbar.
+    pub throttling: String,
+    /// Device emulation viewport zoom percentage.
+    pub zoom_percent: u16,
     /// Selected network request index opening the detail inspector drawer.
     pub selected_network_idx: Option<usize>,
     /// Active detail sub-tab inside the Network inspector (`0=Headers`, `1=Response`, `2=Timing`, `3=Initiator`).
@@ -53,6 +59,9 @@ impl Default for DevToolsState {
             dock: crate::devtools_suite::DevToolsDock::Bottom,
             console_drawer_open: false,
             device_emulation: false,
+            compare_split: false,
+            throttling: "No throttling".to_owned(),
+            zoom_percent: 100,
             selected_network_idx: None,
             network_detail_tab: 0,
             network_filter: "All".to_owned(),
