@@ -63,6 +63,17 @@ fn parse_response_init(vm: &mut Vm, init: Option<Handle>) -> (u16, Vec<(String, 
             headers = existing.headers.clone();
         } else if let Some(existing) = crate::js::web_std::extract_headers_entries(vm, hdr_h) {
             headers = existing;
+        } else {
+            let max_bytes = crate::js::dom_bridge::with_bridge(vm, |s| s.limits.max_string_bytes)
+                .unwrap_or(1024 * 1024);
+            let mut raw = Vec::new();
+            if crate::js::web_std::collect_pairs_from_object(vm, hdr_h, &mut raw, max_bytes).is_ok()
+            {
+                headers = raw
+                    .into_iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_owned()))
+                    .collect();
+            }
         }
     }
     (status, headers)

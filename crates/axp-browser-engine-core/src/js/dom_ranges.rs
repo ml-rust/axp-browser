@@ -289,8 +289,8 @@ pub(crate) fn element_append_child_impl(
 ) -> EcmaResult<JsValue> {
     let parent = require_live_handle(vm, this)?;
     let child_val = arg(args, 0);
-    let child = read_handle_from_value(vm, child_val)
-        .ok_or_else(|| type_error("appendChild requires a DOM element"))?;
+    let child = crate::js::focus_forms::resolve_node_handle(vm, child_val)
+        .ok_or_else(|| type_error("appendChild requires a DOM node"))?;
     let child = adopt_node_into_doc(vm, child_val, child, parent.doc_id)?;
     let outcome = with_doc_dom(vm, parent.doc_id, |state| {
         if state
@@ -363,13 +363,16 @@ pub(crate) fn element_insert_before_impl(
 ) -> EcmaResult<JsValue> {
     let parent = require_live_handle(vm, this)?;
     let new_child_val = arg(args, 0);
-    let new_child = read_handle_from_value(vm, new_child_val)
+    let new_child = crate::js::focus_forms::resolve_node_handle(vm, new_child_val)
         .ok_or_else(|| type_error("insertBefore requires a DOM node"))?;
     let ref_val = arg(args, 1);
     let ref_child = if ref_val.is_nullish() {
         None
     } else {
-        Some(require_live_handle(vm, ref_val)?)
+        Some(
+            crate::js::focus_forms::resolve_node_handle(vm, ref_val)
+                .ok_or_else(|| type_error("insertBefore refChild requires a DOM node"))?,
+        )
     };
 
     let new_child = adopt_node_into_doc(vm, new_child_val, new_child, parent.doc_id)?;
@@ -1023,5 +1026,37 @@ mod tests {
             "#,
         );
         assert_eq!(got, "true|InvalidNodeTypeError|InvalidNodeTypeError|true");
+    }
+
+    #[test]
+    fn range_compare_boundary_points_order_and_to_uint16() {
+        let got = eval_out(
+            r#"<!doctype html><html><body><div id="d">0123456789</div><div id="out"></div></body></html>"#,
+            r#"
+            var t = document.getElementById("d").firstChild;
+            var a = document.createRange();
+            var b = document.createRange();
+            a.setStart(t, 1); a.setEnd(t, 4);
+            b.setStart(t, 6); b.setEnd(t, 9);
+            var s2s = a.compareBoundaryPoints(Range.START_TO_START, b);
+            var s2e = a.compareBoundaryPoints(Range.START_TO_END, b);
+            var e2e = a.compareBoundaryPoints(Range.END_TO_END, b);
+            var e2s = a.compareBoundaryPoints(Range.END_TO_START, b);
+            var nanHow = a.compareBoundaryPoints(NaN, b);
+            var infHow = a.compareBoundaryPoints(Infinity, b);
+            var wrapHow = a.compareBoundaryPoints(65536, b);
+            var badErr = "";
+            try { a.compareBoundaryPoints(4, b); } catch (e) { badErr = e.name; }
+            var negErr = "";
+            try { a.compareBoundaryPoints(-1, b); } catch (e) { negErr = e.name; }
+            document.getElementById("out").textContent = [
+                s2s, s2e, e2e, e2s, nanHow, infHow, wrapHow, badErr, negErr
+            ].join("|");
+            "#,
+        );
+        assert_eq!(
+            got,
+            "-1|-1|-1|-1|-1|-1|-1|NotSupportedError|NotSupportedError"
+        );
     }
 }

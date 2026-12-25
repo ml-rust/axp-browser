@@ -170,7 +170,7 @@ pub(super) fn buffer_byte_len(vm: &Vm, val: JsValue) -> EcmaResult<usize> {
     }
 }
 
-pub(super) fn collect_pairs_from_object(
+pub(crate) fn collect_pairs_from_object(
     vm: &mut Vm,
     obj: Handle,
     out: &mut Vec<(String, String)>,

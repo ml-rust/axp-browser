@@ -215,6 +215,7 @@ pub(super) const REFLECT_TABLE: &[ReflectSpec] = &[
     ),
     en(&[], "inputMode", "inputmode", INPUT_MODE_KW, "", ""),
     b(&[], "inert", "inert"),
+    b(&[], "autofocus", "autofocus"),
     // --- Shared URL attributes ---
     u(&["form"], "action", "action", true),
     u(&["button", "input"], "formAction", "formaction", true),
@@ -520,13 +521,6 @@ pub(super) const REFLECT_TABLE: &[ReflectSpec] = &[
     },
     s(&["frameset"], "rows", "rows"),
     s(&["textarea"], "wrap", "wrap"),
-    b(
-        &[
-            "input", "button", "select", "textarea", "fieldset", "optgroup", "option",
-        ],
-        "autofocus",
-        "autofocus",
-    ),
     ReflectSpec {
         elements: &["progress"],
         prop: "max",
@@ -865,5 +859,21 @@ mod tests {
             out,
             "1|-42|IndexSizeError|12|IndexSizeError|2|1000|0|65534|2.5|2.5|0.75|1"
         );
+    }
+
+    #[test]
+    fn reflect_global_autofocus() {
+        let out = eval_js(
+            r#"
+            var div = document.createElement('div');
+            var a0 = div.autofocus;
+            div.autofocus = true;
+            var a1 = div.autofocus + ':' + div.getAttribute('autofocus');
+            div.autofocus = false;
+            var a2 = div.autofocus + ':' + div.getAttribute('autofocus');
+            [a0, a1, a2].join('|');
+            "#,
+        );
+        assert_eq!(out, "false|true:|false:null");
     }
 }

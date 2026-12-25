@@ -12,7 +12,7 @@ use crate::js::ecmar_rt::{
     alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_accessor,
     define_stateless_method, dom_exception, get_this_data, get_vm_data, install_host_data_object,
     js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root, range_error, set_prop,
-    set_vm_data, type_error,
+    set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -134,6 +134,7 @@ fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         ("add", class_list_add),
         ("remove", class_list_remove),
         ("toggle", class_list_toggle),
+        ("replace", class_list_replace),
         ("contains", class_list_contains),
         ("item", class_list_item),
         ("entries", class_list_entries),
@@ -240,12 +241,23 @@ pub(crate) fn element_get_class_list(
     Ok(JsValue::from_handle(obj))
 }
 
-fn validate_class_token(token: &str, max_bytes: usize) -> EcmaResult<()> {
+fn validate_class_token(vm: &mut Vm, token: &str, max_bytes: usize) -> EcmaResult<()> {
     check_string_limit(token, max_bytes, "class token")?;
-    if token.is_empty() || token.chars().any(|ch| ch.is_ascii_whitespace()) {
-        return Err(dom_exception(
+    if token.is_empty() {
+        return Err(throw_dom_exception(
+            vm,
             "SyntaxError",
-            "classList token must be non-empty without whitespace",
+            "The token provided must not be empty.",
+        ));
+    }
+    if token
+        .chars()
+        .any(|ch| matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r'))
+    {
+        return Err(throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "The token provided contains HTML space characters, which are not valid in tokens.",
         ));
     }
     Ok(())
@@ -350,7 +362,7 @@ fn class_list_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let mut total_bytes = 0usize;
     for (idx, _) in args.iter().enumerate() {
         let token = arg_str(vm, args, idx);
-        validate_class_token(&token, max_bytes)?;
+        validate_class_token(vm, &token, max_bytes)?;
         total_bytes = total_bytes.saturating_add(token.len()).saturating_add(1);
         if total_bytes > max_bytes {
             return Err(range_error("class attribute exceeded maximum length"));
@@ -414,7 +426,7 @@ fn class_list_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     let mut removals = Vec::with_capacity(args.len());
     for (idx, _) in args.iter().enumerate() {
         let token = arg_str(vm, args, idx);
-        validate_class_token(&token, max_bytes)?;
+        validate_class_token(vm, &token, max_bytes)?;
         removals.push(token);
     }
     let outcome = with_doc_dom(vm, handle.doc_id, |state| {
@@ -457,7 +469,7 @@ fn class_list_toggle(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     let attr = tl.attr;
     let token = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    validate_class_token(&token, max_bytes)?;
+    validate_class_token(vm, &token, max_bytes)?;
     let force = if arg(args, 1).is_undefined() {
         None
     } else {
@@ -513,6 +525,71 @@ fn class_list_toggle(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         record_attribute_mutation(vm, handle, attr);
     }
     Ok(js_bool(present))
+}
+
+fn class_list_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let tl = require_token_list_handle(vm, this)?;
+    let handle = tl.element;
+    let attr = tl.attr;
+    let old_token = arg_str(vm, args, 0);
+    let new_token = arg_str(vm, args, 1);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&old_token, max_bytes, "class token")?;
+    check_string_limit(&new_token, max_bytes, "class token")?;
+    if old_token.is_empty() || new_token.is_empty() {
+        return Err(throw_dom_exception(
+            vm,
+            "SyntaxError",
+            "The token provided must not be empty.",
+        ));
+    }
+    validate_class_token(vm, &old_token, max_bytes)?;
+    validate_class_token(vm, &new_token, max_bytes)?;
+    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
+        if handle.slot == state.dom.document_slot() {
+            return Err(ClassListError::Hierarchy(
+                "cannot mutate classList on document node",
+            ));
+        }
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return Ok((false, false));
+        };
+        let raw = node.attr(attr).unwrap_or("");
+        if !raw.split_ascii_whitespace().any(|t| t == old_token) {
+            return Ok((false, false));
+        }
+        let mut out = String::with_capacity(raw.len() + new_token.len());
+        let mut new_emitted = false;
+        for existing in raw.split_ascii_whitespace() {
+            let candidate = if existing == old_token {
+                new_token.as_str()
+            } else {
+                existing
+            };
+            if candidate == new_token {
+                if new_emitted {
+                    continue;
+                }
+                new_emitted = true;
+            }
+            push_joined_token(&mut out, candidate);
+        }
+        if out.len() > max_bytes {
+            return Err(ClassListError::Range(
+                "class attribute exceeded maximum length",
+            ));
+        }
+        if let Some(node) = state.dom.get_mut(handle.slot) {
+            check_and_set_token_attr(node, attr, out, max_bytes)?;
+            state.dom_mutated = true;
+        }
+        Ok((true, true))
+    })?;
+    let (replaced, changed) = outcome?;
+    if changed {
+        record_attribute_mutation(vm, handle, attr);
+    }
+    Ok(js_bool(replaced))
 }
 
 fn class_list_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -621,4 +698,52 @@ fn class_list_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         tokens,
         crate::js::ecmar_rt::ValueIterKind::Values,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn class_list_token_validation_and_replace() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="d" class="a b"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var d = document.getElementById("d");
+                var errName = function(fn) {
+                    try { fn(); return "ok"; } catch (e) { return e.name + ":" + (e instanceof DOMException); }
+                };
+                var emptyAdd = errName(function() { d.classList.add(""); });
+                var wsAdd = errName(function() { d.classList.add("a b"); });
+                var tabToggle = errName(function() { d.classList.toggle("x\ty"); });
+                var repEmptyBeforeWs = errName(function() { d.classList.replace("a b", ""); });
+                var repMissing = d.classList.replace("zzz", "c");
+                var repOk = d.classList.replace("a", "c");
+                var cls = d.className;
+                document.getElementById("out").textContent = [
+                    emptyAdd, wsAdd, tabToggle, repEmptyBeforeWs, repMissing, repOk, cls
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval classList validation");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "SyntaxError:true|InvalidCharacterError:true|InvalidCharacterError:true|SyntaxError:true|false|true|c b"
+        );
+    }
 }

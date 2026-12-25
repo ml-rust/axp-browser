@@ -72,6 +72,7 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         is_cdata,
         is_pi,
         is_comment,
+        is_doctype,
     ) = with_target_dom(vm, handle.doc_id, |dom, _, _| {
         dom.get_checked(handle.slot, handle.generation).map(|n| {
             let t = n.tag();
@@ -86,19 +87,22 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
                 matches!(n.kind, NodeKind::CDataSection(_)),
                 matches!(n.kind, NodeKind::ProcessingInstruction { .. }),
                 matches!(n.kind, NodeKind::Comment(_)),
+                t == Some("#doctype"),
             )
         })
     })
     .unwrap_or(None)
     .unwrap_or((
-        false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false,
     ));
     if is_shadow {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
 
     let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
-    let proto = if is_cdata {
+    let proto = if is_doctype {
+        iface_protos.and_then(|p| p.doc_type_proto)
+    } else if is_cdata {
         iface_protos.and_then(|p| p.cdata_section_proto.or(p.text_proto))
     } else if is_text {
         iface_protos.and_then(|p| p.text_proto)

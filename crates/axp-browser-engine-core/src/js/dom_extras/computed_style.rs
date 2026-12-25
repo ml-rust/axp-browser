@@ -344,7 +344,7 @@ fn resolve_layout_values(
     data: &mut ComputedStyleData,
 ) {
     let resolved =
-        crate::js::doc_layout_cache::compute_doc_layout(vm, handle.doc_id, |_dom, tree| {
+        crate::js::doc_layout_cache::compute_doc_layout(vm, handle.doc_id, |dom, tree| {
             let b = tree.get(handle.slot)?;
             let bw = style.border_width.max(0.0);
             let width = (style.width == Length::Auto).then(|| {
@@ -356,8 +356,24 @@ fn resolve_layout_values(
                 format_px((b.bounds.height - pad_y - 2.0 * bw).max(0.0))
             });
             let insets = (style.position != Position::Static).then(|| {
+                let is_rel_or_sticky =
+                    matches!(style.position, Position::Relative | Position::Sticky);
                 let (cb_x, cb_y, cb_w, cb_h) = if style.position == Position::Fixed {
                     (0.0, 0.0, env.viewport_width, env.viewport_height)
+                } else if is_rel_or_sticky
+                    && let Some(parent_slot) = dom
+                        .get(handle.slot)
+                        .map(|n| n.parent)
+                        .filter(|&p| p != NO_NODE)
+                    && let Some(parent_box) = tree.get(parent_slot)
+                {
+                    let p_bw = parent_box.border_width.max(0.0);
+                    (
+                        parent_box.bounds.x + p_bw,
+                        parent_box.bounds.y + p_bw,
+                        (parent_box.bounds.width - 2.0 * p_bw).max(0.0),
+                        (parent_box.bounds.height - 2.0 * p_bw).max(0.0),
+                    )
                 } else if let Some(op_slot) = b.offset_parent_slot
                     && let Some(op) = tree.get(op_slot)
                 {
@@ -371,23 +387,26 @@ fn resolve_layout_values(
                 } else {
                     (0.0, 0.0, env.viewport_width, env.viewport_height)
                 };
-                let resolve_auto = matches!(style.position, Position::Absolute | Position::Fixed);
-                [
-                    resolve_inset_side(style.top, cb_h, b.bounds.y - cb_y, resolve_auto),
-                    resolve_inset_side(
-                        style.right,
-                        cb_w,
-                        (cb_x + cb_w) - (b.bounds.x + b.bounds.width),
-                        resolve_auto,
-                    ),
-                    resolve_inset_side(
-                        style.bottom,
-                        cb_h,
-                        (cb_y + cb_h) - (b.bounds.y + b.bounds.height),
-                        resolve_auto,
-                    ),
-                    resolve_inset_side(style.left, cb_w, b.bounds.x - cb_x, resolve_auto),
-                ]
+                if is_rel_or_sticky {
+                    let (top, bottom) = resolve_relative_inset_pair(style.top, style.bottom, cb_h);
+                    let (left, right) = resolve_relative_inset_pair(style.left, style.right, cb_w);
+                    [top, right, bottom, left]
+                } else {
+                    [
+                        resolve_inset_side(style.top, cb_h, b.bounds.y - cb_y),
+                        resolve_inset_side(
+                            style.right,
+                            cb_w,
+                            (cb_x + cb_w) - (b.bounds.x + b.bounds.width),
+                        ),
+                        resolve_inset_side(
+                            style.bottom,
+                            cb_h,
+                            (cb_y + cb_h) - (b.bounds.y + b.bounds.height),
+                        ),
+                        resolve_inset_side(style.left, cb_w, b.bounds.x - cb_x),
+                    ]
+                }
             });
             Some((width, height, insets))
         });
@@ -407,14 +426,29 @@ fn resolve_layout_values(
     }
 }
 
-fn resolve_inset_side(len: Length, basis: f32, auto_px: f32, resolve_auto: bool) -> String {
+fn eval_inset_length(len: Length, basis: f32) -> Option<f32> {
     match len {
-        Length::Px(px) => format_px(px),
-        Length::Percent(pct) => format_px(basis * pct / 100.0),
-        Length::Calc { px, pct } => format_px(basis * pct / 100.0 + px),
-        Length::Auto if resolve_auto => format_px(auto_px),
-        Length::Auto => "auto".to_owned(),
+        Length::Px(px) => Some(px),
+        Length::Percent(pct) => Some(basis * pct / 100.0),
+        Length::Calc { px, pct } => Some(basis * pct / 100.0 + px),
+        Length::Auto => None,
     }
+}
+
+fn resolve_relative_inset_pair(first: Length, second: Length, basis: f32) -> (String, String) {
+    match (
+        eval_inset_length(first, basis),
+        eval_inset_length(second, basis),
+    ) {
+        (None, None) => ("0px".to_owned(), "0px".to_owned()),
+        (Some(a), None) => (format_px(a), format_px(-a)),
+        (None, Some(b)) => (format_px(-b), format_px(b)),
+        (Some(a), Some(_b)) => (format_px(a), format_px(-a)),
+    }
+}
+
+fn resolve_inset_side(len: Length, basis: f32, auto_px: f32) -> String {
+    format_px(eval_inset_length(len, basis).unwrap_or(auto_px))
 }
 
 fn apply_cache_update(vm: &mut Vm, update: CacheUpdate) {

@@ -162,7 +162,8 @@ fn el_set_data_or_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let val = to_dom_string(vm, arg(args, 0))?;
     check_string_limit(&val, max_bytes, "data")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
+    let new_len = val.encode_utf16().count();
+    let old_len = with_doc_dom(vm, handle.doc_id, |state| {
         if is_object_el(state, &handle) {
             if let Some(node) = state.dom.get_mut(handle.slot)
                 && node.generation == handle.generation
@@ -171,7 +172,7 @@ fn el_set_data_or_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
                 state.dom.bump_mutation_epoch();
                 state.dom_mutated = true;
             }
-            return;
+            return None;
         }
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
@@ -181,13 +182,19 @@ fn el_set_data_or_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
                 | NodeKind::CDataSection(s)
                 | NodeKind::Comment(s)
                 | NodeKind::ProcessingInstruction { data: s, .. } => {
+                    let prev = s.encode_utf16().count();
                     *s = val;
                     state.dom_mutated = true;
+                    return Some(prev);
                 }
                 _ => {}
             }
         }
+        None
     })?;
+    if let Some(old_count) = old_len {
+        super::notify_ranges_replace_data(vm, handle.doc_id, handle.slot, 0, old_count, new_len);
+    }
     Ok(js_undef())
 }
 

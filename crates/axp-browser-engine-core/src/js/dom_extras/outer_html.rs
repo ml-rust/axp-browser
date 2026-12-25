@@ -5,7 +5,7 @@ use ecmar::{EcmaResult, JsValue, Vm};
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
-use crate::js::ecmar_rt::{arg, dom_exception, js_str, js_undef, to_dom_string};
+use crate::js::ecmar_rt::{arg, arg_str, dom_exception, js_null, js_str, js_undef, to_dom_string};
 use crate::js::element::{ElementHandle, reclaim_unwrapped_subtrees, require_live_handle};
 use crate::js::iframe::with_doc_dom;
 use crate::js::web_apis::arg_str_cow;
@@ -196,6 +196,70 @@ pub(super) fn element_set_outer_text(
         Err(msg) => return Err(dom_exception("NoModificationAllowedError", msg)),
     };
     crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
+    Ok(js_undef())
+}
+
+pub(super) fn element_get_node_value(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        match &node.kind {
+            NodeKind::Text(s)
+            | NodeKind::CDataSection(s)
+            | NodeKind::Comment(s)
+            | NodeKind::ProcessingInstruction { data: s, .. } => Some(s.clone()),
+            _ => None,
+        }
+    })?;
+    match val {
+        Some(s) => js_str(vm, &s),
+        None => Ok(js_null()),
+    }
+}
+
+pub(super) fn element_set_node_value(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let val = arg_str(vm, args, 0);
+    check_string_limit(&val, max_bytes, "nodeValue")?;
+    let new_len = val.encode_utf16().count();
+    let old_len = with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            match &mut node.kind {
+                NodeKind::Text(s)
+                | NodeKind::CDataSection(s)
+                | NodeKind::Comment(s)
+                | NodeKind::ProcessingInstruction { data: s, .. } => {
+                    let prev = s.encode_utf16().count();
+                    *s = val;
+                    state.dom_mutated = true;
+                    return Some(prev);
+                }
+                _ => {}
+            }
+        }
+        None
+    })?;
+    if let Some(old_count) = old_len {
+        crate::js::focus_forms::notify_ranges_replace_data(
+            vm,
+            handle.doc_id,
+            handle.slot,
+            0,
+            old_count,
+            new_len,
+        );
+    }
     Ok(js_undef())
 }
 

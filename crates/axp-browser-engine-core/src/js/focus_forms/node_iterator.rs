@@ -589,7 +589,7 @@ mod tests {
             m2.httpEquiv = "content-type";
             httpOk = httpOk && m2.getAttribute("http-equiv") === "content-type";
             var dt = document.implementation.createDocumentType("foo", "", "");
-            var dtInit = dt.ownerDocument === null;
+            var dtInit = dt.ownerDocument === document;
             var d2 = document.implementation.createDocument(null, "foo", dt);
             var dtUpdated = dt.ownerDocument === d2;
             document.getElementById("out").textContent = [

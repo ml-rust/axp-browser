@@ -9,7 +9,7 @@ use crate::js::dom_ranges::{
     utf16_offset_to_byte,
 };
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_f64, define_readonly_prop, js_num, js_str, js_undef, throw_dom_exception,
+    arg, arg_bool, define_readonly_prop, js_num, js_str, js_undef, throw_dom_exception,
 };
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::focus_forms::range_live::{
@@ -18,6 +18,7 @@ use crate::js::focus_forms::range_live::{
 };
 use crate::js::focus_forms::range_spec::{
     compare_boundary_points_opt, is_doctype_slot, is_text_slot, resolve_node_handle, root_of_slot,
+    to_unsigned_short_arg,
 };
 use crate::js::iframe::with_doc_dom;
 
@@ -673,13 +674,8 @@ pub(crate) fn range_compare_boundary_points(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let how_raw = arg_f64(vm, args, 0).unwrap_or(f64::NAN);
-    let how = if how_raw.is_finite() {
-        how_raw.trunc() as i32
-    } else {
-        -1
-    };
-    if !(0..=3).contains(&how) {
+    let how = to_unsigned_short_arg(vm, args, 0);
+    if how > 3 {
         return Err(throw_dom_exception(
             vm,
             "NotSupportedError",
@@ -701,16 +697,16 @@ pub(crate) fn range_compare_boundary_points(
             (src_r.start_container, src_r.start_offset),
         ),
         1 => (
-            (this_r.start_container, this_r.start_offset),
-            (src_r.end_container, src_r.end_offset),
+            (this_r.end_container, this_r.end_offset),
+            (src_r.start_container, src_r.start_offset),
         ),
         2 => (
             (this_r.end_container, this_r.end_offset),
             (src_r.end_container, src_r.end_offset),
         ),
         _ => (
-            (this_r.end_container, this_r.end_offset),
-            (src_r.start_container, src_r.start_offset),
+            (this_r.start_container, this_r.start_offset),
+            (src_r.end_container, src_r.end_offset),
         ),
     };
     let (Some(a_h), Some(b_h)) = (a.0, b.0) else {

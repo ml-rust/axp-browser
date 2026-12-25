@@ -9,9 +9,9 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::dom_ranges::element_append_child_impl;
 use crate::js::ecmar_rt::{
-    StatelessMethodFn, alloc_array, alloc_object, arg, arg_str, define_method,
-    define_readonly_prop, define_stateless_accessor, define_stateless_method, dom_exception,
-    get_prop, js_null, js_num, js_str, js_undef, set_prop, type_error,
+    StatelessMethodFn, alloc_array, alloc_object, arg, define_method, define_readonly_prop,
+    define_stateless_accessor, define_stateless_method, dom_exception, get_prop, js_null, js_num,
+    js_str, js_undef, set_prop, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, reclaim_unwrapped_subtrees,
@@ -27,7 +27,9 @@ use super::node_ops::{
     el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
     el_insert_adjacent_text, el_is_equal_node, el_is_same_node,
 };
-use super::outer_html::element_is_hidden_or_detached;
+use super::outer_html::{
+    element_get_node_value, element_is_hidden_or_detached, element_set_node_value,
+};
 use super::style::element_get_style;
 use super::traversal::{
     el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
@@ -484,48 +486,6 @@ fn element_get_first_child(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
         Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
         None => Ok(js_null()),
     }
-}
-
-fn element_get_node_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        let node = state.dom.get_checked(handle.slot, handle.generation)?;
-        match &node.kind {
-            NodeKind::Text(s)
-            | NodeKind::CDataSection(s)
-            | NodeKind::Comment(s)
-            | NodeKind::ProcessingInstruction { data: s, .. } => Some(s.clone()),
-            _ => None,
-        }
-    })?;
-    match val {
-        Some(s) => js_str(vm, &s),
-        None => Ok(js_null()),
-    }
-}
-
-fn element_set_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let val = arg_str(vm, args, 0);
-    check_string_limit(&val, max_bytes, "nodeValue")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            match &mut node.kind {
-                NodeKind::Text(s)
-                | NodeKind::CDataSection(s)
-                | NodeKind::Comment(s)
-                | NodeKind::ProcessingInstruction { data: s, .. } => {
-                    *s = val;
-                    state.dom_mutated = true;
-                }
-                _ => {}
-            }
-        }
-    })?;
-    Ok(js_undef())
 }
 
 pub(crate) fn element_remove_child(

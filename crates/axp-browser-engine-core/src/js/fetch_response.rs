@@ -18,6 +18,8 @@ use crate::js::streams::{
     ReadableInner, build_readable_stream_obj, is_readable_stream_used, make_byte_readable_stream,
 };
 
+use super::fetch_form_data::build_form_data_value;
+
 /// Header list attached to a `Response.headers` object.
 #[derive(Clone)]
 pub(crate) struct FetchHeadersData {
@@ -60,6 +62,7 @@ enum BodyConsumerKind {
     ArrayBuffer,
     Blob { content_type: String },
     Bytes,
+    FormData { content_type: String },
 }
 
 struct PendingBodyConsumer {
@@ -272,6 +275,7 @@ fn attach_response_properties(
     define_method(vm, obj, "arrayBuffer", Box::new(resp_array_buffer))?;
     define_method(vm, obj, "blob", Box::new(resp_blob))?;
     define_method(vm, obj, "bytes", Box::new(resp_bytes))?;
+    define_method(vm, obj, "formData", Box::new(resp_form_data))?;
     define_method(vm, obj, "clone", Box::new(resp_clone))?;
     Ok(())
 }
@@ -465,6 +469,9 @@ fn build_body_value(
             let arr = alloc_uint8_array(vm, bytes.to_vec())?;
             Ok(Ok(JsValue::from_handle(arr)))
         }
+        BodyConsumerKind::FormData { content_type } => {
+            build_form_data_value(vm, content_type, bytes)
+        }
     }
 }
 
@@ -574,22 +581,29 @@ fn resp_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     consume_response_as(vm, this, BodyConsumerKind::ArrayBuffer)
 }
 
+fn extract_header_ct(vm: &Vm, this: JsValue, lower: bool) -> EcmaResult<String> {
+    let data = get_this_data::<FetchResponseData>(vm, this)
+        .ok_or_else(|| type_error("invalid Response receiver"))?;
+    let raw = data
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    Ok(if lower {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.to_owned()
+    })
+}
+
 fn resp_blob(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let content_type = {
-        let data = get_this_data::<FetchResponseData>(vm, this)
-            .ok_or_else(|| type_error("invalid Response receiver"))?;
-        data.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
-            .unwrap_or_default()
-    };
+    let content_type = extract_header_ct(vm, this, true)?;
     consume_response_as(vm, this, BodyConsumerKind::Blob { content_type })
 }
 
 fn build_blob_object(vm: &mut Vm, bytes: Vec<u8>, content_type: String) -> EcmaResult<Handle> {
-    let size = bytes.len() as f64;
-    let ct_prop = content_type.clone();
+    let (size, ct_prop) = (bytes.len() as f64, content_type.clone());
     let obj = install_host_data_object(
         vm,
         vm.object_proto(),
@@ -668,6 +682,11 @@ fn blob_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 
 fn resp_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     consume_response_as(vm, this, BodyConsumerKind::Bytes)
+}
+
+fn resp_form_data(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let content_type = extract_header_ct(vm, this, false)?;
+    consume_response_as(vm, this, BodyConsumerKind::FormData { content_type })
 }
 
 fn resp_clone(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -763,5 +782,44 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out.slot_index), "d800");
+    }
+
+    #[test]
+    fn response_form_data_parses_urlencoded_and_multipart() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const r1 = new Response('a=1&b=hello+world', {
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }
+            });
+            const mp = '--bnd\r\nContent-Disposition: form-data; name="k"\r\n\r\nval\r\n--bnd--\r\n';
+            const r2 = new Response(mp, {
+                headers: { 'Content-Type': 'multipart/form-data; boundary=bnd' }
+            });
+            const r3 = new Response('plain', { headers: { 'Content-Type': 'text/plain' } });
+            Promise.all([
+                r1.formData().then(fd => fd.get('a') + ':' + fd.get('b')),
+                r2.formData().then(fd => fd.get('k')),
+                r3.formData().then(() => 'NO_ERR', e => e.name)
+            ]).then(parts => {
+                document.getElementById('out').textContent = parts.join('|');
+            });
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "1:hello world|val|TypeError"
+        );
     }
 }

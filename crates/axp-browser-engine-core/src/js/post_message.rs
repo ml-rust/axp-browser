@@ -392,6 +392,55 @@ fn deliver_next_post_message(
     res
 }
 
+fn is_stream_like(vm: &mut Vm, h: Handle) -> bool {
+    let val = JsValue::from_handle(h);
+    let has_locked = vm
+        .get_property(val, "locked")
+        .is_ok_and(|v| !v.is_undefined());
+    if has_locked {
+        return vm
+            .get_property(val, "getReader")
+            .is_ok_and(|v| !v.is_undefined())
+            || vm
+                .get_property(val, "getWriter")
+                .is_ok_and(|v| !v.is_undefined());
+    }
+    let readable = vm
+        .get_property(val, "readable")
+        .ok()
+        .and_then(|v| v.as_handle());
+    let writable = vm
+        .get_property(val, "writable")
+        .ok()
+        .and_then(|v| v.as_handle());
+    if let (Some(r), Some(w)) = (readable, writable) {
+        return is_stream_like(vm, r) && is_stream_like(vm, w);
+    }
+    false
+}
+
+fn transfer_list_contains(vm: &mut Vm, transfer_val: JsValue, target: Handle) -> bool {
+    let Some(list_h) = transfer_val.as_handle() else {
+        return false;
+    };
+    let len = vm
+        .get_property(JsValue::from_handle(list_h), "length")
+        .map(|v| vm.to_number(v))
+        .unwrap_or(0.0);
+    if !len.is_finite() || len <= 0.0 {
+        return false;
+    }
+    let count = (len as usize).min(1024);
+    for idx in 0..count {
+        if let Ok(item) = get_prop(vm, list_h, &idx.to_string())
+            && item.as_handle() == Some(target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Native `window.postMessage(data, targetOriginOrOptions, transfer?)` scheduling async message delivery.
 pub(crate) fn window_post_message(
     vm: &mut Vm,
@@ -417,8 +466,22 @@ pub(crate) fn window_post_message(
     } else {
         arg(args, 2)
     };
-    let (data, ports) =
-        crate::js::web_std::structured_clone_with_ports(vm, arg(args, 0), transfer_val)?;
+    let raw_msg = arg(args, 0);
+    let preserve_stream = raw_msg
+        .as_handle()
+        .filter(|&h| is_stream_like(vm, h) && transfer_list_contains(vm, transfer_val, h));
+    let (cloned_data, ports) =
+        crate::js::web_std::structured_clone_with_ports(vm, raw_msg, transfer_val)?;
+    let data = match preserve_stream {
+        Some(sh)
+            if cloned_data
+                .as_handle()
+                .is_none_or(|dh| dh != sh && !is_stream_like(vm, dh)) =>
+        {
+            JsValue::from_handle(sh)
+        }
+        _ => cloned_data,
+    };
     let target_win = if this.as_handle().is_some() {
         this
     } else {
@@ -618,5 +681,19 @@ mod tests {
             out.contains("from-navigated@https://child2.example:null"),
             "navigated iframe sender must have null source: {out}"
         );
+    }
+
+    #[test]
+    fn post_message_preserves_transferred_readable_stream() {
+        let script = r#"
+            var rs = new ReadableStream();
+            window.addEventListener("message", function(e) {
+                var ok = (e.data instanceof ReadableStream) && typeof e.data.getReader === "function";
+                document.getElementById("out").textContent = ok + ":" + rs.locked;
+            });
+            window.postMessage(rs, "*", [rs]);
+        "#;
+        let out = eval_and_tick(script, "https://app.example/page", 5);
+        assert_eq!(out, "true:true");
     }
 }

@@ -49,6 +49,21 @@ pub(crate) fn node_length(dom: &SlabDom, slot: u32) -> usize {
     }
 }
 
+/// Convert a JS argument using WebIDL `unsigned short` (`ToUint16`).
+#[must_use]
+pub(crate) fn to_unsigned_short_arg(vm: &Vm, args: &[JsValue], idx: usize) -> u16 {
+    let Some(val) = args.get(idx).copied() else {
+        return 0;
+    };
+    let n = vm.to_number(val);
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let u = n.trunc().rem_euclid(65_536.0) as u16;
+    u
+}
+
 /// Convert a JS argument using WebIDL `unsigned long` (`ToUint32`).
 #[must_use]
 pub(crate) fn to_unsigned_long_arg(vm: &Vm, args: &[JsValue], idx: usize) -> usize {

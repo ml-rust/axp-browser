@@ -70,8 +70,20 @@ fn read_raw_and_resolved_href(
             return (None, None);
         };
         let trimmed = href.trim();
+        let base_from_dom = state
+            .dom
+            .iter_slots()
+            .find(|n| {
+                n.tag().is_some_and(|t| t.eq_ignore_ascii_case("base"))
+                    && state.dom.is_connected(n.slot_index)
+                    && n.attr("href").is_some()
+            })
+            .and_then(|n| n.attr("href"))
+            .map(str::to_owned);
         let parsed = Url::parse(trimmed).ok().or_else(|| {
-            let base = state.document_base_url_for(handle.doc_id)?;
+            let base = base_from_dom
+                .as_deref()
+                .or_else(|| state.document_base_url_for(handle.doc_id))?;
             Url::parse(base).ok()?.join(trimmed).ok()
         });
         (raw, parsed)
@@ -314,5 +326,35 @@ mod tests {
             .map(|n| empty_dom.text_content(n.slot_index))
             .unwrap_or_default();
         assert_eq!(empty_out, "string:");
+    }
+
+    #[test]
+    fn anchor_origin_returns_null_for_opaque_urls() {
+        let dom = eval_with_base(
+            "<html><body><div id='out'></div></body></html>",
+            Some("https://example.com/dir/page.html"),
+            r#"
+            const a1 = document.createElement('a');
+            a1.href = 'data:text/html,hi';
+            const a2 = document.createElement('a');
+            a2.href = 'about:blank';
+            const a3 = document.createElement('a');
+            a3.href = 'mailto:user@example.com';
+            const a4 = document.createElement('a');
+            a4.href = 'https://sub.example.com/x';
+            document.getElementById('out').textContent = [
+                a1.origin,
+                a2.origin,
+                a3.origin,
+                a4.origin
+            ].join('|');
+            "#,
+        );
+        let out = dom
+            .iter_slots()
+            .find(|n| n.attr("id") == Some("out"))
+            .map(|n| dom.text_content(n.slot_index))
+            .unwrap_or_default();
+        assert_eq!(out, "null|null|null|https://sub.example.com");
     }
 }

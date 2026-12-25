@@ -309,7 +309,8 @@ pub(crate) fn build_readable_stream_obj(
         inner.closed_resolve = Some(closed_res);
         inner.closed_reject = Some(closed_rej);
     }
-    let obj = install_host_data_object(vm, vm.object_proto(), ReadableData(Rc::clone(&state)))?;
+    let proto = super::helpers::readable_stream_proto(vm);
+    let obj = install_host_data_object(vm, proto, ReadableData(Rc::clone(&state)))?;
     if let Ok(mut inner) = state.try_borrow_mut() {
         inner.stream_handle = Some(obj);
     }

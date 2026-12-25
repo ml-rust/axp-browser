@@ -7,7 +7,7 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{build_document_object_for, check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef, range_error,
+    arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_str, js_undef, range_error,
     throw_dom_exception, type_error,
 };
 use crate::js::element::{
@@ -244,7 +244,28 @@ pub(crate) fn document_create_document_type(
             "invalid doctype name",
         ));
     }
-    let dt = crate::js::ecmar_rt::alloc_object(vm)?;
+    let doc_id = with_bridge(vm, |state| state.active_doc)?;
+    let attrs = vec![
+        ("name".to_owned(), name.clone()),
+        ("publicId".to_owned(), public_id.clone()),
+        ("systemId".to_owned(), system_id.clone()),
+    ];
+    let handle = with_doc_dom(vm, doc_id, |state| {
+        let slot = state.dom.alloc_slot(
+            NodeKind::Element {
+                tag: "#doctype".to_owned(),
+            },
+            attrs,
+        );
+        let generation = state.dom.get(slot).map_or(0, |n| n.generation);
+        state.dom_mutated = true;
+        ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }
+    })?;
+    let dt = make_element_object(handle, vm)?;
     let (name_val, pub_val, sys_val) = (
         js_str(vm, &name)?,
         js_str(vm, &public_id)?,
@@ -252,31 +273,18 @@ pub(crate) fn document_create_document_type(
     );
     for (k, v) in [
         ("name", name_val),
-        ("nodeName", name_val),
         ("publicId", pub_val),
         ("systemId", sys_val),
-        ("nodeType", js_num(10.0)),
         ("nodeValue", js_null()),
-        ("parentNode", js_null()),
-        ("parentElement", js_null()),
-        ("firstChild", js_null()),
-        ("lastChild", js_null()),
     ] {
         let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, k, v);
     }
-    let _ = crate::js::ecmar_rt::set_prop(vm, dt, "ownerDocument", js_null());
     let _ = crate::js::ecmar_rt::define_stateless_method(
         vm,
         dt,
-        "compareDocumentPosition",
-        el_compare_document_position,
+        "remove",
+        crate::js::element::element_remove,
     );
-    if let Some(proto_h) =
-        crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.doc_type_proto)
-        && let Some(mut obj) = vm.heap.obj_mut(dt)
-    {
-        obj.set_proto(Some(proto_h));
-    }
     Ok(JsValue::from_handle(dt))
 }
 
@@ -340,7 +348,12 @@ pub(crate) fn document_create_document(
     let doc = build_document_object_for(vm, Some(new_doc_id))?;
     let _ = crate::js::ecmar_rt::define_readonly_prop(vm, doc, "doctype", doctype_val);
     if let Some(dt_h) = doctype_val.as_handle() {
-        let _ = crate::js::ecmar_rt::set_prop(vm, dt_h, "ownerDocument", JsValue::from_handle(doc));
+        let _ = crate::js::ecmar_rt::define_readonly_prop(
+            vm,
+            dt_h,
+            "ownerDocument",
+            JsValue::from_handle(doc),
+        );
     }
     Ok(JsValue::from_handle(doc))
 }
@@ -955,5 +968,47 @@ mod tests {
             dom.text_content(out_slot.slot_index),
             "3:1,1:2mid3,3:4|true|true|true|SyntaxError|HierarchyRequestError|true"
         );
+    }
+
+    #[test]
+    fn create_document_type_is_slab_backed_and_appendable() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="box"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var dt = document.implementation.createDocumentType("svg", "-//W3C//DTD SVG 1.1//EN", "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd");
+                var meta = [
+                    dt instanceof DocumentType,
+                    dt.nodeType === 10,
+                    dt.nodeName === "svg",
+                    dt.name === "svg",
+                    dt.publicId === "-//W3C//DTD SVG 1.1//EN",
+                    dt.systemId === "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd",
+                    dt.ownerDocument === document,
+                    dt.parentNode === null
+                ].every(Boolean);
+                var box = document.getElementById("box");
+                box.appendChild(dt);
+                var appended = dt.parentNode === box && box.firstChild === dt;
+                dt.remove();
+                var removed = dt.parentNode === null && box.childNodes.length === 0;
+                document.getElementById("out").textContent = [meta, appended, removed].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval createDocumentType");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true|true|true");
     }
 }
