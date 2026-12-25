@@ -27,8 +27,8 @@ use super::media_query::current_media_env;
 
 const MAX_TOPOLOGY_HOPS: usize = 256;
 
-struct ComputedStyleData {
-    props: HashMap<String, String>,
+pub(super) struct ComputedStyleData {
+    pub(super) props: HashMap<String, String>,
     ordered_keys: Vec<String>,
 }
 
@@ -223,7 +223,10 @@ fn hash_style_topology(dom: &SlabDom) -> u64 {
     hasher.finish()
 }
 
-fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedStyleData {
+pub(super) fn resolve_computed_style_data(
+    vm: &mut Vm,
+    handle: &ElementHandle,
+) -> ComputedStyleData {
     let env = current_media_env(vm);
     let adopted = active_adopted_css_for_doc(vm, handle.doc_id);
     let adopted_hash = hash_adopted_styles(&adopted);

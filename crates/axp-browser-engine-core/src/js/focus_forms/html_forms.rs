@@ -283,7 +283,7 @@ fn is_listed_form_control(dom: &SlabDom, slot: u32) -> bool {
     }
 }
 
-fn collect_listed_form_controls(
+pub(crate) fn collect_listed_form_controls(
     dom: &SlabDom,
     form_slot: u32,
     doc_id: Option<u32>,

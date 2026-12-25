@@ -138,7 +138,7 @@ pub(super) fn alloc_array_buffer(vm: &mut Vm, data: Vec<u8>) -> EcmaResult<Handl
         })))
 }
 
-pub(super) fn alloc_typed_array(
+pub(crate) fn alloc_typed_array(
     vm: &mut Vm,
     kind: TypedArrayKind,
     data: Vec<u8>,

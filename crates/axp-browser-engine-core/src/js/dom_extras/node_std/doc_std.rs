@@ -171,7 +171,7 @@ fn clone_across_doms(
     Some(new_slot)
 }
 
-pub(super) fn is_real_element(slot: &NodeSlot) -> bool {
+pub(in crate::js::dom_extras) fn is_real_element(slot: &NodeSlot) -> bool {
     matches!(&slot.kind, NodeKind::Element { tag } if tag != "#doctype" && tag != "#fragment")
 }
 
@@ -469,7 +469,7 @@ fn doc_get_elements_by_tag_name_ns(
     Ok(JsValue::from_handle(alloc_html_collection(vm, vals)?))
 }
 
-fn alloc_detached_attr(
+pub(in crate::js::dom_extras) fn alloc_detached_attr(
     vm: &mut Vm,
     ns: Option<&str>,
     prefix: Option<&str>,

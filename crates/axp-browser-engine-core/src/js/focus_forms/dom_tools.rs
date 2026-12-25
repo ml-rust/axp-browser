@@ -26,6 +26,15 @@ pub(super) const MAX_WALKER_STEPS: usize = 65_536;
 pub(super) const MAX_ANCESTOR_HOPS: usize = 512;
 
 pub(super) const SHOW_ALL: u32 = 0xFFFF_FFFF;
+
+#[derive(Clone, Copy)]
+struct TreeWalkerProto(Handle);
+
+/// Record the global `TreeWalker.prototype` handle so created walkers inherit from it.
+pub(crate) fn set_tree_walker_proto(vm: &mut Vm, proto: Handle) {
+    pin_internal_gc_root(vm, proto);
+    set_vm_data(vm, TreeWalkerProto(proto));
+}
 const SHOW_ELEMENT: u32 = 0x1;
 const SHOW_TEXT: u32 = 0x4;
 const SHOW_PROCESSING_INSTRUCTION: u32 = 0x40;
@@ -489,9 +498,12 @@ pub(crate) fn document_create_tree_walker(
     } else {
         raw_filter
     };
+    let proto = get_vm_data::<TreeWalkerProto>(vm)
+        .map(|p| p.0)
+        .or_else(|| vm.object_proto());
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        proto,
         TreeWalkerState {
             root: root_handle.clone(),
             current: RefCell::new(root_handle),

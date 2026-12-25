@@ -108,9 +108,11 @@ pub(crate) fn install_cssom_and_geometry_apis(
     el_proto: Handle,
 ) -> EcmaResult<()> {
     ensure_adopted_gc_root(vm)?;
-    let (ctor, _) = vm.create_constructor(Box::new(|vm, _, _| {
+    let (ctor, proto) = vm.create_constructor(Box::new(|vm, _, _| {
         build_css_stylesheet(vm, Vec::new(), None).map(JsValue::from_handle)
     }))?;
+    pin_internal_gc_root(vm, proto);
+    set_vm_data(vm, CssStyleSheetProto(proto));
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "CSSStyleSheet", val)?;
     vm.set_global("CSSStyleSheet", val);
@@ -175,14 +177,20 @@ pub(super) fn ensure_adopted_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
+#[derive(Clone, Copy)]
+struct CssStyleSheetProto(Handle);
+
 pub(super) fn build_css_stylesheet(
     vm: &mut Vm,
     rules: Vec<String>,
     owner: Option<ElementHandle>,
 ) -> EcmaResult<Handle> {
+    let proto = get_vm_data::<CssStyleSheetProto>(vm)
+        .map(|p| p.0)
+        .or_else(|| vm.object_proto());
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        proto,
         CssStyleSheetData {
             rules,
             disabled: false,

@@ -13,6 +13,7 @@ mod node_ops;
 mod node_position;
 mod node_std;
 mod outer_html;
+mod std_members;
 mod style;
 mod traversal;
 mod window;
@@ -37,6 +38,7 @@ pub(crate) use node_ops::{
     node_normalize,
 };
 pub(crate) use node_std::install_std_node_protos;
+pub(crate) use std_members::install_std_members_apis;
 pub(crate) use style::{camel_to_kebab, evict_doc_style_proxies, set_style_prop};
 pub(crate) use traversal::{
     el_get_child_nodes, el_query_selector, el_query_selector_all, el_replace_child,

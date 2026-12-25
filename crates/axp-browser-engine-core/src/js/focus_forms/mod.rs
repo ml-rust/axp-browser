@@ -27,7 +27,7 @@ mod window_env;
 
 pub(crate) use animate::element_animate;
 pub(crate) use dialogs::{MAX_DIALOG_EVENTS, drain_vm_dialogs};
-pub(crate) use dom_tools::document_create_tree_walker;
+pub(crate) use dom_tools::{document_create_tree_walker, set_tree_walker_proto};
 pub(crate) use editing::{
     document_exec_command, document_query_command_enabled, document_query_command_supported,
 };
@@ -37,7 +37,11 @@ pub(crate) use focus::{evict_doc_focus, evict_doc_selection};
 pub(crate) use forms::evict_doc_form_control_state;
 #[cfg(test)]
 pub(crate) use forms::form_control_state_counts;
-pub(crate) use html_forms::install_document_named_access;
+pub(crate) use html_forms::{collect_listed_form_controls, install_document_named_access};
+pub(crate) use input_selection::{
+    get_input_selection, is_text_control_slot, node_value_string, set_input_selection, utf16_len,
+    utf16_to_byte,
+};
 pub(crate) use interaction::{
     doc_caret_position_from_point, doc_caret_range_from_point, doc_exit_fullscreen,
     doc_get_fullscreen_element,

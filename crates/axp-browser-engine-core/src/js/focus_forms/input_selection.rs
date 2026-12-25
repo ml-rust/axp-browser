@@ -53,11 +53,11 @@ pub(super) fn install_input_selection_apis(vm: &mut Vm, el_proto: Handle) -> Ecm
     Ok(())
 }
 
-pub(super) fn utf16_len(s: &str) -> usize {
+pub(crate) fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-pub(super) fn utf16_to_byte(s: &str, u16_pos: usize) -> usize {
+pub(crate) fn utf16_to_byte(s: &str, u16_pos: usize) -> usize {
     let mut u16_count = 0usize;
     for (byte_idx, ch) in s.char_indices() {
         if u16_count >= u16_pos {
@@ -68,7 +68,7 @@ pub(super) fn utf16_to_byte(s: &str, u16_pos: usize) -> usize {
     s.len()
 }
 
-pub(super) fn is_text_control_slot(dom: &SlabDom, slot: u32, generation: u32) -> bool {
+pub(crate) fn is_text_control_slot(dom: &SlabDom, slot: u32, generation: u32) -> bool {
     let Some(node) = dom.get_checked(slot, generation) else {
         return false;
     };
@@ -88,7 +88,7 @@ pub(super) fn is_text_control_slot(dom: &SlabDom, slot: u32, generation: u32) ->
     false
 }
 
-pub(super) fn is_editable_text_control(dom: &SlabDom, h: &ElementHandle) -> bool {
+pub(crate) fn is_editable_text_control(dom: &SlabDom, h: &ElementHandle) -> bool {
     if !is_text_control_slot(dom, h.slot, h.generation) {
         return false;
     }
@@ -96,14 +96,14 @@ pub(super) fn is_editable_text_control(dom: &SlabDom, h: &ElementHandle) -> bool
         .is_some_and(|n| !n.disabled && n.attr("readonly").is_none())
 }
 
-pub(super) fn node_value_string(dom: &SlabDom, h: &ElementHandle) -> String {
+pub(crate) fn node_value_string(dom: &SlabDom, h: &ElementHandle) -> String {
     dom.get_checked(h.slot, h.generation)
         .and_then(|n| n.value.as_deref().or_else(|| n.attr("value")))
         .unwrap_or_default()
         .to_owned()
 }
 
-pub(super) fn get_input_selection(
+pub(crate) fn get_input_selection(
     vm: &Vm,
     h: &ElementHandle,
     value_u16_len: usize,
@@ -117,7 +117,7 @@ pub(super) fn get_input_selection(
     (start, end)
 }
 
-pub(super) fn set_input_selection(
+pub(crate) fn set_input_selection(
     vm: &mut Vm,
     h: &ElementHandle,
     start: usize,
