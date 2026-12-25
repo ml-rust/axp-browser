@@ -663,6 +663,19 @@ fn non_ok_subresource_outcome(
     }
 }
 
+fn extract_script_cors_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut values = headers.iter().filter_map(|(k, v)| {
+        k.eq_ignore_ascii_case("access-control-allow-origin")
+            .then_some(v.trim())
+    });
+    match (values.next(), values.next()) {
+        (Some(acao), None) if !acao.is_empty() => {
+            vec![("access-control-allow-origin".to_owned(), acao.to_owned())]
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_fetched_subresource(
     request_id: Option<u64>,
@@ -686,6 +699,8 @@ fn finish_fetched_subresource(
             sanitize_fetch_response_headers(&headers, is_cross_origin, include_credentials),
             extract_raw_cache_headers(&headers),
         )
+    } else if kind == WireSubresourceKind::Script {
+        (extract_script_cors_headers(&headers), Vec::new())
     } else {
         (Vec::new(), Vec::new())
     };
@@ -2366,5 +2381,36 @@ mod tests {
             "server must not receive forged null-origin fetch"
         );
         server.abort();
+    }
+
+    #[test]
+    fn extract_script_cors_headers_forwards_single_acao_and_drops_duplicates() {
+        let single = vec![
+            (
+                "Content-Type".to_owned(),
+                "application/javascript".to_owned(),
+            ),
+            ("Access-Control-Allow-Origin".to_owned(), " * ".to_owned()),
+            ("Set-Cookie".to_owned(), "sid=secret".to_owned()),
+        ];
+        assert_eq!(
+            super::extract_script_cors_headers(&single),
+            vec![("access-control-allow-origin".to_owned(), "*".to_owned())]
+        );
+
+        let dup = vec![
+            ("Access-Control-Allow-Origin".to_owned(), "*".to_owned()),
+            (
+                "access-control-allow-origin".to_owned(),
+                "https://example.test".to_owned(),
+            ),
+        ];
+        assert!(super::extract_script_cors_headers(&dup).is_empty());
+
+        let none = vec![(
+            "Content-Type".to_owned(),
+            "application/javascript".to_owned(),
+        )];
+        assert!(super::extract_script_cors_headers(&none).is_empty());
     }
 }

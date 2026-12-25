@@ -212,8 +212,35 @@ pub(crate) fn execute_script_items(
         match item {
             ScriptItem::ImportMap(_) => {}
             ScriptItem::Classic(source) => {
-                vm.eval_source(source.strip_prefix('\u{FEFF}').unwrap_or(source))
-                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                let prev_script = shared.try_borrow_mut().ok().and_then(|mut guard| {
+                    let prev = guard.current_script;
+                    let found = guard.dom.iter_slots().find_map(|slot| {
+                        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+                            || slot.attr("src").is_some()
+                        {
+                            return None;
+                        }
+                        let ty = slot.attr("type").map(str::trim).unwrap_or("");
+                        if ty.eq_ignore_ascii_case("module") || ty.eq_ignore_ascii_case("importmap")
+                        {
+                            return None;
+                        }
+                        (guard.dom.text_content(slot.slot_index) == *source).then_some((
+                            None,
+                            slot.slot_index,
+                            slot.generation,
+                        ))
+                    });
+                    guard.current_script = found;
+                    prev
+                });
+                let eval_res = vm
+                    .eval_source(source.strip_prefix('\u{FEFF}').unwrap_or(source))
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()));
+                if let Ok(mut guard) = shared.try_borrow_mut() {
+                    guard.current_script = prev_script;
+                }
+                eval_res?;
                 *scripts_executed = scripts_executed.saturating_add(1);
                 drain_all_microtasks_watched(shared, vm, Some(watchdog))?;
             }

@@ -407,9 +407,34 @@ impl FrameJsRealm {
         script: &str,
         limits: JsLimits,
         base_url: Option<&str>,
+        storage: Option<StoragePair<'_>>,
+        fetch_cache: &FetchCacheMap,
+        drain_timers_and_raf: bool,
+    ) -> (JsRunOutcome, Result<String, CoreEngineError>) {
+        self.eval_script_with_value_opts_and_current(
+            dom,
+            script,
+            limits,
+            base_url,
+            storage,
+            fetch_cache,
+            drain_timers_and_raf,
+            None,
+        )
+    }
+
+    /// Evaluate `script` against `dom` with `document.currentScript` bound to `current_script`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_script_with_value_opts_and_current(
+        &mut self,
+        dom: &mut SlabDom,
+        script: &str,
+        limits: JsLimits,
+        base_url: Option<&str>,
         mut storage: Option<StoragePair<'_>>,
         fetch_cache: &FetchCacheMap,
         drain_timers_and_raf: bool,
+        current_script: Option<(u32, u32)>,
     ) -> (JsRunOutcome, Result<String, CoreEngineError>) {
         let watchdog = WatchdogTimer::new(limits);
         if let Err(err) = watchdog.check() {
@@ -441,6 +466,12 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
+        let prev_script = shared.try_borrow_mut().ok().and_then(|mut guard| {
+            let prev = guard.current_script;
+            guard.current_script =
+                current_script.map(|(slot, generation)| (None, slot, generation));
+            prev
+        });
         let turn_res = if drain_timers_and_raf {
             run_turn_with_watchdog(
                 shared,
@@ -452,6 +483,9 @@ impl FrameJsRealm {
         } else {
             run_turn_no_timers(shared, realm.vm_mut(), script, &watchdog)
         };
+        if let Ok(mut guard) = shared.try_borrow_mut() {
+            guard.current_script = prev_script;
+        }
         let outcome =
             match self.take_turn_outcome(dom, &mut storage, usize::from(turn_res.is_ok()), false) {
                 Ok(outcome) => outcome,

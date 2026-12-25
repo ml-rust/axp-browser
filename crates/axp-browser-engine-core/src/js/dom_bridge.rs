@@ -111,6 +111,8 @@ pub(crate) struct DomBridgeState {
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
     pub(crate) element_namespaces: HashMap<(Option<u32>, u32, u32), Option<String>>,
     pub(crate) active_doc: Option<u32>,
+    /// Active `<script>` element `(doc_id, slot, generation)` while executing a classic script.
+    pub(crate) current_script: Option<(Option<u32>, u32, u32)>,
     origin: Instant,
     time_origin_ms: f64,
 }
@@ -168,6 +170,7 @@ impl DomBridgeState {
             dom_indices: HashMap::new(),
             element_namespaces: HashMap::new(),
             active_doc: None,
+            current_script: None,
             origin: Instant::now(),
             time_origin_ms,
         }

@@ -387,6 +387,7 @@ impl CoreRenderer {
             module_sources: Arc::new(HashMap::new()),
             module_script_urls: prep.manifest.module_urls,
             pending_script_urls: prep.manifest.external_urls,
+            failed_script_urls: std::collections::HashSet::new(),
             pending_script_order: prep.pending_script_order,
             script_sources: HashMap::new(),
             import_map: Arc::new(prep.manifest.import_map),

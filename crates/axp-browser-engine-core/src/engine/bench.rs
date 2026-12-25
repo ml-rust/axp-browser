@@ -25,8 +25,9 @@ use super::frame_state::{
 };
 use super::renderer::CoreRenderer;
 pub(super) use super::script_manifest::{
-    MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, collect_inline_module_deps,
-    collect_ordered_scripts,
+    MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, build_paused_script_entries,
+    collect_inline_module_deps, collect_new_external_scripts, collect_ordered_scripts,
+    find_external_script_slot, find_inline_classic_script_slot, snapshot_external_script_slots,
 };
 use super::subresource_ingest::resolve_url_against_base;
 
@@ -78,21 +79,29 @@ pub(super) fn queue_module_static_imports(
         {
             continue;
         }
+        if frame.seen_subresource_urls.contains(&resolved) {
+            if idx < static_count && !frame.failed_script_urls.contains(&resolved) {
+                // Already queued/in-flight (e.g. via <link rel="modulepreload">):
+                // do not duplicate the network hint, but wait for it before evaluating.
+                frame.module_script_urls.insert(resolved.clone());
+                frame.pending_script_urls.insert(resolved);
+            }
+            continue;
+        }
         if frame.pending_tick_subresources.len() >= max_hints {
             break;
         }
-        if frame.seen_subresource_urls.insert(resolved.clone()) {
-            frame.module_script_urls.insert(resolved.clone());
-            if idx < static_count {
-                frame.pending_script_urls.insert(resolved.clone());
-            }
-            frame
-                .pending_tick_subresources
-                .push(WireSubresourceHint::get(
-                    WireSubresourceKind::Script,
-                    resolved,
-                ));
+        frame.seen_subresource_urls.insert(resolved.clone());
+        frame.module_script_urls.insert(resolved.clone());
+        if idx < static_count {
+            frame.pending_script_urls.insert(resolved.clone());
         }
+        frame
+            .pending_tick_subresources
+            .push(WireSubresourceHint::get(
+                WireSubresourceKind::Script,
+                resolved,
+            ));
     }
 }
 
@@ -470,15 +479,16 @@ fn run_ordered_script_phases(
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) {
-    let mut classic_phase = Vec::new();
-    let mut defer_phase = Vec::new();
+    let mut classic_items: Vec<(String, Option<(u32, u32)>)> = Vec::new();
+    let mut defer_items: Vec<(String, Option<(u32, u32)>)> = Vec::new();
     let mut module_phase = Vec::new();
 
     for entry in entries {
         match entry {
             PendingScriptEntry::ImportMap(_) => {}
             PendingScriptEntry::InlineClassic(src) => {
-                classic_phase.push(src.clone());
+                let slot = find_inline_classic_script_slot(&frame.dom, src);
+                classic_items.push((src.clone(), slot));
             }
             PendingScriptEntry::ExternalClassic {
                 raw_url,
@@ -493,10 +503,12 @@ fn run_ordered_script_phases(
                     .get(resolved_url)
                     .or_else(|| frame.script_sources.get(raw_url));
                 if let Some(code) = src {
+                    let slot =
+                        find_external_script_slot(&frame.dom, &frame.url, raw_url, resolved_url);
                     if matches!(entry, PendingScriptEntry::ExternalClassic { .. }) {
-                        classic_phase.push(code.clone());
+                        classic_items.push((code.clone(), slot));
                     } else {
-                        defer_phase.push(code.clone());
+                        defer_items.push((code.clone(), slot));
                     }
                 }
             }
@@ -519,19 +531,17 @@ fn run_ordered_script_phases(
         }
     }
 
-    let mut classic_scripts: Vec<String> = classic_phase.into_iter().chain(defer_phase).collect();
-    if classic_scripts.len() > 1 {
-        let combined = classic_scripts.join("\n;\n");
-        eval_classic_step(
-            frame,
-            &combined,
-            limits,
-            max_hints,
-            fetch_cache,
-            local_storage,
-        );
-    } else if let Some(src) = classic_scripts.pop() {
-        eval_classic_step(frame, &src, limits, max_hints, fetch_cache, local_storage);
+    if run_classic_entries_with_write_pause(
+        frame,
+        classic_items,
+        defer_items,
+        &module_phase,
+        limits,
+        max_hints,
+        fetch_cache,
+        local_storage,
+    ) {
+        return;
     }
     for (entry_url, source) in module_phase {
         eval_module_step(
@@ -547,9 +557,91 @@ fn run_ordered_script_phases(
     dispatch_lifecycle_step(frame, limits, max_hints, fetch_cache, local_storage);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_classic_entries_with_write_pause(
+    frame: &mut FrameState,
+    classic_items: Vec<(String, Option<(u32, u32)>)>,
+    defer_items: Vec<(String, Option<(u32, u32)>)>,
+    module_phase: &[(String, String)],
+    limits: JsLimits,
+    max_hints: usize,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+) -> bool {
+    let all_classic: Vec<(String, Option<(u32, u32)>, bool)> = classic_items
+        .into_iter()
+        .map(|(s, slot)| (s, slot, false))
+        .chain(defer_items.into_iter().map(|(s, slot)| (s, slot, true)))
+        .collect();
+    for idx in 0..all_classic.len() {
+        let before_scripts = snapshot_external_script_slots(&frame.dom);
+        let (ref src, slot, _) = all_classic[idx];
+        eval_classic_step(
+            frame,
+            src,
+            slot,
+            limits,
+            max_hints,
+            fetch_cache,
+            local_storage,
+        );
+        let added = collect_new_external_scripts(&frame.dom, &frame.url, &before_scripts);
+        if added.is_empty() {
+            continue;
+        }
+        let mut paused_entries = Vec::new();
+        let mut queued_any = false;
+        for (raw_url, resolved_url) in added {
+            if frame.script_sources.contains_key(&resolved_url)
+                || frame.script_sources.contains_key(&raw_url)
+            {
+                paused_entries.push(PendingScriptEntry::ExternalClassic {
+                    raw_url,
+                    resolved_url,
+                });
+                continue;
+            }
+            if frame.pending_tick_subresources.len() >= max_hints {
+                break;
+            }
+            if frame.seen_subresource_urls.insert(resolved_url.clone())
+                || frame.pending_script_urls.contains(&resolved_url)
+            {
+                if !frame.pending_script_urls.contains(&resolved_url) {
+                    frame
+                        .pending_tick_subresources
+                        .push(WireSubresourceHint::get(
+                            WireSubresourceKind::Script,
+                            resolved_url.clone(),
+                        ));
+                }
+                frame.pending_script_urls.insert(resolved_url.clone());
+                paused_entries.push(PendingScriptEntry::ExternalClassic {
+                    raw_url,
+                    resolved_url,
+                });
+                queued_any = true;
+            }
+        }
+        if !paused_entries.is_empty() && queued_any {
+            frame.pending_script_order = build_paused_script_entries(
+                &frame.dom,
+                &frame.url,
+                paused_entries,
+                &all_classic[idx + 1..],
+                module_phase,
+            );
+            frame.lifecycle_dispatched = false;
+            return true;
+        }
+    }
+    false
+}
+
 fn eval_classic_step(
     frame: &mut FrameState,
     source: &str,
+    current_script: Option<(u32, u32)>,
     limits: JsLimits,
     max_hints: usize,
     fetch_cache: &Arc<FetchCacheMap>,
@@ -565,9 +657,10 @@ fn eval_classic_step(
     let actor = frame
         .js_actor
         .get_or_insert_with(|| JsRealmActor::new(epoch));
-    let (returned, result) = actor.eval_script(
+    let (returned, result) = actor.eval_script_with_current(
         turn_state,
         source.to_owned(),
+        current_script,
         limits,
         Some(url),
         Arc::clone(fetch_cache),

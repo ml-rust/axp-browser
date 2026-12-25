@@ -197,3 +197,131 @@ fn is_classic_script_type(raw_type: &str) -> bool {
         || raw_type.eq_ignore_ascii_case("text/ecmascript")
         || raw_type.eq_ignore_ascii_case("application/ecmascript")
 }
+
+/// Find the DOM `(slot, generation)` matching an external `<script src="...">` element.
+pub(super) fn find_external_script_slot(
+    dom: &SlabDom,
+    base_url: &str,
+    raw_url: &str,
+    resolved_url: &str,
+) -> Option<(u32, u32)> {
+    dom.iter_slots().find_map(|slot| {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
+            return None;
+        }
+        let src = slot.attr("src")?.trim();
+        if src == raw_url || resolve_url_against_base(base_url, src) == resolved_url {
+            Some((slot.slot_index, slot.generation))
+        } else {
+            None
+        }
+    })
+}
+
+/// Find the DOM `(slot, generation)` matching an inline classic `<script>` element's text.
+pub(super) fn find_inline_classic_script_slot(dom: &SlabDom, source: &str) -> Option<(u32, u32)> {
+    dom.iter_slots().find_map(|slot| {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+            || slot.attr("src").is_some()
+        {
+            return None;
+        }
+        let ty = slot.attr("type").map(str::trim).unwrap_or("");
+        if ty.eq_ignore_ascii_case("module") || ty.eq_ignore_ascii_case("importmap") {
+            return None;
+        }
+        if dom.text_content(slot.slot_index) == source {
+            Some((slot.slot_index, slot.generation))
+        } else {
+            None
+        }
+    })
+}
+
+/// Snapshot all existing external `<script src="...">` element identities in `dom`.
+pub(super) fn snapshot_external_script_slots(dom: &SlabDom) -> HashSet<(u32, u32)> {
+    dom.iter_slots()
+        .filter(|slot| {
+            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+                && slot.attr("src").is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|slot| (slot.slot_index, slot.generation))
+        .collect()
+}
+
+/// Collect classic external `<script src="...">` elements inserted after `before`
+/// (e.g. via `document.write('<script src="...">')`).
+pub(super) fn collect_new_external_scripts(
+    dom: &SlabDom,
+    base_url: &str,
+    before: &HashSet<(u32, u32)>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for slot in dom.iter_slots() {
+        if before.contains(&(slot.slot_index, slot.generation)) {
+            continue;
+        }
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
+            continue;
+        }
+        let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
+        if !is_classic_script_type(raw_type) {
+            continue;
+        }
+        let Some(raw) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if raw
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            continue;
+        }
+        let resolved = resolve_url_against_base(base_url, raw);
+        out.push((raw.to_owned(), resolved));
+    }
+    out
+}
+
+/// Rebuild remaining unexecuted script entries after `document.write` inserted new scripts.
+pub(super) fn build_paused_script_entries(
+    dom: &SlabDom,
+    base_url: &str,
+    mut paused_entries: Vec<PendingScriptEntry>,
+    remaining_classic: &[(String, Option<(u32, u32)>, bool)],
+    module_phase: &[(String, String)],
+) -> Vec<PendingScriptEntry> {
+    for (rem_src, rem_slot, is_defer) in remaining_classic {
+        if let Some((s, g)) = *rem_slot
+            && let Some(node) = dom.get_checked(s, g)
+            && let Some(raw) = node.attr("src").map(str::trim).filter(|u| !u.is_empty())
+        {
+            let resolved = resolve_url_against_base(base_url, raw);
+            let entry = if *is_defer {
+                PendingScriptEntry::ExternalDefer {
+                    raw_url: raw.to_owned(),
+                    resolved_url: resolved,
+                }
+            } else {
+                PendingScriptEntry::ExternalClassic {
+                    raw_url: raw.to_owned(),
+                    resolved_url: resolved,
+                }
+            };
+            paused_entries.push(entry);
+        } else {
+            paused_entries.push(PendingScriptEntry::InlineClassic(rem_src.clone()));
+        }
+    }
+    for (mod_url, mod_src) in module_phase {
+        if mod_url == base_url {
+            paused_entries.push(PendingScriptEntry::InlineModule(mod_src.clone()));
+        } else {
+            paused_entries.push(PendingScriptEntry::ExternalModule {
+                raw_url: mod_url.clone(),
+                resolved_url: mod_url.clone(),
+            });
+        }
+    }
+    paused_entries
+}

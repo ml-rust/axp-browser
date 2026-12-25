@@ -659,6 +659,7 @@ fn build_child_frame_state(
         module_sources: Arc::new(HashMap::new()),
         module_script_urls: manifest.module_urls,
         pending_script_urls: manifest.external_urls,
+        failed_script_urls: std::collections::HashSet::new(),
         pending_script_order: manifest.entries,
         script_sources: HashMap::new(),
         import_map: Arc::new(manifest.import_map),

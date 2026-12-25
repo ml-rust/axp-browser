@@ -183,6 +183,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     Arc::make_mut(&mut frame.module_sources).clear();
     frame.module_script_urls = commit.module_script_urls;
     frame.pending_script_urls = commit.pending_script_urls;
+    frame.failed_script_urls.clear();
     frame.pending_script_order = commit.pending_script_order;
     frame.script_sources.clear();
     frame.import_map = commit.import_map;

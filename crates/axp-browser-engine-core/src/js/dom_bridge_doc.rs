@@ -138,6 +138,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         ("documentURI", document_get_base_uri),
         ("defaultView", document_get_default_view),
         ("referrer", document_get_referrer),
+        ("currentScript", document_get_current_script),
     ] {
         define_accessor(vm, doc_obj, name, Some(Box::new(getter)), None)?;
     }
@@ -247,6 +248,31 @@ fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     let doc_id = read_doc_id(vm, this);
     let found = with_target_dom(vm, doc_id, |dom, _, _| {
         find_body_slot_fast(dom).and_then(|slot| slot_to_handle(dom, slot, doc_id))
+    })?;
+    wrap_opt_element(vm, found)
+}
+
+fn document_get_current_script(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let found = with_bridge(vm, |state| {
+        let (active_doc, slot, generation) = state.current_script?;
+        if active_doc != doc_id {
+            return None;
+        }
+        let dom = match doc_id {
+            None => &state.dom,
+            Some(id) => &state.child_frames.get(&id)?.dom,
+        };
+        dom.get_checked(slot, generation)?;
+        Some(ElementHandle {
+            doc_id,
+            slot,
+            generation,
+        })
     })?;
     wrap_opt_element(vm, found)
 }

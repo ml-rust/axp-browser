@@ -66,6 +66,7 @@ pub(super) struct FrameState {
     pub(super) module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     pub(super) module_script_urls: HashSet<String>,
     pub(super) pending_script_urls: HashSet<String>,
+    pub(super) failed_script_urls: HashSet<String>,
     pub(super) pending_script_order: Vec<PendingScriptEntry>,
     pub(super) script_sources: HashMap<String, String>,
     pub(super) import_map: Arc<ImportMap>,
