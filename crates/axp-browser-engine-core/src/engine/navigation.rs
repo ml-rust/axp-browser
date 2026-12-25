@@ -190,6 +190,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.lifecycle_dispatched = commit.lifecycle_dispatched;
     frame.seen_subresource_urls = commit.seen_subresource_urls;
     frame.completed_script_slots.clear();
+    frame.executed_script_slots.clear();
     frame.pending_tick_subresources = commit.overflow_subresources;
     frame.pending_cancelled_fetch_ids.clear();
     frame.pending_cookie_writes.clear();

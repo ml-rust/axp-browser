@@ -15,7 +15,7 @@ use super::bench::is_tracked_script_url;
 use super::frame_state::{
     SubresourceKind, append_external_stylesheet, apply_script_to_frame_with_limits,
     classify_subresource, diff_local_storage, normalized_origin, parse_fetch_subresource_meta,
-    replay_document_scripts, target_frame_id,
+    replay_document_scripts, target_frame_id, wrap_stylesheet_media_query,
 };
 pub(super) use super::iframe_ingest::collect_iframe_missing_scripts;
 use super::iframe_ingest::{
@@ -269,7 +269,12 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return;
         };
-        append_external_stylesheet(&mut frame.dom, css);
+        let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
+        let wrapped_css = url_opt
+            .as_deref()
+            .and_then(|raw_url| wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css));
+        let effective_css = wrapped_css.as_deref().unwrap_or(css);
+        append_external_stylesheet(&mut frame.dom, effective_css);
         let interaction = frame.interaction_state();
         frame.styles = compute_styles_with_state(
             &frame.dom,
@@ -384,9 +389,40 @@ impl CoreRenderer {
             super::frame_state::schemeful_site(&frame.url),
             normalized_origin(&frame.url),
         );
+        let already_executed = if let Some(ref raw_url) = url_opt {
+            let resolved = resolve_url_against_base(&frame.url, raw_url);
+            let matching_slots: Vec<(u32, u32)> = frame
+                .dom
+                .iter_slots()
+                .filter_map(|slot| {
+                    if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+                        || !frame.dom.is_connected(slot.slot_index)
+                    {
+                        return None;
+                    }
+                    let src = slot.attr("src")?.trim();
+                    let slot_resolved = resolve_url_against_base(&frame.url, src);
+                    (slot_resolved == resolved || src == raw_url)
+                        .then_some((slot.slot_index, slot.generation))
+                })
+                .collect();
+            if !matching_slots.is_empty() {
+                let mut ran_new = false;
+                for pair in matching_slots {
+                    if frame.executed_script_slots.insert(pair) {
+                        ran_new = true;
+                    }
+                }
+                !ran_new
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let before_local_storage = local_storage.clone();
-        if !source.trim().is_empty() {
+        if !already_executed && !source.trim().is_empty() {
             let res = if is_dom_module_script {
                 super::iframe_ingest::eval_dynamic_module_script(
                     frame,
@@ -1439,5 +1475,182 @@ mod tests {
         };
         assert!(found);
         assert_eq!(text.as_deref(), Some("fallback-ok"));
+    }
+
+    #[test]
+    fn dynamic_create_element_script_executes_once_and_does_not_pause() {
+        let mut renderer = CoreRenderer::new();
+        renderer.set_bench_mode(true);
+        let html = r#"<!doctype html>
+<html><body>
+<div id="out">0</div>
+<script>
+window.COUNT = 0;
+var s = document.createElement('script');
+s.src = '/dyn.js';
+document.body.appendChild(s);
+</script>
+<script src="/after.js"></script>
+</body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        // /after.js arrives and runs without waiting for /dyn.js.
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/after.js".to_owned(),
+                ),
+            ],
+            body: br#"window.AFTER_RAN = true; document.getElementById('out').textContent = 'after:' + window.COUNT;"#.to_vec(),
+        });
+        assert!(
+            !renderer
+                .frames
+                .get(&frame_id)
+                .expect("frame")
+                .pending_script_urls
+                .contains("https://app.example.test/dyn.js"),
+            "createElement('script') must not pause parser-inserted scripts"
+        );
+        // /dyn.js arrives and executes exactly once.
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/dyn.js".to_owned(),
+                ),
+            ],
+            body: br#"window.COUNT += 1; document.getElementById('out').textContent = 'count:' + window.COUNT;"#.to_vec(),
+        });
+        // Redelivering the same script URL must not execute the same <script> element again.
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 3,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/dyn.js".to_owned(),
+                ),
+            ],
+            body: br#"window.COUNT += 1; document.getElementById('out').textContent = 'count:' + window.COUNT;"#.to_vec(),
+        });
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("count:1"));
+    }
+
+    #[test]
+    fn document_write_external_script_executes_once() {
+        let mut renderer = CoreRenderer::new();
+        renderer.set_bench_mode(true);
+        let html = r#"<!doctype html>
+<html><body>
+<div id="out">0</div>
+<script>window.COUNT = 0; document.write('<script src="/written.js"><\/script>');</script>
+<script src="/tail.js"></script>
+</body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/tail.js".to_owned(),
+                ),
+            ],
+            body: br#"document.getElementById('out').textContent = 'count:' + window.COUNT;"#
+                .to_vec(),
+        });
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/written.js".to_owned(),
+                ),
+            ],
+            body: br#"window.COUNT += 1;"#.to_vec(),
+        });
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("count:1"));
+    }
+
+    #[test]
+    fn print_media_stylesheet_does_not_hide_screen_content() {
+        let mut renderer = CoreRenderer::new();
+        renderer.set_bench_mode(true);
+        let html = r#"<!doctype html>
+<html><head>
+<link rel="stylesheet" media="print" href="/print.css">
+</head><body>
+<div id="sidebar" class="extra-services">Access Paper PDF</div>
+</body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "stylesheet".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/print.css".to_owned(),
+                ),
+            ],
+            body: br#".extra-services { display: none; }"#.to_vec(),
+        });
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "body")
+            .expect("query body")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert!(
+            text.as_deref().unwrap_or("").contains("Access Paper PDF"),
+            "print-only stylesheet must not hide screen text, got: {text:?}"
+        );
     }
 }

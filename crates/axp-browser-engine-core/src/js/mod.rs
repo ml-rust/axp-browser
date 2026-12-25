@@ -10,6 +10,7 @@ mod blob;
 mod class_list;
 mod cross_origin;
 mod crypto;
+mod css_api;
 mod cssom_sheet;
 mod data_url;
 mod dom_bridge;

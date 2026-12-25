@@ -169,6 +169,30 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Box::new(element_get_client_rects),
     )?;
     define_stateless_method(vm, proto, "append", element_append)?;
+    define_stateless_method(
+        vm,
+        proto,
+        "prepend",
+        crate::js::dom_constructors::node_prepend,
+    )?;
+    define_stateless_method(
+        vm,
+        proto,
+        "before",
+        crate::js::dom_constructors::char_data_before,
+    )?;
+    define_stateless_method(
+        vm,
+        proto,
+        "after",
+        crate::js::dom_constructors::char_data_after,
+    )?;
+    define_stateless_method(
+        vm,
+        proto,
+        "replaceWith",
+        crate::js::dom_constructors::char_data_replace_with,
+    )?;
     define_stateless_method(vm, proto, "removeChild", element_remove_child)?;
     define_method(
         vm,

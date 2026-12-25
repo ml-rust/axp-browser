@@ -562,6 +562,42 @@ pub(crate) fn window_dispatch_event(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    dispatch_lifecycle_target_event(vm, LifecycleTarget::Window, args)
+}
+
+/// Native `document.dispatchEvent(eventOrType)`.
+pub(crate) fn document_dispatch_event(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let first = arg(args, 0);
+    let event_name = match first.as_handle() {
+        Some(obj) => {
+            let type_val = get_prop(vm, obj, "type")?;
+            vm.format_value(type_val)
+        }
+        None => vm.format_value(first),
+    };
+    if is_document_lifecycle_event(&event_name) {
+        return dispatch_lifecycle_target_event(vm, LifecycleTarget::Document, args);
+    }
+    if let Some(handle) = document_element_handle(vm, this)? {
+        let target_obj = crate::js::element::make_element_object(handle, vm)?;
+        return crate::js::events::element_dispatch_event(
+            vm,
+            JsValue::from_handle(target_obj),
+            args,
+        );
+    }
+    dispatch_lifecycle_target_event(vm, LifecycleTarget::Document, args)
+}
+
+fn dispatch_lifecycle_target_event(
+    vm: &mut Vm,
+    target: LifecycleTarget,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let first = arg(args, 0);
     let (event_type, custom) = match first.as_handle() {
         Some(obj) => {
@@ -571,7 +607,7 @@ pub(crate) fn window_dispatch_event(
         }
         None => (vm.format_value(first), None),
     };
-    dispatch_to_target(vm, LifecycleTarget::Window, &event_type, custom)?;
+    dispatch_to_target(vm, target, &event_type, custom)?;
     Ok(js_bool(true))
 }
 

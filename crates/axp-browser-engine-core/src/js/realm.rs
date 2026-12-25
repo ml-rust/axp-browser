@@ -731,6 +731,7 @@ impl FrameJsRealm {
             cookie_writes: std::mem::take(&mut guard.pending_cookie_writes),
             outbound_agent_messages: std::mem::take(&mut guard.outbound_agent_messages),
             removed_frame_ids: std::mem::take(&mut guard.removed_frame_ids),
+            written_script_slots: std::mem::take(&mut guard.written_script_slots),
             missing_module_urls,
             default_prevented,
             canvas_frames,

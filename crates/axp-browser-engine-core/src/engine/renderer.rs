@@ -394,6 +394,7 @@ impl CoreRenderer {
             lifecycle_dispatched: !prep.manifest.has_external,
             seen_subresource_urls: prep.seen_subresource_urls,
             completed_script_slots: std::collections::HashSet::new(),
+            executed_script_slots: std::collections::HashSet::new(),
             pending_tick_subresources: prep.overflow_subresources,
             pending_cancelled_fetch_ids: Vec::new(),
             pending_cookie_writes: Vec::new(),

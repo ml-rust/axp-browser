@@ -4,7 +4,8 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::dom_constructors::{
-    NODE_TYPE_CONSTANTS, document_add_event_listener, document_remove_event_listener,
+    NODE_TYPE_CONSTANTS, document_add_event_listener, document_dispatch_event,
+    document_remove_event_listener, node_prepend,
 };
 use crate::js::dom_extras::{
     document_close, document_create_document, document_create_document_type,
@@ -166,7 +167,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 30] = [
+    let methods: [(&str, DocMethod); 33] = [
         ("appendChild", crate::js::element::element_append_child),
         ("insertBefore", dr::element_insert_before_impl),
         ("removeChild", ex::element_remove_child),
@@ -198,6 +199,9 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("elementFromPoint", document_element_from_point),
         ("addEventListener", document_add_event_listener),
         ("removeEventListener", document_remove_event_listener),
+        ("dispatchEvent", document_dispatch_event),
+        ("prepend", node_prepend),
+        ("append", crate::js::dom_extras::element_append),
         ("write", document_write),
         ("writeln", document_writeln),
         ("open", document_open),

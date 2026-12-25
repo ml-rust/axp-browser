@@ -15,7 +15,7 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
     let mut writer = InnerTextWriter::new();
     let mut stack = vec![Frame::Enter {
         idx: slot_index,
-        in_flex_or_grid: false,
+        in_flex_or_grid: (false, false),
     }];
     let mut visited = 0usize;
     let mut pre_depth = 0usize;
@@ -36,13 +36,20 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                 if is_skipped_node(slot, idx, styles) {
                     continue;
                 }
+                let node_hidden = styles
+                    .and_then(|map| map.get(&idx))
+                    .is_some_and(|s| s.visibility == Visibility::Hidden);
                 match &slot.kind {
                     NodeKind::Text(text) => {
-                        if in_flex_or_grid {
+                        let parent_hidden = in_flex_or_grid.1;
+                        if parent_hidden {
+                            continue;
+                        }
+                        if in_flex_or_grid.0 {
                             writer.inline_item_boundary();
                         }
                         writer.write_text(text, pre_depth > 0);
-                        if in_flex_or_grid {
+                        if in_flex_or_grid.0 {
                             writer.inline_item_boundary();
                         }
                     }
@@ -51,13 +58,15 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                         for &child in slot.children.iter().rev() {
                             stack.push(Frame::Enter {
                                 idx: child,
-                                in_flex_or_grid: false,
+                                in_flex_or_grid: (false, in_flex_or_grid.1),
                             });
                         }
                     }
                     NodeKind::Element { tag } => {
                         if tag.eq_ignore_ascii_case("br") {
-                            writer.break_line();
+                            if !node_hidden {
+                                writer.break_line();
+                            }
                             continue;
                         }
                         let style = styles.and_then(|map| map.get(&idx));
@@ -67,7 +76,7 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
 
                         if is_block {
                             writer.block_boundary();
-                        } else if in_flex_or_grid {
+                        } else if in_flex_or_grid.0 {
                             writer.inline_item_boundary();
                         }
 
@@ -78,13 +87,13 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                         stack.push(Frame::Exit {
                             is_block,
                             is_table_cell,
-                            in_flex_or_grid,
+                            in_flex_or_grid: in_flex_or_grid.0,
                             decrement_pre: is_pre,
                         });
                         for &child in slot.children.iter().rev() {
                             stack.push(Frame::Enter {
                                 idx: child,
-                                in_flex_or_grid: is_flex_or_grid,
+                                in_flex_or_grid: (is_flex_or_grid, node_hidden),
                             });
                         }
                     }
@@ -130,7 +139,7 @@ impl SlabDom {
 enum Frame {
     Enter {
         idx: u32,
-        in_flex_or_grid: bool,
+        in_flex_or_grid: (bool, bool),
     },
     Exit {
         is_block: bool,
@@ -242,7 +251,7 @@ fn is_skipped_node(slot: &NodeSlot, idx: u32, styles: Option<&StyleMap>) -> bool
             return true;
         }
         if let Some(style) = styles.and_then(|map| map.get(&idx))
-            && (style.display == Display::None || style.visibility == Visibility::Hidden)
+            && style.display == Display::None
         {
             return true;
         }

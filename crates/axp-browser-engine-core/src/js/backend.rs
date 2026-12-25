@@ -201,6 +201,8 @@ pub struct JsRunOutcome {
     pub(crate) idb_ops: Vec<WireIdbOp>,
     /// Outbound WebSocket/realtime commands emitted during this turn.
     pub(crate) realtime_commands: Vec<WireRealtimeCommand>,
+    /// Parser-blocking classic `<script src="...">` slots inserted by `document.write` this turn.
+    pub(crate) written_script_slots: Vec<(u32, u32)>,
 }
 
 /// Scheduling mode for draining `requestAnimationFrame` callbacks.

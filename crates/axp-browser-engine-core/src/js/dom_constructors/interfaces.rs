@@ -289,19 +289,61 @@ fn insert_relative_to(
     Ok(js_undef())
 }
 
-fn char_data_before(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn char_data_before(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     insert_relative_to(vm, &handle, args, false, false)
 }
 
-fn char_data_after(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn char_data_after(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     insert_relative_to(vm, &handle, args, true, false)
 }
 
-fn char_data_replace_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn char_data_replace_with(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     insert_relative_to(vm, &handle, args, false, true)
+}
+
+/// Insert `args` (nodes or strings) before the first child of `this`.
+pub(crate) fn node_prepend(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let parent = require_live_handle(vm, this)?;
+    let nodes = collect_arg_nodes(vm, parent.doc_id, args)?;
+    if nodes.is_empty() {
+        return Ok(js_undef());
+    }
+    with_doc_dom(vm, parent.doc_id, |state| {
+        let Some(first_child) = state
+            .dom
+            .get_checked(parent.slot, parent.generation)
+            .and_then(|n| n.children.first().copied())
+        else {
+            for child_slot in nodes {
+                let _ = state.dom.detach(child_slot);
+                let _ = state.dom.append_child(parent.slot, child_slot);
+            }
+            state.dom_mutated = true;
+            return;
+        };
+        for child_slot in nodes {
+            if child_slot == first_child || child_slot == parent.slot {
+                continue;
+            }
+            let _ = state.dom.detach(child_slot);
+            let _ = state
+                .dom
+                .insert_before(parent.slot, child_slot, first_child);
+        }
+        state.dom_mutated = true;
+    })?;
+    Ok(js_undef())
 }
 
 fn char_data_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -536,5 +578,44 @@ mod tests {
             text_by_id(&dom, "out"),
             "true|hello:5|world!:6|Aworld!B|AXB|true"
         );
+    }
+
+    #[test]
+    fn element_child_node_methods_css_api_and_document_dispatch_event() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="box"><span id="mid">M</span></div><div id="out"></div></body></html>"#,
+        );
+        let script = r#"
+            const box = document.getElementById('box');
+            const mid = document.getElementById('mid');
+            mid.before('B');
+            mid.after('A');
+            box.prepend('P');
+            const seq = box.textContent;
+            const rep = document.createElement('i');
+            rep.textContent = 'R';
+            mid.replaceWith(rep);
+            const afterRep = box.textContent;
+            let got = 'none';
+            document.addEventListener('custom-ev', (e) => { got = e.detail; });
+            const dispatched = document.dispatchEvent(new CustomEvent('custom-ev', { detail: 'ok' }));
+            const cssOk = typeof CSS === 'object'
+                && CSS.supports('display', 'grid') === true
+                && CSS.supports('(display: flex)') === true
+                && CSS.supports('display', 'bogus') === false
+                && CSS.escape('.a#b') === '\\.a\\#b';
+            document.getElementById('out').textContent =
+                [seq, afterRep, dispatched, got, cssOk].join('|');
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(text_by_id(&dom, "out"), "PBMA|PBRA|true|ok|true");
     }
 }

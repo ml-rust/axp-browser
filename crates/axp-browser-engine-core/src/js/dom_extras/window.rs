@@ -375,6 +375,33 @@ fn document_write_impl(
                 .dom
                 .parse_html_fragment_into(target_slot, "body", &html);
             state.created_elements = state.created_elements.saturating_add(nodes.len());
+            if doc_id.is_none() {
+                let mut stack = nodes;
+                let mut visited = 0usize;
+                while let Some(idx) = stack.pop() {
+                    if visited >= 4_096 {
+                        break;
+                    }
+                    let Some(slot) = state.dom.get(idx) else {
+                        continue;
+                    };
+                    visited = visited.saturating_add(1);
+                    if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
+                        if slot.attr("src").is_some_and(|s| !s.trim().is_empty())
+                            && slot.attr("async").is_none()
+                            && slot.attr("defer").is_none()
+                        {
+                            state
+                                .written_script_slots
+                                .push((slot.slot_index, slot.generation));
+                        }
+                        continue;
+                    }
+                    for &child in slot.children.iter().rev() {
+                        stack.push(child);
+                    }
+                }
+            }
         }
         state.dom_mutated = true;
     })?;

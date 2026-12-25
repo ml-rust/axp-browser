@@ -425,6 +425,7 @@ fn extract_script_outcome(
                 removed_frame_ids: std::mem::take(&mut guard.removed_frame_ids),
                 idb_ops: Vec::new(),
                 realtime_commands: Vec::new(),
+                written_script_slots: std::mem::take(&mut guard.written_script_slots),
             };
             let err = eval_res.err().or_else(|| watchdog.check().err());
             (outcome, err)

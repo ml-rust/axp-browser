@@ -106,6 +106,7 @@ pub(crate) struct DomBridgeState {
     pub(crate) pending_cookie_writes: Vec<(String, String)>,
     pub(crate) outbound_agent_messages: Vec<CrossAgentMessage>,
     pub(crate) removed_frame_ids: Vec<u64>,
+    pub(crate) written_script_slots: Vec<(u32, u32)>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(crate) frame_tree: EngineFrameTree,
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
@@ -165,6 +166,7 @@ impl DomBridgeState {
             pending_cookie_writes: Vec::new(),
             outbound_agent_messages: Vec::new(),
             removed_frame_ids: Vec::new(),
+            written_script_slots: Vec::new(),
             child_frames: HashMap::new(),
             frame_tree,
             dom_indices: HashMap::new(),
@@ -603,6 +605,7 @@ fn install_extended_web_apis(vm: &mut Vm, win: Handle, doc: Handle) -> EcmaResul
         crate::js::cssom_sheet::install_cssom_and_geometry_apis(vm, win, doc, p)?;
     }
     crate::js::streams::install_streams_apis(vm, win)?;
+    crate::js::css_api::install_css_api(vm, win)?;
     crate::js::web_modern::install_modern_web_apis(vm, win, doc)?;
     crate::js::webaudio::install_webaudio_apis(vm, win)
 }

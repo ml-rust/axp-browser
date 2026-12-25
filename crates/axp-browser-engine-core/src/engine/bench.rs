@@ -26,8 +26,8 @@ use super::frame_state::{
 use super::renderer::CoreRenderer;
 pub(super) use super::script_manifest::{
     MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, build_paused_script_entries,
-    collect_inline_module_deps, collect_new_external_scripts, collect_ordered_scripts,
-    find_external_script_slot, find_inline_classic_script_slot, snapshot_external_script_slots,
+    collect_inline_module_deps, collect_ordered_scripts, collect_written_external_scripts,
+    find_external_script_slot, find_inline_classic_script_slot,
 };
 use super::subresource_ingest::resolve_url_against_base;
 
@@ -491,7 +491,8 @@ fn run_ordered_script_phases(
         match entry {
             PendingScriptEntry::ImportMap(_) => {}
             PendingScriptEntry::InlineClassic(src) => {
-                let slot = find_inline_classic_script_slot(&frame.dom, src);
+                let slot =
+                    find_inline_classic_script_slot(&frame.dom, src, &frame.executed_script_slots);
                 classic_items.push((src.clone(), slot));
             }
             PendingScriptEntry::ExternalClassic {
@@ -507,12 +508,28 @@ fn run_ordered_script_phases(
                     .get(resolved_url)
                     .or_else(|| frame.script_sources.get(raw_url));
                 if let Some(code) = src {
-                    let slot =
-                        find_external_script_slot(&frame.dom, &frame.url, raw_url, resolved_url);
-                    if matches!(entry, PendingScriptEntry::ExternalClassic { .. }) {
-                        classic_items.push((code.clone(), slot));
-                    } else {
-                        defer_items.push((code.clone(), slot));
+                    let slot = find_external_script_slot(
+                        &frame.dom,
+                        &frame.url,
+                        raw_url,
+                        resolved_url,
+                        &frame.executed_script_slots,
+                    );
+                    if slot.is_some()
+                        || find_external_script_slot(
+                            &frame.dom,
+                            &frame.url,
+                            raw_url,
+                            resolved_url,
+                            &std::collections::HashSet::new(),
+                        )
+                        .is_none()
+                    {
+                        if matches!(entry, PendingScriptEntry::ExternalClassic { .. }) {
+                            classic_items.push((code.clone(), slot));
+                        } else {
+                            defer_items.push((code.clone(), slot));
+                        }
                     }
                 }
             }
@@ -578,9 +595,13 @@ fn run_classic_entries_with_write_pause(
         .chain(defer_items.into_iter().map(|(s, slot)| (s, slot, true)))
         .collect();
     for idx in 0..all_classic.len() {
-        let before_scripts = snapshot_external_script_slots(&frame.dom);
         let (ref src, slot, _) = all_classic[idx];
-        eval_classic_step(
+        if let Some(pair) = slot
+            && !frame.executed_script_slots.insert(pair)
+        {
+            continue;
+        }
+        let written_slots = eval_classic_step(
             frame,
             src,
             slot,
@@ -589,7 +610,12 @@ fn run_classic_entries_with_write_pause(
             fetch_cache,
             local_storage,
         );
-        let added = collect_new_external_scripts(&frame.dom, &frame.url, &before_scripts);
+        let added = collect_written_external_scripts(
+            &frame.dom,
+            &frame.url,
+            &written_slots,
+            &frame.executed_script_slots,
+        );
         if added.is_empty() {
             continue;
         }
@@ -634,6 +660,7 @@ fn run_classic_entries_with_write_pause(
                 paused_entries,
                 &all_classic[idx + 1..],
                 module_phase,
+                &frame.executed_script_slots,
             );
             frame.lifecycle_dispatched = false;
             return true;
@@ -650,7 +677,7 @@ fn eval_classic_step(
     max_hints: usize,
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
-) {
+) -> Vec<(u32, u32)> {
     let epoch = frame.document_epoch;
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
@@ -675,8 +702,14 @@ fn eval_classic_step(
     );
     restore_turn_state(frame, local_storage, returned);
     match result {
-        Ok(outcome) => finish_turn_outcome(frame, &outcome, max_hints),
-        Err(err) => frame.last_script_error = Some(err.to_string()),
+        Ok(outcome) => {
+            finish_turn_outcome(frame, &outcome, max_hints);
+            outcome.written_script_slots
+        }
+        Err(err) => {
+            frame.last_script_error = Some(err.to_string());
+            Vec::new()
+        }
     }
 }
 

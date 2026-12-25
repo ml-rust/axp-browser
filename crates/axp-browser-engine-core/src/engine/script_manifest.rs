@@ -198,32 +198,45 @@ fn is_classic_script_type(raw_type: &str) -> bool {
         || raw_type.eq_ignore_ascii_case("application/ecmascript")
 }
 
-/// Find the DOM `(slot, generation)` matching an external `<script src="...">` element.
+/// Find an unexecuted DOM `(slot, generation)` matching an external `<script src="...">` element.
 pub(super) fn find_external_script_slot(
     dom: &SlabDom,
     base_url: &str,
     raw_url: &str,
     resolved_url: &str,
+    completed: &HashSet<(u32, u32)>,
 ) -> Option<(u32, u32)> {
     dom.iter_slots().find_map(|slot| {
         if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
             return None;
         }
+        let pair = (slot.slot_index, slot.generation);
+        if completed.contains(&pair) {
+            return None;
+        }
         let src = slot.attr("src")?.trim();
         if src == raw_url || resolve_url_against_base(base_url, src) == resolved_url {
-            Some((slot.slot_index, slot.generation))
+            Some(pair)
         } else {
             None
         }
     })
 }
 
-/// Find the DOM `(slot, generation)` matching an inline classic `<script>` element's text.
-pub(super) fn find_inline_classic_script_slot(dom: &SlabDom, source: &str) -> Option<(u32, u32)> {
+/// Find an unexecuted DOM `(slot, generation)` matching an inline classic `<script>` element's text.
+pub(super) fn find_inline_classic_script_slot(
+    dom: &SlabDom,
+    source: &str,
+    completed: &HashSet<(u32, u32)>,
+) -> Option<(u32, u32)> {
     dom.iter_slots().find_map(|slot| {
         if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
             || slot.attr("src").is_some()
         {
+            return None;
+        }
+        let pair = (slot.slot_index, slot.generation);
+        if completed.contains(&pair) {
             return None;
         }
         let ty = slot.attr("type").map(str::trim).unwrap_or("");
@@ -231,37 +244,32 @@ pub(super) fn find_inline_classic_script_slot(dom: &SlabDom, source: &str) -> Op
             return None;
         }
         if dom.text_content(slot.slot_index) == source {
-            Some((slot.slot_index, slot.generation))
+            Some(pair)
         } else {
             None
         }
     })
 }
 
-/// Snapshot all existing external `<script src="...">` element identities in `dom`.
-pub(super) fn snapshot_external_script_slots(dom: &SlabDom) -> HashSet<(u32, u32)> {
-    dom.iter_slots()
-        .filter(|slot| {
-            slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
-                && slot.attr("src").is_some_and(|s| !s.trim().is_empty())
-        })
-        .map(|slot| (slot.slot_index, slot.generation))
-        .collect()
-}
-
-/// Collect classic external `<script src="...">` elements inserted after `before`
-/// (e.g. via `document.write('<script src="...">')`).
-pub(super) fn collect_new_external_scripts(
+/// Collect parser-blocking classic external `<script src="...">` elements inserted by `document.write`.
+pub(super) fn collect_written_external_scripts(
     dom: &SlabDom,
     base_url: &str,
-    before: &HashSet<(u32, u32)>,
+    written_slots: &[(u32, u32)],
+    completed: &HashSet<(u32, u32)>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for slot in dom.iter_slots() {
-        if before.contains(&(slot.slot_index, slot.generation)) {
+    for &(slot_index, generation) in written_slots {
+        if completed.contains(&(slot_index, generation)) {
             continue;
         }
+        let Some(slot) = dom.get_checked(slot_index, generation) else {
+            continue;
+        };
         if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
+            continue;
+        }
+        if slot.attr("async").is_some() || slot.attr("defer").is_some() {
             continue;
         }
         let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
@@ -290,8 +298,14 @@ pub(super) fn build_paused_script_entries(
     mut paused_entries: Vec<PendingScriptEntry>,
     remaining_classic: &[(String, Option<(u32, u32)>, bool)],
     module_phase: &[(String, String)],
+    completed: &HashSet<(u32, u32)>,
 ) -> Vec<PendingScriptEntry> {
     for (rem_src, rem_slot, is_defer) in remaining_classic {
+        if let Some(pair) = *rem_slot
+            && completed.contains(&pair)
+        {
+            continue;
+        }
         if let Some((s, g)) = *rem_slot
             && let Some(node) = dom.get_checked(s, g)
             && let Some(raw) = node.attr("src").map(str::trim).filter(|u| !u.is_empty())

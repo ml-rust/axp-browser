@@ -129,9 +129,10 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
 
 fn attach_shadow_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     type ShadowMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, ShadowMethod); 14] = [
+    let methods: [(&str, ShadowMethod); 15] = [
         ("appendChild", element_append_child),
         ("append", crate::js::dom_extras::element_append),
+        ("prepend", crate::js::dom_constructors::node_prepend),
         ("removeChild", crate::js::dom_extras::element_remove_child),
         (
             "insertBefore",
