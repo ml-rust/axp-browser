@@ -294,7 +294,6 @@ pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaR
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
-        private_bag: None,
     }))
 }
 

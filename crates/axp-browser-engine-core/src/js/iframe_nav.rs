@@ -182,7 +182,6 @@ pub(crate) fn wrap_frame_window_proxy(
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
-        private_bag: None,
     }))?;
     if let (Some(doc_id), Some(g)) = (target_doc_id, generation)
         && let Some(store) = child_window_store_mut(vm)
@@ -429,7 +428,6 @@ fn wrap_frame_fn_proxy(
             handler: JsValue::from_handle(fn_handler),
             revoked: false,
             callable: true,
-            private_bag: None,
         },
     ))?))
 }
@@ -755,7 +753,6 @@ fn wrap_instance_if_object(
             handler: JsValue::from_handle(handler),
             revoked: false,
             callable: false,
-            private_bag: None,
         },
     ))?))
 }
@@ -778,7 +775,6 @@ fn frame_instance_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             handler: JsValue::from_handle(fn_handler),
             revoked: false,
             callable: true,
-            private_bag: None,
         },
     ))?))
 }

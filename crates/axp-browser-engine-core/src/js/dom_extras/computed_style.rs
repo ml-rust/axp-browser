@@ -119,7 +119,6 @@ pub(super) fn window_get_computed_style(
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
-        private_bag: None,
     }))?;
     Ok(JsValue::from_handle(proxy))
 }

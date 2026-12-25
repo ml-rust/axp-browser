@@ -149,7 +149,6 @@ pub(crate) fn get_or_create_remote_window(vm: &mut Vm, frame_id: u64) -> EcmaRes
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
-        private_bag: None,
     }))?;
     if let Some(cache) = vm.host_data_mut::<RemoteWindowCache>(cache_root) {
         cache.proxies.insert(frame_id, proxy);
@@ -556,7 +555,6 @@ fn make_remote_location_proxy(vm: &mut Vm, frame_id: u64) -> EcmaResult<JsValue>
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
-        private_bag: None,
     }))?;
     Ok(JsValue::from_handle(proxy))
 }

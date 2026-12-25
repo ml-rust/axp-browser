@@ -113,7 +113,6 @@ fn build_named_node_map(
         handler: JsValue::from_handle(shared.handler),
         revoked: false,
         callable: false,
-        private_bag: None,
     }))?;
     Ok(JsValue::from_handle(proxy))
 }
