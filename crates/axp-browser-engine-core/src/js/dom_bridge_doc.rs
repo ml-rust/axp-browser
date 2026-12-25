@@ -11,7 +11,7 @@ use crate::js::dom_extras::{
     document_close, document_create_document, document_create_document_type,
     document_create_element_ns, document_create_html_document, document_element_from_point,
     document_get_document_element, document_get_elements_by_class_name,
-    document_get_elements_by_tag_name, document_get_head, document_get_title, document_open,
+    document_get_elements_by_name, document_get_elements_by_tag_name, document_get_head, document_get_title, document_open,
     document_set_title, document_write, document_writeln,
 };
 use crate::js::ecmar_rt::{
@@ -150,7 +150,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 39] = [
+    let methods: [(&str, DocMethod); 40] = [
         ("appendChild", crate::js::element::element_append_child),
         ("insertBefore", dr::element_insert_before_impl),
         ("removeChild", ex::element_remove_child),
@@ -163,6 +163,7 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
             "getElementsByClassName",
             document_get_elements_by_class_name,
         ),
+        ("getElementsByName", document_get_elements_by_name),
         ("querySelector", document_query_selector),
         ("querySelectorAll", document_query_selector_all),
         ("createElement", document_create_element),

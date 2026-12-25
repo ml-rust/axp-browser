@@ -147,6 +147,32 @@ pub(crate) fn document_get_elements_by_class_name(
     handles_to_js_array(vm, handles)
 }
 
+/// Implementation of `document.getElementsByName(name)`.
+pub(crate) fn document_get_elements_by_name(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let name = arg_str_cow(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&name, max_bytes, "element name")?;
+    let handles = with_doc_dom(vm, doc_id, |state| {
+        find_all_matching(
+            &state.dom,
+            |slot| slot.attr("name") == Some(name.as_ref()),
+            MAX_QUERY_RESULTS,
+        )
+        .into_iter()
+        .map(|mut h| {
+            h.doc_id = doc_id;
+            h
+        })
+        .collect::<Vec<_>>()
+    })?;
+    handles_to_js_array(vm, handles)
+}
+
 /// Implementation of `document.implementation.createHTMLDocument(title?)`.
 pub(crate) fn document_create_html_document(
     vm: &mut Vm,
@@ -774,5 +800,57 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "2|1|xy|ab|ab");
+    }
+
+    #[test]
+    fn get_elements_by_name_returns_matches_in_tree_order() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="d1" name="target"><input id="i1" name="target" /><span id="s1" name="TARGET"></span><p id="p1" name="other"></p></div><button id="b1" name="target"></button><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var hits = document.getElementsByName("target");
+                var order = [];
+                hits.forEach(function(el) { order.push(el.id); });
+                var iterIds = [];
+                for (var el of hits) { iterIds.push(el.id); }
+                var missing = document.getElementsByName("missing");
+                var empty = document.getElementsByName("");
+                var sub = document.implementation.createHTMLDocument("Sub");
+                var subEl = sub.createElement("input");
+                subEl.setAttribute("name", "target");
+                sub.body.appendChild(subEl);
+                var subHits = sub.getElementsByName("target");
+                document.getElementById("out").textContent = [
+                    hits.length,
+                    hits[0].id,
+                    hits.item(1).id,
+                    hits.item(2).id,
+                    hits.item(3) === null,
+                    order.join(","),
+                    iterIds.join(","),
+                    missing.length,
+                    empty.length,
+                    subHits.length
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval getElementsByName");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "3|d1|i1|b1|true|d1,i1,b1|d1,i1,b1|0|0|1"
+        );
     }
 }
