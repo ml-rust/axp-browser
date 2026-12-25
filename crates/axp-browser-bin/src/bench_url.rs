@@ -505,37 +505,63 @@ async fn drive_bench_session(
         .await;
     };
 
+    let (status, result) = wait_for_selector_loop(
+        adapter,
+        &mut frame_id,
+        &mut current_url,
+        wait_sel,
+        opts.numeric,
+        &mut st,
+    )
+    .await?;
+    finalize_report(
+        adapter,
+        frame_id,
+        &current_url,
+        status,
+        result,
+        &st,
+        opts,
+        #[cfg(feature = "site-replay")]
+        har_store,
+    )
+    .await
+}
+
+async fn wait_for_selector_loop(
+    adapter: &SocketPairAdapter,
+    frame_id: &mut u64,
+    current_url: &mut String,
+    wait_sel: &str,
+    numeric: bool,
+    st: &mut BenchState,
+) -> Result<(&'static str, Option<String>), String> {
+    let mut idle_error_ticks: u32 = 0;
     loop {
-        if let Some(text) = check_wait_selector(adapter, frame_id, wait_sel, opts.numeric).await? {
-            return finalize_report(
-                adapter,
-                frame_id,
-                &current_url,
-                "ok",
-                Some(text),
-                &st,
-                opts,
-                #[cfg(feature = "site-replay")]
-                har_store,
-            )
-            .await;
+        if let Some(text) = check_wait_selector(adapter, *frame_id, wait_sel, numeric).await? {
+            return Ok(("ok", Some(text)));
         }
         if Instant::now() >= st.deadline {
-            return finalize_report(
-                adapter,
-                frame_id,
-                &current_url,
-                "timeout",
-                None,
-                &st,
-                opts,
-                #[cfg(feature = "site-replay")]
-                har_store,
-            )
-            .await;
+            return Ok(("timeout", None));
         }
-        let _ = step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
-        if adapter.in_flight_fetch_count(frame_id) > 0 {
+        let had_subresources = step_tick(adapter, frame_id, current_url, st).await?;
+        let in_flight = adapter.in_flight_fetch_count(*frame_id);
+        let page_idle =
+            st.pending_timers == 0 && st.pending_raf == 0 && in_flight == 0 && !had_subresources;
+        if page_idle && st.last_script_error.is_some() {
+            idle_error_ticks = idle_error_ticks.saturating_add(1);
+            if idle_error_ticks >= 2 {
+                if let Some(text) =
+                    check_wait_selector(adapter, *frame_id, wait_sel, numeric).await?
+                {
+                    return Ok(("ok", Some(text)));
+                }
+                return Ok(("error", None));
+            }
+        } else {
+            idle_error_ticks = 0;
+        }
+        if in_flight > 0 {
             tokio::time::sleep(Duration::from_millis(TICK_ADVANCE_MS)).await;
         } else {
             tokio::task::yield_now().await;
@@ -867,6 +893,56 @@ mod tests {
         assert!(
             total_hits <= MAX_SCRIPT_NAVIGATIONS + 2,
             "redirect loop must be capped at {MAX_SCRIPT_NAVIGATIONS}, got {total_hits} hits"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bench_url_fails_fast_on_script_error_when_page_stops() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let routes = Arc::new(vec![(
+            "/boom",
+            r#"<!doctype html><html><body><script>throw new TypeError("boom-stop");</script></body></html>"#,
+        )]);
+        let (base, server) = serve_routes(routes, Arc::clone(&hits)).await;
+        let report = bench_url_async(BenchUrlOptions {
+            url: format!("{base}/boom"),
+            click: None,
+            wait_for: Some("#done".to_owned()),
+            numeric: false,
+            timeout_secs: 30,
+            allow_loopback: true,
+            allow_degraded_sandbox: false,
+            proxy: None,
+            browser_headers: false,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock: false,
+            #[cfg(feature = "site-replay")]
+            replay_har: None,
+            #[cfg(feature = "site-replay")]
+            screenshot_out: None,
+            #[cfg(feature = "site-replay")]
+            user_agent: None,
+            #[cfg(feature = "site-replay")]
+            clock_start_ms: None,
+            #[cfg(feature = "site-replay")]
+            random_seed: None,
+        })
+        .await
+        .expect("bench_url boom");
+        assert_eq!(report.status, "error");
+        assert!(
+            report.elapsed_s < 5.0,
+            "expected fast fail, got {}s",
+            report.elapsed_s
+        );
+        assert!(
+            report
+                .last_script_error
+                .as_deref()
+                .is_some_and(|e| e.contains("boom-stop")),
+            "expected script error in report: {:?}",
+            report.last_script_error
         );
         server.abort();
     }
