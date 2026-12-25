@@ -170,6 +170,8 @@ pub struct NetworkClient {
     h3_client: Option<Arc<H3Client>>,
     pub(crate) h2_pool: Arc<H2Pool>,
     singleflight: Arc<SingleFlight<NetworkResponse>>,
+    #[cfg(feature = "site-replay")]
+    replay_store: Option<Arc<crate::har_replay::HarReplayStore>>,
 }
 
 impl NetworkClient {
@@ -233,7 +235,25 @@ impl NetworkClient {
             h3_client: None,
             h2_pool: Arc::new(H2Pool::new()),
             singleflight: Arc::new(SingleFlight::new()),
+            #[cfg(feature = "site-replay")]
+            replay_store: None,
         }
+    }
+
+    /// Attach an offline [`crate::HarReplayStore`] that bypasses all network dials.
+    #[cfg(feature = "site-replay")]
+    #[must_use]
+    pub fn with_har_replay(mut self, store: Arc<crate::har_replay::HarReplayStore>) -> Self {
+        self.replay_store = Some(store);
+        self
+    }
+
+    /// Override the default `User-Agent` header sent by this client.
+    #[cfg(feature = "site-replay")]
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.config.user_agent = user_agent.into();
+        self
     }
 
     /// Attach an origin-partitioned [`CookieJar`] used when requests supply `cookie_context`.
@@ -334,6 +354,30 @@ impl NetworkClient {
             .map_err(|_| NetError::Http("request timed out".to_owned()))?
     }
 
+    fn is_replay_active(&self) -> bool {
+        #[cfg(feature = "site-replay")]
+        {
+            self.replay_store.is_some()
+        }
+        #[cfg(not(feature = "site-replay"))]
+        {
+            false
+        }
+    }
+
+    fn resolve_initial_url(&self, url: &str, top_site: Option<&str>) -> Result<String, NetError> {
+        if self.is_replay_active() {
+            return Ok(url.to_owned());
+        }
+        apply_pre_resolve_privacy(
+            url,
+            top_site,
+            self.shield_mode,
+            self.filter_engine.as_deref(),
+            self.hsts_store.as_ref(),
+        )
+    }
+
     async fn send_with_redirects(
         &self,
         request: NetworkRequest,
@@ -341,13 +385,8 @@ impl NetworkClient {
     ) -> Result<NetworkResponse, NetError> {
         let cookie_context = request.cookie_context;
         let top_site = cookie_context.as_ref().map(|(_, s)| s.as_str());
-        let initial_url = apply_pre_resolve_privacy(
-            &request.url,
-            top_site,
-            self.shield_mode,
-            self.filter_engine.as_deref(),
-            self.hsts_store.as_ref(),
-        )?;
+        let replay_active = self.is_replay_active();
+        let initial_url = self.resolve_initial_url(&request.url, top_site)?;
         let mut target = parse_target_url(&initial_url)?;
         let mut method = request.method;
         let mut headers = request.headers;
@@ -388,7 +427,7 @@ impl NetworkClient {
                     cookie_context.as_ref().map(|(p, _)| p.as_str()),
                 )
                 .await?;
-            if should_decode_body(&method, status) {
+            if !replay_active && should_decode_body(&method, status) {
                 let _ = decode_response_headers_and_body(
                     &mut resp_headers,
                     &mut resp_body,
@@ -515,13 +554,21 @@ impl NetworkClient {
                 url: location.to_owned(),
                 reason: err.to_string(),
             })?;
-        let checked_next_url = apply_pre_resolve_privacy(
-            joined_url.as_str(),
-            top_site,
-            self.shield_mode,
-            self.filter_engine.as_deref(),
-            self.hsts_store.as_ref(),
-        )?;
+        #[cfg(feature = "site-replay")]
+        let replay_active = self.replay_store.is_some();
+        #[cfg(not(feature = "site-replay"))]
+        let replay_active = false;
+        let checked_next_url = if replay_active {
+            joined_url.to_string()
+        } else {
+            apply_pre_resolve_privacy(
+                joined_url.as_str(),
+                top_site,
+                self.shield_mode,
+                self.filter_engine.as_deref(),
+                self.hsts_store.as_ref(),
+            )?
+        };
         let next_target = parse_target_url(&checked_next_url)?;
         sanitize_redirect_headers(&current.origin, &next_target.origin, headers);
         apply_redirect_method_rewrite(status, method, body, headers);
@@ -550,6 +597,11 @@ impl NetworkClient {
         max_body_bytes: usize,
         profile_id: Option<&str>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
+        #[cfg(feature = "site-replay")]
+        if let Some(store) = self.replay_store.as_ref() {
+            let resp = store.lookup(method.as_str(), target.url.as_str())?;
+            return Ok((resp.status, resp.headers, resp.body, None));
+        }
         if let Some(proxy) = self.proxy.as_ref() {
             return self
                 .execute_proxy_hop(proxy, target, method, headers, body, max_body_bytes)

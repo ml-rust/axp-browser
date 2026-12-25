@@ -69,6 +69,8 @@ pub use images::{
 };
 #[cfg(feature = "bench-cpu-clock")]
 pub use js::set_performance_cpu_clock_enabled;
+#[cfg(feature = "site-replay")]
+pub use js::set_replay_env;
 pub use js::{
     AutoplayDecision, AutoplayState, EcmarDomOutcome, EcmarEvalReport, FarblingSeed, FrameJsRealm,
     ImportMap, IsolatedWorldOutcome, JsEngineKind, JsLimits, JsPendingFetch, JsRunOutcome,

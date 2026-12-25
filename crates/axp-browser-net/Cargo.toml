@@ -11,6 +11,9 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+site-replay = []
+
 [dependencies]
 axp-browser-proto = { workspace = true }
 brotli = { workspace = true }

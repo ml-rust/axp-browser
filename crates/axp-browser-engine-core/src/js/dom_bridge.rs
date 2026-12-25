@@ -508,6 +508,8 @@ pub(crate) fn install_dom_globals(
     crate::js::iframe_globals::record_parent_window_handles(vm, win_val, doc_val, loc_val);
     install_window_global_bindings(vm, window_obj, win_val, doc_val)?;
     crate::js::frame_promise::install_frame_promise_then_wrapper(vm)?;
+    #[cfg(feature = "site-replay")]
+    crate::js::replay_env::install_replay_env(vm, window_obj)?;
     Ok(win_proxy)
 }
 

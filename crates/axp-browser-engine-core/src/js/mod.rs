@@ -58,6 +58,8 @@ mod realm;
 mod realm_ops;
 mod realtime;
 pub(crate) mod remote_window;
+#[cfg(feature = "site-replay")]
+pub(crate) mod replay_env;
 mod runtime;
 mod shadow;
 mod streams;
@@ -99,6 +101,8 @@ pub use modules::{
 #[cfg(feature = "bench-cpu-clock")]
 pub use performance::set_performance_cpu_clock_enabled;
 pub use realm::FrameJsRealm;
+#[cfg(feature = "site-replay")]
+pub use replay_env::set_replay_env;
 pub(crate) use runtime::collect_script_items;
 #[cfg(test)]
 pub(crate) use runtime::eval_script_on_dom_with_fetch;

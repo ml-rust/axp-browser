@@ -102,6 +102,17 @@ impl OopifProcessPoolBridge {
                 self.web_storage_clone(),
             )
             .await?;
+            #[cfg(feature = "site-replay")]
+            let adapter = {
+                let mut adapter = adapter;
+                if let Some(store) = self.har_replay_clone() {
+                    adapter = adapter.with_har_replay(store);
+                }
+                if let Some(ua) = self.user_agent_clone() {
+                    adapter = adapter.with_user_agent(ua);
+                }
+                adapter
+            };
             let mut state = self.state.lock().await;
             state
                 .processes
