@@ -611,8 +611,9 @@ pub(super) fn find_selector_text(
 ) -> (bool, Option<String>) {
     let mut stack = vec![dom.document_slot()];
     let mut visited = 0usize;
+    let max_visits = dom.len().max(65_536);
     while let Some(idx) = stack.pop() {
-        if visited >= 65_536 {
+        if visited >= max_visits {
             break;
         }
         let Some(slot) = dom.get(idx) else {
