@@ -40,7 +40,10 @@ fn next_node_in_tree(dom: &SlabDom, slot: u32) -> Option<u32> {
 
 fn boundary_first_node(dom: &SlabDom, slot: u32, offset: usize) -> Option<u32> {
     let node = dom.get(slot)?;
-    if matches!(node.kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+    if matches!(
+        node.kind,
+        NodeKind::Text(_) | NodeKind::CDataSection(_) | NodeKind::Comment(_)
+    ) {
         return Some(slot);
     }
     if let Some(&child) = node.children.get(offset) {
@@ -70,9 +73,12 @@ fn collect_range_text(
     end_off: usize,
 ) -> String {
     let mut out = String::new();
-    let end_is_text = dom
-        .get(end_slot)
-        .is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Comment(_)));
+    let end_is_text = dom.get(end_slot).is_some_and(|n| {
+        matches!(
+            n.kind,
+            NodeKind::Text(_) | NodeKind::CDataSection(_) | NodeKind::Comment(_)
+        )
+    });
     let end_stop = if end_is_text {
         None
     } else {
@@ -85,7 +91,9 @@ fn collect_range_text(
         if !end_is_text && end_stop == Some(cur) {
             break;
         }
-        if let Some(NodeKind::Text(t)) = dom.get(cur).map(|n| &n.kind) {
+        if let Some(NodeKind::Text(t) | NodeKind::CDataSection(t)) =
+            dom.get(cur).map(|n| &n.kind)
+        {
             let a = if cur == start_slot {
                 utf16_offset_to_byte(t, start_off)
             } else {
@@ -118,9 +126,12 @@ fn delete_range_between(
     end_slot: u32,
     end_off: usize,
 ) -> bool {
-    let end_is_text = dom
-        .get(end_slot)
-        .is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Comment(_)));
+    let end_is_text = dom.get(end_slot).is_some_and(|n| {
+        matches!(
+            n.kind,
+            NodeKind::Text(_) | NodeKind::CDataSection(_) | NodeKind::Comment(_)
+        )
+    });
     let end_stop = if end_is_text {
         None
     } else {
@@ -138,14 +149,14 @@ fn delete_range_between(
         let next = next_node_in_tree(dom, cur);
         if cur == start_slot
             && let Some(node) = dom.get_mut(cur)
-            && let NodeKind::Text(ref mut t) = node.kind
+            && let NodeKind::Text(ref mut t) | NodeKind::CDataSection(ref mut t) = node.kind
         {
             let a = utf16_offset_to_byte(t, start_off);
             t.truncate(a);
             mutated = true;
         } else if cur == end_slot
             && let Some(node) = dom.get_mut(cur)
-            && let NodeKind::Text(ref mut t) = node.kind
+            && let NodeKind::Text(ref mut t) | NodeKind::CDataSection(ref mut t) = node.kind
         {
             let b = utf16_offset_to_byte(t, end_off);
             t.drain(..b);
@@ -179,6 +190,7 @@ fn clone_slot_subtree(dom: &mut SlabDom, slot: u32, depth: usize) -> Option<u32>
         let kind = match &n.kind {
             NodeKind::Element { tag } => NodeKind::Element { tag: tag.clone() },
             NodeKind::Text(t) => NodeKind::Text(t.clone()),
+            NodeKind::CDataSection(t) => NodeKind::CDataSection(t.clone()),
             NodeKind::Comment(c) => NodeKind::Comment(c.clone()),
             _ => return None,
         };
@@ -209,24 +221,31 @@ fn range_extract_or_clone(vm: &mut Vm, this: JsValue, delete_source: bool) -> Ec
             if state
                 .dom
                 .get(start.slot)
-                .is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
+                .is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::CDataSection(_)))
             {
                 let slice = state.dom.get(start.slot).and_then(|n| match &n.kind {
-                    NodeKind::Text(t) => {
+                    NodeKind::Text(t) | NodeKind::CDataSection(t) => {
                         let a = utf16_offset_to_byte(t, r.start_offset);
                         let b = utf16_offset_to_byte(t, r.end_offset).max(a);
-                        Some((t[a..b].to_owned(), a, b))
+                        let is_cdata = matches!(n.kind, NodeKind::CDataSection(_));
+                        Some((t[a..b].to_owned(), a, b, is_cdata))
                     }
                     _ => None,
                 });
-                if let Some((part, a, b)) = slice {
+                if let Some((part, a, b, is_cdata)) = slice {
                     if !part.is_empty() {
-                        let tslot = state.dom.alloc_slot(NodeKind::Text(part), Vec::new());
+                        let kind = if is_cdata {
+                            NodeKind::CDataSection(part)
+                        } else {
+                            NodeKind::Text(part)
+                        };
+                        let tslot = state.dom.alloc_slot(kind, Vec::new());
                         state.dom.append_child(frag, tslot);
                     }
                     if delete_source
                         && let Some(node) = state.dom.get_mut(start.slot)
-                        && let NodeKind::Text(ref mut text) = node.kind
+                        && let NodeKind::Text(ref mut text) | NodeKind::CDataSection(ref mut text) =
+                            node.kind
                     {
                         text.drain(a..b);
                     }
@@ -291,13 +310,13 @@ pub(crate) fn range_delete_contents(
     if let (Some(start), Some(end)) = (&r.start_container, &r.end_container) {
         with_doc_dom(vm, start.doc_id, |state| {
             if start == end {
-                let is_text = state
-                    .dom
-                    .get(start.slot)
-                    .is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+                let is_text = state.dom.get(start.slot).is_some_and(|n| {
+                    matches!(n.kind, NodeKind::Text(_) | NodeKind::CDataSection(_))
+                });
                 if is_text {
                     if let Some(node) = state.dom.get_mut(start.slot)
-                        && let NodeKind::Text(ref mut t) = node.kind
+                        && let NodeKind::Text(ref mut t) | NodeKind::CDataSection(ref mut t) =
+                            node.kind
                     {
                         let a = utf16_offset_to_byte(t, r.start_offset);
                         let b = utf16_offset_to_byte(t, r.end_offset).max(a);
@@ -356,20 +375,26 @@ pub(crate) fn range_insert_node(
         let is_text = state
             .dom
             .get(start.slot)
-            .is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+            .is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::CDataSection(_)));
         if is_text {
             let split = state.dom.get_mut(start.slot).and_then(|n| {
                 if n.parent == NO_NODE {
                     return None;
                 }
-                if let NodeKind::Text(ref mut t) = n.kind {
+                let is_cdata = matches!(n.kind, NodeKind::CDataSection(_));
+                if let NodeKind::Text(ref mut t) | NodeKind::CDataSection(ref mut t) = n.kind {
                     let tail = t.split_off(utf16_offset_to_byte(t, r.start_offset));
-                    return Some((n.parent, tail));
+                    return Some((n.parent, tail, is_cdata));
                 }
                 None
             });
-            if let Some((parent, tail)) = split {
-                let tail_slot = state.dom.alloc_slot(NodeKind::Text(tail), Vec::new());
+            if let Some((parent, tail, is_cdata)) = split {
+                let tail_kind = if is_cdata {
+                    NodeKind::CDataSection(tail)
+                } else {
+                    NodeKind::Text(tail)
+                };
+                let tail_slot = state.dom.alloc_slot(tail_kind, Vec::new());
                 let next_sib = state
                     .dom
                     .get(parent)
@@ -555,7 +580,9 @@ pub(crate) fn range_to_string(
     };
     let text = with_doc_dom(vm, start.doc_id, |state| {
         if start == end {
-            if let Some(NodeKind::Text(t)) = state.dom.get(start.slot).map(|n| &n.kind) {
+            if let Some(NodeKind::Text(t) | NodeKind::CDataSection(t)) =
+                state.dom.get(start.slot).map(|n| &n.kind)
+            {
                 let a = utf16_offset_to_byte(t, r.start_offset);
                 let b = utf16_offset_to_byte(t, r.end_offset).max(a);
                 return t[a..b].to_owned();

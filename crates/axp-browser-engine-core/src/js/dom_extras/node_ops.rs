@@ -300,6 +300,7 @@ pub(crate) fn document_create_document(
             let doc_slot = dom.document_slot();
             dom.append_child(doc_slot, root);
         }
+        state.xml_docs.insert(Some(id));
         state.child_frames.insert(
             id,
             ChildFrameDoc {
@@ -341,6 +342,7 @@ fn clone_node_same_dom(
         let cloned_kind = match &node.kind {
             NodeKind::Element { tag } => NodeKind::Element { tag: tag.clone() },
             NodeKind::Text(text) => NodeKind::Text(text.clone()),
+            NodeKind::CDataSection(text) => NodeKind::CDataSection(text.clone()),
             NodeKind::Comment(text) => NodeKind::Comment(text.clone()),
             _ => return None,
         };

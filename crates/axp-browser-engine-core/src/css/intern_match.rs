@@ -318,7 +318,7 @@ fn simple_pseudo_matches(
             };
             match &child.kind {
                 NodeKind::Comment(_) => true,
-                NodeKind::Text(t) => t.is_empty(),
+                NodeKind::Text(t) | NodeKind::CDataSection(t) => t.is_empty(),
                 NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => false,
             }
         }),
@@ -342,6 +342,7 @@ fn simple_pseudo_matches(
         InternedPseudoClass::Focus => state.focused_slot == Some(slot.slot_index),
         InternedPseudoClass::Active => is_same_or_ancestor(dom, state.active_slot, slot.slot_index),
         InternedPseudoClass::Checked => is_checked_element(slot),
+        InternedPseudoClass::PlaceholderShown => super::selector::is_placeholder_shown(dom, slot),
         InternedPseudoClass::Is(_)
         | InternedPseudoClass::Where(_)
         | InternedPseudoClass::Not(_)

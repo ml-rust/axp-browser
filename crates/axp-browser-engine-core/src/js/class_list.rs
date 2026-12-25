@@ -581,8 +581,12 @@ fn collection_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Ok(js_null());
     }
     let idx = num.trunc() as usize;
-    let val = vm.heap.array(h).and_then(|elems| elems.get(idx).copied());
-    Ok(val.unwrap_or_else(js_null))
+    if let Some(elems) = vm.heap.array(h) {
+        return Ok(elems.get(idx).copied().unwrap_or_else(js_null));
+    }
+    let key = idx.to_string();
+    let val = vm.get_property(this, &key)?;
+    Ok(if val.is_undefined() { js_null() } else { val })
 }
 
 /// Allocate a JS array representing a DOM collection (`NodeList`, `HTMLCollection`,
@@ -591,6 +595,23 @@ pub(crate) fn alloc_dom_collection(vm: &mut Vm, vals: Vec<JsValue>) -> EcmaResul
     let arr = alloc_array(vm, vals)?;
     define_stateless_method(vm, arr, "item", collection_item)?;
     Ok(arr)
+}
+
+/// Allocate an `HTMLCollection` object inheriting from `HTMLCollection.prototype` when installed.
+pub(crate) fn alloc_html_collection(vm: &mut Vm, vals: Vec<JsValue>) -> EcmaResult<Handle> {
+    let Some(proto) = crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.html_collection_proto)
+    else {
+        return alloc_dom_collection(vm, vals);
+    };
+    let obj = alloc_object_with_proto(vm, Some(proto))?;
+    let len = vals.len();
+    for (i, val) in vals.into_iter().enumerate() {
+        let _ = crate::js::ecmar_rt::set_prop(vm, obj, &i.to_string(), val);
+    }
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, obj, "length", js_num(len as f64));
+    define_stateless_method(vm, obj, "item", collection_item)?;
+    Ok(obj)
 }
 
 fn class_list_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

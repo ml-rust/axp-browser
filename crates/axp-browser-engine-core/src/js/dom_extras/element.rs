@@ -31,7 +31,7 @@ use super::style::element_get_style;
 use super::traversal::{
     el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
     el_get_elements_by_tag_name, el_get_is_connected, el_get_last_child, el_get_last_el_child,
-    el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type,
+    el_get_local_name, el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type,
     el_get_owner_doc, el_get_parent_element, el_get_prev_el_sib, el_get_prev_sib,
     el_get_scroll_top, el_get_tbodies, el_has_attribute, el_insert_cell, el_insert_row, el_noop,
     el_query_selector, el_query_selector_all, el_replace_child, el_replace_children,
@@ -64,6 +64,8 @@ pub(crate) fn attach_extra_node_apis(vm: &mut Vm, proto: Handle) -> EcmaResult<(
         define_stateless_accessor(vm, proto, name, Some(getter), None)?;
     }
     define_stateless_accessor(vm, proto, "namespaceURI", Some(el_get_namespace_uri), None)?;
+    define_stateless_accessor(vm, proto, "localName", Some(el_get_local_name), None)?;
+    define_stateless_accessor(vm, proto, "prefix", Some(|_, _, _| Ok(js_null())), None)?;
     define_stateless_method(vm, proto, "replaceChild", el_replace_child)?;
     define_stateless_method(vm, proto, "removeChild", element_remove_child)?;
     define_stateless_method(vm, proto, "cloneNode", el_clone_node)?;
@@ -336,19 +338,19 @@ fn element_get_class_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
 fn element_set_class_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let value = arg_str_cow(vm, args, 0);
+    let value = crate::js::ecmar_rt::to_dom_string(vm, arg(args, 0))?;
     check_string_limit(&value, max_bytes, "className")?;
     with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get(handle.slot)
             && node.generation == handle.generation
-            && node.attr("class") == Some(value.as_ref())
+            && node.attr("class") == Some(value.as_str())
         {
             return;
         }
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
-            node.set_attr("class", value.into_owned());
+            node.set_attr("class", value);
             state.dom_mutated = true;
         }
     })?;
@@ -448,7 +450,7 @@ fn element_get_node_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     let val = with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         match &node.kind {
-            NodeKind::Text(s) | NodeKind::Comment(s) => Some(s.clone()),
+            NodeKind::Text(s) | NodeKind::CDataSection(s) | NodeKind::Comment(s) => Some(s.clone()),
             _ => None,
         }
     })?;
@@ -468,7 +470,7 @@ fn element_set_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             && node.generation == handle.generation
         {
             match &mut node.kind {
-                NodeKind::Text(s) | NodeKind::Comment(s) => {
+                NodeKind::Text(s) | NodeKind::CDataSection(s) | NodeKind::Comment(s) => {
                     *s = val;
                     state.dom_mutated = true;
                 }
@@ -620,6 +622,11 @@ pub(super) fn serialize_node(dom: &SlabDom, idx: u32, out: &mut String, depth: u
     };
     match &node.kind {
         NodeKind::Text(text) => out.push_str(text),
+        NodeKind::CDataSection(text) => {
+            out.push_str("<![CDATA[");
+            out.push_str(text);
+            out.push_str("]]>");
+        }
         NodeKind::Element { tag, .. } => {
             out.push('<');
             out.push_str(tag);

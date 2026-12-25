@@ -52,7 +52,7 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                     None => parent_hidden,
                 };
                 match &slot.kind {
-                    NodeKind::Text(text) => {
+                    NodeKind::Text(text) | NodeKind::CDataSection(text) => {
                         if parent_hidden {
                             continue;
                         }

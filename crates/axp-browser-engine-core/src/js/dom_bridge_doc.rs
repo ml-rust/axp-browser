@@ -17,7 +17,7 @@ use crate::js::dom_extras::{
 use crate::js::ecmar_rt::{
     alloc_object, arg, define_accessor, define_method, define_readonly_prop,
     define_stateless_method, get_prop, get_vm_data, install_host_data_object, js_null, js_num,
-    js_str, set_prop, throw_dom_exception, type_error,
+    js_str, js_undef, set_prop, throw_dom_exception, type_error,
 };
 use crate::js::element::{
     ElementHandle, STANDARD_EVENT_HANDLER_PROPS, make_element_object, read_handle_from_value,
@@ -124,7 +124,6 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         ("URL", document_get_base_uri),
         ("documentURI", document_get_base_uri),
         ("defaultView", document_get_default_view),
-        ("domain", document_get_domain),
         ("referrer", document_get_referrer),
         ("currentScript", document_get_current_script),
         (
@@ -142,6 +141,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         ),
         ("title", document_get_title, document_set_title),
         ("cookie", document_get_cookie, document_set_cookie),
+        ("domain", document_get_domain, document_set_domain),
     ] {
         define_accessor(
             vm,
@@ -157,7 +157,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 40] = [
+    let methods: [(&str, DocMethod); 41] = [
         ("appendChild", crate::js::element::element_append_child),
         ("insertBefore", dr::element_insert_before_impl),
         ("removeChild", ex::element_remove_child),
@@ -179,6 +179,7 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
             create_data_node(vm, t, a, false)
         }),
         ("createComment", |vm, t, a| create_data_node(vm, t, a, true)),
+        ("createCDATASection", document_create_cdata_section),
         ("createEvent", document_create_event),
         ("createDocumentFragment", document_create_document_fragment),
         ("importNode", dr::document_import_node),
@@ -284,6 +285,9 @@ fn document_get_domain(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         if doc_is_opaque(state, doc_id) {
             return String::new();
         }
+        if let Some(override_domain) = state.effective_domains.get(&doc_id) {
+            return override_domain.clone();
+        }
         let Some(url) = state.document_base_url_for(doc_id) else {
             return String::new();
         };
@@ -296,6 +300,77 @@ fn document_get_domain(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         parsed.host_str().unwrap_or("").to_ascii_lowercase()
     })?;
     js_str(vm, &domain)
+}
+
+fn is_ip_host(host: &str) -> bool {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn is_valid_domain_relaxation(current: &str, candidate: &str) -> bool {
+    if candidate.is_empty()
+        || candidate.starts_with('.')
+        || candidate.ends_with('.')
+        || candidate.contains('/')
+        || candidate.contains(':')
+        || candidate.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if candidate == current {
+        return true;
+    }
+    if is_ip_host(current) || is_ip_host(candidate) {
+        return false;
+    }
+    current.ends_with(&format!(".{candidate}"))
+}
+
+fn document_set_domain(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let raw = read_str_arg(vm, args, 0);
+    let candidate = raw.to_ascii_lowercase();
+    let allowed = with_bridge(vm, |state| {
+        if doc_is_opaque(state, doc_id) {
+            return false;
+        }
+        let Some(url) = state.document_base_url_for(doc_id) else {
+            return false;
+        };
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss" | "ftp") {
+            return false;
+        }
+        let Some(origin_host) = parsed.host_str() else {
+            return false;
+        };
+        if origin_host.is_empty() {
+            return false;
+        }
+        let current = state
+            .effective_domains
+            .get(&doc_id)
+            .cloned()
+            .unwrap_or_else(|| origin_host.to_ascii_lowercase());
+        if !is_valid_domain_relaxation(&current, &candidate) {
+            return false;
+        }
+        state.effective_domains.insert(doc_id, candidate);
+        true
+    })?;
+    if !allowed {
+        return Err(throw_dom_exception(
+            vm,
+            "SecurityError",
+            "Failed to set the 'domain' property on 'Document'",
+        ));
+    }
+    Ok(js_undef())
 }
 
 fn document_get_current_script(
@@ -517,7 +592,7 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let raw_tag = read_str_arg(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&raw_tag, max_bytes, "tag name")?;
-    if !crate::js::dom_extras::is_valid_xml_name(&raw_tag) {
+    if !crate::js::dom_extras::is_valid_element_local_name(&raw_tag) {
         return Err(throw_dom_exception(
             vm,
             "InvalidCharacterError",
@@ -540,6 +615,43 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         crate::js::dom_constructors::try_upgrade_custom_element(vm, h)?;
     }
     Ok(el)
+}
+
+fn document_create_cdata_section(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'createCDATASection' on 'Document': 1 argument required",
+        ));
+    }
+    let doc_id = read_doc_id(vm, this);
+    let is_xml = with_bridge(vm, |state| state.xml_docs.contains(&doc_id))?;
+    if !is_xml {
+        return Err(throw_dom_exception(
+            vm,
+            "NotSupportedError",
+            "The operation is not supported on HTML documents.",
+        ));
+    }
+    let data = read_str_arg(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&data, max_bytes, "CDATA section")?;
+    if data.contains("]]>") {
+        return Err(throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "CDATA section data must not contain ']]>'.",
+        ));
+    }
+    alloc_dom_node(
+        vm,
+        doc_id,
+        NodeKind::CDataSection(data),
+        "createCDATASection limit exceeded",
+    )
 }
 
 fn create_data_node(
@@ -601,6 +713,230 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "true|true|true|1|1|true"
+        );
+    }
+
+    #[test]
+    fn document_create_cdata_section_behavior() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [];
+                try {
+                    document.createCDATASection("foo");
+                    out.push("html:no-throw");
+                } catch (e) {
+                    out.push("html:" + e.name);
+                }
+                var htmlDoc = document.implementation.createHTMLDocument("t");
+                try {
+                    htmlDoc.createCDATASection("foo");
+                    out.push("implHtml:no-throw");
+                } catch (e) {
+                    out.push("implHtml:" + e.name);
+                }
+                var xmlDoc = document.implementation.createDocument(null, "root", null);
+                try {
+                    xmlDoc.createCDATASection();
+                    out.push("missing:no-throw");
+                } catch (e) {
+                    out.push("missing:" + e.name);
+                }
+                try {
+                    xmlDoc.createCDATASection("a]]>b");
+                    out.push("bad:no-throw");
+                } catch (e) {
+                    out.push("bad:" + e.name);
+                }
+                var c = xmlDoc.createCDATASection("hello");
+                out.push(c.nodeType);
+                out.push(c.nodeName);
+                out.push(c.data);
+                out.push(c.nodeValue);
+                out.push(c.textContent);
+                out.push(c instanceof CDATASection);
+                out.push(c instanceof Text);
+                xmlDoc.documentElement.appendChild(c);
+                var r = xmlDoc.createRange();
+                r.setStart(c, 1);
+                r.setEnd(c, 4);
+                out.push(r.toString());
+                var parsedXml = new DOMParser().parseFromString("<r/>", "text/xml");
+                var pc = parsedXml.createCDATASection("x");
+                out.push(pc.nodeType + ":" + pc.data);
+                try {
+                    new CDATASection();
+                    out.push("ctor:no-throw");
+                } catch (e) {
+                    out.push("ctor:" + e.name);
+                }
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval createCDATASection");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "html:NotSupportedError|implHtml:NotSupportedError|missing:TypeError|bad:InvalidCharacterError|4|#cdata-section|hello|hello|hello|true|true|ell|4:x|ctor:TypeError"
+        );
+    }
+
+    #[test]
+    fn document_domain_setter_validation() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [document.domain];
+                document.domain = "SUB.EXAMPLE.TEST";
+                out.push(document.domain);
+                document.domain = "example.test";
+                out.push(document.domain);
+                for (var bad of ["other.test", "sub.example.test", "mple.test", "", "127.0.0.1"]) {
+                    try {
+                        document.domain = bad;
+                        out.push("ok:" + bad);
+                    } catch (e) {
+                        out.push("err:" + e.name);
+                    }
+                }
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://sub.example.test/page"),
+                None,
+                &cache,
+            )
+            .expect("eval document.domain");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "sub.example.test|sub.example.test|example.test|err:SecurityError|err:SecurityError|err:SecurityError|err:SecurityError|err:SecurityError"
+        );
+    }
+
+    #[test]
+    fn document_domain_setter_rejects_ip_and_opaque() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [document.domain];
+                document.domain = "127.0.0.1";
+                out.push(document.domain);
+                try {
+                    document.domain = "0.0.1";
+                    out.push("ip-suffix-ok");
+                } catch (e) {
+                    out.push("ip:" + e.name);
+                }
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/"),
+                None,
+                &cache,
+            )
+            .expect("eval ip document.domain");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "127.0.0.1|127.0.0.1|ip:SecurityError"
+        );
+
+        let mut opaque_dom =
+            parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut opaque_realm = FrameJsRealm::new(2);
+        opaque_realm
+            .eval_script(
+                &mut opaque_dom,
+                r#"
+                var res;
+                try {
+                    document.domain = "example.test";
+                    res = "no-throw";
+                } catch (e) {
+                    res = e.name;
+                }
+                document.getElementById("out").textContent = res;
+                "#,
+                JsLimits::default(),
+                Some("about:blank"),
+                None,
+                &cache,
+            )
+            .expect("eval opaque document.domain");
+        let out_slot = opaque_dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(opaque_dom.text_content(out_slot.slot_index), "SecurityError");
+    }
+
+    #[test]
+    fn create_element_local_name_validation_and_webkit_matches() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [];
+                for (var name of ["f<oo", "f}oo", "foo}", "\u0300", "FOO", ":"]) {
+                    var el = document.createElement(name);
+                    out.push(el.localName + ":" + (el.prefix === null));
+                }
+                for (var bad of ["", "1foo", "1:foo", "fo o", "}foo", "<foo", "foo>", "-foo", ".foo"]) {
+                    try {
+                        document.createElement(bad);
+                        out.push("ok:" + bad);
+                    } catch (e) {
+                        out.push(e.name);
+                    }
+                }
+                var d = document.createElement("div");
+                d.className = "alpha";
+                out.push(d.webkitMatchesSelector("div.alpha"));
+                out.push(d.webkitMatchesSelector(".beta"));
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval createElement and webkitMatchesSelector");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "f<oo:true|f}oo:true|foo}:true|\u{0300}:true|foo:true|::true|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|true|false"
         );
     }
 }

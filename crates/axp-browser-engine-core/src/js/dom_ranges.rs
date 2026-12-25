@@ -54,6 +54,7 @@ fn snapshot_node_subtree(
     let kind = match &node.kind {
         NodeKind::Element { tag } => NodeKind::Element { tag: tag.clone() },
         NodeKind::Text(t) => NodeKind::Text(t.clone()),
+        NodeKind::CDataSection(t) => NodeKind::CDataSection(t.clone()),
         NodeKind::Comment(c) => NodeKind::Comment(c.clone()),
         NodeKind::Document | NodeKind::ShadowRoot(_) => return None,
     };
@@ -455,7 +456,9 @@ impl HostData for RangeState {
 
 fn node_max_offset(dom: &SlabDom, slot: u32) -> usize {
     match dom.get(slot).map(|n| &n.kind) {
-        Some(NodeKind::Text(t) | NodeKind::Comment(t)) => t.encode_utf16().count(),
+        Some(NodeKind::Text(t) | NodeKind::CDataSection(t) | NodeKind::Comment(t)) => {
+            t.encode_utf16().count()
+        }
         Some(NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_)) => {
             dom.get(slot).map_or(0, |n| n.children.len())
         }

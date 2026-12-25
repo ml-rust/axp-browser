@@ -434,7 +434,7 @@ fn simple_pseudo_matches(
             };
             match &child.kind {
                 NodeKind::Comment(_) => true,
-                NodeKind::Text(t) => t.is_empty(),
+                NodeKind::Text(t) | NodeKind::CDataSection(t) => t.is_empty(),
                 NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => false,
             }
         }),
@@ -454,6 +454,7 @@ fn simple_pseudo_matches(
         PseudoClass::Focus => state.focused_slot == Some(slot.slot_index),
         PseudoClass::Active => is_same_or_ancestor(dom, state.active_slot, slot.slot_index),
         PseudoClass::Checked => is_checked_element(slot),
+        PseudoClass::PlaceholderShown => super::selector::is_placeholder_shown(dom, slot),
         PseudoClass::Is(_) | PseudoClass::Where(_) | PseudoClass::Not(_) | PseudoClass::Has(_) => {
             false
         }
@@ -879,5 +880,71 @@ mod tests {
             &direct_item,
             Some(region)
         ));
+    }
+
+    #[test]
+    fn placeholder_shown_matches_empty_text_inputs_and_textareas() {
+        let dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+                <input id="empty_q" placeholder="Where is this?" />
+                <input id="filled_q" placeholder="Where is this?" value="KL" />
+                <input id="no_ph" type="text" />
+                <input id="empty_ph" placeholder="" />
+                <input id="hidden_ph" type="hidden" placeholder="ignored" />
+                <input id="cb_ph" type="checkbox" placeholder="ignored" />
+                <textarea id="ta_empty" placeholder="Notes"></textarea>
+                <textarea id="ta_filled" placeholder="Notes">hello</textarea>
+                <div class="search_form">
+                    <input id="osm_input" type="text" placeholder="Search" />
+                    <span class="input-group-text"><span id="osm_label" class="describe_location">Where is this?</span></span>
+                </div>
+            </body></html>"#,
+        );
+        let slot_of = |id: &str| {
+            dom.iter_slots()
+                .find(|s| s.attr("id") == Some(id))
+                .expect("element present")
+                .slot_index
+        };
+        assert_eq!(
+            matches_selector_str(&dom, slot_of("empty_q"), ":placeholder-shown"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_of("filled_q"), ":placeholder-shown"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_of("no_ph"), ":placeholder-shown"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_of("empty_ph"), ":placeholder-shown"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_of("hidden_ph"), ":placeholder-shown"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_of("cb_ph"), ":placeholder-shown"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_of("ta_empty"), ":placeholder-shown"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_selector_str(&dom, slot_of("ta_filled"), ":placeholder-shown"),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_selector_str(
+                &dom,
+                slot_of("osm_label"),
+                ".search_form input:not(:placeholder-shown)+.input-group-text .describe_location"
+            ),
+            Ok(false)
+        );
     }
 }

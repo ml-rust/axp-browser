@@ -143,7 +143,7 @@ fn element_get_type(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
 
 fn element_set_type(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let val = arg_str(vm, args, 0);
+    let val = crate::js::ecmar_rt::to_dom_string(vm, arg(args, 0))?;
     with_doc_dom(vm, handle.doc_id, |state| {
         let Some(node) = state.dom.get_mut(handle.slot) else {
             return;
@@ -179,7 +179,7 @@ fn set_reflected_attr(
     attr: &str,
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let val = arg_str(vm, args, 0);
+    let val = crate::js::ecmar_rt::to_dom_string(vm, arg(args, 0))?;
     with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot) {
             node.set_attr(attr, val);

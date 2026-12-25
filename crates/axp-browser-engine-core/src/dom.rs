@@ -49,6 +49,8 @@ pub enum NodeKind {
     ShadowRoot(ShadowMode),
     /// Merged character data text node.
     Text(String),
+    /// XML CDATA section node.
+    CDataSection(String),
     /// HTML comment node.
     Comment(String),
 }

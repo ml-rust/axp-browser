@@ -1,7 +1,7 @@
 //! Bounded global DOM bridge (`console`, `document`, `window`) for `ecmar`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -92,6 +92,10 @@ pub(crate) struct DomBridgeState {
     pub(crate) frame_tree: EngineFrameTree,
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
     pub(crate) element_namespaces: HashMap<(Option<u32>, u32, u32), Option<String>>,
+    /// Documents created as XML documents (`new Document()`, `createDocument()`, XML `DOMParser`).
+    pub(crate) xml_docs: HashSet<Option<u32>>,
+    /// Explicit effective domain overrides set via `document.domain = ...`, keyed by `doc_id`.
+    pub(crate) effective_domains: HashMap<Option<u32>, String>,
     pub(crate) active_doc: Option<u32>,
     /// Active `<script>` element `(doc_id, slot, generation)` while executing a classic script.
     pub(crate) current_script: Option<(Option<u32>, u32, u32)>,
@@ -152,6 +156,8 @@ impl DomBridgeState {
             frame_tree,
             dom_indices: HashMap::new(),
             element_namespaces: HashMap::new(),
+            xml_docs: HashSet::new(),
+            effective_domains: HashMap::new(),
             active_doc: None,
             current_script: None,
             origin: Instant::now(),

@@ -187,7 +187,7 @@ fn walk_cascade(
     let (style, own_props) = match &slot.kind {
         NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
         NodeKind::Comment(_) => return,
-        NodeKind::Text(_) => {
+        NodeKind::Text(_) | NodeKind::CDataSection(_) => {
             out.insert(slot_idx, text_child_style(parent_style));
             return;
         }

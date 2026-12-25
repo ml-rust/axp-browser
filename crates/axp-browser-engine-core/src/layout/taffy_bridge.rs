@@ -360,9 +360,9 @@ fn translate_style(
     let inset = if style.position == Position::Absolute {
         taffy::Rect {
             left: to_lpa(style.left),
-            right: taffy_auto(),
+            right: to_lpa(style.right),
             top: to_lpa(style.top),
-            bottom: taffy_auto(),
+            bottom: to_lpa(style.bottom),
         }
     } else {
         taffy::Rect::auto()
@@ -380,7 +380,7 @@ fn translate_style(
         inset,
         size: Size {
             width: resolve_taffy_width(slot, style, viewport),
-            height: resolve_taffy_height(slot, style),
+            height: resolve_taffy_height(slot, style, viewport),
         },
         min_size: Size {
             width: to_lpa(style.min_width),
@@ -402,10 +402,10 @@ fn translate_style(
 fn apply_box_edges(out: &mut taffy::Style, style: &ComputedStyle) {
     let bw = finite_or(style.border_width, 0.0).max(0.0);
     out.margin = taffy::Rect {
-        left: LengthPercentageAuto::length(finite_or(style.margin.left, 0.0)),
-        right: LengthPercentageAuto::length(finite_or(style.margin.right, 0.0)),
-        top: LengthPercentageAuto::length(finite_or(style.margin.top, 0.0)),
-        bottom: LengthPercentageAuto::length(finite_or(style.margin.bottom, 0.0)),
+        left: margin_edge_to_lpa(style.margin.left, style.margin_auto.left),
+        right: margin_edge_to_lpa(style.margin.right, style.margin_auto.right),
+        top: margin_edge_to_lpa(style.margin.top, style.margin_auto.top),
+        bottom: margin_edge_to_lpa(style.margin.bottom, style.margin_auto.bottom),
     };
     out.padding = taffy::Rect {
         left: LengthPercentage::length(finite_or(style.padding.left, 0.0).max(0.0)),
@@ -448,6 +448,12 @@ fn apply_flex_grid_style(
         finite_or(style.flex_grow, 0.0).max(0.0)
     };
     out.flex_shrink = finite_or(style.flex_shrink, 1.0).max(0.0);
+    out.flex_basis = match style.flex_basis {
+        Length::Auto => Dimension::auto(),
+        Length::Px(px) => Dimension::length(px.max(0.0)),
+        Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
+        Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
+    };
 
     let col_gap = if style.column_gap > 0.0 {
         style.column_gap
@@ -523,27 +529,35 @@ fn resolve_taffy_width(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpor
     }
 }
 
-fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle) -> Dimension {
+fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewport) -> Dimension {
     match style.height {
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
-        Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
+        Length::Calc { px, pct } => {
+            if pct == 0.0 {
+                Dimension::length(px.max(0.0))
+            } else {
+                Dimension::length((viewport.height * pct / 100.0 + px).max(0.0))
+            }
+        }
         Length::Auto => match &slot.kind {
-            NodeKind::Text(_) => Dimension::auto(),
+            NodeKind::Text(_) | NodeKind::CDataSection(_) => Dimension::auto(),
             NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
                 Dimension::length(intrinsic_media_size(slot).map_or(0.0, |(_, h)| h))
             }
             NodeKind::Element { .. } if is_form_control(slot) => {
                 Dimension::length(DEFAULT_CONTROL_HEIGHT)
             }
-            _ if style.border_width > 0.0
-                || style.background.is_some()
-                || style.background_gradient.is_some() =>
-            {
-                Dimension::length(DEFAULT_TEXT_HEIGHT)
-            }
             _ => Dimension::auto(),
         },
+    }
+}
+
+fn margin_edge_to_lpa(px: f32, is_auto: bool) -> LengthPercentageAuto {
+    if is_auto {
+        LengthPercentageAuto::auto()
+    } else {
+        LengthPercentageAuto::length(finite_or(px, 0.0))
     }
 }
 
@@ -800,5 +814,61 @@ mod tests {
                 .expect("a-controls box");
             assert_eq!((ac.bounds.width, ac.bounds.height), (300.0, 24.0));
         }
+    }
+
+    #[test]
+    fn flex_auto_height_with_background_grows_to_parent_height() {
+        let html = r#"<!doctype html><html><body>
+            <div id="outer" style="display: flex; flex-direction: column; width: 400px; height: 300px;">
+                <div id="grow" style="flex: 1; background: #1e1e1e;">
+                    <div id="inner" style="width: 100%; height: 100%;"></div>
+                </div>
+            </div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, Viewport::default());
+
+        let grow = layout.get(find_slot_by_id(&dom, "grow")).expect("grow box");
+        let inner = layout
+            .get(find_slot_by_id(&dom, "inner"))
+            .expect("inner box");
+        assert_eq!(grow.bounds.height, 300.0);
+        assert_eq!(inner.bounds.height, 300.0);
+    }
+
+    #[test]
+    fn flex_basis_inset_right_bottom_and_margin_auto_layout() {
+        let html = r#"<!doctype html><html><body>
+            <div id="row" style="display: flex; width: 400px; height: 100px;">
+                <div id="a" style="flex: 1; height: 20px;"></div>
+                <div id="b" style="flex: 0 0 120px; height: 20px;"></div>
+                <div id="c" style="width: 40px; height: 20px; margin-left: auto;"></div>
+            </div>
+            <div id="rel" style="position: relative; width: 300px; height: 200px;">
+                <div id="abs" style="position: absolute; right: 20px; bottom: 10px; width: 50px; height: 30px;"></div>
+            </div>
+            <div id="flex_auto_wrap" style="display: flex; flex-direction: column; width: 400px;">
+                <div id="centered" style="width: 100px; height: 20px; margin: 0 auto;"></div>
+            </div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, Viewport::default());
+
+        let a = layout.get(find_slot_by_id(&dom, "a")).expect("a box");
+        let b = layout.get(find_slot_by_id(&dom, "b")).expect("b box");
+        let c = layout.get(find_slot_by_id(&dom, "c")).expect("c box");
+        assert_eq!(a.bounds.width, 240.0);
+        assert_eq!(b.bounds.width, 120.0);
+        assert_eq!(c.bounds.x, 360.0);
+
+        let abs = layout.get(find_slot_by_id(&dom, "abs")).expect("abs box");
+        assert_eq!((abs.bounds.x, abs.bounds.y), (230.0, 260.0));
+
+        let centered = layout
+            .get(find_slot_by_id(&dom, "centered"))
+            .expect("centered box");
+        assert_eq!(centered.bounds.x, 150.0);
     }
 }

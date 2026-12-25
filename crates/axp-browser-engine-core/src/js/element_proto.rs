@@ -171,6 +171,7 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("attachShadow", element_attach_shadow),
         ("getContext", element_get_context),
         ("matches", element_matches),
+        ("webkitMatchesSelector", element_matches),
         ("closest", element_closest),
         ("animate", crate::js::focus_forms::element_animate),
     ];

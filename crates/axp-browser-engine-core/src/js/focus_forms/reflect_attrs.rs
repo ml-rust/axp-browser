@@ -89,6 +89,19 @@ pub(crate) fn install_reflected_attrs(vm: &mut Vm, el_proto: Handle) -> EcmaResu
     define_stateless_accessor(vm, el_proto, "rel", Some(el_get_rel), Some(el_set_rel))?;
     define_stateless_accessor(vm, el_proto, "relList", Some(el_get_rel_list), None)?;
     define_stateless_accessor(vm, el_proto, "sandbox", Some(el_get_sandbox), None)?;
+    for (prop, attr) in [("lang", "lang"), ("accessKey", "accesskey")] {
+        define_accessor(
+            vm,
+            el_proto,
+            prop,
+            Some(Box::new(move |vm, this, _| {
+                get_plain_string_attr(vm, this, attr)
+            })),
+            Some(Box::new(move |vm, this, args| {
+                set_string_attr(vm, this, args, attr)
+            })),
+        )?;
+    }
     Ok(())
 }
 
@@ -172,7 +185,7 @@ fn el_get_data_or_node_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         }
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         match &node.kind {
-            NodeKind::Text(s) | NodeKind::Comment(s) => Some(s.clone()),
+            NodeKind::Text(s) | NodeKind::CDataSection(s) | NodeKind::Comment(s) => Some(s.clone()),
             _ => None,
         }
     })?;
@@ -202,7 +215,7 @@ fn el_set_data_or_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
             && node.generation == handle.generation
         {
             match &mut node.kind {
-                NodeKind::Text(s) | NodeKind::Comment(s) => {
+                NodeKind::Text(s) | NodeKind::CDataSection(s) | NodeKind::Comment(s) => {
                     *s = val;
                     state.dom_mutated = true;
                 }
@@ -692,17 +705,21 @@ fn el_get_tab_index(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     Ok(js_num(val as f64))
 }
 
-fn el_get_rel(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn get_plain_string_attr(vm: &mut Vm, this: JsValue, attr: &str) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let out = with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
             .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.attr("rel"))
+            .and_then(|n| n.attr(attr))
             .unwrap_or("")
             .to_owned()
     })?;
     js_str(vm, &out)
+}
+
+fn el_get_rel(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    get_plain_string_attr(vm, this, "rel")
 }
 
 fn el_set_rel(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

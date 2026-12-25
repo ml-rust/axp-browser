@@ -715,6 +715,7 @@ fn pop_char_from_contenteditable(dom: &mut SlabDom, slot_index: u32) -> bool {
             NodeKind::Element { .. }
             | NodeKind::Document
             | NodeKind::ShadowRoot { .. }
+            | NodeKind::CDataSection(_)
             | NodeKind::Comment(_) => {}
         }
     }
