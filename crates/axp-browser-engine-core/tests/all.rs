@@ -3576,8 +3576,8 @@ fn unit6_resize_observer_delivers_entries_and_honors_unobserve_disconnect()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut dom = axp_browser_engine_core::parse_html_chunked(
         r#"<!doctype html><html><body>
-            <div id="box" width="320" height="180"></div>
-            <div id="other" width="100" height="50"></div>
+            <div id="box" style="width: 320px; height: 180px;"></div>
+            <div id="other" style="width: 100px; height: 50px;"></div>
             <script>
                 const events = [];
                 const record = function(entries) {

@@ -22,7 +22,7 @@ use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
-use crate::js::iframe::{with_doc_dom, with_target_dom};
+use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 pub(crate) use crate::js::observer_proto::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
@@ -194,25 +194,45 @@ pub(crate) fn install_resize_observer(vm: &mut Vm, window: Handle) -> EcmaResult
     Ok(())
 }
 
-/// Measure an element's width/height from attributes (falling back to viewport for `html`/`body`).
-pub(crate) fn measure_element_box(vm: &Vm, handle: &ElementHandle) -> (f64, f64) {
-    with_target_dom(vm, handle.doc_id, |dom, _, _| {
+/// Measure an element's laid-out width/height, falling back to attributes or viewport.
+pub(crate) fn measure_element_box(vm: &mut Vm, handle: &ElementHandle) -> (f64, f64) {
+    let env = super::dom_extras::current_media_env(vm);
+    crate::js::doc_layout_cache::compute_doc_layout(vm, handle.doc_id, |dom, tree| {
         let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
             return (0.0, 0.0);
         };
         let is_vp = node
             .tag()
             .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"));
-        let default_w = if is_vp { 1280.0 } else { 0.0 };
-        let default_h = if is_vp { 720.0 } else { 0.0 };
-        let w = node
+        let layout_rect = tree.bounding_client_rect(handle.slot, 0.0, 0.0);
+        let (lw, lh) =
+            layout_rect.map_or((0.0, 0.0), |r| (f64::from(r.width), f64::from(r.height)));
+        let attr_w = node
             .attr("width")
             .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
-            .unwrap_or(default_w);
-        let h = node
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let attr_h = node
             .attr("height")
             .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
-            .unwrap_or(default_h);
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let w = if lw > 0.0 {
+            lw
+        } else {
+            attr_w.unwrap_or(if is_vp {
+                f64::from(env.viewport_width)
+            } else {
+                0.0
+            })
+        };
+        let h = if lh > 0.0 {
+            lh
+        } else {
+            attr_h.unwrap_or(if is_vp {
+                f64::from(env.viewport_height)
+            } else {
+                0.0
+            })
+        };
         (w, h)
     })
     .unwrap_or((0.0, 0.0))
@@ -737,7 +757,7 @@ mod tests {
     #[test]
     fn resize_observer_fires_asynchronously_after_observe() {
         let mut dom = parse_html_chunked(
-            r#"<!doctype html><html><body><div id="box" width="320" height="180"></div><div id="out"></div></body></html>"#,
+            r#"<!doctype html><html><body><div id="box" style="width: 320px; height: 180px;"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
         let cache = crate::js::FetchCacheMap::default();
