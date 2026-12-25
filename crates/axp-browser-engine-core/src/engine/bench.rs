@@ -53,6 +53,9 @@ pub(super) fn is_tracked_script_url(frame: &FrameState, raw_or_resolved: &str) -
 /// Extract static and dynamic ES module imports from `source`, resolve against `module_url`,
 /// and queue any un-fetched URLs into `frame.pending_script_urls` and
 /// `frame.pending_tick_subresources`, bounded by [`MAX_MODULE_GRAPH_SCRIPTS`].
+///
+/// Dynamic `import()` string literals are also awaited in `pending_script_urls` because
+/// `ecmar` currently resolves `ModuleLoader::load` synchronously during `import()`.
 pub(super) fn queue_module_static_imports(
     frame: &mut FrameState,
     module_url: &str,
@@ -60,13 +63,12 @@ pub(super) fn queue_module_static_imports(
     max_hints: usize,
 ) {
     let mut specifiers = parse_static_module_imports(source);
-    let static_count = specifiers.len();
     for dyn_spec in parse_dynamic_module_imports(source) {
         if !specifiers.contains(&dyn_spec) {
             specifiers.push(dyn_spec);
         }
     }
-    for (idx, spec) in specifiers.into_iter().enumerate() {
+    for spec in specifiers {
         if frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
             break;
         }
@@ -79,7 +81,7 @@ pub(super) fn queue_module_static_imports(
             continue;
         }
         if frame.seen_subresource_urls.contains(&resolved) {
-            if idx < static_count && !frame.failed_script_urls.contains(&resolved) {
+            if !frame.failed_script_urls.contains(&resolved) {
                 // Already queued/in-flight (e.g. via <link rel="modulepreload">):
                 // do not duplicate the network hint, but wait for it before evaluating.
                 frame.module_script_urls.insert(resolved.clone());
@@ -92,9 +94,7 @@ pub(super) fn queue_module_static_imports(
         }
         frame.seen_subresource_urls.insert(resolved.clone());
         frame.module_script_urls.insert(resolved.clone());
-        if idx < static_count {
-            frame.pending_script_urls.insert(resolved.clone());
-        }
+        frame.pending_script_urls.insert(resolved.clone());
         frame
             .pending_tick_subresources
             .push(WireSubresourceHint::get(

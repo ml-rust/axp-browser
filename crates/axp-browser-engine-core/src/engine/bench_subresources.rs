@@ -958,4 +958,78 @@ mod tests {
         };
         assert_eq!(text.as_deref(), Some("one,two,three,four,five's|onload"));
     }
+
+    #[test]
+    fn external_module_awaits_literal_dynamic_import_before_evaluating() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <script type="module" src="/assets/app.js"></script>
+        </head><body><div id="out">pending</div></body></html>"#;
+        let reply = renderer
+            .open_url(1, "https://example.test/index.html", Some(html), Vec::new())
+            .expect("open page");
+        let frame_id = match reply {
+            RendererToHost::Navigated { frame_id, .. } => frame_id,
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        let app_js = r#"
+            import("./roundRect.js").then(
+                (mod) => { document.getElementById("out").textContent = "ok:" + mod.value; },
+                (err) => { document.getElementById("out").textContent = "err:" + err; }
+            );
+        "#;
+        let dep_js = "export const value = 42;";
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/assets/app.js".to_owned(),
+                ),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: app_js.as_bytes().to_vec(),
+        });
+        let before = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query before dep");
+        let before_text = match before {
+            RendererToHost::QuerySelectorTextResult { text, .. } => text,
+            other => panic!("expected QuerySelectorTextResult, got {other:?}"),
+        };
+        assert_eq!(before_text.as_deref(), Some("pending"));
+
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/assets/roundRect.js".to_owned(),
+                ),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: dep_js.as_bytes().to_vec(),
+        });
+        let _ = renderer.tick_frame(frame_id, 16).expect("tick frame");
+        let after = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query after dep");
+        let after_text = match after {
+            RendererToHost::QuerySelectorTextResult { text, .. } => text,
+            other => panic!("expected QuerySelectorTextResult, got {other:?}"),
+        };
+        assert_eq!(after_text.as_deref(), Some("ok:42"));
+    }
 }
