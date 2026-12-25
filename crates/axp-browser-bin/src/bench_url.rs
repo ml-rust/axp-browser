@@ -16,6 +16,7 @@ const BENCH_URL_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION
 const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const BENCH_TAB_ID: u64 = 1;
 const TICK_ADVANCE_MS: u64 = 16;
+const SETTLE_MAX_PAGE_MS: u64 = 1000;
 const MAX_SCRIPT_NAVIGATIONS: usize = 20;
 
 /// JSON report emitted by `axp-browser bench-url`.
@@ -498,7 +499,7 @@ async fn drive_bench_session(
     }
 
     let Some(ref wait_sel) = opts.wait_for else {
-        step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
+        settle_idle(adapter, &mut frame_id, &mut current_url, &mut st).await?;
         return finalize_report(
             adapter,
             frame_id,
@@ -549,6 +550,30 @@ async fn drive_bench_session(
             tokio::task::yield_now().await;
         }
     }
+}
+
+async fn settle_idle(
+    adapter: &SocketPairAdapter,
+    frame_id: &mut u64,
+    current_url: &mut String,
+    st: &mut BenchState,
+) -> Result<(), String> {
+    let mut advanced_ms: u64 = 0;
+    loop {
+        step_tick(adapter, frame_id, current_url, st).await?;
+        advanced_ms = advanced_ms.saturating_add(TICK_ADVANCE_MS);
+        let in_flight = adapter.in_flight_fetch_count(*frame_id);
+        let idle = st.pending_timers == 0 && st.pending_raf == 0 && in_flight == 0;
+        if idle || advanced_ms >= SETTLE_MAX_PAGE_MS || Instant::now() >= st.deadline {
+            break;
+        }
+        if in_flight > 0 {
+            tokio::time::sleep(Duration::from_millis(TICK_ADVANCE_MS)).await;
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

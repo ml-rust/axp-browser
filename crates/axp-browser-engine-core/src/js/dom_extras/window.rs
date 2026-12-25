@@ -71,7 +71,13 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
         set_prop(vm, window, "devicePixelRatio", dpr)?;
     }
 
-    if get_prop(vm, window, "screen").is_ok_and(|v| v.is_undefined()) {
+    if let Ok(existing) = get_prop(vm, window, "screen")
+        && !existing.is_undefined()
+    {
+        if vm.get_global("screen").is_none_or(|v| v.is_undefined()) {
+            vm.set_global("screen", existing);
+        }
+    } else {
         let screen = alloc_object(vm)?;
         define_readonly_prop(vm, screen, "width", w)?;
         define_readonly_prop(vm, screen, "height", h)?;
@@ -79,7 +85,9 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
         define_readonly_prop(vm, screen, "availHeight", h)?;
         define_readonly_prop(vm, screen, "colorDepth", js_num(24.0))?;
         define_readonly_prop(vm, screen, "pixelDepth", js_num(24.0))?;
-        set_prop(vm, window, "screen", JsValue::from_handle(screen))?;
+        let screen_val = JsValue::from_handle(screen);
+        set_prop(vm, window, "screen", screen_val)?;
+        vm.set_global("screen", screen_val);
     }
     Ok(())
 }

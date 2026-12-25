@@ -10,6 +10,7 @@ mod inline_script;
 mod media_query;
 mod node_editable;
 mod node_ops;
+mod outer_html;
 mod style;
 mod traversal;
 mod window;

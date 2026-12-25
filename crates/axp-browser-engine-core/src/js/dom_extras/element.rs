@@ -109,6 +109,13 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(element_get_inner_html),
         Some(element_set_inner_html),
     )?;
+    define_stateless_accessor(
+        vm,
+        proto,
+        "outerHTML",
+        Some(super::outer_html::element_get_outer_html),
+        Some(super::outer_html::element_set_outer_html),
+    )?;
     define_stateless_accessor(vm, proto, "style", Some(element_get_style), None)?;
     define_stateless_accessor(
         vm,
@@ -576,7 +583,7 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-fn serialize_node(dom: &SlabDom, idx: u32, out: &mut String, depth: usize) {
+pub(super) fn serialize_node(dom: &SlabDom, idx: u32, out: &mut String, depth: usize) {
     if depth > 64 {
         return;
     }

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, HostMethodFn, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_constructors::ctor_table::DOM_CTORS;
 use crate::js::dom_constructors::registry::html_element_ctor;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_bool, arg_str, define_accessor, define_readonly_prop, get_prop,
@@ -106,56 +107,6 @@ pub(crate) fn event_target_ctor(
     let obj = vm.heap.alloc_object(proto)?;
     Ok(JsValue::from_handle(obj))
 }
-
-const DOM_CTORS: &[(&str, Option<&str>)] = &[
-    ("EventTarget", None),
-    ("Window", Some("EventTarget")),
-    ("Node", Some("EventTarget")),
-    ("CharacterData", Some("Node")),
-    ("Document", Some("Node")),
-    ("DocumentFragment", Some("Node")),
-    ("DocumentType", Some("Node")),
-    ("ShadowRoot", Some("Node")),
-    ("Text", Some("CharacterData")),
-    ("Comment", Some("CharacterData")),
-    ("Element", Some("Node")),
-    ("HTMLElement", Some("Element")),
-    ("SVGElement", Some("Element")),
-    ("HTMLDialogElement", Some("HTMLElement")),
-    ("HTMLInputElement", Some("HTMLElement")),
-    ("HTMLTextAreaElement", Some("HTMLElement")),
-    ("HTMLSelectElement", Some("HTMLElement")),
-    ("HTMLOptionElement", Some("HTMLElement")),
-    ("HTMLButtonElement", Some("HTMLElement")),
-    ("HTMLFormElement", Some("HTMLElement")),
-    ("HTMLAnchorElement", Some("HTMLElement")),
-    ("HTMLIFrameElement", Some("HTMLElement")),
-    ("HTMLCanvasElement", Some("HTMLElement")),
-    ("HTMLImageElement", Some("HTMLElement")),
-    ("HTMLScriptElement", Some("HTMLElement")),
-    ("HTMLStyleElement", Some("HTMLElement")),
-    ("HTMLDivElement", Some("HTMLElement")),
-    ("HTMLSpanElement", Some("HTMLElement")),
-    ("HTMLTemplateElement", Some("HTMLElement")),
-    ("HTMLTableElement", Some("HTMLElement")),
-    ("HTMLTableSectionElement", Some("HTMLElement")),
-    ("HTMLTableRowElement", Some("HTMLElement")),
-    ("HTMLTableCellElement", Some("HTMLElement")),
-    ("HTMLUListElement", Some("HTMLElement")),
-    ("HTMLLIElement", Some("HTMLElement")),
-    ("HTMLLabelElement", Some("HTMLElement")),
-    ("HTMLParagraphElement", Some("HTMLElement")),
-    ("HTMLHeadingElement", Some("HTMLElement")),
-    ("HTMLBodyElement", Some("HTMLElement")),
-    ("HTMLHtmlElement", Some("HTMLElement")),
-    ("HTMLHeadElement", Some("HTMLElement")),
-    ("HTMLLinkElement", Some("HTMLElement")),
-    ("NodeList", None),
-    ("HTMLCollection", None),
-    ("DOMTokenList", None),
-    ("CSSStyleDeclaration", None),
-    ("NamedNodeMap", None),
-];
 
 fn proto_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;

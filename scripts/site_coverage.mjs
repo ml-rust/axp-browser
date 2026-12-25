@@ -29,6 +29,8 @@ const RESULT_RANK = {
   pass: 2,
 };
 
+const FALLBACK_SNAPSHOT = "snapshot-1";
+
 function printHelp() {
   console.log(`Usage: site-coverage [options]
 
@@ -36,11 +38,25 @@ Options:
   --only S01,S14         Run only comma-separated site IDs.
   --compare <old.json>   Compare results against an older result JSON file.
   --binary <path>        Path to axp-browser binary (default: /mnt/tmp/axp-bench/<sha>/axp-browser).
-  --snapshot <name>      Snapshot name under ${SITE_COVERAGE_ROOT}/ (default: snapshot-1).
+  --snapshot <name>      Snapshot name under ${SITE_COVERAGE_ROOT}/ (default: ${FALLBACK_SNAPSHOT}; falls back to ${FALLBACK_SNAPSHOT} per missing site).
   --out <path>           Output JSON path (default: ${RESULTS_ROOT}/<sha>-<timestamp>.json).
   --timeout-secs <n>     Per-page timeout in seconds (default: 20).
   --help, -h             Show this help message.
 `);
+}
+
+function resolveHar(snapshotName, siteId) {
+  const primary = path.join(SITE_COVERAGE_ROOT, snapshotName, `${siteId}.har`);
+  if (fs.existsSync(primary)) {
+    return { path: primary, snapshot: snapshotName };
+  }
+  if (snapshotName !== FALLBACK_SNAPSHOT) {
+    const fallback = path.join(SITE_COVERAGE_ROOT, FALLBACK_SNAPSHOT, `${siteId}.har`);
+    if (fs.existsSync(fallback)) {
+      return { path: fallback, snapshot: FALLBACK_SNAPSHOT };
+    }
+  }
+  return { path: primary, snapshot: null };
 }
 
 function getGitShortSha() {
@@ -801,6 +817,19 @@ function getBrowsrBuildId(binaryPath) {
   }
 }
 
+const AD_OR_ANALYTICS_PATTERN =
+  /\b(carbonads|doubleclick|googlesyndication|google-analytics|googletagmanager|adservice|pagead|taboola|outbrain|pubmatic|rubiconproject|criteo)\b/i;
+
+function buildUnrecordedNote(browsr, chrome) {
+  const urls = [
+    ...(Array.isArray(browsr?.unrecorded_requests) ? browsr.unrecorded_requests : []),
+    ...(Array.isArray(chrome?.unrecorded_requests) ? chrome.unrecorded_requests : []),
+  ];
+  const matched = urls.filter((entry) => AD_OR_ANALYTICS_PATTERN.test(String(entry)));
+  if (matched.length === 0) return null;
+  return "Unrecorded ad/analytics/third-party requests are missing from the HAR snapshot and are not a browser error.";
+}
+
 function buildCauses(results) {
   const counts = new Map();
   for (const r of results) {
@@ -924,8 +953,8 @@ async function main() {
       continue;
     }
 
-    const harPath = path.join(snapshotDir, `${row.id}.har`);
-    if (!fs.existsSync(harPath)) {
+    const har = resolveHar(opts.snapshot, row.id);
+    if (!har.snapshot) {
       const missingGrade = {
         result: "fail",
         chrome_pass: false,
@@ -934,7 +963,7 @@ async function main() {
         extra_script_error: false,
         word_overlap: 0,
         missing_web_api: null,
-        first_cause: `missing_har: ${harPath}`,
+        first_cause: `missing_har: ${har.path}`,
       };
       results.push({
         id: row.id,
@@ -942,14 +971,16 @@ async function main() {
         url: row.url,
         required_text: row.required_text,
         site_status: row.status,
+        snapshot: null,
         ...missingGrade,
         chrome: null,
         browsr: null,
       });
-      console.log(`${row.id}: fail (missing HAR ${harPath})`);
+      console.log(`${row.id}: fail (missing HAR ${har.path})`);
       continue;
     }
 
+    const harPath = har.path;
     const shotDir = path.join(SCREENSHOTS_ROOT, opts.snapshot);
     const chromePng = path.join(shotDir, `${row.id}-chrome.png`);
     const browsrPng = path.join(shotDir, `${row.id}-browsr.png`);
@@ -969,6 +1000,7 @@ async function main() {
       opts.timeoutSecs
     );
     const grade = gradeSite(row, chrome, browsr);
+    const note = buildUnrecordedNote(browsr, chrome);
 
     results.push({
       id: row.id,
@@ -976,7 +1008,9 @@ async function main() {
       url: row.url,
       required_text: row.required_text,
       site_status: row.status,
+      snapshot: har.snapshot,
       ...grade,
+      ...(note ? { note } : {}),
       chrome,
       browsr,
     });

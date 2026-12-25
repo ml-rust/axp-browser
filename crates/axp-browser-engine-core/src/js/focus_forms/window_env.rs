@@ -156,10 +156,15 @@ fn install_screen_orientation(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
             define_readonly_prop(vm, s, "availHeight", js_num(720.0))?;
             define_readonly_prop(vm, s, "colorDepth", js_num(24.0))?;
             define_readonly_prop(vm, s, "pixelDepth", js_num(24.0))?;
-            set_prop(vm, window, "screen", JsValue::from_handle(s))?;
+            let screen_val = JsValue::from_handle(s);
+            set_prop(vm, window, "screen", screen_val)?;
+            vm.set_global("screen", screen_val);
             s
         }
     };
+    if vm.get_global("screen").is_none_or(|v| v.is_undefined()) {
+        vm.set_global("screen", JsValue::from_handle(screen));
+    }
     let orientation = alloc_object(vm)?;
     let orient_type = js_str(vm, "landscape-primary")?;
     define_readonly_prop(vm, orientation, "type", orient_type)?;
@@ -714,5 +719,20 @@ mod tests {
             "#,
         );
         assert_eq!(out, "true|true|true|true|true|true|true|3");
+    }
+
+    #[test]
+    fn screen_global_resolves_for_bare_access_and_dynamic_matomo_script() {
+        let out = run_section5(
+            r#"<!doctype html><html><head></head><body></body></html>"#,
+            r#"
+            var bareWidth = screen.width;
+            var s = document.createElement('script');
+            s.textContent = "var ac = screen; window.Matomo = { w: ac.width, h: ac.height, same: ac === window.screen };";
+            document.head.appendChild(s);
+            [bareWidth, window.Matomo.w, window.Matomo.h, window.Matomo.same].join("|");
+            "#,
+        );
+        assert_eq!(out, "1280|1280|720|true");
     }
 }
