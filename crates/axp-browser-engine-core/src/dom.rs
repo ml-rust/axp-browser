@@ -147,16 +147,18 @@ impl NodeSlot {
 /// Generational slab-backed DOM tree with free-list slot reuse.
 #[derive(Debug, Clone)]
 pub struct SlabDom {
-    slots: Vec<Option<NodeSlot>>,
+    pub(crate) slots: Vec<Option<NodeSlot>>,
     generations: Vec<u32>,
     free_list: Vec<u32>,
     document_slot: u32,
     live_count: usize,
     quirks_mode: QuirksMode,
-    mutation_epoch: u64,
+    pub(crate) mutation_epoch: u64,
     pub(crate) style_slots: Vec<u32>,
     pub(crate) style_epoch: u64,
     pub(crate) has_element_in_style: bool,
+    pub(crate) style_dirty_roots: Vec<u32>,
+    pub(crate) style_full_dirty: bool,
 }
 
 impl Default for SlabDom {
@@ -180,6 +182,8 @@ impl SlabDom {
             style_slots: Vec::new(),
             style_epoch: 0,
             has_element_in_style: false,
+            style_dirty_roots: Vec::new(),
+            style_full_dirty: true,
         };
         dom.document_slot = dom.alloc_slot(NodeKind::Document, Vec::new());
         dom
@@ -235,13 +239,17 @@ impl SlabDom {
     /// Return a mutable reference to the live slot at `slot_index`.
     #[must_use]
     pub fn get_mut(&mut self, slot_index: u32) -> Option<&mut NodeSlot> {
+        let _ = self.slots.get(slot_index as usize)?.as_ref()?;
         let affects_style = !self.style_slots.is_empty() && self.slot_affects_style(slot_index);
-        let slot = self.slots.get_mut(slot_index as usize)?.as_mut()?;
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         if affects_style {
             self.style_epoch = self.style_epoch.wrapping_add(1);
+            self.style_full_dirty = true;
+            self.style_dirty_roots.clear();
+        } else {
+            self.mark_style_dirty(slot_index);
         }
-        Some(slot)
+        self.slots.get_mut(slot_index as usize)?.as_mut()
     }
 
     /// Return a reference to `slot_index` only when its live `generation` matches.
@@ -393,28 +401,9 @@ impl SlabDom {
         true
     }
 
-    fn set_links(&mut self, slot: u32, parent: u32, prev: u32, next: u32) {
-        if let Some(s) = self.get_mut(slot) {
-            (s.parent, s.prev_sibling, s.next_sibling) = (parent, prev, next);
-        }
-    }
-
-    fn unlink_siblings(&mut self, prev: u32, next: u32) {
-        if prev != NO_NODE
-            && let Some(s) = self.get_mut(prev)
-        {
-            s.next_sibling = next;
-        }
-        if next != NO_NODE
-            && let Some(s) = self.get_mut(next)
-        {
-            s.prev_sibling = prev;
-        }
-    }
-
     fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
         self.note_child_inserted_for_style(parent, child);
-        let Some(parent_slot) = self.get_mut(parent) else {
+        let Some(parent_slot) = self.slots.get_mut(parent as usize).and_then(Option::as_mut) else {
             return;
         };
         let clamped = pos.min(parent_slot.children.len());
@@ -429,16 +418,20 @@ impl SlabDom {
             .unwrap_or(NO_NODE);
         parent_slot.children.insert(clamped, child);
         if prev != NO_NODE
-            && let Some(s) = self.get_mut(prev)
+            && let Some(s) = self.slots.get_mut(prev as usize).and_then(Option::as_mut)
         {
             s.next_sibling = child;
         }
         if next != NO_NODE
-            && let Some(s) = self.get_mut(next)
+            && let Some(s) = self.slots.get_mut(next as usize).and_then(Option::as_mut)
         {
             s.prev_sibling = child;
         }
         self.set_links(child, parent, prev, next);
+        self.mark_style_dirty(child);
+        if prev != NO_NODE || next != NO_NODE {
+            self.mark_style_dirty(parent);
+        }
     }
 
     /// Detach `child` from its current parent without freeing it.
@@ -451,7 +444,7 @@ impl SlabDom {
         }
         self.unlink_siblings(prev, next);
         if parent != NO_NODE
-            && let Some(parent_slot) = self.get_mut(parent)
+            && let Some(parent_slot) = self.slots.get_mut(parent as usize).and_then(Option::as_mut)
         {
             if parent_slot.children.last() == Some(&child) {
                 parent_slot.children.pop();
@@ -460,6 +453,8 @@ impl SlabDom {
             } else if let Some(pos) = parent_slot.children.iter().position(|&c| c == child) {
                 parent_slot.children.remove(pos);
             }
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            self.mark_style_dirty(parent);
         }
         self.set_links(child, NO_NODE, NO_NODE, NO_NODE);
     }
@@ -477,6 +472,7 @@ impl SlabDom {
         }
         if !children.is_empty() {
             self.note_children_cleared_for_style(parent);
+            self.mark_style_dirty(parent);
             self.bump_mutation_epoch();
         }
         children

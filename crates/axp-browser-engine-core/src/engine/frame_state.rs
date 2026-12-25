@@ -12,7 +12,9 @@ use super::frame_state_scripts::elapsed_us;
 use super::frame_tree::EngineFrameTree;
 pub(super) use super::ime::ImeTraceEvent;
 use super::subresource_ingest::resolve_url_against_base;
-use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
+use crate::css::{
+    InteractionState, MediaEnv, StyleMap, compute_styles, recompute_styles_incremental,
+};
 use crate::dom::{NodeKind, NodeSlot, SlabDom};
 use crate::js::{
     ChildFrameDoc, FarblingSeed, ImportMap, JsLimits, JsPendingFetch, JsRealmActor, JsRunOutcome,
@@ -135,16 +137,24 @@ impl FrameState {
         }
     }
 
+    pub(crate) fn recompute_styles(&mut self) {
+        let interaction = self.interaction_state();
+        let (full, roots) = self.dom.take_style_dirty();
+        let _ = recompute_styles_incremental(
+            &self.dom,
+            &mut self.styles,
+            &roots,
+            full,
+            &MediaEnv::default(),
+            &self.cosmetic_selectors,
+            &interaction,
+        );
+        self.styles_dirty = false;
+    }
+
     pub(crate) fn ensure_layout_fresh(&mut self) {
         if self.styles_dirty {
-            let interaction = self.interaction_state();
-            self.styles = compute_styles_with_state(
-                &self.dom,
-                &MediaEnv::default(),
-                &self.cosmetic_selectors,
-                &interaction,
-            );
-            self.styles_dirty = false;
+            self.recompute_styles();
         }
         if self.layout_dirty {
             self.layout = compute_layout(&self.dom, &self.styles, self.viewport);
@@ -293,6 +303,7 @@ pub(super) fn build_document_state(
         &mut frame_tree,
     );
     let styles = compute_styles(&dom);
+    dom.clear_style_dirty();
     let layout_start = std::time::Instant::now();
     let layout = compute_layout(&dom, &styles, viewport);
     let layout_us = elapsed_us(layout_start);
@@ -548,7 +559,7 @@ pub(super) use super::frame_font::primary_document_font_style;
 
 pub(super) use super::frame_state_scripts::{
     SubresourceKind, apply_isolated_scripts_to_frame, apply_script_to_frame,
-    apply_script_to_frame_with_current, apply_turn_side_effects,
-    classify_subresource, dispatch_dom_event_to_frame, is_module_script_url,
-    parse_fetch_subresource_meta, replay_document_scripts, target_frame_id,
+    apply_script_to_frame_with_current, apply_turn_side_effects, classify_subresource,
+    dispatch_dom_event_to_frame, is_module_script_url, parse_fetch_subresource_meta,
+    replay_document_scripts, target_frame_id,
 };

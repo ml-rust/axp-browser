@@ -45,6 +45,79 @@ impl SlabDom {
         self.style_epoch
     }
 
+    /// Mark `slot_index` as needing an incremental style restyle.
+    ///
+    /// When the dirty-root buffer exceeds its cap (`128`), switches to full restyle.
+    pub fn mark_style_dirty(&mut self, slot_index: u32) {
+        const MAX_DIRTY_ROOTS: usize = 128;
+        if self.style_full_dirty {
+            return;
+        }
+        if self.style_dirty_roots.contains(&slot_index) {
+            return;
+        }
+        if self.style_dirty_roots.len() >= MAX_DIRTY_ROOTS {
+            self.style_full_dirty = true;
+            self.style_dirty_roots.clear();
+            return;
+        }
+        self.style_dirty_roots.push(slot_index);
+    }
+
+    /// Force the next style pass to recompute styles for the full document.
+    pub fn mark_full_style_dirty(&mut self) {
+        self.style_full_dirty = true;
+        self.style_dirty_roots.clear();
+    }
+
+    /// Clear all pending incremental and full style dirty flags.
+    pub fn clear_style_dirty(&mut self) {
+        self.style_full_dirty = false;
+        self.style_dirty_roots.clear();
+    }
+
+    /// Take `(full_dirty, dirty_roots)` and clear the pending dirty state.
+    pub fn take_style_dirty(&mut self) -> (bool, Vec<u32>) {
+        let full = self.style_full_dirty;
+        self.style_full_dirty = false;
+        let roots = std::mem::take(&mut self.style_dirty_roots);
+        (full, roots)
+    }
+
+    /// Return `true` when the next style pass must perform a full restyle.
+    #[must_use]
+    pub fn is_style_full_dirty(&self) -> bool {
+        self.style_full_dirty
+    }
+
+    /// Return the currently queued incremental style dirty roots.
+    #[must_use]
+    pub fn style_dirty_roots(&self) -> &[u32] {
+        &self.style_dirty_roots
+    }
+
+    pub(crate) fn set_links(&mut self, slot: u32, parent: u32, prev: u32, next: u32) {
+        if let Some(s) = self.slots.get_mut(slot as usize).and_then(Option::as_mut) {
+            (s.parent, s.prev_sibling, s.next_sibling) = (parent, prev, next);
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn unlink_siblings(&mut self, prev: u32, next: u32) {
+        if prev != NO_NODE
+            && let Some(s) = self.slots.get_mut(prev as usize).and_then(Option::as_mut)
+        {
+            s.next_sibling = next;
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        }
+        if next != NO_NODE
+            && let Some(s) = self.slots.get_mut(next as usize).and_then(Option::as_mut)
+        {
+            s.prev_sibling = prev;
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn slot_affects_style(&self, slot_index: u32) -> bool {
         let Some(slot) = self.get(slot_index) else {
             return false;
@@ -82,6 +155,7 @@ impl SlabDom {
     pub(crate) fn register_style_slot(&mut self, slot_index: u32) {
         self.style_slots.push(slot_index);
         self.style_epoch = self.style_epoch.wrapping_add(1);
+        self.mark_full_style_dirty();
     }
 
     pub(crate) fn note_child_inserted_for_style(&mut self, parent: u32, child: u32) {
@@ -94,12 +168,15 @@ impl SlabDom {
                 .is_some_and(|c| matches!(c.kind, NodeKind::Element { .. }))
         {
             self.has_element_in_style = true;
+            self.style_epoch = self.style_epoch.wrapping_add(1);
+            self.mark_full_style_dirty();
         }
     }
 
     pub(crate) fn note_children_cleared_for_style(&mut self, parent: u32) {
         if !self.style_slots.is_empty() && self.slot_affects_style(parent) {
             self.style_epoch = self.style_epoch.wrapping_add(1);
+            self.mark_full_style_dirty();
         }
     }
 
@@ -107,6 +184,7 @@ impl SlabDom {
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
             self.style_slots.retain(|&s| s != slot_index);
             self.style_epoch = self.style_epoch.wrapping_add(1);
+            self.mark_full_style_dirty();
         }
     }
 

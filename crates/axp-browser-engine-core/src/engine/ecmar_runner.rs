@@ -1,6 +1,5 @@
 //! `CoreRenderer` integration for DOM-backed `ecmar` script evaluation.
 
-use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::error::CoreEngineError;
 use crate::js::{EcmarDomOutcome, execute_dom_script_with_ecmar};
 use crate::layout::compute_layout;
@@ -12,15 +11,8 @@ use super::repl::MAX_REPL_EXPR_BYTES;
 const MAX_CONSOLE_LOGS: usize = 256;
 
 fn refresh_frame_after_mutation(frame: &mut FrameState) {
-    let interaction = frame.interaction_state();
-    frame.styles = compute_styles_with_state(
-        &frame.dom,
-        &MediaEnv::default(),
-        &frame.cosmetic_selectors,
-        &interaction,
-    );
+    frame.recompute_styles();
     frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-    frame.styles_dirty = false;
     frame.layout_dirty = false;
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);
     frame.cursor = frame.cursor.saturating_add(1);

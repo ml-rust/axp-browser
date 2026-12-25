@@ -5,6 +5,9 @@ mod at_rules_ext;
 mod cascade;
 mod custom_props;
 mod flex_grid;
+mod incremental;
+mod intern;
+mod intern_match;
 mod nesting;
 mod parser;
 mod property_registry;
@@ -27,6 +30,7 @@ pub use cascade::{
     compute_styles, compute_styles_with_cosmetic, compute_styles_with_media,
     compute_styles_with_media_and_extra, compute_styles_with_state,
 };
+pub use incremental::recompute_styles_incremental;
 pub use property_registry::{
     PropertyRegistry, PropertySyntax, RegisteredProperty, validate_syntax_value,
 };

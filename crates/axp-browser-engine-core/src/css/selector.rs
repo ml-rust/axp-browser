@@ -101,7 +101,7 @@ pub(crate) struct Selector {
 /// Parse a comma-separated CSS selector list, skipping invalid entries.
 #[cfg(test)]
 use super::selector_match::matches_selector_str;
-pub(crate) use super::selector_match::{selector_list_matches, selector_matches_slot_with_state};
+pub(crate) use super::selector_match::selector_list_matches;
 
 pub(crate) fn parse_selector_list(src: &str) -> SelectorList {
     let mut selectors = Vec::new();

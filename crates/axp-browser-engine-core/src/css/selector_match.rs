@@ -47,7 +47,7 @@ pub(crate) fn matches_selector_str(
     Ok(selector_list_matches(dom, slot_idx, &list))
 }
 
-fn take_step(remaining_steps: &mut usize) -> bool {
+pub(super) fn take_step(remaining_steps: &mut usize) -> bool {
     if *remaining_steps == 0 {
         return false;
     }
@@ -125,7 +125,7 @@ fn match_links(
     false
 }
 
-fn parent_element_slot(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
+pub(super) fn parent_element_slot(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
     let slot = dom.get(slot_idx)?;
     if slot.parent == NO_NODE {
         return None;
@@ -134,7 +134,7 @@ fn parent_element_slot(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
     matches!(parent.kind, NodeKind::Element { .. }).then_some(parent.slot_index)
 }
 
-fn prev_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
+pub(super) fn prev_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
     let slot = dom.get(slot_idx)?;
     if slot.parent == NO_NODE {
         return None;
@@ -199,7 +199,7 @@ fn compound_matches(
     true
 }
 
-fn attr_matches(slot: &NodeSlot, attr: &AttrSelector) -> bool {
+pub(super) fn attr_matches(slot: &NodeSlot, attr: &AttrSelector) -> bool {
     let Some(actual) = slot.attr(&attr.name) else {
         return false;
     };
@@ -267,7 +267,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn is_same_or_ancestor(dom: &SlabDom, target_slot: Option<u32>, candidate: u32) -> bool {
+pub(super) fn is_same_or_ancestor(dom: &SlabDom, target_slot: Option<u32>, candidate: u32) -> bool {
     let Some(mut cur) = target_slot else {
         return false;
     };
@@ -365,7 +365,7 @@ fn pseudo_matches(
     }
 }
 
-fn has_parent_element_or_shadow_root(dom: &SlabDom, slot: &NodeSlot) -> bool {
+pub(super) fn has_parent_element_or_shadow_root(dom: &SlabDom, slot: &NodeSlot) -> bool {
     if slot.parent == NO_NODE || !matches!(slot.kind, NodeKind::Element { .. }) {
         return false;
     }
@@ -373,7 +373,7 @@ fn has_parent_element_or_shadow_root(dom: &SlabDom, slot: &NodeSlot) -> bool {
         .is_some_and(|p| matches!(p.kind, NodeKind::Element { .. } | NodeKind::ShadowRoot(_)))
 }
 
-fn match_nth_pseudo(
+pub(super) fn match_nth_pseudo(
     dom: &SlabDom,
     slot: &NodeSlot,
     a: i32,
@@ -391,7 +391,7 @@ fn match_nth_pseudo(
     matches_an_plus_b(idx, a, b)
 }
 
-fn prev_matching_type_sibling(dom: &SlabDom, slot: &NodeSlot) -> Option<u32> {
+pub(super) fn prev_matching_type_sibling(dom: &SlabDom, slot: &NodeSlot) -> Option<u32> {
     let tag = slot.tag()?;
     let mut cur = slot.prev_sibling;
     while cur != NO_NODE {
@@ -404,7 +404,7 @@ fn prev_matching_type_sibling(dom: &SlabDom, slot: &NodeSlot) -> Option<u32> {
     None
 }
 
-fn next_matching_type_sibling(dom: &SlabDom, slot: &NodeSlot) -> Option<u32> {
+pub(super) fn next_matching_type_sibling(dom: &SlabDom, slot: &NodeSlot) -> Option<u32> {
     let tag = slot.tag()?;
     let mut cur = slot.next_sibling;
     while cur != NO_NODE {
@@ -417,7 +417,7 @@ fn next_matching_type_sibling(dom: &SlabDom, slot: &NodeSlot) -> Option<u32> {
     None
 }
 
-fn matches_lang(dom: &SlabDom, start: &NodeSlot, target: &str) -> bool {
+pub(super) fn matches_lang(dom: &SlabDom, start: &NodeSlot, target: &str) -> bool {
     if target.is_empty() {
         return false;
     }
@@ -453,7 +453,7 @@ fn matches_lang(dom: &SlabDom, start: &NodeSlot, target: &str) -> bool {
     false
 }
 
-fn is_checked_element(slot: &NodeSlot) -> bool {
+pub(super) fn is_checked_element(slot: &NodeSlot) -> bool {
     let Some(tag) = slot.tag() else {
         return false;
     };
@@ -469,7 +469,7 @@ fn is_checked_element(slot: &NodeSlot) -> bool {
     false
 }
 
-fn is_form_control(slot: &NodeSlot) -> bool {
+pub(super) fn is_form_control(slot: &NodeSlot) -> bool {
     let Some(tag) = slot.tag() else {
         return false;
     };
@@ -479,7 +479,7 @@ fn is_form_control(slot: &NodeSlot) -> bool {
     )
 }
 
-fn is_disabled_form_control(dom: &SlabDom, slot: &NodeSlot) -> bool {
+pub(super) fn is_disabled_form_control(dom: &SlabDom, slot: &NodeSlot) -> bool {
     if slot.attr("disabled").is_some() {
         return true;
     }
@@ -599,7 +599,7 @@ fn has_descendant_match(
     false
 }
 
-fn next_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
+pub(super) fn next_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
     let slot = dom.get(slot_idx)?;
     if slot.parent == NO_NODE {
         return None;

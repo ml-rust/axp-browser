@@ -6,23 +6,20 @@ use std::sync::Arc;
 
 use crate::dom::{NO_NODE, NodeKind, ShadowMode, SlabDom};
 
-use super::at_rules::{LayerRegistry, MediaEnv};
+use super::at_rules::MediaEnv;
 use super::at_rules_ext::ContainerSize;
 use super::cascade::{
     CascadeContext, CascadeScratch, compute_container_size, resolve_element_style, text_child_style,
 };
-use super::property_registry::PropertyRegistry;
-use super::rule_index::{RuleSet, media_env_key, merge_parsed_sheet, parse_stylesheet_cached};
-use super::types::{ComputedStyle, InteractionState, StyleRule};
+use super::rule_index::{CompiledRuleSet, get_or_compile_ruleset};
+use super::types::{ComputedStyle, InteractionState};
 
 const MAX_CASCADE_DEPTH: usize = 256;
 
 /// Pre-compiled stylesheet rules, bucketed selector index, and `@property` registry for
 /// `O(depth)` single-element style resolution without walking the full DOM.
 pub struct CompiledStylesheet {
-    rules: Vec<StyleRule>,
-    rule_set: RuleSet,
-    properties: PropertyRegistry,
+    compiled: Arc<CompiledRuleSet>,
     env: MediaEnv,
 }
 
@@ -32,37 +29,12 @@ pub type ResolvedElementStyle = (ComputedStyle, Option<Arc<HashMap<String, Strin
 impl CompiledStylesheet {
     /// Compile all connected `<style>` elements in `dom` plus `extra_css` against `env`.
     ///
-    /// Reuses the thread-local stylesheet parse cache (`SHEET_CACHE`) per stylesheet.
+    /// Reuses the thread-local stylesheet parse cache (`SHEET_CACHE`) and rule-set cache.
     #[must_use]
     pub fn compile(dom: &SlabDom, env: &MediaEnv, extra_css: &[&str]) -> Self {
-        let mut rules = Vec::new();
-        let mut layers = LayerRegistry::default();
-        let mut properties = PropertyRegistry::new();
-        let mut next_order = 0usize;
-        let env_key = media_env_key(env);
-        let style_texts = collect_style_texts_fast(dom);
-
-        for css in style_texts
-            .iter()
-            .map(String::as_str)
-            .chain(extra_css.iter().copied())
-        {
-            let sheet = parse_stylesheet_cached(css, env, env_key);
-            merge_parsed_sheet(
-                &sheet,
-                &mut layers,
-                &mut properties,
-                None,
-                &mut rules,
-                &mut next_order,
-            );
-        }
-
-        let rule_set = RuleSet::from_rules(&rules);
+        let compiled = get_or_compile_ruleset(dom, env, extra_css);
         Self {
-            rules,
-            rule_set,
-            properties,
+            compiled,
             env: *env,
         }
     }
@@ -81,9 +53,9 @@ impl CompiledStylesheet {
     ) -> Option<ResolvedElementStyle> {
         let chain = build_ancestor_chain(dom, target_slot)?;
         let cctx = CascadeContext {
-            rules: &self.rules,
-            rule_set: &self.rule_set,
-            properties: &self.properties,
+            rules: &self.compiled.rules,
+            rule_set: &self.compiled.rule_set,
+            properties: &self.compiled.properties,
             state,
             env: &self.env,
         };
@@ -91,7 +63,7 @@ impl CompiledStylesheet {
         let mut parent_props: Option<Arc<HashMap<String, String>>> = None;
         let mut containers: Vec<ContainerSize> = Vec::new();
         let mut scratch = CascadeScratch::default();
-        scratch.rule_scratch.ensure_len(self.rules.len());
+        scratch.rule_scratch.ensure_len(self.compiled.rules.len());
 
         let last_idx = chain.len().checked_sub(1)?;
         for (idx, &slot_idx) in chain.iter().enumerate() {
@@ -237,7 +209,7 @@ fn compare_doc_order(dom: &SlabDom, a: &[u32], b: &[u32]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-fn build_ancestor_chain(dom: &SlabDom, target_slot: u32) -> Option<Vec<u32>> {
+pub(super) fn build_ancestor_chain(dom: &SlabDom, target_slot: u32) -> Option<Vec<u32>> {
     let doc_slot = dom.document_slot();
     let mut chain = Vec::new();
     let mut cur = target_slot;

@@ -5,15 +5,14 @@ use std::sync::Arc;
 
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
-use super::at_rules::{LayerRegistry, MediaEnv};
+use super::at_rules::MediaEnv;
 use super::at_rules_ext::{ContainerSize, element_in_scope, eval_container_query};
 use super::custom_props::resolve_var_references;
+use super::intern::ElementAtomCache;
+use super::intern_match::selector_matches_slot_indexed;
 use super::parser::{apply_declaration, apply_declaration_normalized, parse_declaration_list};
 use super::property_registry::{PropertyRegistry, validate_syntax_value};
-use super::rule_index::{
-    RuleScratch, RuleSet, media_env_key, merge_parsed_sheet, parse_stylesheet_cached,
-};
-use super::selector::selector_matches_slot_with_state;
+use super::rule_index::{RuleScratch, RuleSet, get_or_compile_ruleset};
 use super::style_map::{StyleInterner, StyleMap};
 use super::types::{
     ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
@@ -31,6 +30,7 @@ pub(super) struct CascadeContext<'a> {
 #[derive(Default)]
 pub(super) struct CascadeScratch {
     pub(super) rule_scratch: RuleScratch,
+    pub(super) atom_cache: ElementAtomCache,
     matched_rules: Vec<usize>,
     normal_sheet: Vec<(NormalSortKey, usize, usize)>,
     important_sheet: Vec<(ImportantSortKey, usize, usize)>,
@@ -89,33 +89,11 @@ fn compute_styles_with_state_and_extra(
     state: &InteractionState,
     extra_css: &[&str],
 ) -> StyleMap {
-    let mut rules = Vec::new();
-    let mut layers = LayerRegistry::default();
-    let mut properties = PropertyRegistry::new();
-    let mut next_order = 0usize;
-    let env_key = media_env_key(env);
-    let style_texts = super::single_style::collect_style_texts_fast(dom);
-    for css in style_texts
-        .iter()
-        .map(String::as_str)
-        .chain(extra_css.iter().copied())
-    {
-        let sheet = parse_stylesheet_cached(css, env, env_key);
-        merge_parsed_sheet(
-            &sheet,
-            &mut layers,
-            &mut properties,
-            None,
-            &mut rules,
-            &mut next_order,
-        );
-    }
-
-    let rule_set = RuleSet::from_rules(&rules);
+    let compiled = get_or_compile_ruleset(dom, env, extra_css);
     let cctx = CascadeContext {
-        rules: &rules,
-        rule_set: &rule_set,
-        properties: &properties,
+        rules: &compiled.rules,
+        rule_set: &compiled.rule_set,
+        properties: &compiled.properties,
         state,
         env,
     };
@@ -123,7 +101,7 @@ fn compute_styles_with_state_and_extra(
     let root_style = ComputedStyle::default();
     let mut containers: Vec<ContainerSize> = Vec::new();
     let mut scratch = CascadeScratch::default();
-    scratch.rule_scratch.ensure_len(rules.len());
+    scratch.rule_scratch.ensure_len(compiled.rules.len());
     walk_cascade(
         dom,
         dom.document_slot(),
@@ -426,10 +404,14 @@ fn collect_matching_rules(
     if cctx.rules.is_empty() {
         return;
     }
-    let candidates = cctx.rule_set.collect_candidates(
-        tag,
-        slot.attr("id"),
-        slot.attr("class"),
+    let (el_tag, el_id, el_classes) =
+        scratch
+            .atom_cache
+            .intern_slot(slot, tag, &cctx.rule_set.interner);
+    let candidates = cctx.rule_set.collect_candidates_by_atoms(
+        el_tag,
+        el_id,
+        el_classes,
         &mut scratch.rule_scratch,
     );
     let slot_idx = slot.slot_index;
@@ -447,7 +429,17 @@ fn collect_matching_rules(
         {
             continue;
         }
-        if selector_matches_slot_with_state(dom, slot_idx, &rule.selector, cctx.state) {
+        let Some(compiled_sel) = cctx.rule_set.compiled.get(rule_idx) else {
+            continue;
+        };
+        if selector_matches_slot_indexed(
+            dom,
+            slot_idx,
+            compiled_sel,
+            &cctx.rule_set.interner,
+            &mut scratch.atom_cache,
+            cctx.state,
+        ) {
             scratch.matched_rules.push(rule_idx);
         }
     }
