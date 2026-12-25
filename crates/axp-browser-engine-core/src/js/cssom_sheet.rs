@@ -14,7 +14,7 @@ use crate::js::doc_layout_cache::{compute_doc_layout, invalidate_doc_layout_cach
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_extras::current_media_env;
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
     dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data,
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise,
     pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
@@ -578,9 +578,26 @@ fn install_font_apis(vm: &mut Vm, window: Handle, doc: Handle) -> EcmaResult<()>
     )?;
     define_accessor(vm, set_obj, "ready", Some(Box::new(fonts_get_ready)), None)?;
     define_method(vm, set_obj, "check", Box::new(fonts_check))?;
+    define_method(vm, set_obj, "load", Box::new(fonts_load))?;
     define_method(vm, set_obj, "add", Box::new(fonts_add))?;
     define_readonly_prop(vm, doc, "fonts", JsValue::from_handle(set_obj))?;
     Ok(())
+}
+
+fn build_font_face_object(vm: &mut Vm, rule: FontFaceRule) -> EcmaResult<Handle> {
+    let family = rule.family.clone();
+    let obj = install_host_data_object(vm, vm.object_proto(), FontFaceData { rule })?;
+    let fam_val = js_str(vm, &family)?;
+    define_readonly_prop(vm, obj, "family", fam_val)?;
+    define_accessor(
+        vm,
+        obj,
+        "status",
+        Some(Box::new(font_face_get_status)),
+        None,
+    )?;
+    define_method(vm, obj, "load", Box::new(font_face_load))?;
+    Ok(obj)
 }
 
 fn font_face_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -593,9 +610,9 @@ fn font_face_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Err(type_error("FontFace requires a font family name"));
     }
     let rule = FontFaceRule {
-        family: family.clone(),
+        family,
         sources: vec![FontFaceSrc::Url {
-            url: source.clone(),
+            url: source,
             format: None,
         }],
         weight_min: 400,
@@ -607,18 +624,7 @@ fn font_face_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         load_state: FontFaceLoadState::Loaded,
         bytes: None,
     };
-    let obj = install_host_data_object(vm, vm.object_proto(), FontFaceData { rule })?;
-    let fam_val = js_str(vm, &family)?;
-    define_readonly_prop(vm, obj, "family", fam_val)?;
-    define_accessor(
-        vm,
-        obj,
-        "status",
-        Some(Box::new(font_face_get_status)),
-        None,
-    )?;
-    define_method(vm, obj, "load", Box::new(font_face_load))?;
-    Ok(JsValue::from_handle(obj))
+    Ok(JsValue::from_handle(build_font_face_object(vm, rule)?))
 }
 
 fn font_face_get_status(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -667,6 +673,25 @@ fn fonts_check(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         })
     });
     Ok(js_bool(ok))
+}
+
+fn fonts_load(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let lower = arg_str(vm, args, 0).to_ascii_lowercase();
+    let mut matched = Vec::new();
+    if let Some(state) = get_this_data_mut::<FontSetState>(vm, this) {
+        for face in state.registry.faces_mut() {
+            if lower.contains(&face.family.to_ascii_lowercase()) {
+                face.load_state = FontFaceLoadState::Loaded;
+                matched.push(face.clone());
+            }
+        }
+    }
+    let mut items = Vec::with_capacity(matched.len());
+    for rule in matched {
+        items.push(JsValue::from_handle(build_font_face_object(vm, rule)?));
+    }
+    let arr = alloc_array(vm, items)?;
+    make_resolved_promise(vm, JsValue::from_handle(arr))
 }
 
 fn fonts_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -838,6 +863,38 @@ mod tests {
         assert_eq!(
             realm.format_value(out),
             "1|loaded|true|false|BrandSans|loaded"
+        );
+    }
+
+    #[test]
+    fn document_fonts_load_returns_promise_resolving_to_array() {
+        let (mut realm, _state) = setup_realm("<!doctype html><html><body></body></html>");
+        realm
+            .eval(
+                r#"
+                var loadedResult = "pending";
+                var emptyResult = "pending";
+                var ff = new FontFace("Material Symbols Outlined", "url(/icons.woff2)");
+                document.fonts.add(ff);
+                var p1 = document.fonts.load('normal 1px "Material Symbols Outlined"');
+                var p2 = document.fonts.load('16px "NonExistentFont"');
+                var isPromise = typeof p1.then === "function";
+                p1.then(function(list) {
+                    loadedResult = Array.isArray(list) + ":" + list.length + ":" + (list[0] && list[0].family);
+                });
+                p2.then(function(list) {
+                    emptyResult = Array.isArray(list) + ":" + list.length;
+                });
+                "#,
+            )
+            .unwrap();
+        let _ = realm.drain_microtasks();
+        let out = realm
+            .eval("[isPromise, loadedResult, emptyResult].join('|')")
+            .unwrap();
+        assert_eq!(
+            realm.format_value(out),
+            "true|true:1:Material Symbols Outlined|true:0"
         );
     }
 

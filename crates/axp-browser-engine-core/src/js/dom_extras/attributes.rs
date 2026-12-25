@@ -8,9 +8,10 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 use crate::dom::NodeKind;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_str, define_stateless_method, dom_exception, get_this_data,
-    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef,
-    pin_internal_gc_root, set_prop, set_vm_data,
+    alloc_array, alloc_object, arg, arg_str, define_method, define_stateless_method,
+    define_symbol_iterator, dom_exception, get_this_data, get_this_data_mut, get_vm_data,
+    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root,
+    set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -76,6 +77,7 @@ fn named_node_map_shared(vm: &mut Vm) -> EcmaResult<NamedNodeMapShared> {
         "removeNamedItem",
         named_node_map_remove_named_item,
     )?;
+    define_symbol_iterator(vm, proto, Box::new(named_node_map_iterator))?;
 
     let handler = alloc_object(vm)?;
     define_stateless_method(vm, handler, "get", named_node_map_proxy_get)?;
@@ -200,16 +202,22 @@ fn named_node_map_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
     if RESERVED_MAP_PROPS.contains(&key.as_str()) {
         return vm.get_property(target, &key);
     }
-    if !is_symbol_key(key_val) {
-        if let Some(idx) = parse_attr_index(&key) {
-            return match read_live_attr_at(vm, &owner, idx)? {
-                Some((name, value)) => alloc_attr_object(vm, &name, &value, owner_val),
-                None => Ok(js_undef()),
-            };
+    if is_symbol_key(key_val) {
+        if let Some(reflect) = vm.get_global("Reflect")
+            && let Ok(get_fn) = vm.get_property(reflect, "get")
+        {
+            return vm.call_value(get_fn, reflect, &[target, key_val, target]);
         }
-        if let Some((name, value)) = read_live_attr_by_name(vm, &owner, &key)? {
-            return alloc_attr_object(vm, &name, &value, owner_val);
-        }
+        return vm.get_property(target, &key);
+    }
+    if let Some(idx) = parse_attr_index(&key) {
+        return match read_live_attr_at(vm, &owner, idx)? {
+            Some((name, value)) => alloc_attr_object(vm, &name, &value, owner_val),
+            None => Ok(js_undef()),
+        };
+    }
+    if let Some((name, value)) = read_live_attr_by_name(vm, &owner, &key)? {
+        return alloc_attr_object(vm, &name, &value, owner_val);
     }
     vm.get_property(target, &key)
 }
@@ -385,6 +393,80 @@ fn named_node_map_remove_named_item(
     alloc_attr_object(vm, &orig_name, &value, js_null())
 }
 
+struct NamedNodeMapIteratorData {
+    owner: Option<ElementHandle>,
+    owner_val: JsValue,
+    index: usize,
+}
+
+impl HostData for NamedNodeMapIteratorData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(self.owner_val);
+    }
+}
+
+fn named_node_map_iterator_self(
+    _vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    Ok(this)
+}
+
+fn named_node_map_iterator_next(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let next_attr = match get_this_data_mut::<NamedNodeMapIteratorData>(vm, this) {
+        Some(data) => {
+            let idx = data.index;
+            data.index = idx.saturating_add(1);
+            Some((data.owner.clone(), data.owner_val, idx))
+        }
+        None => None,
+    };
+    let result = alloc_object(vm)?;
+    if let Some((owner, owner_val, idx)) = next_attr
+        && let Some((name, value)) = read_live_attr_at(vm, &owner, idx)?
+    {
+        let attr = alloc_attr_object(vm, &name, &value, owner_val)?;
+        set_prop(vm, result, "value", attr)?;
+        set_prop(vm, result, "done", js_bool(false))?;
+    } else {
+        set_prop(vm, result, "value", js_undef())?;
+        set_prop(vm, result, "done", js_bool(true))?;
+    }
+    Ok(JsValue::from_handle(result))
+}
+
+fn named_node_map_iterator(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (owner, owner_val) = match get_this_data::<NamedNodeMapData>(vm, this) {
+        Some(data) => (data.owner.clone(), data.owner_val),
+        None => (None, js_null()),
+    };
+    let iter = install_host_data_object(
+        vm,
+        vm.object_proto(),
+        NamedNodeMapIteratorData {
+            owner,
+            owner_val,
+            index: 0,
+        },
+    )?;
+    define_method(vm, iter, "next", Box::new(named_node_map_iterator_next))?;
+    define_symbol_iterator(vm, iter, Box::new(named_node_map_iterator_self))?;
+    Ok(JsValue::from_handle(iter))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::dom::parse_html_chunked;
@@ -449,6 +531,42 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "id=first|1|data-x=1|1|true|true|true|true|false|true:id|false:1|0|class=second|true"
+        );
+    }
+
+    #[test]
+    fn named_node_map_symbol_iterator_spread_and_for_of() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var el = document.createElement("div");
+                el.setAttribute("id", "box");
+                el.setAttribute("data-role", "panel");
+                var spread = [...el.attributes].map(function(a) { return a.name + "=" + a.value; });
+                var looped = [];
+                for (const { name, value } of el.attributes) {
+                    looped.push(name + ":" + value);
+                }
+                document.getElementById("out").textContent = spread.join(",") + "|" + looped.join(",");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval NamedNodeMap iterator");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "id=box,data-role=panel|id:box,data-role:panel"
         );
     }
 }

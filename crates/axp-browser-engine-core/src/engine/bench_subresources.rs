@@ -129,7 +129,7 @@ pub(super) fn append_missing_module_hints(
     }
 }
 
-fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
+pub(super) fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
     let is_data = src
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
@@ -210,30 +210,8 @@ fn prune_stale_iframe_seen_urls(frame: &mut FrameState) {
     });
 }
 
-fn queue_dynamic_modulepreload_hint(
-    frame: &mut FrameState,
-    href: &str,
-    newly_found: &mut Vec<WireSubresourceHint>,
-) {
-    if should_skip_subresource_src(href, false)
-        || frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS
-    {
-        return;
-    }
-    let resolved = resolve_url_against_base(&frame.url, href);
-    if !frame.module_sources.contains_key(&resolved)
-        && frame.seen_subresource_urls.insert(resolved.clone())
-    {
-        frame.module_script_urls.insert(resolved.clone());
-        newly_found.push(WireSubresourceHint::get(
-            WireSubresourceKind::Script,
-            resolved,
-        ));
-    }
-}
-
 /// Scan the live DOM tree (skipping inert `<template>` subtrees and `<script nomodule>`)
-/// for any newly added `<script src>`, `<link rel="modulepreload">`, `<img src>`, or `<iframe>` elements.
+/// for any newly added `<script src>`, `<link rel="stylesheet">`, `<link rel="modulepreload">`, `<img src>`, or `<iframe>` elements.
 /// Returns any newly discovered `<iframe srcdoc>` elements inside cross-origin agent docs.
 pub(super) fn discover_dynamic_dom_subresources(
     frame: &mut FrameState,
@@ -307,11 +285,13 @@ fn scan_dom_node_for_subresources(
     let Some(tag) = slot.tag() else {
         return;
     };
-    if tag.eq_ignore_ascii_case("link") && is_modulepreload_rel(slot.attr("rel")) {
-        if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
-            let href_owned = href.to_owned();
-            queue_dynamic_modulepreload_hint(frame, &href_owned, newly_found);
-        }
+    if tag.eq_ignore_ascii_case("link") {
+        let slot_copy = slot.clone();
+        super::bench_subresources_dynamic::scan_dynamic_link_subresource(
+            frame,
+            &slot_copy,
+            newly_found,
+        );
         return;
     }
     let is_script = tag.eq_ignore_ascii_case("script");

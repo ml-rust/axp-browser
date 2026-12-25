@@ -87,6 +87,7 @@ pub(crate) fn install_reflected_attrs(vm: &mut Vm, el_proto: Handle) -> EcmaResu
     install_bool_attrs(vm, el_proto)?;
     install_enum_attrs(vm, el_proto)?;
     install_numeric_attrs(vm, el_proto)?;
+    define_stateless_accessor(vm, el_proto, "rel", Some(el_get_rel), Some(el_set_rel))?;
     define_stateless_accessor(vm, el_proto, "relList", Some(el_get_rel_list), None)?;
     define_stateless_accessor(vm, el_proto, "sandbox", Some(el_get_sandbox), None)?;
     Ok(())
@@ -664,6 +665,23 @@ fn el_get_tab_index(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         if default_focusable { 0 } else { -1 }
     })?;
     Ok(js_num(val as f64))
+}
+
+fn el_get_rel(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let out = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.attr("rel"))
+            .unwrap_or("")
+            .to_owned()
+    })?;
+    js_str(vm, &out)
+}
+
+fn el_set_rel(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    set_string_attr(vm, this, args, "rel")
 }
 
 fn el_get_rel_list(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

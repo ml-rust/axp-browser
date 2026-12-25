@@ -367,6 +367,7 @@ pub(crate) fn is_fixed_child_prop(k: &str) -> bool {
             k,
             "document"
                 | "location"
+                | "origin"
                 | "window"
                 | "self"
                 | "globalThis"
@@ -405,7 +406,7 @@ pub(crate) struct SavedWindowGlobals {
     prev_doc_id: Option<u32>,
     target_doc_id: Option<u32>,
     prev_base_url: Option<String>,
-    fixed: [(&'static str, Option<JsValue>); 13],
+    fixed: [(&'static str, Option<JsValue>); 14],
     target_child_win: Option<Handle>,
     extra: Vec<ExtraGlobalEntry>,
     gc_root_mark: usize,
@@ -561,6 +562,7 @@ pub(crate) fn swap_window_globals(
     let fixed = [
         "document",
         "location",
+        "origin",
         "window",
         "self",
         "globalThis",
@@ -605,6 +607,7 @@ pub(crate) fn swap_window_globals(
         vm.set_global(k, v);
     }
     crate::js::dom_extras::sync_active_viewport_globals(vm);
+    crate::js::location::sync_active_origin_global(vm);
     let (target_child_win, extra) = if let Some(doc_id) = target_doc_id
         && prev_doc_id != Some(doc_id)
     {

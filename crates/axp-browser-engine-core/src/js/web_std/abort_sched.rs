@@ -444,6 +444,13 @@ fn build_abort_signal_object(vm: &mut Vm, id: u64) -> EcmaResult<Handle> {
         "addEventListener",
         Box::new(signal_add_event_listener),
     )?;
+    define_method(
+        vm,
+        obj,
+        "removeEventListener",
+        Box::new(signal_remove_event_listener),
+    )?;
+    define_method(vm, obj, "dispatchEvent", Box::new(signal_dispatch_event))?;
     define_method(vm, obj, "throwIfAborted", Box::new(signal_throw_if_aborted))?;
     Ok(obj)
 }
@@ -635,6 +642,70 @@ fn signal_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     Ok(js_undef())
 }
 
+fn signal_remove_event_listener(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let id = read_abort_id(vm, this)?;
+    let event_type = read_str_arg(vm, args, 0, "event type")?.to_ascii_lowercase();
+    if event_type != "abort" {
+        return Ok(js_undef());
+    }
+    let cb = arg(args, 1);
+    if let Some(store) = abort_signal_store_mut(vm)
+        && let Some(entry) = store.entries.iter_mut().find(|e| e.id == id)
+        && let Some(pos) = entry.listeners.iter().position(|&l| l == cb)
+    {
+        entry.listeners.remove(pos);
+    }
+    Ok(js_undef())
+}
+
+fn signal_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let id = read_abort_id(vm, this)?;
+    let ev = arg(args, 0);
+    let Some(ev_h) = ev.as_handle() else {
+        return Err(type_error("dispatchEvent requires an Event object"));
+    };
+    let ev_type = get_prop(vm, ev_h, "type")
+        .map(|v| vm.format_value(v))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ev_type != "abort" {
+        return Ok(js_bool(true));
+    }
+    let (doc_id, callbacks): (Option<u32>, Vec<JsValue>) = match abort_signal_store(vm) {
+        Some(store) => match store.entries.iter().find(|e| e.id == id) {
+            Some(entry) => {
+                let mut cbs = Vec::new();
+                if let Some(cb) = entry.onabort {
+                    cbs.push(cb);
+                }
+                cbs.extend(entry.listeners.iter().copied());
+                (entry.doc_id, cbs)
+            }
+            None => return Ok(js_bool(true)),
+        },
+        None => return Ok(js_bool(true)),
+    };
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, this);
+    push_gc_root(vm, ev);
+    push_gc_roots(vm, &callbacks);
+    let res = (|| -> EcmaResult<()> {
+        for cb in callbacks {
+            if crate::js::events::is_valid_listener(cb) {
+                crate::js::events::invoke_event_listener_in_doc(vm, doc_id, cb, this, ev)?;
+            }
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    res?;
+    Ok(js_bool(true))
+}
+
 fn signal_throw_if_aborted(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let id = read_abort_id(vm, this)?;
     let reason = abort_signal_store(vm).and_then(|s| {
@@ -713,4 +784,44 @@ fn global_cancel_animation_frame(
         store.entries.retain(|e| e.id != target);
     }
     Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn abort_signal_remove_event_listener_prevents_invocation() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var log = [];
+                var c = new AbortController();
+                function removed() { log.push("removed"); }
+                function kept() { log.push("kept"); }
+                c.signal.addEventListener("abort", removed);
+                c.signal.addEventListener("abort", kept);
+                c.signal.removeEventListener("abort", removed);
+                c.signal.removeEventListener("abort", function() {});
+                c.abort();
+                document.getElementById("out").textContent = log.join(",");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval AbortSignal removeEventListener");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "kept");
+    }
 }

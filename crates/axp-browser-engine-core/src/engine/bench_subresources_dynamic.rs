@@ -3,12 +3,84 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+
+use crate::dom::NodeSlot;
 use crate::js::{FetchCacheMap, JsLimits, JsRunOutcome};
 
 use super::bench_subresources::{
-    find_matching_dynamic_tag_slots, restore_turn_state, take_turn_state,
+    find_matching_dynamic_tag_slots, is_modulepreload_rel, is_stylesheet_rel, restore_turn_state,
+    should_skip_subresource_src, take_turn_state,
 };
 use super::frame_state::{FrameState, append_pending_fetch_hints, apply_turn_side_effects};
+use super::script_manifest::MAX_MODULE_GRAPH_SCRIPTS;
+use super::subresource_ingest::resolve_url_against_base;
+
+pub(super) fn scan_dynamic_link_subresource(
+    frame: &mut FrameState,
+    slot: &NodeSlot,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    let rel = slot.attr("rel");
+    let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if is_modulepreload_rel(rel) {
+        queue_dynamic_modulepreload_hint(frame, &href.to_owned(), newly_found);
+    } else if is_stylesheet_rel(rel) {
+        queue_dynamic_stylesheet_hint(
+            frame,
+            slot.slot_index,
+            slot.generation,
+            &href.to_owned(),
+            newly_found,
+        );
+    }
+}
+
+fn queue_dynamic_modulepreload_hint(
+    frame: &mut FrameState,
+    href: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    if should_skip_subresource_src(href, false)
+        || frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS
+    {
+        return;
+    }
+    let resolved = resolve_url_against_base(&frame.url, href);
+    if !frame.module_sources.contains_key(&resolved)
+        && frame.seen_subresource_urls.insert(resolved.clone())
+    {
+        frame.module_script_urls.insert(resolved.clone());
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Script,
+            resolved,
+        ));
+    }
+}
+
+fn queue_dynamic_stylesheet_hint(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    href: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    if should_skip_subresource_src(href, false) {
+        return;
+    }
+    let resolved = resolve_url_against_base(&frame.url, href);
+    if frame
+        .seen_subresource_urls
+        .insert(format!("stylesheet:{slot_index}:{generation}:{resolved}"))
+    {
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Stylesheet,
+            resolved,
+        ));
+    }
+}
 
 pub(super) type PendingFetchMetaMap =
     HashMap<u64, (crate::js::FetchCacheMode, Vec<(String, String)>, String)>;

@@ -363,6 +363,7 @@ fn install_child_window_members(
         Some(child_window_get_location),
         Some(child_window_set_location),
     )?;
+    define_stateless_accessor(vm, win_obj, "origin", Some(child_window_get_origin), None)?;
     define_stateless_accessor(
         vm,
         win_obj,
@@ -370,6 +371,12 @@ fn install_child_window_members(
         Some(child_window_get_frame_element),
         None,
     )
+}
+
+fn child_window_get_origin(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = require_same_origin_child_win(vm, this, "origin")?;
+    let origin = with_bridge(vm, |st| st.document_origin_for(Some(h.doc_id)))?;
+    js_str(vm, &origin)
 }
 
 fn require_same_origin_child_win(

@@ -1516,4 +1516,67 @@ document.body.appendChild(s);
         assert!(found);
         assert_eq!(text.as_deref(), Some("load:/a.css|error:/missing.css"));
     }
+
+    #[test]
+    fn window_origin_link_rel_and_dynamic_stylesheet_hint_and_load() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head></head><body><div id="out"></div><script>
+            var originOk = (globalThis.origin === window.origin) && (window.origin === location.origin) && (window.origin === "https://www.typescriptlang.org");
+            var link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = "/dyn.css";
+            var relOk = link.rel === "stylesheet" && link.getAttribute("rel") === "stylesheet";
+            link.addEventListener("load", function() {
+                document.getElementById("out").textContent = originOk + "|" + relOk + "|loaded";
+            });
+            document.head.appendChild(link);
+            document.getElementById("out").textContent = originOk + "|" + relOk + "|pending";
+        </script></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(
+                1,
+                "https://www.typescriptlang.org/play",
+                Some(html),
+                Vec::new(),
+            )
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let RendererToHost::TickFrameResult {
+            pending_subresources,
+            ..
+        } = renderer.tick_frame(frame_id, 50).expect("tick frame")
+        else {
+            panic!("expected TickFrameResult");
+        };
+        assert!(
+            pending_subresources.iter().any(|h| {
+                h.kind == axp_browser_ipc::WireSubresourceKind::Stylesheet
+                    && h.raw_url == "https://www.typescriptlang.org/dyn.css"
+            }),
+            "expected dynamic stylesheet hint, got: {pending_subresources:?}"
+        );
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "stylesheet".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://www.typescriptlang.org/dyn.css".to_owned(),
+                ),
+            ],
+            body: br#"body { color: green; }"#.to_vec(),
+        });
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("true|true|loaded"));
+    }
 }

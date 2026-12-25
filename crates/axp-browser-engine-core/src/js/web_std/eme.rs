@@ -9,8 +9,9 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_this_data, install_host_data_object, js_num, js_str, js_undef, make_dom_exception_obj,
-    make_rejected_promise, make_resolved_promise, set_prop, throw_dom_exception, type_error,
+    get_this_data, install_host_data_object, js_bool, js_num, js_str, js_undef,
+    make_dom_exception_obj, make_rejected_promise, make_resolved_promise, set_prop,
+    throw_dom_exception, type_error,
 };
 
 use super::helpers::buffer_byte_len;
@@ -103,6 +104,12 @@ pub(crate) fn install_eme_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
             obj
         }
     };
+    if get_prop(vm, navigator, "onLine")
+        .map(|v| v.is_undefined())
+        .unwrap_or(true)
+    {
+        define_readonly_prop(vm, navigator, "onLine", js_bool(true))?;
+    }
     define_method(
         vm,
         navigator,
@@ -370,4 +377,33 @@ fn session_close(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             .set(handle.session_count.get().saturating_sub(1));
     }
     make_resolved_promise(vm, js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn navigator_online_is_true() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"document.getElementById("out").textContent = String(navigator.onLine === true);"#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval navigator.onLine");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true");
+    }
 }

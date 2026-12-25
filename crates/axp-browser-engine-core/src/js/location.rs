@@ -76,8 +76,35 @@ pub(crate) fn install_location_api(vm: &mut Vm, window_obj: Handle) -> EcmaResul
         Some(Box::new(window_get_location)),
         Some(Box::new(window_set_location)),
     )?;
+    define_accessor(
+        vm,
+        window_obj,
+        "origin",
+        Some(Box::new(window_get_origin)),
+        None,
+    )?;
     vm.set_global("location", val);
+    sync_active_origin_global(vm);
     Ok(())
+}
+
+/// Synchronize the bare global `origin` with the active document's origin.
+pub(crate) fn sync_active_origin_global(vm: &mut Vm) {
+    let origin = with_bridge(vm, |state| state.active_document_origin())
+        .unwrap_or_else(|_| "null".to_owned());
+    if let Ok(val) = js_str(vm, &origin) {
+        vm.set_global("origin", val);
+    }
+}
+
+/// Property getter for `window.origin`.
+pub(crate) fn window_get_origin(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let origin = with_bridge(vm, |state| state.active_document_origin())?;
+    js_str(vm, &origin)
 }
 
 #[derive(Debug, Clone, Copy)]

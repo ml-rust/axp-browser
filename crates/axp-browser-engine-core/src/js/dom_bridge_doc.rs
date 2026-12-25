@@ -115,6 +115,10 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         ("activeElement", document_get_body),
         ("documentElement", document_get_document_element),
         ("scrollingElement", document_get_document_element),
+        ("firstElementChild", document_get_document_element),
+        ("lastElementChild", document_get_document_element),
+        ("childElementCount", document_get_child_element_count),
+        ("children", document_get_children),
         ("readyState", document_get_ready_state),
         ("baseURI", document_get_base_uri),
         ("URL", document_get_base_uri),
@@ -251,6 +255,27 @@ fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         find_body_slot_fast(dom).and_then(|slot| slot_to_handle(dom, slot, doc_id))
     })?;
     wrap_opt_element(vm, found)
+}
+
+fn document_get_child_element_count(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_el = document_get_document_element(vm, this, args)?;
+    Ok(js_num(if doc_el.is_nullish() { 0.0 } else { 1.0 }))
+}
+
+fn document_get_children(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_el = document_get_document_element(vm, this, args)?;
+    let items = if doc_el.is_nullish() {
+        Vec::new()
+    } else {
+        vec![doc_el]
+    };
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, items)?,
+    ))
 }
 
 fn document_get_domain(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -534,4 +559,48 @@ fn create_data_node(
         (NodeKind::Text(text), "createTextNode limit exceeded")
     };
     alloc_dom_node(vm, doc_id, kind, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn document_first_element_child_and_children() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html class="dark-theme"><body><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var first = document.firstElementChild;
+                var last = document.lastElementChild;
+                document.getElementById("out").textContent = [
+                    first === document.documentElement,
+                    last === document.documentElement,
+                    first.classList.contains("dark-theme"),
+                    document.childElementCount,
+                    document.children.length,
+                    document.children[0] === document.documentElement,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval document parentNode getters");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|true|true|1|1|true"
+        );
+    }
 }
