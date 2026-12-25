@@ -100,6 +100,7 @@ pub(crate) struct DomBridgeState {
     /// Active `<script>` element `(doc_id, slot, generation)` while executing a classic script.
     pub(crate) current_script: Option<(Option<u32>, u32, u32)>,
     origin: Instant,
+    virtual_elapsed_ms: Option<f64>,
     time_origin_ms: f64,
 }
 
@@ -161,6 +162,7 @@ impl DomBridgeState {
             active_doc: None,
             current_script: None,
             origin: Instant::now(),
+            virtual_elapsed_ms: None,
             time_origin_ms,
         }
     }
@@ -199,8 +201,28 @@ impl DomBridgeState {
         (l, s)
     }
 
+    /// Return elapsed time in milliseconds, preferring the deterministic virtual clock when set.
     pub(crate) fn elapsed_ms(&self) -> f64 {
+        if let Some(ms) = self.virtual_elapsed_ms {
+            return ms;
+        }
         self.origin.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Enable, set, or clear the deterministic virtual elapsed clock in milliseconds.
+    #[allow(dead_code)]
+    pub(crate) fn set_virtual_elapsed_ms(&mut self, ms: Option<f64>) {
+        self.virtual_elapsed_ms = ms.filter(|v| v.is_finite()).map(|v| v.max(0.0));
+    }
+
+    /// Advance the deterministic virtual elapsed clock by `delta_ms` when active.
+    #[allow(dead_code)]
+    pub(crate) fn advance_virtual_ms(&mut self, delta_ms: f64) {
+        if let Some(cur) = self.virtual_elapsed_ms.as_mut()
+            && delta_ms.is_finite()
+        {
+            *cur += delta_ms.max(0.0);
+        }
     }
     pub(crate) fn time_origin_ms(&self) -> f64 {
         self.time_origin_ms
@@ -519,4 +541,39 @@ pub(super) fn document_query_selector(
         })?
     };
     wrap_opt_element(vm, found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html_chunked;
+
+    #[test]
+    fn elapsed_ms_uses_deterministic_virtual_clock_when_active() {
+        let dom = parse_html_chunked("<!doctype html><html><body></body></html>");
+        let mut state = DomBridgeState::new(
+            dom,
+            JsLimits::default(),
+            None,
+            FetchCacheMap::default(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        state.set_virtual_elapsed_ms(Some(0.0));
+        assert!((state.elapsed_ms() - 0.0).abs() <= f64::EPSILON);
+
+        state.advance_virtual_ms(16.0);
+        assert!((state.elapsed_ms() - 16.0).abs() <= f64::EPSILON);
+
+        state.advance_virtual_ms(34.5);
+        assert!((state.elapsed_ms() - 50.5).abs() <= f64::EPSILON);
+
+        // Negative or non-finite deltas never move the virtual clock backwards.
+        state.advance_virtual_ms(-10.0);
+        state.advance_virtual_ms(f64::NAN);
+        assert!((state.elapsed_ms() - 50.5).abs() <= f64::EPSILON);
+
+        state.set_virtual_elapsed_ms(None);
+        assert!(state.elapsed_ms() >= 0.0);
+    }
 }

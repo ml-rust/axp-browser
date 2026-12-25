@@ -9,7 +9,12 @@ use super::at_rules_ext::{ContainerSize, element_in_scope, eval_container_query}
 use super::custom_props::{CustomPropScope, resolve_var_references};
 use super::intern::ElementAtomCache;
 use super::intern_match::selector_matches_slot_indexed;
+use super::keyframes::{
+    KeyframeMap, animation_elapsed_ms, apply_animation_declaration, apply_forwards_keyframes,
+    collect_keyframes_for_dom,
+};
 use super::parser::{apply_declaration, apply_declaration_normalized, parse_declaration_list};
+use super::presentation::{parse_css_direction, parse_font_family_list};
 use super::property_registry::{PropertyRegistry, validate_syntax_value};
 use super::rule_index::{RuleScratch, RuleSet, get_or_compile_ruleset};
 use super::style_map::{FxHashMap, StyleInterner, StyleMap};
@@ -93,6 +98,7 @@ pub(super) fn compute_styles_with_state_and_extra(
     extra_css: &[&str],
 ) -> StyleMap {
     let compiled = get_or_compile_ruleset(dom, env, extra_css);
+    let keyframes = collect_keyframes_for_dom(dom, env, extra_css);
     let cctx = CascadeContext {
         rules: &compiled.rules,
         rule_set: &compiled.rule_set,
@@ -111,6 +117,7 @@ pub(super) fn compute_styles_with_state_and_extra(
         &root_style,
         None,
         &cctx,
+        &keyframes,
         &mut containers,
         &mut scratch,
         &mut styles,
@@ -172,6 +179,7 @@ fn walk_cascade(
     parent_style: &ComputedStyle,
     parent_props: Option<&Arc<CustomPropScope>>,
     cctx: &CascadeContext<'_>,
+    keyframes: &KeyframeMap,
     containers: &mut Vec<ContainerSize>,
     scratch: &mut CascadeScratch,
     out: &mut StyleInterner,
@@ -191,16 +199,25 @@ fn walk_cascade(
             out.insert(slot_idx, text_child_style(parent_style));
             return;
         }
-        NodeKind::Element { tag } => resolve_element_style(
-            dom,
-            slot,
-            tag,
-            parent_style,
-            parent_props,
-            cctx,
-            containers,
-            scratch,
-        ),
+        NodeKind::Element { tag } => {
+            let (mut s, p) = resolve_element_style(
+                dom,
+                slot,
+                tag,
+                parent_style,
+                parent_props,
+                cctx,
+                containers,
+                scratch,
+            );
+            apply_forwards_keyframes(
+                &mut s,
+                keyframes,
+                p.as_deref().or(parent_props.map(Arc::as_ref)),
+                animation_elapsed_ms(),
+            );
+            (s, p)
+        }
     };
 
     let open_shadow = slot.shadow_root.filter(|&sr_slot| {
@@ -231,6 +248,7 @@ fn walk_cascade(
             &child_parent,
             child_props,
             cctx,
+            keyframes,
             containers,
             scratch,
             out,
@@ -246,6 +264,7 @@ fn walk_cascade(
             &child_parent,
             child_props,
             cctx,
+            keyframes,
             containers,
             scratch,
             out,
@@ -711,6 +730,7 @@ fn apply_cascaded_declaration_normalized(
                 flags.direction_set = true;
             }
         }
+        p if apply_animation_declaration(style, p, raw_value) => {}
         _ => apply_declaration_normalized(style, flags, property, normalized_value),
     }
 }
@@ -743,40 +763,9 @@ fn apply_cascaded_declaration(
                 flags.direction_set = true;
             }
         }
+        p if apply_animation_declaration(style, p, value) => {}
         _ => apply_declaration(style, flags, property, value),
     }
-}
-
-fn parse_css_direction(raw_val: &str) -> Option<crate::text_shaping::TextDirection> {
-    let value = raw_val.trim();
-    if value.eq_ignore_ascii_case("rtl") {
-        Some(crate::text_shaping::TextDirection::Rtl)
-    } else if value.eq_ignore_ascii_case("ltr") {
-        Some(crate::text_shaping::TextDirection::Ltr)
-    } else {
-        None
-    }
-}
-
-fn parse_font_family_list(raw_val: &str) -> Option<String> {
-    let mut families = Vec::new();
-    for raw_part in raw_val.split(',') {
-        let trimmed = raw_part.trim();
-        let unquoted = trimmed
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| {
-                trimmed
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-            })
-            .unwrap_or(trimmed)
-            .trim();
-        if !unquoted.is_empty() {
-            families.push(unquoted);
-        }
-    }
-    (!families.is_empty()).then(|| families.join(", "))
 }
 
 #[cfg(test)]
@@ -1276,6 +1265,46 @@ mod tests {
         assert_eq!(
             style_at(&styles, find_slot_by_id(&dom, "css_child")).direction,
             Some(TextDirection::Rtl)
+        );
+    }
+
+    #[test]
+    fn keyframes_forwards_animation_updates_visibility_and_opacity() {
+        let html = r#"<!doctype html><html><head><style>
+            #banner {
+                opacity: 0;
+                visibility: hidden;
+                animation: 1s linear forwards 0.5s _ngcontent-abc_fadeIn;
+            }
+            @keyframes _ngcontent-abc_fadeIn {
+                100% {
+                    opacity: 100%;
+                    visibility: visible;
+                }
+            }
+        </style></head><body><div id="banner"><span id="label">Cookie notice</span></div></body></html>"#;
+        let dom = parse_html_chunked(html);
+
+        crate::css::keyframes::set_animation_elapsed_ms(Some(1000.0));
+        let early = compute_styles(&dom);
+        let banner_slot = find_slot_by_id(&dom, "banner");
+        let label_slot = find_slot_by_id(&dom, "label");
+        assert_eq!(
+            style_at(&early, banner_slot).visibility,
+            crate::css::Visibility::Hidden
+        );
+        assert!((style_at(&early, banner_slot).opacity - 0.0).abs() <= f32::EPSILON);
+
+        crate::css::keyframes::set_animation_elapsed_ms(None);
+        let settled = compute_styles(&dom);
+        assert_eq!(
+            style_at(&settled, banner_slot).visibility,
+            crate::css::Visibility::Visible
+        );
+        assert!((style_at(&settled, banner_slot).opacity - 1.0).abs() <= f32::EPSILON);
+        assert_eq!(
+            style_at(&settled, label_slot).visibility,
+            crate::css::Visibility::Visible
         );
     }
 }

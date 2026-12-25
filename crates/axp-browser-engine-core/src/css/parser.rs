@@ -388,7 +388,13 @@ pub(super) fn apply_declaration_normalized(
             flags.visibility_set = true;
         }
         "opacity" => {
-            if let Ok(num) = v.parse::<f32>()
+            if let Some(pct) = v.strip_suffix('%') {
+                if let Ok(num) = pct.trim().parse::<f32>()
+                    && num.is_finite()
+                {
+                    style.opacity = (num / 100.0).clamp(0.0, 1.0);
+                }
+            } else if let Ok(num) = v.parse::<f32>()
                 && num.is_finite()
             {
                 style.opacity = num.clamp(0.0, 1.0);
@@ -414,25 +420,8 @@ pub(super) fn apply_declaration_normalized(
             style.margin = edges;
             style.margin_auto = auto_flags;
         }
-        "margin-top" => {
-            let (px, is_auto) = parse_margin_side(v);
-            style.margin.top = px;
-            style.margin_auto.top = is_auto;
-        }
-        "margin-right" => {
-            let (px, is_auto) = parse_margin_side(v);
-            style.margin.right = px;
-            style.margin_auto.right = is_auto;
-        }
-        "margin-bottom" => {
-            let (px, is_auto) = parse_margin_side(v);
-            style.margin.bottom = px;
-            style.margin_auto.bottom = is_auto;
-        }
-        "margin-left" => {
-            let (px, is_auto) = parse_margin_side(v);
-            style.margin.left = px;
-            style.margin_auto.left = is_auto;
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            apply_margin_side(style, property, v);
         }
         "padding" => style.padding = clamp_non_negative_edges(parse_box_edges(v)),
         "padding-top" => style.padding.top = parse_px(v).max(0.0),
@@ -478,6 +467,18 @@ pub(super) fn apply_declaration_normalized(
         }
         _ => apply_flex_grid_declaration(style, property, v),
     }
+}
+
+fn apply_margin_side(style: &mut ComputedStyle, property: &str, v: &str) {
+    let (px, is_auto) = parse_margin_side(v);
+    let (dst, flag) = match property {
+        "margin-top" => (&mut style.margin.top, &mut style.margin_auto.top),
+        "margin-right" => (&mut style.margin.right, &mut style.margin_auto.right),
+        "margin-bottom" => (&mut style.margin.bottom, &mut style.margin_auto.bottom),
+        _ => (&mut style.margin.left, &mut style.margin_auto.left),
+    };
+    *dst = px;
+    *flag = is_auto;
 }
 
 fn apply_text_presentation_decl(

@@ -245,3 +245,35 @@ impl Cursor {
         }
     }
 }
+
+pub(super) fn parse_css_direction(raw_val: &str) -> Option<crate::text_shaping::TextDirection> {
+    let value = raw_val.trim();
+    if value.eq_ignore_ascii_case("rtl") {
+        Some(crate::text_shaping::TextDirection::Rtl)
+    } else if value.eq_ignore_ascii_case("ltr") {
+        Some(crate::text_shaping::TextDirection::Ltr)
+    } else {
+        None
+    }
+}
+
+pub(super) fn parse_font_family_list(raw_val: &str) -> Option<String> {
+    let mut families = Vec::new();
+    for raw_part in raw_val.split(',') {
+        let trimmed = raw_part.trim();
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(trimmed)
+            .trim();
+        if !unquoted.is_empty() {
+            families.push(unquoted);
+        }
+    }
+    (!families.is_empty()).then(|| families.join(", "))
+}

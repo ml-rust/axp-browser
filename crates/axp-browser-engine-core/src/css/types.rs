@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::at_rules_ext::{ContainerQuery, ScopeRule};
+use super::keyframes::AnimationSpec;
 pub use super::presentation::{Cursor, Float, TextTransform, WhiteSpace};
 use super::selector::Selector;
 
@@ -451,6 +452,8 @@ pub struct ComputedStyle {
     pub container_type: Option<String>,
     /// Optional CSS `container-name` identifier.
     pub container_name: Option<String>,
+    /// Optional CSS `animation` shorthand/longhand state for forwards-fill keyframes.
+    pub animation: Option<Box<AnimationSpec>>,
 }
 
 impl ComputedStyle {
@@ -534,6 +537,7 @@ impl Default for ComputedStyle {
             grid_row: GridPlacement::default(),
             container_type: None,
             container_name: None,
+            animation: None,
         }
     }
 }
