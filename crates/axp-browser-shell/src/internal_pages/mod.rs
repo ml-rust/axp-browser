@@ -1,6 +1,7 @@
 //! Interactive `browsr://` pages rendered with `vello_cpu`.
 
 mod actions;
+mod actions_control;
 mod agent_pages;
 mod diagnostics_pages;
 mod home_page;

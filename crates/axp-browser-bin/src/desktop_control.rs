@@ -412,6 +412,74 @@ async fn apply_agent_action<A: EngineAdapter + 'static>(
     }
 }
 
+fn apply_sync_configure<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    enabled: bool,
+    backend: &str,
+    endpoint: Option<&str>,
+    token_ref: Option<&str>,
+    allow_loopback_http: bool,
+) {
+    #[cfg(feature = "sync")]
+    {
+        match state.subsystems().configure_sync(
+            enabled,
+            backend,
+            endpoint,
+            token_ref,
+            allow_loopback_http,
+        ) {
+            Ok(status) => {
+                let rev = state.next_rev();
+                state.notify_state_changed("state://browser/sync", rev);
+                if enabled && !status.configured {
+                    eprintln!(
+                        "axp-browser desktop: SyncConfigure(enabled={enabled}, backend={backend}): sync engine not configured"
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "axp-browser desktop: SyncConfigure(enabled={enabled}, backend={backend}) failed: {err}"
+                );
+            }
+        }
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (
+            state,
+            enabled,
+            backend,
+            endpoint,
+            token_ref,
+            allow_loopback_http,
+        );
+        eprintln!(
+            "axp-browser desktop: SyncConfigure ignored (sync feature disabled at build time)"
+        );
+    }
+}
+
+fn apply_sync_trigger<A: EngineAdapter + 'static>(state: &BrowserServerState<A>) {
+    #[cfg(feature = "sync")]
+    {
+        if let Err(err) = state.subsystems().sync_push() {
+            eprintln!("axp-browser desktop: SyncTrigger push failed: {err}");
+        }
+        if let Err(err) = state.subsystems().sync_pull() {
+            eprintln!("axp-browser desktop: SyncTrigger pull failed: {err}");
+        }
+        let rev = state.next_rev();
+        state.notify_state_changed("state://browser/sync", rev);
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = state;
+        eprintln!("axp-browser desktop: SyncTrigger ignored (sync feature disabled at build time)");
+    }
+}
+
 async fn apply_control_command<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     command: ShellControlCommand,
@@ -456,29 +524,24 @@ async fn apply_control_command<A: EngineAdapter + 'static>(
                 );
             }
         }
-        ShellControlCommand::SyncConfigure { enabled, backend } => {
-            match state.commands().sync_status() {
-                Ok(status) => {
-                    if enabled && !status.configured {
-                        eprintln!(
-                            "axp-browser desktop: SyncConfigure(enabled={enabled}, backend={backend}): sync engine not configured"
-                        );
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "axp-browser desktop: SyncConfigure({enabled}, {backend}) status check failed: {err}"
-                    );
-                }
-            }
+        ShellControlCommand::SyncConfigure {
+            enabled,
+            backend,
+            endpoint,
+            token_ref,
+            allow_loopback_http,
+        } => {
+            apply_sync_configure(
+                state,
+                enabled,
+                &backend,
+                endpoint.as_deref(),
+                token_ref.as_deref(),
+                allow_loopback_http,
+            );
         }
         ShellControlCommand::SyncTrigger => {
-            if let Err(err) = state
-                .commands()
-                .sync_push(&ActorContext::Human, &ExecOptions::default())
-            {
-                eprintln!("axp-browser desktop: SyncTrigger failed: {err}");
-            }
+            apply_sync_trigger(state);
         }
         ShellControlCommand::ExtensionSetEnabled { id, enabled } => {
             let Some(store) = state.durable_store() else {
@@ -742,6 +805,9 @@ mod tests {
             ShellControlCommand::SyncConfigure {
                 enabled: true,
                 backend: "local_dir".to_owned(),
+                endpoint: None,
+                token_ref: None,
+                allow_loopback_http: false,
             },
         )
         .await;
@@ -754,5 +820,75 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[cfg(feature = "sync")]
+    #[tokio::test]
+    async fn sync_configure_local_backend_and_trigger_emit_state_changed() {
+        let (state, mut rx) = test_state();
+        let sync_dir = std::env::temp_dir().join(format!(
+            "axp-desktop-sync-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&sync_dir).expect("create sync temp dir");
+
+        apply_control_command(
+            &state,
+            ShellControlCommand::SyncConfigure {
+                enabled: true,
+                backend: "local_dir".to_owned(),
+                endpoint: Some(sync_dir.to_string_lossy().into_owned()),
+                token_ref: None,
+                allow_loopback_http: false,
+            },
+        )
+        .await;
+        let status = state.subsystems().sync_status().expect("sync_status");
+        assert!(status.configured);
+        assert_eq!(status.backend, "local_dir");
+
+        let mut saw_config_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, HostEvent::StateChanged { ref uri, revision } if uri == "state://browser/sync" && revision > 0)
+            {
+                saw_config_event = true;
+            }
+        }
+        assert!(
+            saw_config_event,
+            "expected StateChanged for state://browser/sync after SyncConfigure"
+        );
+
+        apply_control_command(&state, ShellControlCommand::SyncTrigger).await;
+        let mut saw_trigger_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, HostEvent::StateChanged { ref uri, revision } if uri == "state://browser/sync" && revision > 0)
+            {
+                saw_trigger_event = true;
+            }
+        }
+        assert!(
+            saw_trigger_event,
+            "expected StateChanged for state://browser/sync after SyncTrigger"
+        );
+
+        apply_control_command(
+            &state,
+            ShellControlCommand::SyncConfigure {
+                enabled: false,
+                backend: "local_dir".to_owned(),
+                endpoint: None,
+                token_ref: None,
+                allow_loopback_http: false,
+            },
+        )
+        .await;
+        let disabled = state.subsystems().sync_status().expect("sync_status");
+        assert!(!disabled.configured);
+
+        let _ = std::fs::remove_dir_all(&sync_dir);
     }
 }

@@ -8,12 +8,10 @@ use super::element_select::{
     element_get_options, element_get_selected_index, element_set_selected_index, get_bool_attr,
     set_bool_attr,
 };
-use crate::css::selector_list_matches;
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::backend::JsLimits;
 use crate::js::dom_bridge::{
     DomBridgeState, cache_element_wrapper, check_string_limit, get_cached_element_wrapper,
-    with_bridge,
 };
 use crate::js::dom_extras::{attach_extra_element_apis, attach_extra_node_apis, node_normalize};
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
@@ -24,9 +22,8 @@ use crate::js::ecmar_rt::{
     js_str, pin_internal_gc_root, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::events::{
-    dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
-    element_get_content_editable, element_is_content_editable, element_remove_event_listener,
-    element_set_content_editable,
+    element_add_event_listener, element_dispatch_event, element_get_content_editable,
+    element_is_content_editable, element_remove_event_listener, element_set_content_editable,
 };
 use crate::js::iframe::{
     attach_iframe_accessors, is_iframe_tag, with_doc_dom, with_target_dom, with_target_dom_mut,
@@ -38,12 +35,10 @@ use crate::js::observer::{
     has_active_child_list_observer, record_attribute_mutation, record_child_list_mutation,
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
-use crate::js::web_apis::{
-    arg_str_cow, element_get_class_list, element_remove_attribute, parse_selector_cached,
-};
+use crate::js::web_apis::{arg_str_cow, element_get_class_list, element_remove_attribute};
 use crate::js::web_std::element_get_context;
 
-const MAX_PARENT_HOPS: usize = 512;
+pub(super) const MAX_PARENT_HOPS: usize = 512;
 
 /// Unforgeable generational reference stored as [`HostData`] on JS element handles.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -723,86 +718,5 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     Ok(JsValue::undefined())
 }
 
-fn element_click(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (handle, onclick_src) = with_live_node(vm, this, |_, handle, node| {
-        let src = node
-            .attr("onclick")
-            .map(str::to_owned)
-            .filter(|s| !s.trim().is_empty());
-        (handle, src)
-    })?;
-    if let Some(src) = onclick_src {
-        let _ = vm.eval_source(&src)?;
-    }
-    dispatch_event_on_handle(handle, "click", vm)
-}
-
-fn parse_element_selector(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<crate::css::SelectorList> {
-    let selector = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&selector, max_bytes, "selector")?;
-    parse_selector_cached(&selector)
-        .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))
-}
-
-fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let list = parse_element_selector(vm, args)?;
-    Ok(js_bool(with_live_node(vm, this, |dom, h, _| {
-        selector_list_matches(dom, h.slot, &list)
-    })?))
-}
-
-fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let list = parse_element_selector(vm, args)?;
-    let found = with_live_node(vm, this, |dom, handle, _node| {
-        let (mut cur, mut hops) = (handle.slot, 0usize);
-        while cur != NO_NODE && hops < MAX_PARENT_HOPS {
-            let node = dom.get(cur)?;
-            if !matches!(node.kind, NodeKind::Element { .. }) {
-                return None;
-            }
-            if selector_list_matches(dom, cur, &list) {
-                return Some(ElementHandle {
-                    slot: node.slot_index,
-                    generation: node.generation,
-                    doc_id: handle.doc_id,
-                });
-            }
-            cur = node.parent;
-            hops = hops.saturating_add(1);
-        }
-        None
-    })?;
-    found.map_or_else(
-        || Ok(JsValue::null()),
-        |h| Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-    )
-}
-
-pub(super) fn has_tag(node: &NodeSlot, tag: &str) -> bool {
-    node.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag))
-}
-
-pub(super) fn collect_select_options(
-    dom: &SlabDom,
-    root: u32,
-    doc_id: Option<u32>,
-) -> Vec<ElementHandle> {
-    let mut out = Vec::new();
-    let Some(start) = dom.get(root) else {
-        return out;
-    };
-    let mut stack: Vec<u32> = start.children.iter().rev().copied().collect();
-    while let Some(idx) = stack.pop() {
-        let Some(node) = dom.get(idx) else { continue };
-        if has_tag(node, "option") {
-            out.push(ElementHandle {
-                slot: node.slot_index,
-                generation: node.generation,
-                doc_id,
-            });
-        }
-        stack.extend(node.children.iter().rev().copied());
-    }
-    out
-}
+pub(super) use super::element_match::{collect_select_options, has_tag};
+use super::element_match::{element_click, element_closest, element_matches};

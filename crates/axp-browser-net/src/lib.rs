@@ -9,6 +9,7 @@ mod broker;
 mod byte_range;
 mod client;
 mod client_cache;
+mod client_cookies;
 mod client_http;
 mod client_pool;
 mod client_privacy;

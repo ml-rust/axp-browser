@@ -2,7 +2,7 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
+use crate::dom::{NodeSlot, SlabDom};
 use crate::js::dom_constructors::{
     NODE_TYPE_CONSTANTS, document_add_event_listener, document_dispatch_event,
     document_remove_event_listener, node_prepend,
@@ -15,17 +15,13 @@ use crate::js::dom_extras::{
     document_set_title, document_write, document_writeln,
 };
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    define_stateless_method, get_prop, get_vm_data, install_host_data_object, js_null, js_num,
-    js_str, js_undef, set_prop, throw_dom_exception, type_error,
+    alloc_object, arg_str, define_accessor, define_method, define_readonly_prop,
+    define_stateless_method, get_prop, install_host_data_object, js_num, js_str, js_undef,
+    set_prop, throw_dom_exception,
 };
-use crate::js::element::{
-    ElementHandle, STANDARD_EVENT_HANDLER_PROPS, make_element_object, read_handle_from_value,
-};
+use crate::js::element::{ElementHandle, STANDARD_EVENT_HANDLER_PROPS};
 use crate::js::events::document_create_event;
-use crate::js::iframe::{
-    DocumentHandle, child_window_store_mut, read_doc_id, with_doc_dom, with_target_dom,
-};
+use crate::js::iframe::{DocumentHandle, read_doc_id, with_target_dom};
 use crate::js::location::{
     document_get_base_uri, document_get_default_view, document_get_location,
     document_get_ready_state, document_set_location,
@@ -36,13 +32,14 @@ use crate::js::observer::{
 use crate::js::web_apis::{document_query_selector_all, find_first_matching, slot_to_handle};
 
 use super::dom_bridge::{
-    alloc_dom_node, check_string_limit, document_get_element_by_id, document_query_selector,
-    read_str_arg, with_bridge, wrap_opt_element,
+    check_string_limit, document_get_element_by_id, document_query_selector, with_bridge,
+    wrap_opt_element,
 };
+pub(crate) use super::dom_bridge_doc_create::node_get_root_node;
+use super::dom_bridge_doc_create::{create_data_node, document_create_element};
 
 const MAX_COOKIES_PER_HOST: usize = 180;
 const MAX_COOKIE_BYTES: usize = 4_096;
-const MAX_ANCESTOR_STEPS: usize = 65_536;
 pub(crate) const COOKIE_SYNC_KEY: &str = "\0axp_cookie_sync";
 pub(crate) const COOKIE_IN_PREFIX: &str = "\0axp_cookie_in:";
 const PUBLIC_SUFFIXES: &str = concat!(
@@ -715,136 +712,4 @@ fn document_get_referrer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
         apply_referrer_policy(policy, parent_url, target_url)
     })?;
     js_str(vm, &referrer)
-}
-
-/// Implementation of `Node.prototype.getRootNode(options)`.
-pub(crate) fn node_get_root_node(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    if read_handle_from_value(vm, this).is_none() {
-        let is_doc = this
-            .as_handle()
-            .and_then(|h| vm.host_data::<DocumentHandle>(h))
-            .is_some();
-        return if is_doc {
-            Ok(this)
-        } else {
-            Err(type_error("invalid Node receiver for getRootNode"))
-        };
-    }
-    let Some(handle) = read_handle_from_value(vm, this) else {
-        return Err(type_error("invalid Node receiver for getRootNode"));
-    };
-    let composed = arg(args, 0)
-        .as_handle()
-        .and_then(|h| get_prop(vm, h, "composed").ok())
-        .is_some_and(|v| vm.is_truthy(v));
-    let root_info = with_doc_dom(vm, handle.doc_id, |state| {
-        state.dom.get_checked(handle.slot, handle.generation)?;
-        let mut cur = handle.slot;
-        for _ in 0..MAX_ANCESTOR_STEPS {
-            let node = state.dom.get(cur)?;
-            if node.parent != NO_NODE {
-                cur = node.parent;
-                continue;
-            }
-            if composed
-                && matches!(node.kind, NodeKind::ShadowRoot(_))
-                && let Some(host) = node.shadow_host
-            {
-                cur = host;
-                continue;
-            }
-            break;
-        }
-        let node = state.dom.get(cur)?;
-        let is_doc = cur == state.dom.document_slot() || matches!(node.kind, NodeKind::Document);
-        let is_shadow = matches!(node.kind, NodeKind::ShadowRoot(_));
-        Some((
-            ElementHandle {
-                slot: cur,
-                generation: node.generation,
-                doc_id: handle.doc_id,
-            },
-            is_doc,
-            is_shadow,
-        ))
-    })?;
-    let Some((root_handle, is_doc, is_shadow)) = root_info else {
-        return Ok(js_null());
-    };
-    if is_doc {
-        return resolve_document_object(vm, root_handle.doc_id);
-    }
-    if is_shadow {
-        return Ok(JsValue::from_handle(
-            crate::js::shadow::make_shadow_root_object(root_handle, vm)?,
-        ));
-    }
-    Ok(JsValue::from_handle(make_element_object(root_handle, vm)?))
-}
-
-fn resolve_document_object(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<JsValue> {
-    if let Some(id) = doc_id {
-        if let Some(existing) =
-            child_window_store_mut(vm).and_then(|s| s.documents.get(&id).map(|(_, h)| *h))
-        {
-            return Ok(JsValue::from_handle(existing));
-        }
-        return Ok(JsValue::from_handle(build_document_object_for(
-            vm,
-            Some(id),
-        )?));
-    }
-    if let Some(main) = get_vm_data::<MainDocumentHandle>(vm) {
-        return Ok(JsValue::from_handle(main.0));
-    }
-    Ok(vm.get_global("document").unwrap_or_else(js_null))
-}
-
-fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let raw_tag = read_str_arg(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&raw_tag, max_bytes, "tag name")?;
-    if !crate::js::dom_extras::is_valid_xml_name(&raw_tag) {
-        return Err(throw_dom_exception(
-            vm,
-            "InvalidCharacterError",
-            "invalid tag name",
-        ));
-    }
-    let tag = raw_tag.to_ascii_lowercase();
-    let is_custom = tag.contains('-');
-    let el = alloc_dom_node(
-        vm,
-        doc_id,
-        NodeKind::Element { tag },
-        "createElement limit exceeded",
-    )?;
-    if is_custom && let Some(h) = read_handle_from_value(vm, el) {
-        crate::js::dom_constructors::try_upgrade_custom_element(vm, h)?;
-    }
-    Ok(el)
-}
-
-fn create_data_node(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-    comment: bool,
-) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let text = read_str_arg(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let label = if comment { "comment node" } else { "text node" };
-    check_string_limit(&text, max_bytes, label)?;
-    let (kind, msg) = if comment {
-        (NodeKind::Comment(text), "createComment limit exceeded")
-    } else {
-        (NodeKind::Text(text), "createTextNode limit exceeded")
-    };
-    alloc_dom_node(vm, doc_id, kind, msg)
 }

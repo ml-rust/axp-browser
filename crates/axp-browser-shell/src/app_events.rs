@@ -158,6 +158,15 @@ fn apply_host_event(
             *chrome_dirty = true;
             UserEventOutcome::CompositeAndRedraw
         }
+        HostEvent::StateSnapshot {
+            uri,
+            revision,
+            payload_json,
+        } => {
+            state.reconcile_state_snapshot(&uri, revision, &payload_json);
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
     }
 }
 

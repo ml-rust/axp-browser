@@ -19,10 +19,14 @@ use crate::error::HostError;
 use crate::link_router::LinkRouter;
 use crate::os_keyring::{FallbackVaultKeyring, KeyringManager};
 use crate::permissions::AgentGrantBroker;
+#[cfg(feature = "sync")]
+use crate::server::sync_live::{LiveSyncEngine, SyncStatus};
 use crate::vault::CredentialVault;
 
 #[cfg(feature = "sync")]
 const KEYRING_SYNC_SERVICE: &str = "axp-browser-sync-root-key";
+#[cfg(feature = "sync")]
+const KEYRING_SYNC_TOKEN_SERVICE: &str = "axp-browser-sync-bearer-token";
 const KEYRING_PASSWORD_SERVICE: &str = "axp-browser-passwords";
 const KEYRING_VAULT_SERVICE: &str = "axp-browser-vault-master-key";
 const VAULT_KEY_LEN: usize = 32;
@@ -51,6 +55,8 @@ fn validate_credential_secret(secret: &[u8]) -> Result<(), HostError> {
 
 /// Shared container holding host policy, routing, extension, AI, sync, and keyring subsystems.
 pub struct HostSubsystems {
+    #[cfg(feature = "sync")]
+    default_profile_id: String,
     agent_grants: StdMutex<AgentGrantBroker>,
     enforce_agent_grants: AtomicBool,
     backend_router: StdMutex<EngineBackendRouter>,
@@ -60,7 +66,9 @@ pub struct HostSubsystems {
     #[cfg(feature = "ai")]
     ai_router: StdMutex<AiRouter>,
     #[cfg(feature = "sync")]
-    sync: StdMutex<Option<SyncEngine<LocalDirBackend>>>,
+    sync: StdMutex<Option<LiveSyncEngine>>,
+    #[cfg(feature = "sync")]
+    sync_endpoint: StdMutex<Option<String>>,
     keyring: StdMutex<KeyringManager>,
     vault: StdMutex<Option<Arc<CredentialVault>>>,
 }
@@ -76,6 +84,8 @@ impl HostSubsystems {
             .map_err(|err| HostError::Storage(format!("generate keyring fallback key: {err}")))?;
         let fallback = FallbackVaultKeyring::in_memory(raw_key)?;
         Ok(Self {
+            #[cfg(feature = "sync")]
+            default_profile_id: default_profile_id.to_owned(),
             agent_grants: StdMutex::new(AgentGrantBroker::new()),
             enforce_agent_grants: AtomicBool::new(false),
             backend_router: StdMutex::new(EngineBackendRouter::new(None)),
@@ -86,6 +96,8 @@ impl HostSubsystems {
             ai_router: StdMutex::new(AiRouter::new(AiMode::Disabled, None, None)),
             #[cfg(feature = "sync")]
             sync: StdMutex::new(None),
+            #[cfg(feature = "sync")]
+            sync_endpoint: StdMutex::new(None),
             keyring: StdMutex::new(KeyringManager::new(fallback)),
             vault: StdMutex::new(None),
         })
@@ -232,6 +244,12 @@ impl HostSubsystems {
         &self,
         engine: Option<SyncEngine<LocalDirBackend>>,
     ) -> Result<(), HostError> {
+        self.set_live_sync_engine(engine.map(LiveSyncEngine::Local))
+    }
+
+    /// Replace the optional multi-backend [`LiveSyncEngine`].
+    #[cfg(feature = "sync")]
+    pub fn set_live_sync_engine(&self, engine: Option<LiveSyncEngine>) -> Result<(), HostError> {
         let mut guard = self
             .sync
             .lock()
@@ -259,7 +277,145 @@ impl HostSubsystems {
             backend,
         )
         .map_err(|err| HostError::Server(format!("init sync engine: {err}")))?;
+        if let Ok(mut ep) = self.sync_endpoint.lock() {
+            *ep = Some(sync_dir.display().to_string());
+        }
         self.set_sync_engine(Some(engine))
+    }
+
+    /// Store a bearer token or LAN pairing hex code for `token_ref` via [`KeyringManager`].
+    #[cfg(feature = "sync")]
+    pub fn store_sync_token(&self, token_ref: &str, token: &[u8]) -> Result<(), HostError> {
+        validate_credential_account(token_ref)?;
+        validate_credential_secret(token)?;
+        let guard = self
+            .keyring
+            .lock()
+            .map_err(|_| HostError::Server("keyring lock poisoned".to_owned()))?;
+        guard.store_secret(KEYRING_SYNC_TOKEN_SERVICE, token_ref, token)
+    }
+
+    /// Configure or disable the live multi-backend sync engine.
+    #[cfg(feature = "sync")]
+    pub fn configure_sync(
+        &self,
+        enabled: bool,
+        backend: &str,
+        endpoint: Option<&str>,
+        token_ref: Option<&str>,
+        allow_loopback_http: bool,
+    ) -> Result<SyncStatus, String> {
+        if !enabled {
+            let mut guard = self
+                .sync
+                .lock()
+                .map_err(|_| "sync lock poisoned".to_owned())?;
+            *guard = None;
+            if let Ok(mut ep) = self.sync_endpoint.lock() {
+                *ep = None;
+            }
+            return Ok(SyncStatus::unconfigured(backend));
+        }
+
+        let ep = endpoint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("sync backend `{backend}` requires a non-empty endpoint"))?;
+
+        let bearer_token = match token_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ref_key) => {
+                validate_credential_account(ref_key).map_err(|err| err.to_string())?;
+                let raw = {
+                    let guard = self
+                        .keyring
+                        .lock()
+                        .map_err(|_| "keyring lock poisoned".to_owned())?;
+                    guard
+                        .load_secret(KEYRING_SYNC_TOKEN_SERVICE, ref_key)
+                        .map_err(|err| err.to_string())?
+                }
+                .ok_or_else(|| format!("sync token reference `{ref_key}` not found in keyring"))?;
+                let text = String::from_utf8(raw.to_vec())
+                    .map_err(|_| format!("sync token `{ref_key}` is not valid UTF-8"))?;
+                Some(Zeroizing::new(text))
+            }
+            None => None,
+        };
+
+        let master_key = self
+            .load_or_create_sync_root_key(&self.default_profile_id)
+            .map_err(|err| err.to_string())?;
+        let engine = LiveSyncEngine::build(
+            backend,
+            ep,
+            allow_loopback_http,
+            bearer_token,
+            &master_key,
+            &self.default_profile_id,
+            "host",
+        )?;
+        let status = engine.status(Some(ep.to_owned()));
+        let mut guard = self
+            .sync
+            .lock()
+            .map_err(|_| "sync lock poisoned".to_owned())?;
+        *guard = Some(engine);
+        if let Ok(mut ep_guard) = self.sync_endpoint.lock() {
+            *ep_guard = Some(ep.to_owned());
+        }
+        Ok(status)
+    }
+
+    /// Push local encrypted CRDT deltas on the active [`LiveSyncEngine`].
+    #[cfg(feature = "sync")]
+    pub fn sync_push(&self) -> Result<SyncStatus, String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut guard = self
+            .sync
+            .lock()
+            .map_err(|_| "sync lock poisoned".to_owned())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "sync engine is not configured".to_owned())?;
+        let _ = engine.push_delta(now_ms).map_err(|err| err.to_string())?;
+        let ep = self.sync_endpoint.lock().ok().and_then(|g| g.clone());
+        Ok(engine.status(ep))
+    }
+
+    /// Pull and merge unseen encrypted segments on the active [`LiveSyncEngine`].
+    #[cfg(feature = "sync")]
+    pub fn sync_pull(&self) -> Result<SyncStatus, String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut guard = self
+            .sync
+            .lock()
+            .map_err(|_| "sync lock poisoned".to_owned())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "sync engine is not configured".to_owned())?;
+        let _ = engine
+            .pull_and_merge(now_ms)
+            .map_err(|err| err.to_string())?;
+        let ep = self.sync_endpoint.lock().ok().and_then(|g| g.clone());
+        Ok(engine.status(ep))
+    }
+
+    /// Return the current [`SyncStatus`] snapshot for the active [`LiveSyncEngine`].
+    #[cfg(feature = "sync")]
+    pub fn sync_status(&self) -> Result<SyncStatus, String> {
+        let guard = self
+            .sync
+            .lock()
+            .map_err(|_| "sync lock poisoned".to_owned())?;
+        let ep = self.sync_endpoint.lock().ok().and_then(|g| g.clone());
+        Ok(match guard.as_ref() {
+            Some(engine) => engine.status(ep),
+            None => SyncStatus::unconfigured("none"),
+        })
     }
 
     /// Replace the active [`EngineBackendRouter`].
@@ -420,10 +576,10 @@ impl HostSubsystems {
         &self.keyring
     }
 
-    /// Borrow the optional host [`SyncEngine`] backed by [`LocalDirBackend`].
+    /// Borrow the optional host [`LiveSyncEngine`].
     #[cfg(feature = "sync")]
     #[must_use]
-    pub fn sync(&self) -> &StdMutex<Option<SyncEngine<LocalDirBackend>>> {
+    pub fn sync(&self) -> &StdMutex<Option<LiveSyncEngine>> {
         &self.sync
     }
 }

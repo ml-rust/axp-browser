@@ -316,13 +316,12 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
                 axp_browser_sync::SyncMode::Disabled => "disabled",
                 axp_browser_sync::SyncMode::Enabled => "enabled",
             };
-            let backend = engine.backend();
             let profile = engine.profile_id();
-            let persisted_segments = backend
-                .list_persisted_segments(profile)
+            let persisted_segments = engine
+                .persisted_segments()
                 .map_err(|err| HostError::Server(err.to_string()))?;
-            let manifest_sha256 = backend
-                .manifest_sha256(profile)
+            let manifest_sha256 = engine
+                .manifest_sha256()
                 .map_err(|err| HostError::Server(err.to_string()))?;
             Ok(SyncStatusSummary {
                 feature_enabled: true,

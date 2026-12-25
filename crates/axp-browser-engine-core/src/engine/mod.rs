@@ -8,6 +8,7 @@ mod agent_ports;
 mod agent_routing;
 mod agent_routing_dispatch;
 mod bench;
+mod bench_agent_tick;
 mod bench_subresources;
 mod bench_subresources_dynamic;
 mod cosmetic;
@@ -35,6 +36,7 @@ mod renderer_ops;
 mod repl;
 mod script_manifest;
 mod subresource_ingest;
+mod subresource_ingest_helpers;
 
 #[allow(unused_imports)]
 pub(crate) use agent_pool::{

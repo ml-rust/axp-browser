@@ -6,7 +6,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ecmar::{Realm, Vm};
+use ecmar::Realm;
 
 use crate::dom::SlabDom;
 use crate::engine::EngineFrameTree;
@@ -23,12 +23,11 @@ use crate::js::element::ElementHandle;
 use crate::js::events::dispatch_event_with_key;
 use crate::js::iframe::ChildFrameDoc;
 use crate::js::modules::{ImportMap, ImportMapModuleLoader, ModuleFetchResponse, ScriptItem};
-use crate::js::observer::drain_mutation_observers;
 use crate::js::runtime::{
     collect_script_items, drain_all_microtasks_watched, execute_script_items,
 };
-use crate::js::web_apis::{dispatch_document_load_event, drain_timers, has_body_onload_attr};
-use crate::js::web_std::{drain_animation_frames_with_mode, snapshot_canvas_frames};
+use crate::js::web_apis::{dispatch_document_load_event, has_body_onload_attr};
+use crate::js::web_std::snapshot_canvas_frames;
 
 /// Lazy persistent JavaScript realm bound to a single frame `document_epoch`.
 ///
@@ -756,84 +755,7 @@ impl FrameJsRealm {
     }
 }
 
-fn take_storage_pair(
-    storage: &mut Option<StoragePair<'_>>,
-) -> (HashMap<String, String>, HashMap<String, String>) {
-    match storage.as_mut() {
-        Some((local, session)) => (std::mem::take(*local), std::mem::take(*session)),
-        None => (HashMap::new(), HashMap::new()),
-    }
-}
-
-fn restore_from_bridge(
-    shared: &Rc<RefCell<DomBridgeState>>,
-    dom: &mut SlabDom,
-    storage: &mut Option<StoragePair<'_>>,
-) {
-    if let Ok(mut guard) = shared.try_borrow_mut() {
-        *dom = std::mem::take(&mut guard.dom);
-        guard.active_doc = None;
-        if let Some((local, session)) = storage.as_mut() {
-            let (l, s) = guard.sync_top_storage_out();
-            **local = l;
-            **session = s;
-        }
-    }
-}
-
-fn drain_queues(
-    state: &Rc<RefCell<DomBridgeState>>,
-    vm: &mut Vm,
-    raf_mode: RafMode,
-    max_timer_delay_ms: Option<u64>,
-    watchdog: &WatchdogTimer,
-) -> Result<(), CoreEngineError> {
-    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
-    watchdog.check()?;
-    drain_mutation_observers(vm, Some(watchdog))?;
-    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
-    watchdog.check()?;
-    drain_animation_frames_with_mode(vm, raf_mode, Some(watchdog))?;
-    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
-    watchdog.check()?;
-    drain_timers(vm, max_timer_delay_ms, Some(watchdog))?;
-    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
-    watchdog.check()?;
-    drain_mutation_observers(vm, Some(watchdog))?;
-    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
-    Ok(())
-}
-
-fn run_turn_with_watchdog(
-    state: &Rc<RefCell<DomBridgeState>>,
-    vm: &mut Vm,
-    script: &str,
-    raf_mode: RafMode,
-    watchdog: &WatchdogTimer,
-) -> Result<String, CoreEngineError> {
-    watchdog.check()?;
-    let value = vm
-        .eval_source(script.strip_prefix('\u{FEFF}').unwrap_or(script))
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let rendered = vm.format_value(value);
-    drain_queues(state, vm, raf_mode, None, watchdog)?;
-    Ok(rendered)
-}
-
-fn run_turn_no_timers(
-    state: &Rc<RefCell<DomBridgeState>>,
-    vm: &mut Vm,
-    script: &str,
-    watchdog: &WatchdogTimer,
-) -> Result<String, CoreEngineError> {
-    watchdog.check()?;
-    let value = vm
-        .eval_source(script.strip_prefix('\u{FEFF}').unwrap_or(script))
-        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-    let rendered = vm.format_value(value);
-    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
-    watchdog.check()?;
-    drain_mutation_observers(vm, Some(watchdog))?;
-    drain_all_microtasks_watched(state, vm, Some(watchdog))?;
-    Ok(rendered)
-}
+use super::realm_drain::{
+    drain_queues, restore_from_bridge, run_turn_no_timers, run_turn_with_watchdog,
+    take_storage_pair,
+};

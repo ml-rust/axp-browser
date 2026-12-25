@@ -14,7 +14,10 @@ use crate::internal_pages::{
 };
 use crate::model::{ShellState, SidebarMode, SplitAxis};
 use crate::palette::execute_selected_palette_entry;
-use crate::shell::layout::{ShellHitTarget, ShellLayout};
+use crate::shell::layout::{
+    ChromeControlOutcome, PixelRect, ShellHitTarget, ShellLayout, apply_chrome_control_click,
+    apply_modal_dialog_left_click, apply_popover_left_click, hit_test_shell_control,
+};
 
 impl std::fmt::Debug for ShellLaunchConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -638,6 +641,51 @@ pub(crate) fn apply_chrome_left_click(
         ShellHitTarget::ContentPane { .. }
         | ShellHitTarget::ChromeBackground
         | ShellHitTarget::DevToolsBody => ChromeClickOutcome::None,
+    }
+}
+
+/// Dispatch a left-click against modal dialogs, popovers, toolbar/sidebar controls,
+/// or fallback chrome elements (`tabs`, `omnibox`, etc.).
+pub(crate) fn apply_chrome_left_click_with_layout(
+    state: &mut ShellState,
+    layout: Option<&ShellLayout>,
+    cx: f32,
+    cy: f32,
+    hit: ShellHitTarget,
+) -> ChromeControlOutcome {
+    if state.modal_dialog.is_open()
+        && let Some(layout) = layout
+    {
+        let viewport = PixelRect {
+            x: 0,
+            y: 0,
+            width: layout.window_w,
+            height: layout.window_h,
+        };
+        return apply_modal_dialog_left_click(state, viewport, cx, cy);
+    }
+    if state.popovers.is_open()
+        && let Some(layout) = layout
+    {
+        return apply_popover_left_click(state, layout, cx, cy);
+    }
+    if let Some(ctrl_hit) = layout.and_then(|l| hit_test_shell_control(l, cx, cy)) {
+        return apply_chrome_control_click(state, ctrl_hit);
+    }
+    match apply_chrome_left_click(state, hit) {
+        ChromeClickOutcome::None => ChromeControlOutcome::None,
+        ChromeClickOutcome::Redraw => ChromeControlOutcome::Redraw,
+        ChromeClickOutcome::Takeover {
+            tab_id,
+            agent_active,
+        } => {
+            let cmd = if agent_active {
+                ShellControlCommand::ResumeAgent { tab_id }
+            } else {
+                ShellControlCommand::TakeOver { tab_id }
+            };
+            ChromeControlOutcome::Command(cmd)
+        }
     }
 }
 

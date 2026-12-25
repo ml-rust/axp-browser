@@ -163,6 +163,8 @@ pub use server::{
 pub use server::{
     DEFAULT_SIDEBAND_CAPTURE_HEIGHT, DEFAULT_SIDEBAND_CAPTURE_WIDTH, run_sideband_accept_loop,
 };
+#[cfg(feature = "sync")]
+pub use server::{LiveSyncEngine, SyncStatus};
 #[cfg(target_os = "linux")]
 pub use shell_control::{SHELL_CONTROL_IO_TIMEOUT, ShellControlServer, send_shell_control_request};
 pub use socket_adapter::{
