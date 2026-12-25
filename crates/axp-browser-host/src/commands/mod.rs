@@ -18,6 +18,7 @@ mod settings;
 mod tabs;
 mod tabs_ext;
 mod wave8;
+mod wave8_recovery;
 mod windows;
 
 pub(crate) use advanced::presentation_mode_label;
@@ -41,9 +42,11 @@ pub use registry::{
 };
 pub use settings::{SettingUpdateResult, SettingsSnapshot};
 pub use tabs_ext::{ClosedTabEntry, MAX_CLOSED_TABS, TabFlagResult};
-pub(crate) use wave8::{AI_URI, PROMPTS_URI, RECOVERY_URI, SYNC_URI};
+pub(crate) use wave8::{AI_URI, PROMPTS_URI, SYNC_URI};
 pub use wave8::{
-    AiStatusSummary, AiSummaryResult, ClearCrashesResult, PromptResolution, PromptResponseResult,
-    ReceiptsInspection, SyncPullResult, SyncPushResult, SyncStatusSummary,
+    AiStatusSummary, AiSummaryResult, PromptResolution, PromptResponseResult, SyncPullResult,
+    SyncPushResult, SyncStatusSummary,
 };
+pub(crate) use wave8_recovery::RECOVERY_URI;
+pub use wave8_recovery::{ClearCrashesResult, ReceiptsInspection};
 pub use windows::{CloseWindowResult, DEFAULT_WINDOW_ID, WindowRecord};

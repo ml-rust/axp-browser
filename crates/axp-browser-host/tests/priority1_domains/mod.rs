@@ -215,6 +215,43 @@ async fn settings_apply_live_to_ui_and_reject_invalid_values() -> TestResult {
 }
 
 #[tokio::test]
+async fn settings_noop_writes_and_reset_keep_revision_unchanged() -> TestResult {
+    let state = make_state()?;
+    let opts = ExecOptions::default();
+    let human = ActorContext::Human;
+
+    let initial = state.commands().get_settings()?;
+    let base_rev = initial.revision;
+
+    // Setting download_dir to its already-current value (None) is a no-op.
+    let noop_dir = state
+        .commands()
+        .set_setting(&human, "download_dir", json!(null), &opts)?;
+    assert_eq!(noop_dir.revision, base_rev);
+    assert_eq!(state.commands().get_settings()?.revision, base_rev);
+
+    // Resetting when already at defaults is a no-op.
+    let noop_reset = state.commands().reset_settings(&human, &opts)?;
+    assert_eq!(noop_reset.revision, base_rev);
+
+    // Changing to a new value bumps revision by 1.
+    let updated = state
+        .commands()
+        .set_setting(&human, "default_zoom", json!(110), &opts)?;
+    assert_eq!(updated.revision, base_rev + 1);
+    assert_eq!(state.commands().get_settings()?.revision, base_rev + 1);
+
+    // Setting the same new value again keeps revision unchanged.
+    let repeat = state
+        .commands()
+        .set_setting(&human, "default_zoom", json!(110), &opts)?;
+    assert_eq!(repeat.revision, base_rev + 1);
+    assert_eq!(state.commands().get_settings()?.revision, base_rev + 1);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn permissions_block_agent_self_approval_and_allow_human_grant() -> TestResult {
     let state = make_state()?;
     let provider = BrowserStateProvider::new(Arc::clone(&state));

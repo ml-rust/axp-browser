@@ -215,6 +215,29 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
                 dry_run: true,
             });
         }
+        let store = self.state.persistent_store().store();
+        let changed = match key {
+            KEY_JAVASCRIPT_ENABLED => {
+                read_bool_extension(store, KEY_JAVASCRIPT_ENABLED, true)
+                    != require_bool(key, &value)?
+            }
+            KEY_DO_NOT_TRACK => {
+                read_bool_extension(store, KEY_DO_NOT_TRACK, false) != require_bool(key, &value)?
+            }
+            _ => preview != *live,
+        };
+        if !changed {
+            let revision = self.state.uri_revision(SETTINGS_URI);
+            drop(live);
+            let result = SettingUpdateResult {
+                key: key.to_owned(),
+                value,
+                revision,
+                dry_run: false,
+            };
+            self.record_idempotency(opts, digest, &result)?;
+            return Ok(result);
+        }
         let stored = StoredSetting {
             key: key.to_owned(),
             value: value.clone(),
@@ -270,18 +293,33 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
             return Ok(replayed);
         }
         let defaults = BrowserSettings::default();
+        let default_dark = defaults.theme == ThemePreference::Dark;
         if opts.dry_run {
             return Ok(SettingsSnapshot {
-                theme_dark: defaults.theme == ThemePreference::Dark,
+                theme_dark: default_dark,
                 settings: defaults,
                 javascript_enabled: true,
                 do_not_track: false,
                 revision: self.state.uri_revision(SETTINGS_URI),
             });
         }
-        self.state
-            .persistent_store()
-            .store()
+        let store = self.state.persistent_store().store();
+        let prev_js = read_bool_extension(store, KEY_JAVASCRIPT_ENABLED, true);
+        let prev_dnt = read_bool_extension(store, KEY_DO_NOT_TRACK, false);
+        if *live == defaults && prev_js && !prev_dnt {
+            let revision = self.state.uri_revision(SETTINGS_URI);
+            drop(live);
+            let snapshot = SettingsSnapshot {
+                theme_dark: default_dark,
+                settings: defaults,
+                javascript_enabled: true,
+                do_not_track: false,
+                revision,
+            };
+            self.record_idempotency(opts, digest, &snapshot)?;
+            return Ok(snapshot);
+        }
+        store
             .reset_settings()
             .map_err(|err| HostError::Storage(err.to_string()))?;
         *live = defaults.clone();
@@ -290,7 +328,6 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         self.state.notify_state_changed(SETTINGS_URI, revision);
         drop(live);
         let default_home = defaults.home_url.clone();
-        let default_dark = defaults.theme == ThemePreference::Dark;
         self.state.with_ui_state(|ui| {
             ui.set_theme_dark(default_dark);
             ui.set_home_url(default_home);
