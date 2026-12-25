@@ -296,21 +296,14 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
         );
         let positioned = (style.display != Display::None && style.position != Position::Static)
             .then(|| style.clone());
-        let mut element_styles = HashMap::with_capacity(16);
-        element_styles.insert(
-            handle.slot,
-            CachedElementStyle {
-                style,
-                custom_props,
-            },
-        );
-        let cache = ComputedStyleCache {
-            valid: true,
+        let cache = make_fresh_style_cache(
             key,
             compiled,
             mutation_epoch,
-            element_styles,
-        };
+            handle.slot,
+            style,
+            custom_props,
+        );
         Some((data, CacheUpdate::ReplaceCache(cache), positioned))
     });
 
@@ -326,6 +319,31 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             props: HashMap::new(),
             ordered_keys: Vec::new(),
         },
+    }
+}
+
+fn make_fresh_style_cache(
+    key: StylesheetCacheKey,
+    compiled: CompiledStylesheet,
+    mutation_epoch: u64,
+    slot: u32,
+    style: ComputedStyle,
+    custom_props: Option<Arc<CustomPropScope>>,
+) -> ComputedStyleCache {
+    let mut element_styles = HashMap::with_capacity(16);
+    element_styles.insert(
+        slot,
+        CachedElementStyle {
+            style,
+            custom_props,
+        },
+    );
+    ComputedStyleCache {
+        valid: true,
+        key,
+        compiled,
+        mutation_epoch,
+        element_styles,
     }
 }
 
