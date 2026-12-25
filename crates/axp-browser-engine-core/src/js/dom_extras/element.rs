@@ -32,12 +32,52 @@ use super::traversal::{
     el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
     el_get_elements_by_tag_name, el_get_is_connected, el_get_last_child, el_get_last_el_child,
     el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type,
-    el_get_owner_doc, el_get_parent_element, el_get_parent_node, el_get_prev_el_sib,
-    el_get_prev_sib, el_get_scroll_top, el_get_tbodies, el_has_attribute, el_insert_cell,
-    el_insert_row, el_noop, el_query_selector, el_query_selector_all, el_replace_child,
-    el_replace_children, el_set_checked, el_set_scroll_top,
+    el_get_owner_doc, el_get_parent_element, el_get_prev_el_sib, el_get_prev_sib,
+    el_get_scroll_top, el_get_tbodies, el_has_attribute, el_insert_cell, el_insert_row, el_noop,
+    el_query_selector, el_query_selector_all, el_replace_child, el_replace_children,
+    el_set_checked, el_set_scroll_top,
 };
 use super::window::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
+
+/// Attach extra `Node` accessors and methods onto the shared `Node.prototype`.
+pub(crate) fn attach_extra_node_apis(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    define_stateless_accessor(vm, proto, "firstChild", Some(element_get_first_child), None)?;
+    define_stateless_accessor(
+        vm,
+        proto,
+        "nodeValue",
+        Some(element_get_node_value),
+        Some(element_set_node_value),
+    )?;
+    let getters: [(&str, StatelessMethodFn); 9] = [
+        ("nextSibling", el_get_next_sib),
+        ("previousSibling", el_get_prev_sib),
+        ("lastChild", el_get_last_child),
+        ("childNodes", el_get_child_nodes),
+        ("nodeType", el_get_node_type),
+        ("nodeName", el_get_node_name),
+        ("ownerDocument", el_get_owner_doc),
+        ("parentElement", el_get_parent_element),
+        ("isConnected", el_get_is_connected),
+    ];
+    for (name, getter) in getters {
+        define_stateless_accessor(vm, proto, name, Some(getter), None)?;
+    }
+    define_stateless_accessor(vm, proto, "namespaceURI", Some(el_get_namespace_uri), None)?;
+    define_stateless_method(vm, proto, "replaceChild", el_replace_child)?;
+    define_stateless_method(vm, proto, "removeChild", element_remove_child)?;
+    define_stateless_method(vm, proto, "cloneNode", el_clone_node)?;
+    define_method(vm, proto, "contains", Box::new(el_contains))?;
+    define_method(
+        vm,
+        proto,
+        "compareDocumentPosition",
+        Box::new(el_compare_document_position),
+    )?;
+    define_method(vm, proto, "isSameNode", Box::new(el_is_same_node))?;
+    define_method(vm, proto, "isEqualNode", Box::new(el_is_equal_node))?;
+    Ok(())
+}
 
 /// Attach extra accessors and methods onto the shared `Element.prototype`.
 pub(crate) fn attach_extra_element_apis(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
@@ -70,7 +110,6 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(element_set_inner_html),
     )?;
     define_stateless_accessor(vm, proto, "style", Some(element_get_style), None)?;
-    define_stateless_accessor(vm, proto, "firstChild", Some(element_get_first_child), None)?;
     define_stateless_accessor(
         vm,
         proto,
@@ -104,13 +143,6 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_accessor(
         vm,
         proto,
-        "nodeValue",
-        Some(element_get_node_value),
-        Some(element_set_node_value),
-    )?;
-    define_stateless_accessor(
-        vm,
-        proto,
         "data",
         Some(element_get_node_value),
         Some(element_set_node_value),
@@ -119,7 +151,7 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 }
 
 fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    let getters: [(&str, StatelessMethodFn); 19] = [
+    let getters: [(&str, StatelessMethodFn); 8] = [
         ("offsetWidth", element_get_layout_width),
         ("offsetHeight", element_get_layout_height),
         ("clientWidth", element_get_layout_width),
@@ -127,18 +159,7 @@ fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResul
         ("scrollHeight", element_get_layout_height),
         ("nextElementSibling", el_get_next_el_sib),
         ("previousElementSibling", el_get_prev_el_sib),
-        ("nextSibling", el_get_next_sib),
-        ("previousSibling", el_get_prev_sib),
-        ("lastChild", el_get_last_child),
         ("lastElementChild", el_get_last_el_child),
-        ("childNodes", el_get_child_nodes),
-        ("nodeType", el_get_node_type),
-        ("nodeName", el_get_node_name),
-        ("ownerDocument", el_get_owner_doc),
-        ("parentNode", el_get_parent_node),
-        ("parentElement", el_get_parent_element),
-        ("isConnected", el_get_is_connected),
-        ("namespaceURI", el_get_namespace_uri),
     ];
     for (name, getter) in getters {
         define_stateless_accessor(vm, proto, name, Some(getter), None)?;
@@ -153,7 +174,6 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_method(vm, proto, "scrollTo", el_noop)?;
     define_stateless_method(vm, proto, "scrollBy", el_noop)?;
     define_stateless_method(vm, proto, "scroll", el_noop)?;
-    define_stateless_method(vm, proto, "replaceChild", el_replace_child)?;
     define_method(vm, proto, "insertRow", Box::new(el_insert_row))?;
     define_method(vm, proto, "insertCell", Box::new(el_insert_cell))?;
     define_method(
@@ -193,7 +213,6 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "replaceWith",
         crate::js::dom_constructors::char_data_replace_with,
     )?;
-    define_stateless_method(vm, proto, "removeChild", element_remove_child)?;
     define_method(
         vm,
         proto,
@@ -234,16 +253,6 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "insertAdjacentHTML",
         Box::new(el_insert_adjacent_html),
     )?;
-    define_stateless_method(vm, proto, "cloneNode", el_clone_node)?;
-    define_method(vm, proto, "contains", Box::new(el_contains))?;
-    define_method(
-        vm,
-        proto,
-        "compareDocumentPosition",
-        Box::new(el_compare_document_position),
-    )?;
-    define_method(vm, proto, "isSameNode", Box::new(el_is_same_node))?;
-    define_method(vm, proto, "isEqualNode", Box::new(el_is_equal_node))?;
     Ok(())
 }
 

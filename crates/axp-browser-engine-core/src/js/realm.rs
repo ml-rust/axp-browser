@@ -12,7 +12,7 @@ use crate::dom::SlabDom;
 use crate::engine::EngineFrameTree;
 use crate::error::CoreEngineError;
 use crate::js::backend::{
-    FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer,
+    FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogDeadline, WatchdogTimer,
     configure_realm_limits,
 };
 use crate::js::dom_bridge::{
@@ -55,6 +55,8 @@ pub struct FrameJsRealm {
     pub(super) pending_idb_seed: Option<Vec<axp_browser_ipc::WireIdbDbSeed>>,
     /// Inbound WebSocket/realtime events queued to deliver on the next `tick_frame_with_raf`.
     pub(super) pending_realtime_events: Vec<crate::js::realtime::RealtimeEvent>,
+    /// Shared deadline polled by `ecmar`'s VM watchdog callback during active turns.
+    watchdog_deadline: WatchdogDeadline,
 }
 
 impl fmt::Debug for FrameJsRealm {
@@ -96,6 +98,7 @@ impl FrameJsRealm {
             pushed_url: None,
             pending_idb_seed: None,
             pending_realtime_events: Vec::new(),
+            watchdog_deadline: WatchdogDeadline::new(),
         }
     }
 
@@ -154,6 +157,7 @@ impl FrameJsRealm {
         self.pending_frame_tree = None;
         self.origin_url = None;
         self.pushed_url = None;
+        self.watchdog_deadline.disarm();
         self.document_epoch = new_epoch;
     }
 
@@ -211,6 +215,8 @@ impl FrameJsRealm {
         if let Err(err) = watchdog.check() {
             return (JsRunOutcome::default(), Some(err));
         }
+        let wd = self.watchdog_deadline.clone();
+        let _wd_guard = wd.arm_guard(limits);
 
         let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
@@ -289,6 +295,8 @@ impl FrameJsRealm {
         }
         let watchdog = WatchdogTimer::new(limits);
         watchdog.check()?;
+        let wd = self.watchdog_deadline.clone();
+        let _wd_guard = wd.arm_guard(limits);
         self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
 
         let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
@@ -334,6 +342,8 @@ impl FrameJsRealm {
         }
         let watchdog = WatchdogTimer::new(limits);
         watchdog.check()?;
+        let wd = self.watchdog_deadline.clone();
+        let _wd_guard = wd.arm_guard(limits);
 
         self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
 
@@ -440,6 +450,8 @@ impl FrameJsRealm {
         if let Err(err) = watchdog.check() {
             return (JsRunOutcome::default(), Err(err));
         }
+        let wd = self.watchdog_deadline.clone();
+        let _wd_guard = wd.arm_guard(limits);
 
         let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
@@ -544,6 +556,8 @@ impl FrameJsRealm {
                 return Err(CoreEngineError::Script(js_err.to_string()));
             }
         };
+        let wd = self.watchdog_deadline.clone();
+        realm.set_watchdog(Some(Box::new(move || wd.is_expired())));
         if !limits.allow_jit {
             realm.set_jit_enabled(false);
         }

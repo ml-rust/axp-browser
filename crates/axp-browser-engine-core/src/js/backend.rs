@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axp_browser_ipc::{WireDialogEvent, WireIdbOp, WireRealtimeCommand};
@@ -264,6 +265,76 @@ impl WatchdogTimer {
             return Err(CoreEngineError::Script(WATCHDOG_ERROR_MESSAGE.to_owned()));
         }
         Ok(())
+    }
+}
+
+/// Shared deadline polled by `ecmar`'s VM watchdog callback across persistent realm turns.
+#[derive(Debug, Clone)]
+pub struct WatchdogDeadline {
+    origin: Instant,
+    deadline_ns: Arc<AtomicU64>,
+}
+
+impl Default for WatchdogDeadline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WatchdogDeadline {
+    /// Create a disarmed deadline that never expires until [`Self::arm`] is called.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            deadline_ns: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+
+    /// Arm the deadline for `limits.hard_turn_ceiling_ms` from now.
+    pub fn arm(&self, limits: JsLimits) {
+        let ns = if limits.hard_turn_ceiling_ms == 0 {
+            0
+        } else {
+            let target = self
+                .origin
+                .elapsed()
+                .saturating_add(Duration::from_millis(limits.hard_turn_ceiling_ms))
+                .as_nanos();
+            target.min(u128::from(u64::MAX - 1)) as u64
+        };
+        self.deadline_ns.store(ns, Ordering::Relaxed);
+    }
+
+    /// Disarm the deadline so idle or unguarded reads do not time out.
+    pub fn disarm(&self) {
+        self.deadline_ns.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    /// Arm the deadline and return a guard that disarms it on drop.
+    #[must_use]
+    pub fn arm_guard(&self, limits: JsLimits) -> WatchdogGuard<'_> {
+        self.arm(limits);
+        WatchdogGuard(self)
+    }
+
+    /// Return `true` when armed and the configured wall-clock deadline has elapsed.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        let deadline = self.deadline_ns.load(Ordering::Relaxed);
+        if deadline == u64::MAX {
+            return false;
+        }
+        self.origin.elapsed().as_nanos() >= u128::from(deadline)
+    }
+}
+
+/// RAII guard that disarms a [`WatchdogDeadline`] when a JS turn exits.
+pub struct WatchdogGuard<'a>(&'a WatchdogDeadline);
+
+impl Drop for WatchdogGuard<'_> {
+    fn drop(&mut self) {
+        self.0.disarm();
     }
 }
 

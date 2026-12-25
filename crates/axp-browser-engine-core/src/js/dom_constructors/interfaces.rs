@@ -262,7 +262,7 @@ fn insert_relative_to(
             if child_slot == handle.slot {
                 continue;
             }
-            let _ = state.dom.detach(child_slot);
+            state.dom.detach(child_slot);
             let cur_pos = state
                 .dom
                 .get(parent)
@@ -275,14 +275,14 @@ fn insert_relative_to(
                 .and_then(|p| p.children.get(clamped).copied())
                 .unwrap_or(NO_NODE);
             if ref_slot == NO_NODE {
-                let _ = state.dom.append_child(parent, child_slot);
+                state.dom.append_child(parent, child_slot);
             } else {
                 let _ = state.dom.insert_before(parent, child_slot, ref_slot);
             }
             insert_at = insert_at.saturating_add(1);
         }
         if remove_self {
-            let _ = state.dom.detach(handle.slot);
+            state.dom.detach(handle.slot);
         }
         state.dom_mutated = true;
     })?;
@@ -326,8 +326,8 @@ pub(crate) fn node_prepend(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
             .and_then(|n| n.children.first().copied())
         else {
             for child_slot in nodes {
-                let _ = state.dom.detach(child_slot);
-                let _ = state.dom.append_child(parent.slot, child_slot);
+                state.dom.detach(child_slot);
+                state.dom.append_child(parent.slot, child_slot);
             }
             state.dom_mutated = true;
             return;
@@ -336,7 +336,7 @@ pub(crate) fn node_prepend(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
             if child_slot == first_child || child_slot == parent.slot {
                 continue;
             }
-            let _ = state.dom.detach(child_slot);
+            state.dom.detach(child_slot);
             let _ = state
                 .dom
                 .insert_before(parent.slot, child_slot, first_child);

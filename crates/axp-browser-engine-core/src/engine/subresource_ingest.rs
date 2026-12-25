@@ -389,37 +389,9 @@ impl CoreRenderer {
             super::frame_state::schemeful_site(&frame.url),
             normalized_origin(&frame.url),
         );
-        let already_executed = if let Some(ref raw_url) = url_opt {
-            let resolved = resolve_url_against_base(&frame.url, raw_url);
-            let matching_slots: Vec<(u32, u32)> = frame
-                .dom
-                .iter_slots()
-                .filter_map(|slot| {
-                    if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
-                        || !frame.dom.is_connected(slot.slot_index)
-                    {
-                        return None;
-                    }
-                    let src = slot.attr("src")?.trim();
-                    let slot_resolved = resolve_url_against_base(&frame.url, src);
-                    (slot_resolved == resolved || src == raw_url)
-                        .then_some((slot.slot_index, slot.generation))
-                })
-                .collect();
-            if !matching_slots.is_empty() {
-                let mut ran_new = false;
-                for pair in matching_slots {
-                    if frame.executed_script_slots.insert(pair) {
-                        ran_new = true;
-                    }
-                }
-                !ran_new
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let already_executed = url_opt
+            .as_deref()
+            .is_some_and(|raw_url| mark_script_slots_executed(frame, raw_url));
         let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let before_local_storage = local_storage.clone();
         if !already_executed && !source.trim().is_empty() {
@@ -770,6 +742,37 @@ impl CoreRenderer {
             );
         }
     }
+}
+
+/// Mark all connected `<script src=...>` slots matching `raw_url` as executed.
+/// Returns `true` if matching slots existed and all were already executed.
+fn mark_script_slots_executed(frame: &mut super::frame_state::FrameState, raw_url: &str) -> bool {
+    let resolved = resolve_url_against_base(&frame.url, raw_url);
+    let matching_slots: Vec<(u32, u32)> = frame
+        .dom
+        .iter_slots()
+        .filter_map(|slot| {
+            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+                || !frame.dom.is_connected(slot.slot_index)
+            {
+                return None;
+            }
+            let src = slot.attr("src")?.trim();
+            let slot_resolved = resolve_url_against_base(&frame.url, src);
+            (slot_resolved == resolved || src == raw_url)
+                .then_some((slot.slot_index, slot.generation))
+        })
+        .collect();
+    if matching_slots.is_empty() {
+        return false;
+    }
+    let mut ran_new = false;
+    for pair in matching_slots {
+        if frame.executed_script_slots.insert(pair) {
+            ran_new = true;
+        }
+    }
+    !ran_new
 }
 
 /// Resolve `raw` against `base_url` if possible, falling back to `raw`.

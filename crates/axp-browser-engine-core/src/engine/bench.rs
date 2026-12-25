@@ -25,9 +25,9 @@ use super::frame_state::{
 };
 use super::renderer::CoreRenderer;
 pub(super) use super::script_manifest::{
-    MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, build_paused_script_entries,
-    collect_inline_module_deps, collect_ordered_scripts, collect_written_external_scripts,
-    find_external_script_slot, find_inline_classic_script_slot,
+    ClassicScriptRun, MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest,
+    build_paused_script_entries, collect_inline_module_deps, collect_ordered_scripts,
+    collect_written_external_scripts, find_external_script_slot, find_inline_classic_script_slot,
 };
 use super::subresource_ingest::resolve_url_against_base;
 
@@ -589,7 +589,7 @@ fn run_classic_entries_with_write_pause(
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) -> bool {
-    let all_classic: Vec<(String, Option<(u32, u32)>, bool)> = classic_items
+    let all_classic: Vec<ClassicScriptRun> = classic_items
         .into_iter()
         .map(|(s, slot)| (s, slot, false))
         .chain(defer_items.into_iter().map(|(s, slot)| (s, slot, true)))

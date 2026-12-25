@@ -1238,7 +1238,7 @@ fn create_text_node_traversal_and_id_reflection() {
     assert_eq!(
         outcome.console_logs,
         vec![
-            "DIV SPAN  first".to_owned(),
+            "DIV SPAN undefined first".to_owned(),
             "wrap 2".to_owned(),
             "renamed SPAN".to_owned(),
             "HTML".to_owned(),

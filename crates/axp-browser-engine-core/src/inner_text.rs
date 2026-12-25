@@ -12,15 +12,17 @@ const MAX_VISITED_NODES: usize = 65_536;
 /// govern block boundaries and whitespace collapsing.
 #[must_use]
 pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleMap>) -> String {
-    let mut writer = InnerTextWriter::new();
-    let mut stack = vec![Frame::Enter {
-        idx: slot_index,
-        in_flex_or_grid: (false, false),
-    }];
+    let mut state = WalkState {
+        writer: InnerTextWriter::new(),
+        stack: vec![Frame::Enter {
+            idx: slot_index,
+            in_flex_or_grid: (false, false),
+        }],
+        pre_depth: 0,
+    };
     let mut visited = 0usize;
-    let mut pre_depth = 0usize;
 
-    while let Some(frame) = stack.pop() {
+    while let Some(frame) = state.stack.pop() {
         match frame {
             Frame::Enter {
                 idx,
@@ -46,56 +48,24 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                             continue;
                         }
                         if in_flex_or_grid.0 {
-                            writer.inline_item_boundary();
+                            state.writer.inline_item_boundary();
                         }
-                        writer.write_text(text, pre_depth > 0);
+                        state.writer.write_text(text, state.pre_depth > 0);
                         if in_flex_or_grid.0 {
-                            writer.inline_item_boundary();
+                            state.writer.inline_item_boundary();
                         }
                     }
                     NodeKind::Comment(_) => {}
                     NodeKind::Document | NodeKind::ShadowRoot(_) => {
                         for &child in slot.children.iter().rev() {
-                            stack.push(Frame::Enter {
+                            state.stack.push(Frame::Enter {
                                 idx: child,
                                 in_flex_or_grid: (false, in_flex_or_grid.1),
                             });
                         }
                     }
                     NodeKind::Element { tag } => {
-                        if tag.eq_ignore_ascii_case("br") {
-                            if !node_hidden {
-                                writer.break_line();
-                            }
-                            continue;
-                        }
-                        let style = styles.and_then(|map| map.get(&idx));
-                        let (is_block, is_table_cell, is_flex_or_grid) =
-                            classify_element_display(tag, style.map(|s| s.display));
-                        let is_pre = is_pre_element(tag, style.map(|s| s.white_space));
-
-                        if is_block {
-                            writer.block_boundary();
-                        } else if in_flex_or_grid.0 {
-                            writer.inline_item_boundary();
-                        }
-
-                        if is_pre {
-                            pre_depth = pre_depth.saturating_add(1);
-                        }
-
-                        stack.push(Frame::Exit {
-                            is_block,
-                            is_table_cell,
-                            in_flex_or_grid: in_flex_or_grid.0,
-                            decrement_pre: is_pre,
-                        });
-                        for &child in slot.children.iter().rev() {
-                            stack.push(Frame::Enter {
-                                idx: child,
-                                in_flex_or_grid: (is_flex_or_grid, node_hidden),
-                            });
-                        }
+                        state.enter_element(idx, slot, tag, styles, node_hidden, in_flex_or_grid.0);
                     }
                 }
             }
@@ -106,20 +76,72 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                 decrement_pre,
             } => {
                 if decrement_pre {
-                    pre_depth = pre_depth.saturating_sub(1);
+                    state.pre_depth = state.pre_depth.saturating_sub(1);
                 }
                 if is_table_cell {
-                    writer.table_cell_boundary();
+                    state.writer.table_cell_boundary();
                 } else if is_block {
-                    writer.block_boundary();
+                    state.writer.block_boundary();
                 } else if in_flex_or_grid {
-                    writer.inline_item_boundary();
+                    state.writer.inline_item_boundary();
                 }
             }
         }
     }
 
-    writer.finish()
+    state.writer.finish()
+}
+
+struct WalkState {
+    writer: InnerTextWriter,
+    stack: Vec<Frame>,
+    pre_depth: usize,
+}
+
+impl WalkState {
+    fn enter_element(
+        &mut self,
+        idx: u32,
+        slot: &NodeSlot,
+        tag: &str,
+        styles: Option<&StyleMap>,
+        node_hidden: bool,
+        parent_in_flex_or_grid: bool,
+    ) {
+        if tag.eq_ignore_ascii_case("br") {
+            if !node_hidden {
+                self.writer.break_line();
+            }
+            return;
+        }
+        let style = styles.and_then(|map| map.get(&idx));
+        let (is_block, is_table_cell, is_flex_or_grid) =
+            classify_element_display(tag, style.map(|s| s.display));
+        let is_pre = is_pre_element(tag, style.map(|s| s.white_space));
+
+        if is_block {
+            self.writer.block_boundary();
+        } else if parent_in_flex_or_grid {
+            self.writer.inline_item_boundary();
+        }
+
+        if is_pre {
+            self.pre_depth = self.pre_depth.saturating_add(1);
+        }
+
+        self.stack.push(Frame::Exit {
+            is_block,
+            is_table_cell,
+            in_flex_or_grid: parent_in_flex_or_grid,
+            decrement_pre: is_pre,
+        });
+        for &child in slot.children.iter().rev() {
+            self.stack.push(Frame::Enter {
+                idx: child,
+                in_flex_or_grid: (is_flex_or_grid, node_hidden),
+            });
+        }
+    }
 }
 
 impl SlabDom {

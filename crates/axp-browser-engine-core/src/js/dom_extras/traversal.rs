@@ -468,14 +468,6 @@ fn el_parent_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaResult
     handle_to_js_or_null(vm, found)
 }
 
-pub(super) fn el_get_parent_node(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    el_parent_step(vm, this, false)
-}
-
 pub(super) fn el_get_parent_element(
     vm: &mut Vm,
     this: JsValue,

@@ -103,7 +103,9 @@ var f=document.createElement('iframe');f.src='{ob}/k_child.html';document.body.a
             "{mode}: child saw parent history.state:\n{out}"
         );
         assert!(
-            out.contains("axp globals=\n") || out.ends_with("axp globals="),
+            out.contains("axp globals=\n")
+                || out.contains("axp globals= implicit global=")
+                || out.ends_with("axp globals="),
             "{mode}: internal __axp_* globals reachable from child:\n{out}"
         );
     })

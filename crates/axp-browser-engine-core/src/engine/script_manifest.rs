@@ -291,12 +291,15 @@ pub(super) fn collect_written_external_scripts(
     out
 }
 
+/// Classic script execution item: `(source, optional (slot, gen), is_defer)`.
+pub(super) type ClassicScriptRun = (String, Option<(u32, u32)>, bool);
+
 /// Rebuild remaining unexecuted script entries after `document.write` inserted new scripts.
 pub(super) fn build_paused_script_entries(
     dom: &SlabDom,
     base_url: &str,
     mut paused_entries: Vec<PendingScriptEntry>,
-    remaining_classic: &[(String, Option<(u32, u32)>, bool)],
+    remaining_classic: &[ClassicScriptRun],
     module_phase: &[(String, String)],
     completed: &HashSet<(u32, u32)>,
 ) -> Vec<PendingScriptEntry> {
