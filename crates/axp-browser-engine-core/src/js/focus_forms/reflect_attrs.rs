@@ -211,7 +211,7 @@ fn el_get_rows(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return super::html_tables::table_get_rows(vm, this, args);
     }
     let Some(spec) = lookup_reflect_spec("rows", tag.as_deref()) else {
-        return define_own_expando(vm, this, "rows", args);
+        return Ok(js_undef());
     };
     get_by_spec(vm, &handle, spec)
 }
