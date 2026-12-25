@@ -16,22 +16,6 @@ on:
       - "Cargo.lock"
       - "scripts/screenshots*.sh"
       - ".github/workflows/screenshots.yml"
-  push:
-    branches: [main]
-    paths:
-      - "crates/axp-browser-proto/**"
-      - "crates/axp-browser-ui/**"
-      - "crates/axp-browser-compositor/**"
-      - "crates/axp-browser-present/**"
-      - "crates/axp-browser-offscreen/**"
-      - "crates/axp-browser-engine-core/**"
-      - "crates/axp-browser-host/**"
-      - "crates/axp-browser-shell/**"
-      - "crates/axp-browser-bin/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "scripts/screenshots*.sh"
-      - ".github/workflows/screenshots.yml"
   workflow_dispatch:
 
 permissions:
@@ -179,7 +163,8 @@ jobs:
     needs: [key, capture]
     if: |
       always() &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
       (needs.capture.result == 'success' || needs.capture.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
