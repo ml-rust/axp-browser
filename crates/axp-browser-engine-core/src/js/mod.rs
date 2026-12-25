@@ -57,6 +57,7 @@ mod isolated_world;
 pub(crate) mod location;
 mod media_api;
 mod media_mse;
+mod module_async;
 mod module_imports;
 mod modules;
 mod observer;
