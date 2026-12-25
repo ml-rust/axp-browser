@@ -16,7 +16,8 @@ const BENCH_URL_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION
 const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const BENCH_TAB_ID: u64 = 1;
 const TICK_ADVANCE_MS: u64 = 16;
-const SETTLE_MAX_PAGE_MS: u64 = 1000;
+const SETTLE_MAX_PAGE_MS: u64 = 2000;
+const SETTLE_IDLE_QUIESCE_TICKS: u32 = 2;
 const MAX_SCRIPT_NAVIGATIONS: usize = 20;
 
 /// JSON report emitted by `axp-browser bench-url`.
@@ -412,7 +413,7 @@ async fn step_tick(
     frame_id: &mut u64,
     current_url: &mut String,
     st: &mut BenchState,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let tick = adapter
         .tick_frame(*frame_id, TICK_ADVANCE_MS)
         .await
@@ -427,7 +428,7 @@ async fn step_tick(
     if let Some(target_url) = tick.navigate_url
         && follow_script_navigation(adapter, frame_id, current_url, &target_url, st).await?
     {
-        return Ok(());
+        return Ok(true);
     }
     if !tick.pending_subresources.is_empty() {
         let _ = drain_all_subresources(
@@ -438,8 +439,9 @@ async fn step_tick(
             st,
         )
         .await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn drive_bench_session(
@@ -469,7 +471,7 @@ async fn drive_bench_session(
     )
     .await?;
 
-    step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
+    let _ = step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
     if let Some(ref click_sel) = opts.click
         && !wait_and_click(adapter, &mut frame_id, &mut current_url, click_sel, &mut st).await?
     {
@@ -532,7 +534,7 @@ async fn drive_bench_session(
             )
             .await;
         }
-        step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
+        let _ = step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
         if adapter.in_flight_fetch_count(frame_id) > 0 {
             tokio::time::sleep(Duration::from_millis(TICK_ADVANCE_MS)).await;
         } else {
@@ -548,12 +550,22 @@ async fn settle_idle(
     st: &mut BenchState,
 ) -> Result<(), String> {
     let mut advanced_ms: u64 = 0;
+    let mut quiesced_ticks: u32 = 0;
     loop {
-        step_tick(adapter, frame_id, current_url, st).await?;
+        let had_subresources = step_tick(adapter, frame_id, current_url, st).await?;
         advanced_ms = advanced_ms.saturating_add(TICK_ADVANCE_MS);
         let in_flight = adapter.in_flight_fetch_count(*frame_id);
-        let idle = st.pending_timers == 0 && st.pending_raf == 0 && in_flight == 0;
-        if idle || advanced_ms >= SETTLE_MAX_PAGE_MS || Instant::now() >= st.deadline {
+        let idle =
+            !had_subresources && st.pending_timers == 0 && st.pending_raf == 0 && in_flight == 0;
+        if idle {
+            quiesced_ticks = quiesced_ticks.saturating_add(1);
+        } else {
+            quiesced_ticks = 0;
+        }
+        if quiesced_ticks >= SETTLE_IDLE_QUIESCE_TICKS
+            || advanced_ms >= SETTLE_MAX_PAGE_MS
+            || Instant::now() >= st.deadline
+        {
             break;
         }
         if in_flight > 0 {
@@ -672,7 +684,7 @@ async fn wait_and_click(
         if Instant::now() >= st.deadline {
             return Ok(false);
         }
-        step_tick(adapter, frame_id, current_url, st).await?;
+        let _ = step_tick(adapter, frame_id, current_url, st).await?;
         tokio::task::yield_now().await;
     }
 }
