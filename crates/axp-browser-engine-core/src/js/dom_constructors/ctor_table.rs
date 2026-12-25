@@ -99,6 +99,7 @@ pub(super) const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("DOMTokenList", None),
     ("CSSStyleDeclaration", None),
     ("NamedNodeMap", None),
+    ("Range", None),
 ];
 
 #[cfg(test)]
@@ -233,6 +234,69 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "0|true|true|true|true|"
+        );
+    }
+
+    #[test]
+    fn constructible_dom_interfaces_and_illegal_node_ctor() {
+        let mut dom =
+            parse_html_chunked("<!doctype html><html><body><div id='out'></div></body></html>");
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let script = r#"
+            var d = new Document();
+            var df = new DocumentFragment();
+            var t = new Text("hi");
+            var tEmpty = new Text();
+            var c = new Comment("c");
+            var cEmpty = new Comment();
+            var r = new Range();
+            var nodeErr = "";
+            try {
+                new Node();
+            } catch (e) {
+                nodeErr = e.name + ":" + e.message;
+            }
+            document.getElementById('out').textContent = [
+                d instanceof Document,
+                d instanceof Node,
+                d.nodeType === 9,
+                df instanceof DocumentFragment,
+                df instanceof Node,
+                df.nodeType === 11,
+                t instanceof Text,
+                t instanceof CharacterData,
+                t instanceof Node,
+                t.data === "hi",
+                tEmpty.data === "",
+                c instanceof Comment,
+                c instanceof CharacterData,
+                c instanceof Node,
+                c.data === "c",
+                cEmpty.data === "",
+                r instanceof Range,
+                r.collapsed === true,
+                r.startOffset === 0,
+                nodeErr
+            ].join('|');
+        "#;
+        realm
+            .eval_script(
+                &mut dom,
+                script,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval constructible DOM interfaces");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|TypeError:Illegal constructor"
         );
     }
 }

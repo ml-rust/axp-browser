@@ -693,34 +693,16 @@ pub(crate) fn get_selection(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> E
     Ok(JsValue::from_handle(obj))
 }
 
-fn range_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let obj = make_range_object(vm, RangeInner::default())?;
-    attach_range_rect_methods(vm, obj)?;
-    Ok(JsValue::from_handle(obj))
-}
-
-/// Install `Range`, `XMLSerializer`, `NodeFilter`, `window.getSelection`, and `document.getSelection`.
+/// Install `XMLSerializer`, `NodeFilter`, `window.getSelection`, and `document.getSelection`.
 pub(crate) fn install_dom_ranges_globals(
     vm: &mut Vm,
     window: Handle,
     doc: Handle,
 ) -> EcmaResult<()> {
-    for (name, ctor_fn) in [
-        (
-            "Range",
-            range_ctor as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
-        ),
-        ("XMLSerializer", xml_serializer_ctor),
-    ] {
-        let (c, proto) = vm.create_constructor(Box::new(ctor_fn))?;
-        if name == "Range" {
-            super::range_ops::install_range_constants(vm, c)?;
-            super::range_ops::install_range_constants(vm, proto)?;
-        }
-        let val = JsValue::from_handle(c);
-        set_prop(vm, window, name, val)?;
-        vm.set_global(name, val);
-    }
+    let (c, _proto) = vm.create_constructor(Box::new(xml_serializer_ctor))?;
+    let val = JsValue::from_handle(c);
+    set_prop(vm, window, "XMLSerializer", val)?;
+    vm.set_global("XMLSerializer", val);
     let nf = alloc_object(vm)?;
     for (k, v) in [
         ("SHOW_ALL", f64::from(SHOW_ALL)),

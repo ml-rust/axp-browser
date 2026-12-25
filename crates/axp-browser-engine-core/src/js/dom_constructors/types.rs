@@ -186,6 +186,11 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             let ctor_fn: HostMethodFn = match name {
                 "HTMLElement" => Box::new(html_element_ctor),
                 "EventTarget" => Box::new(event_target_ctor),
+                "Document" => Box::new(super::interfaces::document_ctor),
+                "DocumentFragment" => Box::new(super::interfaces::document_fragment_ctor),
+                "Text" => Box::new(super::interfaces::text_ctor),
+                "Comment" => Box::new(super::interfaces::comment_ctor),
+                "Range" => Box::new(super::interfaces::range_ctor),
                 _ => Box::new(illegal_dom_ctor),
             };
             vm.create_constructor(ctor_fn)?
@@ -222,6 +227,8 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             dialog_proto: protos.get("HTMLDialogElement").copied(),
             text_proto: protos.get("Text").copied(),
             comment_proto: protos.get("Comment").copied(),
+            document_proto: protos.get("Document").copied(),
+            doc_fragment_proto: protos.get("DocumentFragment").copied(),
         },
     );
     set_prop(vm, window, "Image", img_ctor_val)?;
@@ -334,6 +341,10 @@ fn install_ctor_extras(vm: &mut Vm, name: &str, ctor: Handle, proto: Handle) -> 
         }
         "CharacterData" => {
             super::interfaces::install_character_data_proto(vm, proto)?;
+        }
+        "Range" => {
+            crate::js::dom_ranges::install_range_proto(vm, proto)?;
+            crate::js::focus_forms::install_range_constants(vm, ctor)?;
         }
         _ => {}
     }

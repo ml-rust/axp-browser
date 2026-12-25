@@ -538,11 +538,8 @@ pub(crate) fn common_ancestor(dom: &SlabDom, a: u32, b: u32) -> Option<ElementHa
 #[derive(Clone, Copy)]
 struct RangeProto(Handle);
 
-fn ensure_range_proto(vm: &mut Vm) -> EcmaResult<Handle> {
-    if let Some(proto) = get_vm_data::<RangeProto>(vm) {
-        return Ok(proto.0);
-    }
-    let proto = alloc_object_with_proto(vm, vm.object_proto())?;
+/// Install `Range.prototype` accessors, methods, and constants onto `proto` and cache it.
+pub(crate) fn install_range_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     pin_internal_gc_root(vm, proto);
     set_vm_data(vm, RangeProto(proto));
     let getters: &[(&str, StatelessMethodFn)] = &[
@@ -576,6 +573,15 @@ fn ensure_range_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         define_stateless_method(vm, proto, name, method)?;
     }
     install_range_constants(vm, proto)?;
+    Ok(())
+}
+
+fn ensure_range_proto(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(proto) = get_vm_data::<RangeProto>(vm) {
+        return Ok(proto.0);
+    }
+    let proto = alloc_object_with_proto(vm, vm.object_proto())?;
+    install_range_proto(vm, proto)?;
     Ok(proto)
 }
 

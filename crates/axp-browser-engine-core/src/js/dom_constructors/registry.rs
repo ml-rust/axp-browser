@@ -553,10 +553,19 @@ fn ensure_ce_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
-/// Install `window.customElements` and `CSSStyleSheet` backed by a per-`Vm` registry.
+/// Install `window.customElements`, `CustomElementRegistry`, and `CSSStyleSheet` backed by a per-`Vm` registry.
 pub(crate) fn install_custom_elements_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     set_vm_data(vm, CustomElementRegistry::default());
+    let (ce_ctor, ce_proto) =
+        vm.create_constructor(Box::new(crate::js::dom_constructors::illegal_dom_ctor))?;
+    let ce_ctor_val = JsValue::from_handle(ce_ctor);
+    let _ = set_prop(vm, ce_proto, "constructor", ce_ctor_val);
+    set_prop(vm, window, "CustomElementRegistry", ce_ctor_val)?;
+    vm.set_global("CustomElementRegistry", ce_ctor_val);
     let reg = alloc_object(vm)?;
+    if let Some(mut obj) = vm.heap.obj_mut(reg) {
+        obj.set_proto(Some(ce_proto));
+    }
     define_stateless_method(vm, reg, "define", ce_define)?;
     define_method(vm, reg, "get", Box::new(ce_get))?;
     define_method(vm, reg, "whenDefined", Box::new(ce_when_defined))?;
@@ -763,6 +772,44 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "true|true|true|true|true|true|true|true"
+        );
+    }
+
+    #[test]
+    fn custom_element_registry_global_and_illegal_ctor() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var ctorErr = "";
+                try {
+                    new CustomElementRegistry();
+                } catch (e) {
+                    ctorErr = e.name + ":" + e.message;
+                }
+                document.getElementById("out").textContent = [
+                    typeof CustomElementRegistry,
+                    window.customElements instanceof CustomElementRegistry,
+                    ctorErr
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval CustomElementRegistry");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "function|true|TypeError:Illegal constructor"
         );
     }
 }

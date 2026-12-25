@@ -19,7 +19,7 @@ use crate::js::observer::drain_mutation_observers;
 use super::channel::{global_structured_clone, install_message_channel};
 use super::helpers::{is_callable, read_str_arg, register_ctor, register_fn};
 
-const MAX_ABORT_CONTROLLERS: usize = 256;
+const MAX_ABORT_CONTROLLERS: usize = 65_536;
 const MAX_ABORT_LISTENERS: usize = 32;
 const MAX_MICROTASKS: usize = 256;
 const MAX_RAF_CALLBACKS: usize = 64;
@@ -823,5 +823,36 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "kept");
+    }
+
+    #[test]
+    fn abort_controller_allows_more_than_300_instances() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var list = [];
+                for (var i = 0; i < 320; i++) {
+                    list.push(new AbortController());
+                }
+                list[319].abort();
+                document.getElementById("out").textContent =
+                    list.length + "|" + list[0].signal.aborted + "|" + list[319].signal.aborted;
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval >300 AbortController instances");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "320|false|true");
     }
 }

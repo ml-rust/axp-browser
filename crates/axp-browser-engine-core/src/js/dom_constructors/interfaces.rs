@@ -5,12 +5,13 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use crate::dom::{NO_NODE, NodeKind};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    arg_bool, arg_str, define_accessor, define_method, get_prop, get_vm_data, js_bool, js_num,
+    arg, arg_bool, arg_str, define_accessor, define_method, get_prop, get_vm_data, js_bool, js_num,
     js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, read_element_handle, require_live_handle};
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::with_doc_dom;
+use crate::js::iframe_lifecycle::active_doc_id;
 
 /// Cached interface prototypes used when wrapping specific DOM node kinds.
 #[derive(Clone, Copy, Debug)]
@@ -18,13 +19,21 @@ pub(crate) struct DomInterfaceProtos {
     pub(crate) dialog_proto: Option<Handle>,
     pub(crate) text_proto: Option<Handle>,
     pub(crate) comment_proto: Option<Handle>,
+    pub(crate) document_proto: Option<Handle>,
+    pub(crate) doc_fragment_proto: Option<Handle>,
 }
 
 /// Store interface prototypes installed during `install_dom_constructors`.
 pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
-    for h in [protos.dialog_proto, protos.text_proto, protos.comment_proto]
-        .into_iter()
-        .flatten()
+    for h in [
+        protos.dialog_proto,
+        protos.text_proto,
+        protos.comment_proto,
+        protos.document_proto,
+        protos.doc_fragment_proto,
+    ]
+    .into_iter()
+    .flatten()
     {
         pin_internal_gc_root(vm, h);
     }
@@ -79,6 +88,97 @@ pub(super) fn install_character_data_proto(vm: &mut Vm, proto: Handle) -> EcmaRe
     define_method(vm, proto, "replaceWith", Box::new(char_data_replace_with))?;
     define_method(vm, proto, "remove", Box::new(char_data_remove))?;
     Ok(())
+}
+
+pub(super) fn document_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_val = crate::js::dom_extras::document_create_document(vm, js_undef(), &[])?;
+    if let Some(h) = doc_val.as_handle()
+        && let Some(proto_h) = dom_interface_protos(vm).and_then(|p| p.document_proto)
+        && let Some(mut obj) = vm.heap.obj_mut(h)
+    {
+        obj.set_proto(Some(proto_h));
+    }
+    Ok(doc_val)
+}
+
+pub(super) fn document_fragment_ctor(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_id = active_doc_id(vm);
+    let handle = with_doc_dom(vm, doc_id, |state| {
+        state.dom_mutated = true;
+        let slot = state.dom.alloc_slot(
+            NodeKind::Element {
+                tag: "#fragment".to_owned(),
+            },
+            Vec::new(),
+        );
+        let generation = state.dom.get(slot).map_or(0, |n| n.generation);
+        ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }
+    })?;
+    let obj = crate::js::element::make_element_object(handle, vm)?;
+    if let Some(proto_h) = dom_interface_protos(vm).and_then(|p| p.doc_fragment_proto)
+        && let Some(mut js_obj) = vm.heap.obj_mut(obj)
+    {
+        js_obj.set_proto(Some(proto_h));
+    }
+    Ok(JsValue::from_handle(obj))
+}
+
+fn data_node_ctor(vm: &mut Vm, args: &[JsValue], comment: bool) -> EcmaResult<JsValue> {
+    let doc_id = active_doc_id(vm);
+    let raw = arg(args, 0);
+    let text = if raw.is_undefined() {
+        String::new()
+    } else {
+        vm.format_value(raw)
+    };
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let label = if comment { "comment node" } else { "text node" };
+    check_string_limit(&text, max_bytes, label)?;
+    let (kind, msg) = if comment {
+        (NodeKind::Comment(text), "Comment limit exceeded")
+    } else {
+        (NodeKind::Text(text), "Text limit exceeded")
+    };
+    crate::js::dom_bridge::alloc_dom_node(vm, doc_id, kind, msg)
+}
+
+pub(super) fn text_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    data_node_ctor(vm, args, false)
+}
+
+pub(super) fn comment_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    data_node_ctor(vm, args, true)
+}
+
+pub(super) fn range_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = active_doc_id(vm);
+    let doc_handle = with_doc_dom(vm, doc_id, |s| {
+        let slot = s.dom.document_slot();
+        let generation = s.dom.get(slot).map_or(0, |n| n.generation);
+        ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }
+    })?;
+    let inner = crate::js::dom_ranges::RangeInner {
+        start_container: Some(doc_handle.clone()),
+        start_offset: 0,
+        end_container: Some(doc_handle),
+        end_offset: 0,
+        doc_id,
+    };
+    Ok(JsValue::from_handle(
+        crate::js::dom_ranges::make_range_object(vm, inner)?,
+    ))
 }
 
 fn dialog_get_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
