@@ -288,7 +288,26 @@ pub(crate) fn document_get_document_element(
     }
 }
 
-/// Return `true` when `name` is a valid XML 1.0 Name for `createElement`/`createElementNS`.
+/// Return `true` when `name` is a valid element local name for `Document.createElement`.
+///
+/// Matches the WHATWG DOM valid element local name rule: non-empty, starting with an
+/// ASCII letter, `:`, `_`, or non-ASCII scalar, and containing no ASCII whitespace,
+/// NUL, `/`, or `>`.
+#[must_use]
+pub(crate) fn is_valid_element_local_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_start =
+        first.is_ascii_alphabetic() || first == ':' || first == '_' || first >= '\u{80}';
+    if !valid_start {
+        return false;
+    }
+    chars.all(|c| !matches!(c, '\0' | '\t' | '\n' | '\x0C' | '\r' | ' ' | '/' | '>'))
+}
+
+/// Return `true` when `name` is a valid XML 1.0 Name for `createElementNS`/XML APIs.
 #[must_use]
 pub(crate) fn is_valid_xml_name(name: &str) -> bool {
     let mut chars = name.chars();

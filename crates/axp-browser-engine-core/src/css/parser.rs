@@ -19,8 +19,8 @@ use super::property_registry::PropertyRegistry;
 use super::selector::parse_selector_list;
 use super::style_map::FxHashMap;
 use super::types::{
-    BoxEdges, ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length, Position,
-    StyleRule, TextTransform, Visibility, WhiteSpace,
+    BoxEdges, ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length,
+    MarginAuto, Position, StyleRule, TextTransform, Visibility, WhiteSpace,
 };
 use super::values::{
     parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length, parse_transform,
@@ -409,11 +409,31 @@ pub(super) fn apply_declaration_normalized(
         "right" => style.right = parse_length(v),
         "bottom" => style.bottom = parse_length(v),
         "left" => style.left = parse_length(v),
-        "margin" => style.margin = parse_box_edges(v),
-        "margin-top" => style.margin.top = parse_px(v),
-        "margin-right" => style.margin.right = parse_px(v),
-        "margin-bottom" => style.margin.bottom = parse_px(v),
-        "margin-left" => style.margin.left = parse_px(v),
+        "margin" => {
+            let (edges, auto_flags) = parse_margin_edges(v);
+            style.margin = edges;
+            style.margin_auto = auto_flags;
+        }
+        "margin-top" => {
+            let (px, is_auto) = parse_margin_side(v);
+            style.margin.top = px;
+            style.margin_auto.top = is_auto;
+        }
+        "margin-right" => {
+            let (px, is_auto) = parse_margin_side(v);
+            style.margin.right = px;
+            style.margin_auto.right = is_auto;
+        }
+        "margin-bottom" => {
+            let (px, is_auto) = parse_margin_side(v);
+            style.margin.bottom = px;
+            style.margin_auto.bottom = is_auto;
+        }
+        "margin-left" => {
+            let (px, is_auto) = parse_margin_side(v);
+            style.margin.left = px;
+            style.margin_auto.left = is_auto;
+        }
         "padding" => style.padding = clamp_non_negative_edges(parse_box_edges(v)),
         "padding-top" => style.padding.top = parse_px(v).max(0.0),
         "padding-right" => style.padding.right = parse_px(v).max(0.0),
@@ -681,6 +701,39 @@ pub(super) fn parse_px(value: &str) -> f32 {
         Length::Px(px) => px,
         _ => 0.0,
     }
+}
+
+fn parse_margin_side(value: &str) -> (f32, bool) {
+    if value.trim() == "auto" {
+        (0.0, true)
+    } else {
+        (parse_px(value), false)
+    }
+}
+
+fn parse_margin_edges(value: &str) -> (BoxEdges, MarginAuto) {
+    let parts: Vec<(f32, bool)> = value.split_ascii_whitespace().map(parse_margin_side).collect();
+    let (t, r, b, l) = match parts.as_slice() {
+        [a] => (*a, *a, *a, *a),
+        [v, h] => (*v, *h, *v, *h),
+        [t, h, b] => (*t, *h, *b, *h),
+        [t, r, b, l, ..] => (*t, *r, *b, *l),
+        [] => ((0.0, false), (0.0, false), (0.0, false), (0.0, false)),
+    };
+    (
+        BoxEdges {
+            top: t.0,
+            right: r.0,
+            bottom: b.0,
+            left: l.0,
+        },
+        MarginAuto {
+            top: t.1,
+            right: r.1,
+            bottom: b.1,
+            left: l.1,
+        },
+    )
 }
 
 fn parse_box_edges(value: &str) -> BoxEdges {

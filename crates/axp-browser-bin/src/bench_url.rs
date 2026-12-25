@@ -35,7 +35,6 @@ pub struct BenchUrlReport {
     /// Most recent JavaScript error reported by the renderer, if any.
     pub last_script_error: Option<String>,
     /// First JavaScript error reported by the renderer, if any.
-    #[cfg(feature = "site-replay")]
     pub first_script_error: Option<String>,
     /// Visible body text of the top document when `--replay-har` is active.
     #[cfg(feature = "site-replay")]
@@ -280,7 +279,6 @@ struct BenchState {
     deadline: Instant,
     ticks: u64,
     last_script_error: Option<String>,
-    #[cfg(feature = "site-replay")]
     first_script_error: Option<String>,
     pending_timers: u32,
     pending_raf: u32,
@@ -294,7 +292,6 @@ impl BenchState {
             deadline,
             ticks: 0,
             last_script_error: None,
-            #[cfg(feature = "site-replay")]
             first_script_error: None,
             pending_timers: 0,
             pending_raf: 0,
@@ -304,17 +301,10 @@ impl BenchState {
 
     fn record_script_error(&mut self, err: Option<String>) {
         if let Some(msg) = err {
-            #[cfg(feature = "site-replay")]
-            {
-                if self.first_script_error.is_none() {
-                    self.first_script_error = Some(msg.clone());
-                }
-                self.last_script_error = Some(msg);
+            if self.first_script_error.is_none() {
+                self.first_script_error = Some(msg.clone());
             }
-            #[cfg(not(feature = "site-replay"))]
-            if self.last_script_error.is_none() {
-                self.last_script_error = Some(msg);
-            }
+            self.last_script_error = Some(msg);
         }
     }
 
@@ -333,7 +323,6 @@ impl BenchState {
             elapsed_s: self.started.elapsed().as_secs_f64(),
             ticks: self.ticks,
             last_script_error: self.last_script_error.clone(),
-            #[cfg(feature = "site-replay")]
             first_script_error: self.first_script_error.clone(),
             #[cfg(feature = "site-replay")]
             visible_text,

@@ -202,6 +202,19 @@ pub struct BoxEdges {
     pub left: f32,
 }
 
+/// Flags indicating which margin edges are set to `auto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarginAuto {
+    /// Whether `margin-top` is `auto`.
+    pub top: bool,
+    /// Whether `margin-right` is `auto`.
+    pub right: bool,
+    /// Whether `margin-bottom` is `auto`.
+    pub bottom: bool,
+    /// Whether `margin-left` is `auto`.
+    pub left: bool,
+}
+
 /// Maximum number of explicit CSS Grid tracks retained per axis.
 pub const MAX_GRID_TRACKS: usize = 32;
 
@@ -354,6 +367,8 @@ pub struct ComputedStyle {
     pub left: Length,
     /// Outer margin edges.
     pub margin: BoxEdges,
+    /// Per-edge `auto` flags for outer margins.
+    pub margin_auto: MarginAuto,
     /// Inner padding edges.
     pub padding: BoxEdges,
     /// Optional background fill color.
@@ -418,6 +433,8 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     /// Flex item shrink factor (default `1.0`).
     pub flex_shrink: f32,
+    /// Flex item initial main size (default `auto`).
+    pub flex_basis: Length,
     /// Shorthand gap between flex/grid tracks in CSS pixels.
     pub gap: f32,
     /// Row gap between flex/grid rows in CSS pixels.
@@ -475,6 +492,7 @@ impl Default for ComputedStyle {
             bottom: Length::Auto,
             left: Length::Auto,
             margin: BoxEdges::default(),
+            margin_auto: MarginAuto::default(),
             padding: BoxEdges::default(),
             background: None,
             background_gradient: None,
@@ -507,6 +525,7 @@ impl Default for ComputedStyle {
             align_items: AlignItems::Stretch,
             flex_grow: 0.0,
             flex_shrink: 1.0,
+            flex_basis: Length::Auto,
             gap: 0.0,
             row_gap: 0.0,
             column_gap: 0.0,

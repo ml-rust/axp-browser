@@ -34,6 +34,8 @@ pub(super) fn apply_flex_grid_declaration(style: &mut ComputedStyle, property: &
                 style.flex_shrink = n.max(0.0);
             }
         }
+        "flex-basis" => style.flex_basis = parse_flex_basis(v),
+        "flex" => apply_flex_shorthand(style, v),
         "gap" => apply_gap_shorthand(style, v),
         "row-gap" => style.row_gap = parse_px(v).max(0.0),
         "column-gap" => style.column_gap = parse_px(v).max(0.0),
@@ -173,6 +175,83 @@ fn parse_align_items(value: &str, fallback: AlignItems) -> AlignItems {
         "center" => AlignItems::Center,
         "flex-end" | "end" => AlignItems::FlexEnd,
         _ => fallback,
+    }
+}
+
+fn parse_flex_basis(value: &str) -> Length {
+    let trimmed = value.trim();
+    if trimmed == "auto" || trimmed == "content" {
+        return Length::Auto;
+    }
+    clamp_non_negative_length(parse_length(trimmed))
+}
+
+fn parse_flex_factor(token: &str) -> Option<f32> {
+    let n = token.trim().parse::<f32>().ok()?;
+    (n.is_finite() && n >= 0.0).then_some(n)
+}
+
+fn apply_flex_shorthand(style: &mut ComputedStyle, value: &str) {
+    let trimmed = value.trim();
+    match trimmed {
+        "none" => {
+            style.flex_grow = 0.0;
+            style.flex_shrink = 0.0;
+            style.flex_basis = Length::Auto;
+            return;
+        }
+        "auto" => {
+            style.flex_grow = 1.0;
+            style.flex_shrink = 1.0;
+            style.flex_basis = Length::Auto;
+            return;
+        }
+        "initial" => {
+            style.flex_grow = 0.0;
+            style.flex_shrink = 1.0;
+            style.flex_basis = Length::Auto;
+            return;
+        }
+        _ => {}
+    }
+    let parts = split_top_level_whitespace(trimmed);
+    match parts.as_slice() {
+        [single] => {
+            if let Some(grow) = parse_flex_factor(single) {
+                style.flex_grow = grow;
+                style.flex_shrink = 1.0;
+                style.flex_basis = Length::Px(0.0);
+            } else {
+                style.flex_grow = 1.0;
+                style.flex_shrink = 1.0;
+                style.flex_basis = parse_flex_basis(single);
+            }
+        }
+        [first, second] => {
+            let Some(grow) = parse_flex_factor(first) else {
+                return;
+            };
+            style.flex_grow = grow;
+            if let Some(shrink) = parse_flex_factor(second) {
+                style.flex_shrink = shrink;
+                style.flex_basis = Length::Px(0.0);
+            } else {
+                style.flex_shrink = 1.0;
+                style.flex_basis = parse_flex_basis(second);
+            }
+        }
+        [first, second, third, ..] => {
+            let Some(grow) = parse_flex_factor(first) else {
+                return;
+            };
+            let Some(shrink) = parse_flex_factor(second) else {
+                return;
+            };
+            style.flex_grow = grow;
+            style.flex_shrink = shrink;
+            style.flex_basis = parse_flex_basis(third);
+        }
+        [] => {}
     }
 }
 

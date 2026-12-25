@@ -76,6 +76,7 @@ pub(crate) enum PseudoClass {
     Focus,
     Active,
     Checked,
+    PlaceholderShown,
 }
 
 /// Single compound selector matching one element.
@@ -425,6 +426,7 @@ fn parse_simple_pseudo(name: &str, current: &mut CompoundSelector) -> Option<(u3
         "focus" => PseudoClass::Focus,
         "active" => PseudoClass::Active,
         "checked" => PseudoClass::Checked,
+        "placeholder-shown" => PseudoClass::PlaceholderShown,
         "after" => {
             current.is_after_pseudo = true;
             return Some((0, 0, 1));
@@ -581,6 +583,54 @@ fn parse_an_plus_b(raw: &str) -> Option<(i32, i32)> {
         return Some((a, b));
     }
     Some((0, s.parse::<i32>().ok()?))
+}
+
+pub(super) fn is_placeholder_shown(dom: &crate::dom::SlabDom, slot: &crate::dom::NodeSlot) -> bool {
+    let Some(tag) = slot.tag() else {
+        return false;
+    };
+    if !slot.attr("placeholder").is_some_and(|p| !p.is_empty()) {
+        return false;
+    }
+    if tag.eq_ignore_ascii_case("input") {
+        let non_text = slot.attr("type").is_some_and(|t| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "hidden"
+                    | "checkbox"
+                    | "radio"
+                    | "button"
+                    | "submit"
+                    | "reset"
+                    | "file"
+                    | "image"
+                    | "range"
+                    | "color"
+            )
+        });
+        if non_text {
+            return false;
+        }
+        return slot
+            .value
+            .as_deref()
+            .or_else(|| slot.attr("value"))
+            .is_none_or(str::is_empty);
+    }
+    if tag.eq_ignore_ascii_case("textarea") {
+        if let Some(val) = slot.value.as_deref().or_else(|| slot.attr("value")) {
+            return val.is_empty();
+        }
+        return slot.children.iter().all(|&cid| {
+            dom.get(cid).is_none_or(|c| match &c.kind {
+                crate::dom::NodeKind::Text(t) | crate::dom::NodeKind::CDataSection(t) => {
+                    t.is_empty()
+                }
+                _ => true,
+            })
+        });
+    }
+    false
 }
 
 #[cfg(test)]

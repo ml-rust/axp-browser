@@ -71,7 +71,7 @@ impl CompiledStylesheet {
             let slot = dom.get(slot_idx)?;
             match &slot.kind {
                 NodeKind::Comment(_) => return None,
-                NodeKind::Text(_) => {
+                NodeKind::Text(_) | NodeKind::CDataSection(_) => {
                     return is_target.then(|| (text_child_style(&parent_style), parent_props));
                 }
                 NodeKind::Document | NodeKind::ShadowRoot(_) => {

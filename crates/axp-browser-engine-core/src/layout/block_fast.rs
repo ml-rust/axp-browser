@@ -400,7 +400,9 @@ fn resolve_fast_height(slot: &NodeSlot, style: &ComputedStyle, container_h: f32)
         Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
         Length::Calc { px, pct } => Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0)),
         Length::Auto => match &slot.kind {
-            NodeKind::Text(t) if !t.trim().is_empty() => Some(DEFAULT_TEXT_HEIGHT),
+            NodeKind::Text(t) | NodeKind::CDataSection(t) if !t.trim().is_empty() => {
+                Some(DEFAULT_TEXT_HEIGHT)
+            }
             NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
                 intrinsic_media_size(slot).map(|(_, h)| h)
             }

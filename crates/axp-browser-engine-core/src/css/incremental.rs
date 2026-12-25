@@ -282,7 +282,7 @@ fn resolve_ancestor_context(
             NodeKind::Document | NodeKind::ShadowRoot(_) => {
                 parent_style = ComputedStyle::default();
             }
-            NodeKind::Text(_) | NodeKind::Comment(_) => break,
+            NodeKind::Text(_) | NodeKind::CDataSection(_) | NodeKind::Comment(_) => break,
         }
     }
     (parent_props, containers)
@@ -306,7 +306,7 @@ fn resolve_slot_style_for_walk(
     let (mut style, own_props) = match &slot.kind {
         NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
         NodeKind::Comment(_) => return None,
-        NodeKind::Text(_) => {
+        NodeKind::Text(_) | NodeKind::CDataSection(_) => {
             let new_st = text_child_style(parent_style);
             if out
                 .get(&slot_idx)

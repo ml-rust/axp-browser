@@ -479,14 +479,45 @@ fn clone_parsed_subtree(
     }
 }
 
+fn is_xml_mime_type(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml"
+    )
+}
+
 fn dom_parser_parse_from_string(
     vm: &mut Vm,
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let html = arg_str(vm, args, 0);
+    let mime = arg_str(vm, args, 1);
     let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
     check_string_limit(&html, max_bytes, "DOMParser.parseFromString")?;
+    if is_xml_mime_type(&mime) {
+        let doc_val = crate::js::dom_extras::document_create_document(vm, js_undef(), &[])?;
+        let new_doc_id = read_doc_id(vm, doc_val);
+        let parsed = parse_html_chunked(&html);
+        let body_children = parsed
+            .iter_slots()
+            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
+            .map_or_else(Vec::new, |b| b.children.clone());
+        let _ = with_doc_dom(vm, new_doc_id, |st| {
+            let root = st.dom.document_slot();
+            for src_idx in body_children {
+                clone_parsed_subtree(&parsed, src_idx, &mut st.dom, root, 0);
+            }
+        });
+        if let Some(h) = doc_val.as_handle()
+            && let Some(proto_h) =
+                crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.document_proto)
+            && let Some(mut obj) = vm.heap.obj_mut(h)
+        {
+            obj.set_proto(Some(proto_h));
+        }
+        return Ok(doc_val);
+    }
     let active_doc = with_bridge(vm, |st| st.active_doc)?;
     let parsed = parse_html_chunked(&html);
     let body_children = parsed

@@ -16,7 +16,8 @@ const DEFAULT_BINARY = "/mnt/tmp/axp-bench/7503e56/axp-browser";
 const DEFAULT_OUT_DIR = "/data/Projects/axp-browser/.agents/wpt";
 const DEFAULT_TAG = "7503e56";
 const DEFAULT_CHROME_BIN = "/usr/bin/google-chrome";
-const HUNG_FILES_PATH = path.join(DEFAULT_OUT_DIR, "hung-files.json");
+const HARNESS_HOOK_VERSION = "output-false-v2";
+const RUNNER_TIMEOUT_GRACE_SECS = 5;
 
 const FIXED_DIRS = [
   "dom",
@@ -68,6 +69,11 @@ const MIME_TYPES = {
 
 const HARNESS_HOOK_JS = `
 ;(function() {
+  try {
+    if (typeof setup === "function") {
+      setup({ output: false });
+    }
+  } catch (err) {}
   try {
     if (typeof add_completion_callback === "function") {
       add_completion_callback(function(tests, status) {
@@ -124,7 +130,7 @@ function parseArgs(argv) {
     skipChrome: false,
     skipBrowsr: false,
     refreshChrome: false,
-    noResume: false,
+    resume: false,
     smoke: false,
   };
 
@@ -144,7 +150,8 @@ function parseArgs(argv) {
   --chrome-concurrency <n> Chrome parallel workers (default: 10)
   --chrome-from <path>     Seed Chrome cache from a previous baseline JSON
   --refresh-chrome         Ignore Chrome cache and re-run Chrome
-  --no-resume              Ignore existing <out>.jsonl and re-run all tests
+  --resume                 Resume from existing <out>.jsonl instead of starting fresh
+  --no-resume              Start fresh (default behavior; kept for compatibility)
   --skip-chrome            Skip Chrome run
   --skip-browsr            Skip axp-browser run
   --smoke                  Run 1 test per directory for quick check
@@ -163,7 +170,8 @@ function parseArgs(argv) {
     else if (a === "--chrome-concurrency") opts.chromeConcurrency = Number(argv[++i]);
     else if (a === "--chrome-from") opts.chromeFrom = argv[++i];
     else if (a === "--refresh-chrome") opts.refreshChrome = true;
-    else if (a === "--no-resume") opts.noResume = true;
+    else if (a === "--resume") opts.resume = true;
+    else if (a === "--no-resume") opts.resume = false;
     else if (a === "--skip-chrome") opts.skipChrome = true;
     else if (a === "--skip-browsr") opts.skipBrowsr = true;
     else if (a === "--smoke") {
@@ -204,7 +212,7 @@ function getChromeCachePath(wptCommit, chromeVersion, fileListHash) {
   const wptCommit8 = wptCommit.slice(0, 8);
   return path.join(
     DEFAULT_OUT_DIR,
-    `chrome-cache-${wptCommit8}-${chromeVersion}-${fileListHash}.json`
+    `chrome-cache-${wptCommit8}-${chromeVersion}-${HARNESS_HOOK_VERSION}-${fileListHash}.json`
   );
 }
 
@@ -236,6 +244,7 @@ function loadChromeCache(cachePath, expected) {
       cache.chromeVersion === expected.chromeVersion &&
       cache.wptCommit === expected.wptCommit &&
       cache.fileListHash === expected.fileListHash &&
+      cache.hookVersion === expected.hookVersion &&
       cache.files &&
       typeof cache.files === "object"
     ) {
@@ -258,48 +267,13 @@ function saveChromeCache(cachePath, { chromeVersion, wptCommit, fileListHash, te
     chromeVersion,
     wptCommit,
     fileListHash,
+    hookVersion: HARNESS_HOOK_VERSION,
     fileCount: tests.length,
     generatedAt: new Date().toISOString(),
     files,
   };
   fs.mkdirSync(path.dirname(cachePath), { recursive: true });
   fs.writeFileSync(cachePath, JSON.stringify(cache));
-}
-
-function loadHungFiles(filePath) {
-  const set = new Set();
-  if (!fs.existsSync(filePath)) return set;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    const arr = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.files)
-      ? parsed.files
-      : [];
-    for (const item of arr) {
-      if (typeof item === "string" && item.length > 0) set.add(item);
-    }
-  } catch {
-    // ignore corrupt hung-files.json
-  }
-  return set;
-}
-
-function saveHungFiles(filePath, hungSet) {
-  const sorted = Array.from(hungSet).sort();
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(
-    filePath,
-    JSON.stringify(
-      {
-        updatedAt: new Date().toISOString(),
-        count: sorted.length,
-        files: sorted,
-      },
-      null,
-      2
-    )
-  );
 }
 
 function loadResumedJsonl(jsonlPath) {
@@ -561,9 +535,66 @@ function discoverTests(wptRoot, onlyDirs, limitPerDir) {
   return { dirs, tests, metaByDir };
 }
 
+function extractScriptErrors(parsed, stderr) {
+  let firstScriptError = null;
+  let lastUncaughtError = null;
+  if (parsed && typeof parsed === "object") {
+    if (typeof parsed.first_script_error === "string" && parsed.first_script_error.trim()) {
+      firstScriptError = parsed.first_script_error.trim();
+    }
+    if (typeof parsed.last_script_error === "string" && parsed.last_script_error.trim()) {
+      lastUncaughtError = parsed.last_script_error.trim();
+    }
+  }
+  if ((!firstScriptError || !lastUncaughtError) && stderr) {
+    const text = String(stderr);
+    if (!firstScriptError) {
+      const m = text.match(/first_script_error["']?\s*[:=]\s*["']?([^\r\n"]+)/);
+      if (m && m[1]) firstScriptError = m[1].trim();
+    }
+    if (!lastUncaughtError) {
+      const m = text.match(/last_script_error["']?\s*[:=]\s*["']?([^\r\n"]+)/);
+      if (m && m[1]) lastUncaughtError = m[1].trim();
+    }
+  }
+  return {
+    first_script_error: firstScriptError,
+    last_uncaught_error: lastUncaughtError,
+  };
+}
+
+function parseJsonFromText(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      const s = line.trim();
+      if (s.startsWith("{") && s.endsWith("}")) {
+        try {
+          return JSON.parse(s);
+        } catch {
+          // continue
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function parseBenchUrlOutput(stdout, stderr, exitCode, timedOut) {
   if (timedOut) {
-    return { ok: false, fileStatus: "timeout", error: "process timeout", payload: null };
+    const parsedPartial = parseJsonFromText(stdout);
+    const errs = extractScriptErrors(parsedPartial, stderr);
+    return {
+      ok: false,
+      fileStatus: "timeout",
+      error: "process timeout",
+      payload: null,
+      ...errs,
+    };
   }
   const trimmed = stdout.trim();
   if (!trimmed) {
@@ -574,24 +605,7 @@ function parseBenchUrlOutput(stdout, stderr, exitCode, timedOut) {
       payload: null,
     };
   }
-  // Find JSON line in stdout
-  let parsed = null;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    const lines = trimmed.split(/\r?\n/).reverse();
-    for (const line of lines) {
-      const s = line.trim();
-      if (s.startsWith("{") && s.endsWith("}")) {
-        try {
-          parsed = JSON.parse(s);
-          break;
-        } catch {
-          // continue
-        }
-      }
-    }
-  }
+  const parsed = parseJsonFromText(trimmed);
   if (!parsed) {
     return {
       ok: false,
@@ -602,12 +616,14 @@ function parseBenchUrlOutput(stdout, stderr, exitCode, timedOut) {
   }
 
   if (parsed.status === "timeout") {
+    const errs = extractScriptErrors(parsed, stderr);
     return {
       ok: false,
       fileStatus: "timeout",
       error: parsed.error || "wait-for timeout",
       payload: null,
-      elapsedMs: parsed.elapsed_ms ?? null,
+      elapsedMs: parsed.elapsed_ms ?? (typeof parsed.elapsed_s === "number" ? Math.round(parsed.elapsed_s * 1000) : null),
+      ...errs,
     };
   }
   if (parsed.status && parsed.status !== "ok" && parsed.status !== "pass") {
@@ -754,7 +770,7 @@ async function runChromeSuite(tests, baseUrl, timeoutSecs, longTimeoutSecs, conc
       concurrency,
       async (t) => {
         const url = `${baseUrl}/${t.rel}`;
-        const fileTimeoutSecs = t.isLong ? longTimeoutSecs : timeoutSecs;
+        const fileTimeoutSecs = (t.isLong ? longTimeoutSecs : timeoutSecs) + RUNNER_TIMEOUT_GRACE_SECS;
         const startMs = Date.now();
         let context = null;
         try {
@@ -942,7 +958,12 @@ function buildReport(wptCommit, binary, dirs, metaByDir, tests, browsrResults, c
             timeout: bs.timeout,
             other: bs.other,
             total: bs.total,
-            ...(br.short_timeout ? { short_timeout: true } : {}),
+            ...(br.fileStatus === "timeout"
+              ? {
+                  first_script_error: br.first_script_error ?? null,
+                  last_uncaught_error: br.last_uncaught_error ?? null,
+                }
+              : {}),
           }
         : null,
       chrome: ch
@@ -1115,6 +1136,31 @@ function renderMarkdown(report) {
     }
     lines.push("");
   }
+  const timedOutFiles = (report.perFile || []).filter(
+    (f) => f.browsr && f.browsr.status === "timeout"
+  );
+  if (timedOutFiles.length > 0) {
+    lines.push("## Browsr File Timeouts (Script Errors)");
+    lines.push("");
+    lines.push("| File | First Script Error | Last Uncaught Error |");
+    lines.push("| --- | --- | --- |");
+    for (const f of timedOutFiles) {
+      const firstErr = String(f.browsr.first_script_error || "(none)")
+        .replaceAll("\n", " ")
+        .replaceAll("\r", "")
+        .replaceAll("|", "\\|")
+        .replaceAll("`", "'")
+        .slice(0, 140);
+      const lastErr = String(f.browsr.last_uncaught_error || "(none)")
+        .replaceAll("\n", " ")
+        .replaceAll("\r", "")
+        .replaceAll("|", "\\|")
+        .replaceAll("`", "'")
+        .slice(0, 140);
+      lines.push(`| \`${f.file}\` | ${firstErr} | ${lastErr} |`);
+    }
+    lines.push("");
+  }
   return lines.join("\n");
 }
 
@@ -1176,6 +1222,7 @@ async function main() {
         chromeVersion,
         wptCommit,
         fileListHash,
+        hookVersion: HARNESS_HOOK_VERSION,
       });
       if (cached) {
         chromeResults = tests.map((t) => normalizeChromeResult(cached.files[t.rel]) || null);
@@ -1186,7 +1233,7 @@ async function main() {
     }
 
     if (!chromeResults && !opts.skipChrome) {
-      console.log(`Running Chrome suite (concurrency=${opts.chromeConcurrency}, timeout=${opts.timeoutSecs}s, long=${opts.longTimeoutSecs}s)...`);
+      console.log(`Running Chrome suite (concurrency=${opts.chromeConcurrency}, timeout=${opts.timeoutSecs + RUNNER_TIMEOUT_GRACE_SECS}s, long=${opts.longTimeoutSecs + RUNNER_TIMEOUT_GRACE_SECS}s, hook=${HARNESS_HOOK_VERSION})...`);
       chromeResults = await runChromeSuite(tests, baseUrl, opts.timeoutSecs, opts.longTimeoutSecs, opts.chromeConcurrency);
       saveChromeCache(chromeCachePath, {
         chromeVersion,
@@ -1199,15 +1246,12 @@ async function main() {
     }
 
     if (!opts.skipBrowsr) {
-      const prevHungFiles = loadHungFiles(HUNG_FILES_PATH);
-      console.log(`Loaded hung-files.json: ${prevHungFiles.size} previously hung files`);
-
       fs.mkdirSync(path.dirname(jsonlPath), { recursive: true });
       let resumedByRel = new Map();
-      if (!opts.noResume && fs.existsSync(jsonlPath)) {
+      if (opts.resume && fs.existsSync(jsonlPath)) {
         resumedByRel = loadResumedJsonl(jsonlPath);
         console.log(`Resuming from ${jsonlPath}: ${resumedByRel.size} completed files loaded`);
-      } else if (opts.noResume && fs.existsSync(jsonlPath)) {
+      } else {
         fs.writeFileSync(jsonlPath, "");
       }
 
@@ -1224,22 +1268,16 @@ async function main() {
 
       if (pending.length > 0) {
         console.log(
-          `Running axp-browser suite (${pending.length}/${tests.length} pending, concurrency=${opts.concurrency}, timeout=${opts.timeoutSecs}s, long=${opts.longTimeoutSecs}s)...`
+          `Running axp-browser suite (${pending.length}/${tests.length} pending, concurrency=${opts.concurrency}, timeout=${opts.timeoutSecs + RUNNER_TIMEOUT_GRACE_SECS}s, long=${opts.longTimeoutSecs + RUNNER_TIMEOUT_GRACE_SECS}s)...`
         );
         await runPool(
           pending,
           opts.concurrency,
           async ({ test: t, idx }) => {
-            const isPrevHung = prevHungFiles.has(t.rel);
-            const fileTimeoutSecs = isPrevHung
-              ? opts.timeoutSecs
-              : t.isLong
-              ? opts.longTimeoutSecs
-              : opts.timeoutSecs;
+            const fileTimeoutSecs =
+              (t.isLong ? opts.longTimeoutSecs : opts.timeoutSecs) +
+              RUNNER_TIMEOUT_GRACE_SECS;
             const res = await runAxpSingle(opts.binary, `${baseUrl}/${t.rel}`, fileTimeoutSecs);
-            if (isPrevHung) {
-              res.short_timeout = true;
-            }
             browsrResults[idx] = res;
             fs.appendFileSync(jsonlPath, JSON.stringify({ rel: t.rel, result: res }) + "\n");
             return res;
@@ -1250,25 +1288,27 @@ async function main() {
         console.log(`All ${tests.length} axp-browser files already completed in ${jsonlPath}`);
       }
 
-      // Retry newly timed-out files at concurrency 4
-      const newlyTimedOut = [];
+      // Retry timed-out files at concurrency 4
+      const timedOut = [];
       for (let i = 0; i < tests.length; i += 1) {
         const t = tests[i];
         const res = browsrResults[i];
-        if (res && res.fileStatus === "timeout" && !prevHungFiles.has(t.rel)) {
-          newlyTimedOut.push({ test: t, idx: i });
+        if (res && res.fileStatus === "timeout") {
+          timedOut.push({ test: t, idx: i });
         }
       }
 
-      if (newlyTimedOut.length > 0) {
+      if (timedOut.length > 0) {
         console.log(
-          `Retrying ${newlyTimedOut.length} newly timed-out files at concurrency=4...`
+          `Retrying ${timedOut.length} timed-out files at concurrency=4...`
         );
         await runPool(
-          newlyTimedOut,
+          timedOut,
           4,
           async ({ test: t, idx }) => {
-            const fileTimeoutSecs = t.isLong ? opts.longTimeoutSecs : opts.timeoutSecs;
+            const fileTimeoutSecs =
+              (t.isLong ? opts.longTimeoutSecs : opts.timeoutSecs) +
+              RUNNER_TIMEOUT_GRACE_SECS;
             const res = await runAxpSingle(opts.binary, `${baseUrl}/${t.rel}`, fileTimeoutSecs);
             browsrResults[idx] = res;
             return res;
@@ -1277,23 +1317,6 @@ async function main() {
         );
         rewriteJsonl(jsonlPath, tests, browsrResults);
       }
-
-      // Update hung-files.json with the final set of timed-out files
-      const nextHungFiles = new Set(prevHungFiles);
-      for (let i = 0; i < tests.length; i += 1) {
-        const t = tests[i];
-        const res = browsrResults[i];
-        if (!res) continue;
-        if (res.fileStatus === "timeout") {
-          nextHungFiles.add(t.rel);
-        } else {
-          nextHungFiles.delete(t.rel);
-        }
-      }
-      saveHungFiles(HUNG_FILES_PATH, nextHungFiles);
-      console.log(
-        `Updated hung-files.json: ${nextHungFiles.size} hung files (${HUNG_FILES_PATH})`
-      );
     }
   } finally {
     server.close();

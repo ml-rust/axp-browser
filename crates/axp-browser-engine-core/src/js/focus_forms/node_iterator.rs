@@ -292,6 +292,11 @@ fn serialize_node(dom: &SlabDom, slot: u32, out: &mut String, depth: usize, visi
     *visited = visited.saturating_add(1);
     match &node.kind {
         NodeKind::Text(t) => out.push_str(&escape_xml(t, false)),
+        NodeKind::CDataSection(t) => {
+            out.push_str("<![CDATA[");
+            out.push_str(t);
+            out.push_str("]]>");
+        }
         NodeKind::Comment(c) => {
             out.push_str("<!--");
             out.push_str(c);

@@ -286,7 +286,7 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
         }
         if let Some(ref want_text) = text_needle {
             let haystack = match &slot.kind {
-                NodeKind::Text(t) => t.to_ascii_lowercase(),
+                NodeKind::Text(t) | NodeKind::CDataSection(t) => t.to_ascii_lowercase(),
                 _ => visible_text_content(dom, slot.slot_index).to_ascii_lowercase(),
             };
             if !haystack.contains(want_text) && !label.to_ascii_lowercase().contains(want_text) {
@@ -428,7 +428,9 @@ fn matches_wire_query(dom: &SlabDom, slot: &NodeSlot, needle: &str) -> bool {
         return true;
     }
     match &slot.kind {
-        NodeKind::Text(text) => text.to_ascii_lowercase().contains(needle),
+        NodeKind::Text(text) | NodeKind::CDataSection(text) => {
+            text.to_ascii_lowercase().contains(needle)
+        }
         NodeKind::Element { tag } => {
             if tag.to_ascii_lowercase().contains(needle) {
                 return true;
@@ -521,7 +523,7 @@ fn should_emit_slot(slot: &NodeSlot) -> bool {
         NodeKind::Document => true,
         NodeKind::Element { tag } => !matches!(tag.as_str(), "script" | "style" | "meta"),
         NodeKind::ShadowRoot(_) => false,
-        NodeKind::Text(text) => !text.trim().is_empty(),
+        NodeKind::Text(text) | NodeKind::CDataSection(text) => !text.trim().is_empty(),
         NodeKind::Comment(_) => false,
     }
 }
@@ -530,7 +532,7 @@ pub(super) fn semantic_role(slot: &NodeSlot) -> &'static str {
     match &slot.kind {
         NodeKind::Document => "document",
         NodeKind::ShadowRoot(_) => "shadow-root",
-        NodeKind::Text(_) => "text",
+        NodeKind::Text(_) | NodeKind::CDataSection(_) => "text",
         NodeKind::Comment(_) => "comment",
         NodeKind::Element { tag } => match tag.as_str() {
             "button" => "button",
@@ -692,7 +694,7 @@ pub(super) fn accessible_label(
     match &slot.kind {
         NodeKind::Document => document_title(dom).unwrap_or_else(|| "document".to_owned()),
         NodeKind::ShadowRoot(_) => String::new(),
-        NodeKind::Text(text) => truncate_label(text.trim()),
+        NodeKind::Text(text) | NodeKind::CDataSection(text) => truncate_label(text.trim()),
         NodeKind::Comment(_) => String::new(),
         NodeKind::Element { tag } => {
             if matches!(tag.as_str(), "input" | "textarea" | "select" | "button")

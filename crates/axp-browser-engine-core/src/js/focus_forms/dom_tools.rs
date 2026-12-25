@@ -61,7 +61,7 @@ fn node_show_mask(kind: &NodeKind) -> u32 {
     match kind {
         NodeKind::Element { tag } if tag == "#fragment" => SHOW_DOCUMENT_FRAGMENT,
         NodeKind::Element { .. } => SHOW_ELEMENT,
-        NodeKind::Text(_) => SHOW_TEXT,
+        NodeKind::Text(_) | NodeKind::CDataSection(_) => SHOW_TEXT,
         NodeKind::Comment(_) => SHOW_COMMENT,
         NodeKind::Document => SHOW_DOCUMENT,
         NodeKind::ShadowRoot(_) => SHOW_DOCUMENT_FRAGMENT,

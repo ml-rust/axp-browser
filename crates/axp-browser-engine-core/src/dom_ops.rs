@@ -364,13 +364,15 @@ impl SlabDom {
             return String::new();
         };
         match &root.kind {
-            NodeKind::Text(text) | NodeKind::Comment(text) => return text.clone(),
+            NodeKind::Text(text) | NodeKind::CDataSection(text) | NodeKind::Comment(text) => {
+                return text.clone();
+            }
             NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
                 match root.children.as_slice() {
                     [] => return String::new(),
                     [only] => {
                         if let Some(child) = self.get(*only)
-                            && let NodeKind::Text(text) = &child.kind
+                            && let NodeKind::Text(text) | NodeKind::CDataSection(text) = &child.kind
                         {
                             return text.clone();
                         }
@@ -391,7 +393,7 @@ impl SlabDom {
             };
             visited = visited.saturating_add(1);
             match &slot.kind {
-                NodeKind::Text(text) => out.push_str(text),
+                NodeKind::Text(text) | NodeKind::CDataSection(text) => out.push_str(text),
                 NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
                     for &child in slot.children.iter().rev() {
                         stack.push(child);

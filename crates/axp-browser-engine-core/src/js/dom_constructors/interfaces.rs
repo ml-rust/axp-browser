@@ -18,9 +18,11 @@ use crate::js::iframe_lifecycle::active_doc_id;
 pub(crate) struct DomInterfaceProtos {
     pub(crate) dialog_proto: Option<Handle>,
     pub(crate) text_proto: Option<Handle>,
+    pub(crate) cdata_section_proto: Option<Handle>,
     pub(crate) comment_proto: Option<Handle>,
     pub(crate) document_proto: Option<Handle>,
     pub(crate) doc_fragment_proto: Option<Handle>,
+    pub(crate) html_collection_proto: Option<Handle>,
 }
 
 /// Store interface prototypes installed during `install_dom_constructors`.
@@ -28,9 +30,11 @@ pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
     for h in [
         protos.dialog_proto,
         protos.text_proto,
+        protos.cdata_section_proto,
         protos.comment_proto,
         protos.document_proto,
         protos.doc_fragment_proto,
+        protos.html_collection_proto,
     ]
     .into_iter()
     .flatten()
@@ -279,7 +283,7 @@ fn read_char_data(vm: &Vm, handle: &ElementHandle) -> EcmaResult<String> {
             return String::new();
         };
         match &node.kind {
-            NodeKind::Text(t) | NodeKind::Comment(t) => t.clone(),
+            NodeKind::Text(t) | NodeKind::CDataSection(t) | NodeKind::Comment(t) => t.clone(),
             _ => state.dom.text_content(handle.slot),
         }
     })
@@ -301,7 +305,7 @@ fn char_data_set_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
             && node.generation == handle.generation
         {
             match &mut node.kind {
-                NodeKind::Text(buf) | NodeKind::Comment(buf) => {
+                NodeKind::Text(buf) | NodeKind::CDataSection(buf) | NodeKind::Comment(buf) => {
                     *buf = text;
                     state.dom_mutated = true;
                 }

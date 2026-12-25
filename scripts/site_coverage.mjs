@@ -31,19 +31,22 @@ const RESULT_RANK = {
 };
 
 const FALLBACK_SNAPSHOT = "snapshot-1";
+const CHROME_SETTLE_WAIT_SCHEDULE_MS = [1000, 3000, 6000];
 
 function printHelp() {
   console.log(`Usage: site-coverage [options]
 
 Options:
-  --only S01,S14         Run only comma-separated site IDs.
-  --compare <old.json>   Compare results against an older result JSON file.
-  --binary <path>        Path to axp-browser binary (default: /mnt/tmp/axp-bench/<sha>/axp-browser).
-  --snapshot <name>      Snapshot name under ${SITE_COVERAGE_ROOT}/ (default: ${FALLBACK_SNAPSHOT}; falls back to ${FALLBACK_SNAPSHOT} per missing site).
-  --out <path>           Output JSON path (default: ${RESULTS_ROOT}/<sha>-<timestamp>.json).
-  --timeout-secs <n>     Per-page timeout in seconds (default: 20).
-  --refresh-chrome       Ignore cached Chrome results and re-run Chrome for selected sites.
-  --help, -h             Show this help message.
+  --only S01,S14             Run only comma-separated site IDs.
+  --compare <old.json>       Compare results against an older result JSON file.
+  --binary <path>            Path to axp-browser binary (default: /mnt/tmp/axp-bench/<sha>/axp-browser).
+  --snapshot <name>          Snapshot name under ${SITE_COVERAGE_ROOT}/ (default: ${FALLBACK_SNAPSHOT}; falls back to ${FALLBACK_SNAPSHOT} per missing site).
+  --out <path>               Output JSON path (default: ${RESULTS_ROOT}/<sha>-<timestamp>.json).
+  --timeout-secs <n>         Per-page timeout in seconds (default: 20).
+  --refresh-chrome           Ignore cached Chrome results and re-run Chrome for selected sites.
+  --verify-chrome-cache      Capture each site twice in Chrome, reject differing captures, and update the cache.
+  --check-chrome-stability   Alias for --verify-chrome-cache.
+  --help, -h                 Show this help message.
 `);
 }
 
@@ -84,6 +87,7 @@ function parseArgs(argv) {
     out: null,
     timeoutSecs: 20,
     refreshChrome: false,
+    verifyChromeCache: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -125,6 +129,8 @@ function parseArgs(argv) {
       opts.timeoutSecs = Math.ceil(n);
     } else if (arg === "--refresh-chrome") {
       opts.refreshChrome = true;
+    } else if (arg === "--verify-chrome-cache" || arg === "--check-chrome-stability") {
+      opts.verifyChromeCache = true;
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -443,7 +449,22 @@ function removeDirQuietly(dir) {
   }
 }
 
-async function runChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeExecutable) {
+function removeFileQuietly(filePath) {
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
+async function runChromeSite(
+  row,
+  harPath,
+  screenshotPath,
+  timeoutSecs,
+  chromeExecutable,
+  settleMs = CHROME_SETTLE_WAIT_SCHEDULE_MS[0]
+) {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "axp-site-cov-chrome-"));
   const homeDir = path.join(tempRoot, "home");
   const configDir = path.join(tempRoot, "config");
@@ -563,7 +584,7 @@ async function runChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeEx
       waitUntil: "load",
       timeout: timeoutSecs * 1000,
     });
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(settleMs);
     samplePss();
 
     visibleText = await page.evaluate(() => (document.body ? document.body.innerText : ""));
@@ -1047,6 +1068,221 @@ function printComparison(oldData, newResults) {
   }
 }
 
+function compareChromeCaptures(row, runA, runB) {
+  const statusA = String(runA?.status ?? "").trim();
+  const statusB = String(runB?.status ?? "").trim();
+  const statusMatch = statusA === statusB;
+
+  const reqNorm = normalizeText(row?.required_text);
+  const normA = normalizeText(runA?.visible_text);
+  const normB = normalizeText(runB?.visible_text);
+
+  const requiredA = reqNorm.length === 0 ? true : normA.includes(reqNorm);
+  const requiredB = reqNorm.length === 0 ? true : normB.includes(reqNorm);
+  const requiredMatch = requiredA === requiredB;
+
+  const exactTextMatch = normA === normB;
+
+  const wordsA = extractWords(runA?.visible_text);
+  const wordsB = extractWords(runB?.visible_text);
+  const wordCountA = wordsA.size;
+  const wordCountB = wordsB.size;
+  const wordDelta = wordCountB - wordCountA;
+
+  const textLenA = normA.length;
+  const textLenB = normB.length;
+  const textLenDelta = textLenB - textLenA;
+
+  const overlapAB = computeWordOverlap(runA?.visible_text, runB?.visible_text);
+  const overlapBA = computeWordOverlap(runB?.visible_text, runA?.visible_text);
+  const minWordOverlap = Math.min(overlapAB, overlapBA);
+
+  const reasons = [];
+  if (!statusMatch) reasons.push(`status mismatch (${statusA} vs ${statusB})`);
+  if (!requiredMatch) reasons.push(`required_present mismatch (${requiredA} vs ${requiredB})`);
+  if (!exactTextMatch) reasons.push(`visible_text mismatch`);
+
+  return {
+    stable: statusMatch && requiredMatch && exactTextMatch,
+    status_match: statusMatch,
+    status_a: statusA,
+    status_b: statusB,
+    required_match: requiredMatch,
+    required_a: requiredA,
+    required_b: requiredB,
+    exact_text_match: exactTextMatch,
+    word_count_a: wordCountA,
+    word_count_b: wordCountB,
+    word_delta: wordDelta,
+    text_len_a: textLenA,
+    text_len_b: textLenB,
+    text_len_delta: textLenDelta,
+    overlap_ab: Number(overlapAB.toFixed(4)),
+    overlap_ba: Number(overlapBA.toFixed(4)),
+    min_word_overlap: Number(minWordOverlap.toFixed(4)),
+    reason: reasons.length > 0 ? reasons.join("; ") : "match",
+  };
+}
+
+function formatChromeDiff(comparison) {
+  return (
+    `${comparison.reason} | ` +
+    `words ${comparison.word_count_a} vs ${comparison.word_count_b} (delta=${comparison.word_delta}) | ` +
+    `chars ${comparison.text_len_a} vs ${comparison.text_len_b} (delta=${comparison.text_len_delta}) | ` +
+    `overlap=${(comparison.min_word_overlap * 100).toFixed(2)}%`
+  );
+}
+
+async function captureStableChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeExecutable) {
+  const run1Png = `${screenshotPath}.run1.png`;
+  const run2Png = `${screenshotPath}.run2.png`;
+  let lastComparison = null;
+  let lastSettleMs = CHROME_SETTLE_WAIT_SCHEDULE_MS[0];
+
+  for (let i = 0; i < CHROME_SETTLE_WAIT_SCHEDULE_MS.length; i += 1) {
+    const settleMs = CHROME_SETTLE_WAIT_SCHEDULE_MS[i];
+    lastSettleMs = settleMs;
+
+    const run1 = await runChromeSite(row, harPath, run1Png, timeoutSecs, chromeExecutable, settleMs);
+    const run2 = await runChromeSite(row, harPath, run2Png, timeoutSecs, chromeExecutable, settleMs);
+    const comparison = compareChromeCaptures(row, run1, run2);
+    lastComparison = comparison;
+
+    if (comparison.stable) {
+      fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
+      if (fs.existsSync(run1Png)) {
+        fs.renameSync(run1Png, screenshotPath);
+      }
+      removeFileQuietly(run2Png);
+
+      const stability = {
+        stable: true,
+        verified_at: new Date().toISOString(),
+        settle_ms: settleMs,
+        attempts: i + 1,
+        ...comparison,
+      };
+      return {
+        stable: true,
+        chrome: {
+          ...run1,
+          screenshot: screenshotPath,
+          stability,
+        },
+        comparison,
+        attempts: i + 1,
+        settle_ms: settleMs,
+      };
+    }
+
+    console.log(
+      `  UNSTABLE ${row.id} (settle=${settleMs}ms, attempt=${i + 1}/${CHROME_SETTLE_WAIT_SCHEDULE_MS.length}): ${formatChromeDiff(comparison)}`
+    );
+    removeFileQuietly(run1Png);
+    removeFileQuietly(run2Png);
+  }
+
+  return {
+    stable: false,
+    chrome: null,
+    comparison: lastComparison,
+    attempts: CHROME_SETTLE_WAIT_SCHEDULE_MS.length,
+    settle_ms: lastSettleMs,
+  };
+}
+
+async function runVerifyChromeCache(rows, opts, chromeCachePath, chromeCache, chromeVer, chromeExecutable) {
+  let checked = 0;
+  let stableCount = 0;
+  let updatedCount = 0;
+  let blockedCount = 0;
+  let missingHarCount = 0;
+  const rejected = [];
+
+  for (const row of rows) {
+    if (row.status === "blocked") {
+      blockedCount += 1;
+      console.log(`${row.id}: blocked (${row.url})`);
+      continue;
+    }
+
+    const har = resolveHar(opts.snapshot, row.id);
+    if (!har.snapshot) {
+      missingHarCount += 1;
+      console.log(`${row.id}: skipped (missing HAR ${har.path})`);
+      continue;
+    }
+
+    checked += 1;
+    const shotDir = path.join(SCREENSHOTS_ROOT, opts.snapshot);
+    const chromePng = path.join(shotDir, `${row.id}-chrome.png`);
+    const cachedEntry = chromeCache.sites[row.id];
+
+    const res = await captureStableChromeSite(
+      row,
+      har.path,
+      chromePng,
+      opts.timeoutSecs,
+      chromeExecutable
+    );
+
+    if (res.stable) {
+      stableCount += 1;
+      let cacheStatus = "stable";
+      if (cachedEntry?.chrome) {
+        const vsCache = compareChromeCaptures(row, cachedEntry.chrome, res.chrome);
+        if (!vsCache.stable) {
+          updatedCount += 1;
+          cacheStatus = `updated (vs cache: ${formatChromeDiff(vsCache)})`;
+        }
+      } else {
+        updatedCount += 1;
+        cacheStatus = "added";
+      }
+
+      chromeCache.chrome_version = chromeVer;
+      chromeCache.sites[row.id] = {
+        har_snapshot: har.snapshot,
+        chrome: res.chrome,
+        stability: res.chrome.stability,
+      };
+      chromeCache.generated_at = new Date().toISOString();
+      writeChromeCache(chromeCachePath, chromeCache);
+      console.log(
+        `${row.id}: ${cacheStatus} | settle=${res.settle_ms}ms | attempts=${res.attempts} | words=${res.comparison.word_count_a}`
+      );
+    } else {
+      rejected.push({
+        id: row.id,
+        url: row.url,
+        attempts: res.attempts,
+        settle_ms: res.settle_ms,
+        diff: formatChromeDiff(res.comparison),
+      });
+      if (cachedEntry) {
+        delete chromeCache.sites[row.id];
+        chromeCache.generated_at = new Date().toISOString();
+        writeChromeCache(chromeCachePath, chromeCache);
+      }
+      console.log(
+        `${row.id}: REJECTED (unstable after ${res.attempts} attempts, max settle=${res.settle_ms}ms) | ${formatChromeDiff(res.comparison)}`
+      );
+    }
+  }
+
+  console.log(
+    `\nChrome cache verification: checked=${checked} stable=${stableCount} updated=${updatedCount} rejected=${rejected.length} blocked=${blockedCount} missing_har=${missingHarCount}`
+  );
+  console.log(`Cache: ${chromeCachePath}`);
+  if (rejected.length > 0) {
+    console.log("\nRejected unstable Chrome captures:");
+    for (const item of rejected) {
+      console.log(`  ${item.id}: ${item.diff} (${item.url})`);
+    }
+    process.exitCode = 1;
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const sha = getGitShortSha();
@@ -1054,20 +1290,11 @@ async function main() {
   const runAt = now.toISOString();
   const stamp = formatTimestamp(now);
 
-  const binaryPath = opts.binary ?? `/mnt/tmp/axp-bench/${sha}/axp-browser`;
-  if (path.basename(binaryPath) !== "axp-browser") {
-    throw new Error(`--binary must keep file name 'axp-browser', got: ${binaryPath}`);
-  }
-  if (!fs.existsSync(binaryPath)) {
-    throw new Error(`axp-browser binary not found: ${binaryPath}`);
-  }
-
   const snapshotDir = path.join(SITE_COVERAGE_ROOT, opts.snapshot);
   if (!fs.existsSync(snapshotDir)) {
     throw new Error(`Snapshot directory not found: ${snapshotDir}`);
   }
 
-  const outPath = opts.out ?? path.join(RESULTS_ROOT, `${sha}-${stamp}.json`);
   const chromeExecutable = findChromeExecutable();
   const chromeVersionRaw = getChromeVersion(chromeExecutable);
   const chromeVer = sanitizeChromeVersion(chromeVersionRaw);
@@ -1086,6 +1313,28 @@ async function main() {
   if (opts.only) {
     rows = rows.filter((r) => opts.only.has(r.id));
   }
+
+  if (opts.verifyChromeCache) {
+    await runVerifyChromeCache(
+      rows,
+      opts,
+      chromeCachePath,
+      chromeCache,
+      chromeVer,
+      chromeExecutable
+    );
+    return;
+  }
+
+  const binaryPath = opts.binary ?? `/mnt/tmp/axp-bench/${sha}/axp-browser`;
+  if (path.basename(binaryPath) !== "axp-browser") {
+    throw new Error(`--binary must keep file name 'axp-browser', got: ${binaryPath}`);
+  }
+  if (!fs.existsSync(binaryPath)) {
+    throw new Error(`axp-browser binary not found: ${binaryPath}`);
+  }
+
+  const outPath = opts.out ?? path.join(RESULTS_ROOT, `${sha}-${stamp}.json`);
 
   const results = [];
   for (const row of rows) {
@@ -1146,22 +1395,51 @@ async function main() {
       cachedEntry.chrome;
 
     let chrome;
+    let chromeSource = "cached";
     if (cacheHit) {
       chrome = cachedEntry.chrome;
     } else {
-      chrome = await runChromeSite(
+      const stableRes = await captureStableChromeSite(
         row,
         harPath,
         chromePng,
         opts.timeoutSecs,
         chromeExecutable
       );
-      chromeCache.sites[row.id] = {
-        har_snapshot: har.snapshot,
-        chrome,
-      };
-      chromeCache.generated_at = new Date().toISOString();
-      writeChromeCache(chromeCachePath, chromeCache);
+      if (stableRes.stable) {
+        chrome = stableRes.chrome;
+        chromeSource = `fresh:${stableRes.attempts}`;
+        chromeCache.sites[row.id] = {
+          har_snapshot: har.snapshot,
+          chrome,
+          stability: chrome.stability,
+        };
+        chromeCache.generated_at = new Date().toISOString();
+        writeChromeCache(chromeCachePath, chromeCache);
+      } else {
+        chromeSource = "rejected";
+        chrome = {
+          status: "unstable_chrome_capture",
+          load_time_ms: 0,
+          peak_pss_kb: null,
+          peak_pss_mib: null,
+          peak_rss_kb: 0,
+          visible_text: "",
+          first_script_error: `unstable Chrome capture after ${stableRes.attempts} attempts: ${formatChromeDiff(stableRes.comparison)}`,
+          unrecorded_requests: [],
+          screenshot: chromePng,
+          stability: {
+            stable: false,
+            verified_at: new Date().toISOString(),
+            settle_ms: stableRes.settle_ms,
+            attempts: stableRes.attempts,
+            ...stableRes.comparison,
+          },
+        };
+        console.log(
+          `${row.id}: Chrome capture REJECTED (not cached) | ${formatChromeDiff(stableRes.comparison)}`
+        );
+      }
     }
     const browsr = await runAxpBrowserSite(
       binaryPath,
@@ -1188,7 +1466,6 @@ async function main() {
 
     const chromePss = chrome.peak_pss_mib !== null ? `${chrome.peak_pss_mib.toFixed(1)}MiB` : "n/a";
     const browsrPss = browsr.peak_pss_mib !== null ? `${browsr.peak_pss_mib.toFixed(1)}MiB` : "n/a";
-    const chromeSource = cacheHit ? "cached" : "fresh";
     console.log(
       `${row.id}: ${grade.result} | overlap=${(grade.word_overlap * 100).toFixed(1)}% | pss(chrome=${chromePss} [${chromeSource}], browsr=${browsrPss}) | cause=${grade.first_cause}`
     );

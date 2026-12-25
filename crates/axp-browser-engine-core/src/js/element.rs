@@ -69,6 +69,7 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         is_anchor,
         is_link_or_base,
         is_text,
+        is_cdata,
         is_comment,
     ) = with_target_dom(vm, handle.doc_id, |dom, _, _| {
         dom.get_checked(handle.slot, handle.generation).map(|n| {
@@ -81,18 +82,23 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
                 t.is_some_and(crate::js::anchor_url::is_anchor_tag),
                 t.is_some_and(crate::js::anchor_url::is_link_or_base_tag),
                 matches!(n.kind, NodeKind::Text(_)),
+                matches!(n.kind, NodeKind::CDataSection(_)),
                 matches!(n.kind, NodeKind::Comment(_)),
             )
         })
     })
     .unwrap_or(None)
-    .unwrap_or((false, false, false, false, false, false, false, false));
+    .unwrap_or((
+        false, false, false, false, false, false, false, false, false,
+    ));
     if is_shadow {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
 
     let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
-    let proto = if is_text {
+    let proto = if is_cdata {
+        iface_protos.and_then(|p| p.cdata_section_proto.or(p.text_proto))
+    } else if is_text {
         iface_protos.and_then(|p| p.text_proto)
     } else if is_comment {
         iface_protos.and_then(|p| p.comment_proto)

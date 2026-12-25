@@ -226,9 +226,11 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
         super::interfaces::DomInterfaceProtos {
             dialog_proto: protos.get("HTMLDialogElement").copied(),
             text_proto: protos.get("Text").copied(),
+            cdata_section_proto: protos.get("CDATASection").copied(),
             comment_proto: protos.get("Comment").copied(),
             document_proto: protos.get("Document").copied(),
             doc_fragment_proto: protos.get("DocumentFragment").copied(),
+            html_collection_proto: protos.get("HTMLCollection").copied(),
         },
     );
     set_prop(vm, window, "Image", img_ctor_val)?;

@@ -13,6 +13,7 @@ pub(super) const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("DocumentType", Some("Node")),
     ("ShadowRoot", Some("Node")),
     ("Text", Some("CharacterData")),
+    ("CDATASection", Some("Text")),
     ("Comment", Some("CharacterData")),
     ("Element", Some("Node")),
     ("HTMLElement", Some("Element")),

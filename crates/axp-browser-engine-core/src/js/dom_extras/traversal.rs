@@ -400,6 +400,7 @@ pub(super) fn el_get_node_type(
         NodeKind::Element { tag } if tag == "#fragment" => 11.0,
         NodeKind::Element { .. } => 1.0,
         NodeKind::Text(_) => 3.0,
+        NodeKind::CDataSection(_) => 4.0,
         NodeKind::Document => 9.0,
         NodeKind::ShadowRoot(_) => 11.0,
         _ => 8.0,
@@ -419,6 +420,7 @@ pub(super) fn el_get_node_name(
             .map(Cow::Borrowed)
             .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),
         NodeKind::Text(_) => Cow::Borrowed("#text"),
+        NodeKind::CDataSection(_) => Cow::Borrowed("#cdata-section"),
         NodeKind::Document => Cow::Borrowed("#document"),
         NodeKind::ShadowRoot(_) => Cow::Borrowed("#document-fragment"),
         _ => Cow::Borrowed("#comment"),
@@ -503,6 +505,18 @@ pub(super) fn el_get_is_connected(
         false
     })?;
     Ok(js_bool(connected))
+}
+
+pub(super) fn el_get_local_name(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let tag: Option<String> = with_live_handle(vm, this, |_, _, node| node.tag().map(str::to_owned))?;
+    match tag {
+        Some(t) => js_str(vm, &t),
+        None => Ok(js_null()),
+    }
 }
 
 pub(super) fn el_get_namespace_uri(

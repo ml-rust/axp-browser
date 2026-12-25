@@ -691,6 +691,11 @@ fn serialize_node<'a>(
 ) {
     match &node.kind {
         NodeKind::Text(text) => push_escaped_text(out, text),
+        NodeKind::CDataSection(text) => {
+            out.push_str("<![CDATA[");
+            out.push_str(text);
+            out.push_str("]]>");
+        }
         NodeKind::Comment(comment) => {
             out.push_str("<!--");
             out.push_str(comment);

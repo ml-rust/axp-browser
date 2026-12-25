@@ -128,6 +128,7 @@ fn populate_dom_and_styles(frame: &FrameState, snap: &mut DevToolsSnapshot) {
             NodeKind::Document => ("#document".to_owned(), String::new()),
             NodeKind::ShadowRoot(_) => ("#shadow-root".to_owned(), String::new()),
             NodeKind::Comment(c) => ("#comment".to_owned(), truncate_preview(c)),
+            NodeKind::CDataSection(c) => ("#cdata-section".to_owned(), truncate_preview(c)),
             NodeKind::Text(t) => {
                 let trimmed = t.trim();
                 if trimmed.is_empty() {
