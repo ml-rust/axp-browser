@@ -5,6 +5,7 @@ mod css;
 mod dom;
 mod dom_offsets;
 mod dom_ops;
+mod dom_simple_fragment;
 mod engine;
 mod error;
 mod font_decode;

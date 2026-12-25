@@ -14,7 +14,9 @@ use crate::js::ecmar_rt::{
     get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_num, js_str, js_undef,
     make_resolved_promise, set_prop, set_vm_data,
 };
-use crate::js::element::{ElementHandle, make_element_object, read_handle_from_value, require_live_handle};
+use crate::js::element::{
+    ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
+};
 use crate::js::events::dispatch_event_with_options;
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::web_apis::find_first_matching;
@@ -51,10 +53,30 @@ pub(super) fn install_interaction_apis(
     set_vm_data(vm, PointerCaptureState::default());
     set_vm_data(vm, FullscreenState::default());
 
-    define_method(vm, el_proto, "setPointerCapture", Box::new(el_set_pointer_capture))?;
-    define_method(vm, el_proto, "releasePointerCapture", Box::new(el_release_pointer_capture))?;
-    define_method(vm, el_proto, "hasPointerCapture", Box::new(el_has_pointer_capture))?;
-    define_method(vm, el_proto, "requestFullscreen", Box::new(el_request_fullscreen))?;
+    define_method(
+        vm,
+        el_proto,
+        "setPointerCapture",
+        Box::new(el_set_pointer_capture),
+    )?;
+    define_method(
+        vm,
+        el_proto,
+        "releasePointerCapture",
+        Box::new(el_release_pointer_capture),
+    )?;
+    define_method(
+        vm,
+        el_proto,
+        "hasPointerCapture",
+        Box::new(el_has_pointer_capture),
+    )?;
+    define_method(
+        vm,
+        el_proto,
+        "requestFullscreen",
+        Box::new(el_request_fullscreen),
+    )?;
 
     define_accessor(
         vm,
@@ -65,8 +87,18 @@ pub(super) fn install_interaction_apis(
     )?;
     define_readonly_prop(vm, doc, "fullscreenEnabled", js_bool(true))?;
     define_method(vm, doc, "exitFullscreen", Box::new(doc_exit_fullscreen))?;
-    define_method(vm, doc, "caretRangeFromPoint", Box::new(doc_caret_range_from_point))?;
-    define_method(vm, doc, "caretPositionFromPoint", Box::new(doc_caret_position_from_point))?;
+    define_method(
+        vm,
+        doc,
+        "caretRangeFromPoint",
+        Box::new(doc_caret_range_from_point),
+    )?;
+    define_method(
+        vm,
+        doc,
+        "caretPositionFromPoint",
+        Box::new(doc_caret_position_from_point),
+    )?;
 
     install_navigator_clipboard(vm, window)?;
     install_visual_viewport(vm, window)?;
@@ -81,7 +113,8 @@ fn pointer_id_arg(vm: &Vm, args: &[JsValue]) -> i32 {
 fn el_set_pointer_capture(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
     let pid = pointer_id_arg(vm, args);
-    let prev = get_vm_data_mut::<PointerCaptureState>(vm).and_then(|st| st.captures.insert(pid, h.clone()));
+    let prev = get_vm_data_mut::<PointerCaptureState>(vm)
+        .and_then(|st| st.captures.insert(pid, h.clone()));
     if let Some(old) = prev
         && old != h
     {
@@ -110,8 +143,8 @@ fn el_release_pointer_capture(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
 fn el_has_pointer_capture(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
     let pid = pointer_id_arg(vm, args);
-    let held = get_vm_data::<PointerCaptureState>(vm)
-        .is_some_and(|st| st.captures.get(&pid) == Some(&h));
+    let held =
+        get_vm_data::<PointerCaptureState>(vm).is_some_and(|st| st.captures.get(&pid) == Some(&h));
     Ok(js_bool(held))
 }
 
@@ -203,7 +236,9 @@ pub(crate) fn doc_caret_range_from_point(
 
 fn make_zero_dom_rect(vm: &mut Vm) -> EcmaResult<JsValue> {
     let rect = alloc_object(vm)?;
-    for k in ["x", "y", "width", "height", "top", "right", "bottom", "left"] {
+    for k in [
+        "x", "y", "width", "height", "top", "right", "bottom", "left",
+    ] {
         define_readonly_prop(vm, rect, k, js_num(0.0))?;
     }
     Ok(JsValue::from_handle(rect))

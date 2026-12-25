@@ -2,21 +2,24 @@
 //! `execCommand`), per-realm clipboard buffer, and text-control selection state
 //! (`selectionStart`, `selectionEnd`, `setSelectionRange`, `select`).
 
-use std::collections::HashMap;
-
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use super::dom_tools::{SelectionState, ensure_selection_root};
 use super::focus::active_element_for_doc;
 use super::forms::attach_range_rect_methods;
+pub(super) use super::input_selection::evict_doc_input_selection;
+use super::input_selection::{
+    get_input_selection, install_input_selection_apis, is_editable_text_control,
+    is_text_control_slot, node_value_string, read_text_control_len, set_input_selection, utf16_len,
+    utf16_to_byte,
+};
 use super::range_ops::range_delete_contents;
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::{RangeInner, make_range_object, read_range};
 use crate::js::ecmar_rt::{
-    arg, arg_str, define_accessor, define_method, get_vm_data, get_vm_data_mut, js_bool, js_num,
-    js_undef, set_vm_data,
+    arg_str, define_method, get_vm_data, get_vm_data_mut, js_bool, set_vm_data,
 };
-use crate::js::element::{ElementHandle, require_live_handle};
+use crate::js::element::ElementHandle;
 use crate::js::events::dispatch_event_with_options;
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::web_apis::find_first_matching;
@@ -24,12 +27,6 @@ use crate::js::web_apis::find_first_matching;
 /// Per-realm in-memory clipboard buffer shared by `execCommand("copy"|"cut"|"paste")`.
 #[derive(Debug, Default)]
 pub(crate) struct ClipboardBuffer(pub(crate) String);
-
-/// Per-realm `(selectionStart, selectionEnd)` in UTF-16 code units for `<input>`/`<textarea>`.
-#[derive(Debug, Default)]
-pub(super) struct InputSelectionState {
-    ranges: HashMap<(Option<u32>, u32, u32), (usize, usize)>,
-}
 
 const SUPPORTED_COMMANDS: [&str; 9] = [
     "inserttext",
@@ -42,13 +39,6 @@ const SUPPORTED_COMMANDS: [&str; 9] = [
     "insertlinebreak",
     "inserthtml",
 ];
-
-/// Evict stored input selection ranges belonging to torn-down child iframe `doc_id`.
-pub(super) fn evict_doc_input_selection(vm: &mut Vm, doc_id: u32) {
-    if let Some(st) = get_vm_data_mut::<InputSelectionState>(vm) {
-        st.ranges.retain(|k, _| k.0 != Some(doc_id));
-    }
-}
 
 /// Read the current per-realm clipboard text.
 pub(crate) fn read_clipboard_text(vm: &Vm) -> String {
@@ -67,67 +57,20 @@ pub(crate) fn write_clipboard_text(vm: &mut Vm, text: String) {
 /// Install editing command APIs and text-control selection accessors.
 pub(super) fn install_editing_apis(vm: &mut Vm, doc: Handle, el_proto: Handle) -> EcmaResult<()> {
     set_vm_data(vm, ClipboardBuffer::default());
-    set_vm_data(vm, InputSelectionState::default());
-    define_method(vm, doc, "queryCommandSupported", Box::new(document_query_command_supported))?;
-    define_method(vm, doc, "queryCommandEnabled", Box::new(document_query_command_enabled))?;
+    define_method(
+        vm,
+        doc,
+        "queryCommandSupported",
+        Box::new(document_query_command_supported),
+    )?;
+    define_method(
+        vm,
+        doc,
+        "queryCommandEnabled",
+        Box::new(document_query_command_enabled),
+    )?;
     define_method(vm, doc, "execCommand", Box::new(document_exec_command))?;
-    define_accessor(
-        vm, el_proto, "selectionStart",
-        Some(Box::new(input_get_selection_start)), Some(Box::new(input_set_selection_start)),
-    )?;
-    define_accessor(
-        vm, el_proto, "selectionEnd",
-        Some(Box::new(input_get_selection_end)), Some(Box::new(input_set_selection_end)),
-    )?;
-    define_method(vm, el_proto, "setSelectionRange", Box::new(input_set_selection_range))?;
-    define_method(vm, el_proto, "select", Box::new(input_select_all))?;
-    Ok(())
-}
-
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-fn utf16_to_byte(s: &str, u16_pos: usize) -> usize {
-    let mut u16_count = 0usize;
-    for (byte_idx, ch) in s.char_indices() {
-        if u16_count >= u16_pos {
-            return byte_idx;
-        }
-        u16_count = u16_count.saturating_add(ch.len_utf16());
-    }
-    s.len()
-}
-
-fn is_text_control_slot(dom: &SlabDom, slot: u32, generation: u32) -> bool {
-    let Some(node) = dom.get_checked(slot, generation) else {
-        return false;
-    };
-    let Some(tag) = node.tag() else {
-        return false;
-    };
-    if tag.eq_ignore_ascii_case("textarea") {
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("input") {
-        let ty = node
-            .attr("type")
-            .unwrap_or("text")
-            .to_ascii_lowercase();
-        return matches!(
-            ty.as_str(),
-            "text" | "search" | "url" | "tel" | "password" | "email"
-        );
-    }
-    false
-}
-
-fn is_editable_text_control(dom: &SlabDom, h: &ElementHandle) -> bool {
-    if !is_text_control_slot(dom, h.slot, h.generation) {
-        return false;
-    }
-    dom.get_checked(h.slot, h.generation)
-        .is_some_and(|n| !n.disabled && n.attr("readonly").is_none())
+    install_input_selection_apis(vm, el_proto)
 }
 
 fn is_slot_content_editable(dom: &SlabDom, start_slot: u32) -> bool {
@@ -150,120 +93,6 @@ fn is_slot_content_editable(dom: &SlabDom, start_slot: u32) -> bool {
         hops = hops.saturating_add(1);
     }
     false
-}
-
-fn node_value_string(dom: &SlabDom, h: &ElementHandle) -> String {
-    dom.get_checked(h.slot, h.generation)
-        .and_then(|n| n.value.as_deref().or_else(|| n.attr("value")))
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn get_input_selection(vm: &Vm, h: &ElementHandle, value_u16_len: usize) -> (usize, usize) {
-    let key = (h.doc_id, h.slot, h.generation);
-    let (s, e) = get_vm_data::<InputSelectionState>(vm)
-        .and_then(|st| st.ranges.get(&key).copied())
-        .unwrap_or((value_u16_len, value_u16_len));
-    let start = s.min(value_u16_len);
-    let end = e.min(value_u16_len).max(start);
-    (start, end)
-}
-
-fn set_input_selection(vm: &mut Vm, h: &ElementHandle, start: usize, end: usize, len: usize) {
-    let s = start.min(len);
-    let e = end.min(len).max(s);
-    let key = (h.doc_id, h.slot, h.generation);
-    if let Some(st) = get_vm_data_mut::<InputSelectionState>(vm) {
-        st.ranges.insert(key, (s, e));
-    }
-}
-
-fn parse_u16_index(vm: &Vm, val: JsValue, fallback: usize) -> usize {
-    let n = vm.to_number(val);
-    if n.is_finite() && n >= 0.0 {
-        n as usize
-    } else {
-        fallback
-    }
-}
-
-fn read_text_control_len(vm: &Vm, h: &ElementHandle) -> EcmaResult<Option<usize>> {
-    with_doc_dom(vm, h.doc_id, |state| {
-        is_text_control_slot(&state.dom, h.slot, h.generation)
-            .then(|| utf16_len(&node_value_string(&state.dom, h)))
-    })
-}
-
-fn input_get_selection_start(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let Some(len) = read_text_control_len(vm, &h)? else {
-        return Ok(JsValue::null());
-    };
-    let (start, _) = get_input_selection(vm, &h, len);
-    Ok(js_num(start as f64))
-}
-
-fn input_set_selection_start(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let Some(len) = read_text_control_len(vm, &h)? else {
-        return Ok(js_undef());
-    };
-    let (_, cur_end) = get_input_selection(vm, &h, len);
-    let next_start = parse_u16_index(vm, arg(args, 0), 0).min(len);
-    set_input_selection(vm, &h, next_start, cur_end.max(next_start), len);
-    Ok(js_undef())
-}
-
-fn input_get_selection_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let Some(len) = read_text_control_len(vm, &h)? else {
-        return Ok(JsValue::null());
-    };
-    let (_, end) = get_input_selection(vm, &h, len);
-    Ok(js_num(end as f64))
-}
-
-fn input_set_selection_end(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let Some(len) = read_text_control_len(vm, &h)? else {
-        return Ok(js_undef());
-    };
-    let (cur_start, _) = get_input_selection(vm, &h, len);
-    let next_end = parse_u16_index(vm, arg(args, 0), len).min(len);
-    let next_start = cur_start.min(next_end);
-    set_input_selection(vm, &h, next_start, next_end, len);
-    Ok(js_undef())
-}
-
-fn input_set_selection_range(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let Some(len) = read_text_control_len(vm, &h)? else {
-        return Ok(js_undef());
-    };
-    let start = parse_u16_index(vm, arg(args, 0), 0).min(len);
-    let end = parse_u16_index(vm, arg(args, 1), len).min(len).max(start);
-    set_input_selection(vm, &h, start, end, len);
-    Ok(js_undef())
-}
-
-fn input_select_all(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    if let Some(len) = read_text_control_len(vm, &h)? {
-        set_input_selection(vm, &h, 0, len, len);
-    }
-    Ok(js_undef())
 }
 
 fn range_is_collapsed(inner: &RangeInner) -> bool {
@@ -320,18 +149,12 @@ pub(crate) fn document_query_command_supported(
     Ok(js_bool(is_supported(&cmd)))
 }
 
-fn query_command_context(
-    vm: &mut Vm,
-    doc_id: Option<u32>,
-) -> EcmaResult<(bool, bool, bool, bool)> {
+fn query_command_context(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<(bool, bool, bool, bool)> {
     let active = active_element_for_doc(vm, doc_id);
     let (active_is_tc, active_editable) = match active.as_ref() {
         Some(h) => with_doc_dom(vm, h.doc_id, |state| {
             let tc = is_text_control_slot(&state.dom, h.slot, h.generation);
-            let ce = state
-                .dom
-                .get_checked(h.slot, h.generation)
-                .is_some()
+            let ce = state.dom.get_checked(h.slot, h.generation).is_some()
                 && is_slot_content_editable(&state.dom, h.slot);
             let ed = is_editable_text_control(&state.dom, h) || ce;
             (tc, ed)
@@ -348,7 +171,10 @@ fn query_command_context(
     };
     let dom_sel = active_selection_range(vm)?;
     let (dom_non_empty, dom_editable) = match dom_sel {
-        Some((_, ref inner)) => (!range_is_collapsed(inner), is_dom_range_editable(vm, inner)?),
+        Some((_, ref inner)) => (
+            !range_is_collapsed(inner),
+            is_dom_range_editable(vm, inner)?,
+        ),
         None => (false, false),
     };
     let has_body = with_doc_dom(vm, doc_id, |state| {
@@ -396,8 +222,12 @@ fn replace_input_selection(
     delete_dir: Option<i8>,
 ) -> EcmaResult<bool> {
     let Some((old_val, editable)) = with_doc_dom(vm, h.doc_id, |state| {
-        is_text_control_slot(&state.dom, h.slot, h.generation)
-            .then(|| (node_value_string(&state.dom, h), is_editable_text_control(&state.dom, h)))
+        is_text_control_slot(&state.dom, h.slot, h.generation).then(|| {
+            (
+                node_value_string(&state.dom, h),
+                is_editable_text_control(&state.dom, h),
+            )
+        })
     })?
     else {
         return Ok(false);
@@ -474,7 +304,9 @@ fn exec_dom_insert_text(vm: &mut Vm, text: &str) -> EcmaResult<bool> {
             state.dom_mutated = true;
             return Some((h.clone(), clamped.saturating_add(utf16_len(text))));
         }
-        let text_slot = state.dom.alloc_slot(NodeKind::Text(text.to_owned()), Vec::new());
+        let text_slot = state
+            .dom
+            .alloc_slot(NodeKind::Text(text.to_owned()), Vec::new());
         let insert_at = offset.min(state.dom.get(h.slot).map_or(0, |n| n.children.len()));
         insert_child_pos(&mut state.dom, h.slot, insert_at, text_slot);
         let generation = state.dom.get(text_slot).map_or(0, |n| n.generation);
@@ -666,7 +498,11 @@ fn exec_dom_delete(vm: &mut Vm, dir: i8) -> EcmaResult<bool> {
     Ok(true)
 }
 
-fn exec_select_all(vm: &mut Vm, doc_id: Option<u32>, active: Option<ElementHandle>) -> EcmaResult<bool> {
+fn exec_select_all(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    active: Option<ElementHandle>,
+) -> EcmaResult<bool> {
     if let Some(ref h) = active
         && let Some(len) = read_text_control_len(vm, h)?
     {

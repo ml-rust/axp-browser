@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::MediaEnv;
-use crate::js::doc_layout_cache::{compute_doc_layout, invalidate_doc_layout_cache};
 use crate::dom::SlabDom;
 use crate::font_face::{FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc};
+use crate::js::doc_layout_cache::{compute_doc_layout, invalidate_doc_layout_cache};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_extras::current_media_env;
 use crate::js::ecmar_rt::{

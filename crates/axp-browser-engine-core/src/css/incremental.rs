@@ -288,6 +288,8 @@ fn resolve_ancestor_context(
     (parent_props, containers)
 }
 
+type ResolvedWalkStyle = (ComputedStyle, Option<Arc<HashMap<String, String>>>);
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_slot_style_for_walk(
     dom: &SlabDom,
@@ -300,7 +302,7 @@ fn resolve_slot_style_for_walk(
     scratch: &mut CascadeScratch,
     cosmetic_parsed: &[SelectorList],
     out: &mut StyleMap,
-) -> Option<(ComputedStyle, Option<Arc<HashMap<String, String>>>)> {
+) -> Option<ResolvedWalkStyle> {
     let (mut style, own_props) = match &slot.kind {
         NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
         NodeKind::Comment(_) => return None,

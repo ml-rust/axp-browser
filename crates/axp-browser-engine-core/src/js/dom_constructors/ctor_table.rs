@@ -190,7 +190,8 @@ mod tests {
     #[test]
     fn all_78_html_element_constructors_and_media_inheritance() {
         assert_eq!(ALL_HTML_ELEMENT_CTORS.len(), 78);
-        let mut dom = parse_html_chunked("<!doctype html><html><body><div id='out'></div></body></html>");
+        let mut dom =
+            parse_html_chunked("<!doctype html><html><body><div id='out'></div></body></html>");
         let mut realm = FrameJsRealm::new(1);
         let cache = FetchCacheMap::default();
         let names_js = ALL_HTML_ELEMENT_CTORS

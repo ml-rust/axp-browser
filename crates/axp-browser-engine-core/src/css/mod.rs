@@ -26,12 +26,12 @@ pub use at_rules_ext::{
     ContainerQuery, ContainerSize, ImportRule, ScopeRule, eval_container_query,
     eval_supports_query, parse_container_prelude, parse_import_rule, parse_scope_prelude,
 };
+#[cfg(test)]
+pub(crate) use cascade::compute_styles_with_media_and_extra;
 pub use cascade::{
     compute_styles, compute_styles_with_cosmetic, compute_styles_with_media,
     compute_styles_with_state,
 };
-#[cfg(test)]
-pub(crate) use cascade::compute_styles_with_media_and_extra;
 pub use incremental::recompute_styles_incremental;
 pub(crate) use incremental::recompute_styles_incremental_with_extra;
 pub use property_registry::{

@@ -71,7 +71,9 @@ fn make_dom_point_obj(vm: &mut Vm, x: f64, y: f64, z: f64, w: f64) -> EcmaResult
             } else {
                 (x, y, z, w)
             };
-            Ok(JsValue::from_handle(make_dom_point_obj(vm, nx, ny, nz, nw)?))
+            Ok(JsValue::from_handle(make_dom_point_obj(
+                vm, nx, ny, nz, nw,
+            )?))
         }),
     )?;
     Ok(obj)
@@ -323,7 +325,10 @@ fn dom_matrix_multiply(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let b = arg(args, 0)
         .as_handle()
         .map_or(IDENTITY_MAT, |bh| read_matrix_elems(vm, bh));
-    Ok(JsValue::from_handle(make_dom_matrix_obj(vm, mul_mat(&a, &b))?))
+    Ok(JsValue::from_handle(make_dom_matrix_obj(
+        vm,
+        mul_mat(&a, &b),
+    )?))
 }
 
 fn dom_matrix_translate(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -335,7 +340,10 @@ fn dom_matrix_translate(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     t[12] = arg_f64(vm, args, 0).unwrap_or(0.0);
     t[13] = arg_f64(vm, args, 1).unwrap_or(0.0);
     t[14] = arg_f64(vm, args, 2).unwrap_or(0.0);
-    Ok(JsValue::from_handle(make_dom_matrix_obj(vm, mul_mat(&a, &t))?))
+    Ok(JsValue::from_handle(make_dom_matrix_obj(
+        vm,
+        mul_mat(&a, &t),
+    )?))
 }
 
 fn dom_matrix_scale(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -350,7 +358,10 @@ fn dom_matrix_scale(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     s[0] = sx;
     s[5] = sy;
     s[10] = sz;
-    Ok(JsValue::from_handle(make_dom_matrix_obj(vm, mul_mat(&a, &s))?))
+    Ok(JsValue::from_handle(make_dom_matrix_obj(
+        vm,
+        mul_mat(&a, &s),
+    )?))
 }
 
 fn dom_matrix_transform_point(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -369,7 +380,9 @@ fn dom_matrix_transform_point(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
         (0.0, 0.0, 0.0, 1.0)
     };
     let (nx, ny, nz, nw) = mul_mat_vec(&m, x, y, z, w);
-    Ok(JsValue::from_handle(make_dom_point_obj(vm, nx, ny, nz, nw)?))
+    Ok(JsValue::from_handle(make_dom_point_obj(
+        vm, nx, ny, nz, nw,
+    )?))
 }
 
 fn dom_matrix_inverse(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -419,7 +432,12 @@ fn make_dom_matrix_obj(vm: &mut Vm, m: [f64; 16]) -> EcmaResult<Handle> {
     define_method(vm, obj, "multiply", Box::new(dom_matrix_multiply))?;
     define_method(vm, obj, "translate", Box::new(dom_matrix_translate))?;
     define_method(vm, obj, "scale", Box::new(dom_matrix_scale))?;
-    define_method(vm, obj, "transformPoint", Box::new(dom_matrix_transform_point))?;
+    define_method(
+        vm,
+        obj,
+        "transformPoint",
+        Box::new(dom_matrix_transform_point),
+    )?;
     define_method(vm, obj, "inverse", Box::new(dom_matrix_inverse))?;
     define_method(vm, obj, "toString", Box::new(dom_matrix_to_string))?;
     Ok(obj)
@@ -578,7 +596,14 @@ fn perf_observer_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRes
 fn install_performance_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, _) = vm.create_constructor(Box::new(perf_observer_ctor))?;
     let mut types = Vec::with_capacity(6);
-    for t in ["mark", "measure", "navigation", "resource", "paint", "longtask"] {
+    for t in [
+        "mark",
+        "measure",
+        "navigation",
+        "resource",
+        "paint",
+        "longtask",
+    ] {
         types.push(js_str(vm, t)?);
     }
     let arr = alloc_array(vm, types)?;
@@ -620,8 +645,7 @@ mod tests {
 
     #[test]
     fn geometry_events_and_perf_observer() {
-        let logs = run(
-            r#"
+        let logs = run(r#"
             const m = new DOMMatrix().translate(10, 20).scale(2, 3);
             const pt = m.transformPoint(new DOMPoint(1, 2));
             console.log("pt:" + pt.x + "," + pt.y);
@@ -636,8 +660,7 @@ mod tests {
             console.log("evs:" + ce.type + ":" + ce.bubbles + ":" + comp.data + ":" + drag.dataTransfer);
             const po = new PerformanceObserver(() => {});
             console.log("po:" + PerformanceObserver.supportedEntryTypes.includes("mark") + ":" + po.takeRecords().length);
-            "#,
-        );
+            "#);
         assert_eq!(
             logs,
             vec![

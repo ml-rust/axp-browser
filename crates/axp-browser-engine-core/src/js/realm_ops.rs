@@ -10,7 +10,6 @@ use crate::css::{parse_selector_list_strict, selector_list_matches};
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 use crate::js::backend::{JsLimits, JsRunOutcome, StoragePair, WatchdogTimer};
-use crate::js::stop_timer::{is_timeout_error, with_turn_stop};
 use crate::js::dom_bridge::{DomBridgeState, FetchCacheMap, dispatch_lifecycle_event, with_bridge};
 use crate::js::ecmar_rt::rejected_promise_reason;
 use crate::js::events::dispatch_event_with_key;
@@ -20,6 +19,7 @@ use crate::js::modules::evaluate_module_source_with_loader;
 use crate::js::observer::drain_mutation_observers;
 use crate::js::realm::FrameJsRealm;
 use crate::js::runtime::drain_all_microtasks_watched;
+use crate::js::stop_timer::{is_timeout_error, with_turn_stop};
 use crate::js::web_apis::{
     dispatch_document_load_event, drain_due_timers, find_first_matching, next_timer_due_ms,
     pending_timer_count,

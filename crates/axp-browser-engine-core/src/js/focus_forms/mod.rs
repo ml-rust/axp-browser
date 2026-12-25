@@ -9,6 +9,7 @@ mod forms;
 mod geometry_events;
 mod html_forms;
 mod html_tables;
+mod input_selection;
 mod interaction;
 mod intersection;
 mod node_iterator;
@@ -21,16 +22,16 @@ pub(crate) use dom_tools::document_create_tree_walker;
 pub(crate) use editing::{
     document_exec_command, document_query_command_enabled, document_query_command_supported,
 };
-pub(crate) use interaction::{
-    doc_caret_position_from_point, doc_caret_range_from_point, doc_exit_fullscreen,
-    doc_get_fullscreen_element,
-};
 #[cfg(test)]
 pub(crate) use focus::focus_active_count;
 pub(crate) use focus::{evict_doc_focus, evict_doc_selection};
 pub(crate) use forms::evict_doc_form_control_state;
 #[cfg(test)]
 pub(crate) use forms::form_control_state_counts;
+pub(crate) use interaction::{
+    doc_caret_position_from_point, doc_caret_range_from_point, doc_exit_fullscreen,
+    doc_get_fullscreen_element,
+};
 pub(crate) use node_iterator::document_create_node_iterator;
 pub(crate) use range_ops::{
     install_range_constants, range_clone_contents, range_clone_range, range_collapse,

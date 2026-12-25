@@ -344,7 +344,13 @@ fn finish_animation(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
                 } else {
                     None
                 };
-                (st.reg_id, st.resolve, should_settle, st.target.clone(), styles)
+                (
+                    st.reg_id,
+                    st.resolve,
+                    should_settle,
+                    st.target.clone(),
+                    styles,
+                )
             }
             None => return Ok(()),
         };
@@ -418,7 +424,17 @@ fn schedule_finish_timer(vm: &mut Vm, reg_id: u64, delay_ms: u64, doc_id: Option
     );
 }
 
-fn attach_animation_props(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
+fn parse_opt_finite(vm: &mut Vm, args: &[JsValue]) -> Option<f64> {
+    let val = arg(args, 0);
+    if val.is_nullish() {
+        None
+    } else {
+        let n = vm.to_number(val);
+        n.is_finite().then_some(n)
+    }
+}
+
+fn attach_animation_timing_props(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
     define_accessor(
         vm,
         anim,
@@ -441,13 +457,7 @@ fn attach_animation_props(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
                 .map_or_else(js_null, js_num))
         })),
         Some(Box::new(|vm, this, args| {
-            let val = arg(args, 0);
-            let next = if val.is_nullish() {
-                None
-            } else {
-                let n = vm.to_number(val);
-                n.is_finite().then_some(n)
-            };
+            let next = parse_opt_finite(vm, args);
             if let Some(st) = get_this_data_mut::<AnimationState>(vm, this) {
                 st.current_time = next;
             }
@@ -464,13 +474,7 @@ fn attach_animation_props(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
                 .map_or_else(js_null, js_num))
         })),
         Some(Box::new(|vm, this, args| {
-            let val = arg(args, 0);
-            let next = if val.is_nullish() {
-                None
-            } else {
-                let n = vm.to_number(val);
-                n.is_finite().then_some(n)
-            };
+            let next = parse_opt_finite(vm, args);
             if let Some(st) = get_this_data_mut::<AnimationState>(vm, this) {
                 st.start_time = next;
             }
@@ -495,6 +499,36 @@ fn attach_animation_props(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
             Ok(js_undef())
         })),
     )?;
+    Ok(())
+}
+
+fn attach_animation_handler_prop(
+    vm: &mut Vm,
+    anim: Handle,
+    name: &str,
+    get_field: fn(&AnimationState) -> JsValue,
+    set_field: fn(&mut AnimationState, JsValue),
+) -> EcmaResult<()> {
+    define_accessor(
+        vm,
+        anim,
+        name,
+        Some(Box::new(move |vm, this, _| {
+            Ok(get_this_data::<AnimationState>(vm, this).map_or_else(js_null, get_field))
+        })),
+        Some(Box::new(move |vm, this, args| {
+            let v = arg(args, 0);
+            let handler = if is_callable(vm, v) { v } else { js_null() };
+            if let Some(st) = get_this_data_mut::<AnimationState>(vm, this) {
+                set_field(st, handler);
+            }
+            Ok(js_undef())
+        })),
+    )
+}
+
+fn attach_animation_props(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
+    attach_animation_timing_props(vm, anim)?;
     define_accessor(
         vm,
         anim,
@@ -531,54 +565,9 @@ fn attach_animation_props(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
         })),
         None,
     )?;
-    define_accessor(
-        vm,
-        anim,
-        "onfinish",
-        Some(Box::new(|vm, this, _| {
-            Ok(get_this_data::<AnimationState>(vm, this).map_or_else(js_null, |st| st.onfinish))
-        })),
-        Some(Box::new(|vm, this, args| {
-            let v = arg(args, 0);
-            let handler = if is_callable(vm, v) { v } else { js_null() };
-            if let Some(st) = get_this_data_mut::<AnimationState>(vm, this) {
-                st.onfinish = handler;
-            }
-            Ok(js_undef())
-        })),
-    )?;
-    define_accessor(
-        vm,
-        anim,
-        "oncancel",
-        Some(Box::new(|vm, this, _| {
-            Ok(get_this_data::<AnimationState>(vm, this).map_or_else(js_null, |st| st.oncancel))
-        })),
-        Some(Box::new(|vm, this, args| {
-            let v = arg(args, 0);
-            let handler = if is_callable(vm, v) { v } else { js_null() };
-            if let Some(st) = get_this_data_mut::<AnimationState>(vm, this) {
-                st.oncancel = handler;
-            }
-            Ok(js_undef())
-        })),
-    )?;
-    define_accessor(
-        vm,
-        anim,
-        "onremove",
-        Some(Box::new(|vm, this, _| {
-            Ok(get_this_data::<AnimationState>(vm, this).map_or_else(js_null, |st| st.onremove))
-        })),
-        Some(Box::new(|vm, this, args| {
-            let v = arg(args, 0);
-            let handler = if is_callable(vm, v) { v } else { js_null() };
-            if let Some(st) = get_this_data_mut::<AnimationState>(vm, this) {
-                st.onremove = handler;
-            }
-            Ok(js_undef())
-        })),
-    )?;
+    attach_animation_handler_prop(vm, anim, "onfinish", |s| s.onfinish, |s, v| s.onfinish = v)?;
+    attach_animation_handler_prop(vm, anim, "oncancel", |s| s.oncancel, |s, v| s.oncancel = v)?;
+    attach_animation_handler_prop(vm, anim, "onremove", |s| s.onremove, |s, v| s.onremove = v)?;
     Ok(())
 }
 
@@ -675,7 +664,12 @@ fn attach_animation_methods(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
             Ok(js_undef())
         }),
     )?;
-    define_method(vm, anim, "persist", Box::new(|_vm, _this, _| Ok(js_undef())))?;
+    define_method(
+        vm,
+        anim,
+        "persist",
+        Box::new(|_vm, _this, _| Ok(js_undef())),
+    )?;
     attach_animation_event_target(vm, anim)?;
     Ok(())
 }
@@ -737,11 +731,7 @@ fn attach_animation_event_target(vm: &mut Vm, anim: Handle) -> EcmaResult<()> {
 }
 
 /// Implementation of `Element.prototype.animate(keyframes, options)`.
-pub(crate) fn element_animate(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
+pub(crate) fn element_animate(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = require_live_handle(vm, this)?;
     let final_styles = parse_keyframes(vm, arg(args, 0));
     let opts = parse_options(vm, arg(args, 1));

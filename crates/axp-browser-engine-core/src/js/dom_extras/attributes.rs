@@ -78,7 +78,8 @@ fn build_named_node_map(
         named_node_map_remove_named_item,
     )?;
 
-    let handler = install_host_data_object(vm, vm.object_proto(), NamedNodeMapData { owner, owner_val })?;
+    let handler =
+        install_host_data_object(vm, vm.object_proto(), NamedNodeMapData { owner, owner_val })?;
     define_stateless_method(vm, handler, "get", named_node_map_proxy_get)?;
     define_stateless_method(vm, handler, "has", named_node_map_proxy_has)?;
     define_stateless_method(
@@ -169,11 +170,7 @@ fn make_configurable_data_desc(
     Ok(JsValue::from_handle(desc))
 }
 
-fn named_node_map_proxy_get(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
+fn named_node_map_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (owner, owner_val) = match get_this_data::<NamedNodeMapData>(vm, this) {
         Some(data) => (data.owner.clone(), data.owner_val),
         None => return Ok(js_undef()),
@@ -201,11 +198,7 @@ fn named_node_map_proxy_get(
     vm.get_property(target, &key)
 }
 
-fn named_node_map_proxy_has(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
+fn named_node_map_proxy_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(data) = get_this_data::<NamedNodeMapData>(vm, this) else {
         return Ok(js_bool(false));
     };

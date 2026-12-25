@@ -12,8 +12,9 @@ use super::realm_turn::{drain_queues, run_turn_no_timers, run_turn_with_watchdog
 use crate::dom::SlabDom;
 use crate::engine::EngineFrameTree;
 use crate::error::CoreEngineError;
-use crate::js::backend::{FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer};
-use crate::js::stop_timer::with_turn_stop;
+use crate::js::backend::{
+    FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer,
+};
 use crate::js::dom_bridge::{DomBridgeState, FetchCacheMap, dispatch_lifecycle_event};
 use crate::js::element::ElementHandle;
 use crate::js::events::dispatch_event_with_key;
@@ -22,6 +23,7 @@ use crate::js::modules::{ImportMap, ImportMapModuleLoader, ModuleFetchResponse, 
 use crate::js::runtime::{
     collect_script_items, drain_all_microtasks_watched, execute_script_items,
 };
+use crate::js::stop_timer::with_turn_stop;
 use crate::js::web_apis::{dispatch_document_load_event, has_body_onload_attr};
 
 /// Lazy persistent JavaScript realm bound to a single frame `document_epoch`.

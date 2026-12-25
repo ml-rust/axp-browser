@@ -149,7 +149,14 @@ pub(super) fn compute_doc_layout<R>(
         );
         let layout = Arc::new(compute_layout(&state.dom, &styles, vp));
         let out = f(&state.dom, &layout);
-        Some((DocLayoutEntry { key, styles, layout }, out))
+        Some((
+            DocLayoutEntry {
+                key,
+                styles,
+                layout,
+            },
+            out,
+        ))
     });
     match hit_or_miss {
         Ok(Some((entry, out))) => {

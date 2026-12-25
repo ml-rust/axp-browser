@@ -1062,9 +1062,8 @@ mod tests {
 
     #[test]
     fn live_named_node_map_updates_on_mutations_and_remove_attribute_node() {
-        let mut dom = parse_html_chunked(
-            r#"<!doctype html><html><body><div id="out"></div></body></html>"#,
-        );
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
         let mut realm = FrameJsRealm::new(1);
         let cache = crate::js::FetchCacheMap::default();
         realm

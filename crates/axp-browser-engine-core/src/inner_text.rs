@@ -263,8 +263,12 @@ impl InnerTextWriter {
             return;
         }
         self.pending_sep = match self.pending_sep {
-            PendingSep::RequiredNewlines(existing) => PendingSep::RequiredNewlines(existing.max(count)),
-            PendingSep::None | PendingSep::Space | PendingSep::Tab => PendingSep::RequiredNewlines(count),
+            PendingSep::RequiredNewlines(existing) => {
+                PendingSep::RequiredNewlines(existing.max(count))
+            }
+            PendingSep::None | PendingSep::Space | PendingSep::Tab => {
+                PendingSep::RequiredNewlines(count)
+            }
         };
     }
 
@@ -522,16 +526,8 @@ mod tests {
             "<h1>Title</h1><p>one<br>two</p>",
             "Title\n\none\ntwo",
         ),
-        (
-            "para_then_div",
-            "<p>Para</p><div>Div</div>",
-            "Para\n\nDiv",
-        ),
-        (
-            "div_then_para",
-            "<div>Div</div><p>Para</p>",
-            "Div\n\nPara",
-        ),
+        ("para_then_div", "<p>Para</p><div>Div</div>", "Para\n\nDiv"),
+        ("div_then_para", "<div>Div</div><p>Para</p>", "Div\n\nPara"),
         (
             "br_single_and_double",
             "<div>a<br>b<br><br>c</div>",

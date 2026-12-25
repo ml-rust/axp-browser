@@ -11,8 +11,8 @@ use crate::js::dom_extras::{
     document_close, document_create_document, document_create_document_type,
     document_create_element_ns, document_create_html_document, document_element_from_point,
     document_get_document_element, document_get_elements_by_class_name,
-    document_get_elements_by_name, document_get_elements_by_tag_name, document_get_head, document_get_title, document_open,
-    document_set_title, document_write, document_writeln,
+    document_get_elements_by_name, document_get_elements_by_tag_name, document_get_head,
+    document_get_title, document_open, document_set_title, document_write, document_writeln,
 };
 use crate::js::ecmar_rt::{
     alloc_object, arg, define_accessor, define_method, define_readonly_prop,
@@ -123,7 +123,10 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         ("domain", document_get_domain),
         ("referrer", document_get_referrer),
         ("currentScript", document_get_current_script),
-        ("fullscreenElement", crate::js::focus_forms::doc_get_fullscreen_element),
+        (
+            "fullscreenElement",
+            crate::js::focus_forms::doc_get_fullscreen_element,
+        ),
     ] {
         define_accessor(vm, doc_obj, name, Some(Box::new(getter)), None)?;
     }
@@ -179,7 +182,10 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("createTreeWalker", document_create_tree_walker),
         ("createNodeIterator", ff::document_create_node_iterator),
         ("getSelection", document_get_selection),
-        ("queryCommandSupported", ff::document_query_command_supported),
+        (
+            "queryCommandSupported",
+            ff::document_query_command_supported,
+        ),
         ("queryCommandEnabled", ff::document_query_command_enabled),
         ("execCommand", ff::document_exec_command),
         ("exitFullscreen", ff::doc_exit_fullscreen),

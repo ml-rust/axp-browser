@@ -7,8 +7,7 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::backend::JsFetchResponse;
 use crate::js::ecmar_rt::{
-    arg, arg_str, define_method, get_prop, get_vm_data, pin_internal_gc_root, set_prop,
-    set_vm_data,
+    arg, arg_str, define_method, get_prop, get_vm_data, pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object};
 
