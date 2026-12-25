@@ -56,6 +56,7 @@ pub(crate) enum PseudoClass {
     Not(Vec<Selector>),
     Has(Vec<RelativeSelector>),
     Root,
+    Scope,
     FirstChild,
     LastChild,
     OnlyChild,
@@ -104,7 +105,7 @@ pub(crate) struct Selector {
 /// Parse a comma-separated CSS selector list, skipping invalid entries.
 #[cfg(test)]
 use super::selector_match::matches_selector_str;
-pub(crate) use super::selector_match::selector_list_matches;
+pub(crate) use super::selector_match::{selector_list_matches, selector_list_matches_with_scope};
 
 pub(crate) fn parse_selector_list(src: &str) -> SelectorList {
     let mut selectors = Vec::new();
@@ -409,6 +410,7 @@ fn parse_pseudo_selector(
 fn parse_simple_pseudo(name: &str, current: &mut CompoundSelector) -> Option<(u32, u32, u32)> {
     let pseudo = match name {
         "root" => PseudoClass::Root,
+        "scope" => PseudoClass::Scope,
         "first-child" => PseudoClass::FirstChild,
         "last-child" => PseudoClass::LastChild,
         "only-child" => PseudoClass::OnlyChild,

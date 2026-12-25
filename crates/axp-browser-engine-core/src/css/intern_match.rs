@@ -279,7 +279,7 @@ fn simple_pseudo_matches(
     state: &InteractionState,
 ) -> bool {
     match pseudo {
-        InternedPseudoClass::Root => {
+        InternedPseudoClass::Root | InternedPseudoClass::Scope => {
             matches!(slot.kind, NodeKind::Element { .. })
                 && slot.parent != NO_NODE
                 && dom

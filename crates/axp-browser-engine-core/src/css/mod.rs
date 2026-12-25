@@ -41,6 +41,7 @@ pub use property_registry::{
 };
 pub(crate) use selector::{
     Selector, SelectorList, parse_selector_list_strict, selector_list_matches,
+    selector_list_matches_with_scope,
 };
 pub use single_style::{CompiledStylesheet, compute_single_element_style};
 pub use style_map::StyleMap;

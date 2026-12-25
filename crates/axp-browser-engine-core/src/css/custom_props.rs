@@ -69,21 +69,6 @@ impl CustomPropScope {
         }
         out
     }
-
-    /// Collect all keys that currently have an effective (non-shadowed) value
-    /// in this scope or any ancestor.
-    pub(crate) fn for_each_effective_key(&self, mut f: impl FnMut(&str)) {
-        let mut seen: FxHashMap<&str, ()> = FxHashMap::default();
-        let mut current = Some(self);
-        while let Some(scope) = current {
-            for (k, v) in &scope.own {
-                if seen.insert(k.as_ref(), ()).is_none() && v.is_some() {
-                    f(k.as_ref());
-                }
-            }
-            current = scope.parent.as_deref();
-        }
-    }
 }
 
 /// Return `true` if `value` contains an ASCII case-insensitive `var(` call.

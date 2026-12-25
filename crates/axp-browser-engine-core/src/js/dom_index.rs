@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::css::{Selector, SelectorList, selector_list_matches};
+use crate::css::{Selector, SelectorList, selector_list_matches_with_scope};
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::js::element::ElementHandle;
 
@@ -354,7 +354,7 @@ pub(crate) fn query_list_indexed(
         {
             continue;
         }
-        if selector_list_matches(dom, slot_idx, list)
+        if selector_list_matches_with_scope(dom, slot_idx, list, root_slot)
             && let Some(handle) = slot_to_handle(dom, slot_idx, doc_id)
         {
             results.push(handle);

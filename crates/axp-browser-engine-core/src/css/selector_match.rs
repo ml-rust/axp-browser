@@ -14,26 +14,31 @@ const MAX_MATCH_STEPS: usize = 4_096;
 
 /// Return `true` if `slot_idx` matches any selector in `list`.
 pub(crate) fn selector_list_matches(dom: &SlabDom, slot_idx: u32, list: &SelectorList) -> bool {
-    list.selectors
-        .iter()
-        .any(|sel| selector_matches_slot(dom, slot_idx, sel))
+    selector_list_matches_with_scope(dom, slot_idx, list, None)
 }
 
-/// Return `true` if `slot_idx` matches a single complex `selector`.
-pub(crate) fn selector_matches_slot(dom: &SlabDom, slot_idx: u32, selector: &Selector) -> bool {
-    let state = InteractionState::default();
-    selector_matches_slot_with_state(dom, slot_idx, selector, &state)
-}
-
-/// Return `true` if `slot_idx` matches `selector` under `state`.
-pub(crate) fn selector_matches_slot_with_state(
+/// Return `true` if `slot_idx` matches any selector in `list` with `:scope` bound to `scope_slot`.
+///
+/// When `scope_slot` is `None`, `:scope` falls back to matching the document `:root` element.
+pub(crate) fn selector_list_matches_with_scope(
     dom: &SlabDom,
     slot_idx: u32,
-    selector: &Selector,
-    state: &InteractionState,
+    list: &SelectorList,
+    scope_slot: Option<u32>,
 ) -> bool {
-    let mut remaining_steps = MAX_MATCH_STEPS;
-    selector_matches_at_depth(dom, slot_idx, selector, state, 0, &mut remaining_steps)
+    let state = InteractionState::default();
+    list.selectors.iter().any(|sel| {
+        let mut remaining_steps = MAX_MATCH_STEPS;
+        selector_matches_at_depth(
+            dom,
+            slot_idx,
+            sel,
+            &state,
+            scope_slot,
+            0,
+            &mut remaining_steps,
+        )
+    })
 }
 
 /// Parse `selector` and test whether `slot_idx` matches it.
@@ -60,6 +65,7 @@ fn selector_matches_at_depth(
     slot_idx: u32,
     selector: &Selector,
     state: &InteractionState,
+    scope_slot: Option<u32>,
     depth: usize,
     remaining_steps: &mut usize,
 ) -> bool {
@@ -69,15 +75,23 @@ fn selector_matches_at_depth(
     let Some(slot) = dom.get(slot_idx) else {
         return false;
     };
-    compound_matches(dom, slot, &selector.subject, state, depth, remaining_steps)
-        && match_links(
-            dom,
-            slot_idx,
-            &selector.links,
-            state,
-            depth,
-            remaining_steps,
-        )
+    compound_matches(
+        dom,
+        slot,
+        &selector.subject,
+        state,
+        scope_slot,
+        depth,
+        remaining_steps,
+    ) && match_links(
+        dom,
+        slot_idx,
+        &selector.links,
+        state,
+        scope_slot,
+        depth,
+        remaining_steps,
+    )
 }
 
 fn match_links(
@@ -85,6 +99,7 @@ fn match_links(
     current_slot: u32,
     links: &[(Combinator, CompoundSelector)],
     state: &InteractionState,
+    scope_slot: Option<u32>,
     depth: usize,
     remaining_steps: &mut usize,
 ) -> bool {
@@ -103,8 +118,23 @@ fn match_links(
             return false;
         };
         return dom.get(adj_idx).is_some_and(|adj_slot| {
-            compound_matches(dom, adj_slot, compound, state, depth, remaining_steps)
-                && match_links(dom, adj_idx, rest, state, depth, remaining_steps)
+            compound_matches(
+                dom,
+                adj_slot,
+                compound,
+                state,
+                scope_slot,
+                depth,
+                remaining_steps,
+            ) && match_links(
+                dom,
+                adj_idx,
+                rest,
+                state,
+                scope_slot,
+                depth,
+                remaining_steps,
+            )
         });
     }
     let mut cur = step_fn(dom, current_slot);
@@ -115,9 +145,23 @@ fn match_links(
         let Some(cur_slot) = dom.get(cur_idx) else {
             return false;
         };
-        if compound_matches(dom, cur_slot, compound, state, depth, remaining_steps)
-            && match_links(dom, cur_idx, rest, state, depth, remaining_steps)
-        {
+        if compound_matches(
+            dom,
+            cur_slot,
+            compound,
+            state,
+            scope_slot,
+            depth,
+            remaining_steps,
+        ) && match_links(
+            dom,
+            cur_idx,
+            rest,
+            state,
+            scope_slot,
+            depth,
+            remaining_steps,
+        ) {
             return true;
         }
         cur = step_fn(dom, cur_idx);
@@ -159,6 +203,7 @@ fn compound_matches(
     slot: &NodeSlot,
     compound: &CompoundSelector,
     state: &InteractionState,
+    scope_slot: Option<u32>,
     depth: usize,
     remaining_steps: &mut usize,
 ) -> bool {
@@ -192,7 +237,7 @@ fn compound_matches(
         }
     }
     for pseudo in &compound.pseudos {
-        if !pseudo_matches(dom, slot, pseudo, state, depth, remaining_steps) {
+        if !pseudo_matches(dom, slot, pseudo, state, scope_slot, depth, remaining_steps) {
             return false;
         }
     }
@@ -290,18 +335,43 @@ fn pseudo_matches(
     slot: &NodeSlot,
     pseudo: &PseudoClass,
     state: &InteractionState,
+    scope_slot: Option<u32>,
     depth: usize,
     remaining_steps: &mut usize,
 ) -> bool {
     match pseudo {
         PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|sel| {
-            selector_matches_at_depth(dom, slot.slot_index, sel, state, depth + 1, remaining_steps)
+            selector_matches_at_depth(
+                dom,
+                slot.slot_index,
+                sel,
+                state,
+                scope_slot,
+                depth + 1,
+                remaining_steps,
+            )
         }),
         PseudoClass::Not(list) => !list.iter().any(|sel| {
-            selector_matches_at_depth(dom, slot.slot_index, sel, state, depth + 1, remaining_steps)
+            selector_matches_at_depth(
+                dom,
+                slot.slot_index,
+                sel,
+                state,
+                scope_slot,
+                depth + 1,
+                remaining_steps,
+            )
         }),
         PseudoClass::Has(rel_list) => rel_list.iter().any(|rel| {
-            matches_has_relative(dom, slot.slot_index, rel, state, depth + 1, remaining_steps)
+            matches_has_relative(
+                dom,
+                slot.slot_index,
+                rel,
+                state,
+                scope_slot,
+                depth + 1,
+                remaining_steps,
+            )
         }),
         PseudoClass::Root => {
             matches!(slot.kind, NodeKind::Element { .. })
@@ -310,6 +380,16 @@ fn pseudo_matches(
                     .get(slot.parent)
                     .is_some_and(|p| matches!(p.kind, NodeKind::Document))
         }
+        PseudoClass::Scope => match scope_slot {
+            Some(scope) => slot.slot_index == scope,
+            None => {
+                matches!(slot.kind, NodeKind::Element { .. })
+                    && slot.parent != NO_NODE
+                    && dom
+                        .get(slot.parent)
+                        .is_some_and(|p| matches!(p.kind, NodeKind::Document))
+            }
+        },
         PseudoClass::FirstChild => {
             has_parent_element_or_shadow_root(dom, slot)
                 && prev_element_sibling(dom, slot.slot_index).is_none()
@@ -518,6 +598,7 @@ fn matches_has_relative(
     anchor_slot: u32,
     rel: &RelativeSelector,
     state: &InteractionState,
+    scope_slot: Option<u32>,
     depth: usize,
     remaining_steps: &mut usize,
 ) -> bool {
@@ -536,6 +617,7 @@ fn matches_has_relative(
                     child_idx,
                     &rel.selector,
                     state,
+                    scope_slot,
                     depth,
                     remaining_steps,
                 )
@@ -545,11 +627,20 @@ fn matches_has_relative(
             anchor_slot,
             &rel.selector,
             state,
+            scope_slot,
             depth,
             remaining_steps,
         ),
         Combinator::NextSibling => next_element_sibling(dom, anchor_slot).is_some_and(|sib| {
-            selector_matches_at_depth(dom, sib, &rel.selector, state, depth, remaining_steps)
+            selector_matches_at_depth(
+                dom,
+                sib,
+                &rel.selector,
+                state,
+                scope_slot,
+                depth,
+                remaining_steps,
+            )
         }),
         Combinator::SubsequentSibling => {
             let mut cur = next_element_sibling(dom, anchor_slot);
@@ -557,8 +648,15 @@ fn matches_has_relative(
                 if !take_step(remaining_steps) {
                     return false;
                 }
-                if selector_matches_at_depth(dom, sib, &rel.selector, state, depth, remaining_steps)
-                {
+                if selector_matches_at_depth(
+                    dom,
+                    sib,
+                    &rel.selector,
+                    state,
+                    scope_slot,
+                    depth,
+                    remaining_steps,
+                ) {
                     return true;
                 }
                 cur = next_element_sibling(dom, sib);
@@ -573,6 +671,7 @@ fn has_descendant_match(
     parent_slot: u32,
     selector: &Selector,
     state: &InteractionState,
+    scope_slot: Option<u32>,
     depth: usize,
     remaining_steps: &mut usize,
 ) -> bool {
@@ -588,7 +687,15 @@ fn has_descendant_match(
             continue;
         };
         if matches!(slot.kind, NodeKind::Element { .. })
-            && selector_matches_at_depth(dom, cur, selector, state, depth, remaining_steps)
+            && selector_matches_at_depth(
+                dom,
+                cur,
+                selector,
+                state,
+                scope_slot,
+                depth,
+                remaining_steps,
+            )
         {
             return true;
         }
@@ -696,5 +803,66 @@ mod tests {
         assert!(!check("txt"));
         assert!(check("op_on"));
         assert!(!check("op_off"));
+    }
+
+    #[test]
+    fn scope_pseudo_matches_scoping_root_and_direct_children() {
+        let dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+                <div id="region">
+                    <div id="direct" data-region-item="a"></div>
+                    <div id="wrap"><div id="nested" data-region-item="b"></div></div>
+                </div>
+            </body></html>"#,
+        );
+        let slot_of = |id: &str| {
+            dom.iter_slots()
+                .find(|s| s.attr("id") == Some(id))
+                .expect("element present")
+                .slot_index
+        };
+        let region = slot_of("region");
+        let direct = slot_of("direct");
+        let nested = slot_of("nested");
+        let html = dom
+            .iter_slots()
+            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("html")))
+            .expect("html root")
+            .slot_index;
+
+        let scope_only = parse_selector_list_strict(":scope").expect("parse :scope");
+        assert!(selector_list_matches_with_scope(
+            &dom,
+            region,
+            &scope_only,
+            Some(region)
+        ));
+        assert!(!selector_list_matches_with_scope(
+            &dom,
+            direct,
+            &scope_only,
+            Some(region)
+        ));
+        assert!(selector_list_matches_with_scope(
+            &dom,
+            html,
+            &scope_only,
+            None
+        ));
+
+        let direct_item = parse_selector_list_strict(":scope > [data-region-item]")
+            .expect("parse :scope > [data-region-item]");
+        assert!(selector_list_matches_with_scope(
+            &dom,
+            direct,
+            &direct_item,
+            Some(region)
+        ));
+        assert!(!selector_list_matches_with_scope(
+            &dom,
+            nested,
+            &direct_item,
+            Some(region)
+        ));
     }
 }

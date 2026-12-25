@@ -637,31 +637,25 @@ fn apply_registry_custom_props(
     own: &mut Option<FxHashMap<Arc<str>, Option<Arc<str>>>>,
 ) {
     if let Some(parent) = parent_scope {
-        let mut non_inherited: Vec<String> = Vec::new();
-        parent.for_each_effective_key(|k| {
-            if registry.get(k).is_some_and(|def| !def.inherits)
-                && own.as_ref().is_none_or(|m| !m.contains_key(k))
-            {
-                non_inherited.push(k.to_owned());
+        for (name, init) in registry.non_inherited() {
+            if own.as_ref().is_some_and(|m| m.contains_key(name.as_ref())) {
+                continue;
             }
-        });
-        for key in non_inherited {
-            let init = registry
-                .get(&key)
-                .and_then(|def| def.initial_value.as_deref().map(Arc::from));
-            own.get_or_insert_with(FxHashMap::default)
-                .insert(Arc::from(key), init);
+            let Some(parent_val) = parent.get(name.as_ref()) else {
+                continue;
+            };
+            if init.as_deref() != Some(parent_val) {
+                own.get_or_insert_with(FxHashMap::default)
+                    .insert(Arc::clone(name), init.clone());
+            }
         }
     }
-    for (name, def) in registry.iter() {
-        if def.initial_value.is_some()
-            && own.as_ref().is_none_or(|m| !m.contains_key(name.as_str()))
-            && parent_scope.and_then(|p| p.get(name)).is_none()
+    for (name, init) in registry.with_initial() {
+        if own.as_ref().is_none_or(|m| !m.contains_key(name.as_ref()))
+            && parent_scope.and_then(|p| p.get(name.as_ref())).is_none()
         {
-            own.get_or_insert_with(FxHashMap::default).insert(
-                Arc::from(name.as_str()),
-                def.initial_value.as_deref().map(Arc::from),
-            );
+            own.get_or_insert_with(FxHashMap::default)
+                .insert(Arc::clone(name), Some(Arc::clone(init)));
         }
     }
 }

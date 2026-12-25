@@ -196,6 +196,7 @@ pub(super) enum InternedPseudoClass {
     Not(Vec<InternedSelector>),
     Has(Vec<InternedRelativeSelector>),
     Root,
+    Scope,
     FirstChild,
     LastChild,
     OnlyChild,
@@ -311,6 +312,7 @@ fn compile_pseudo(
             InternedPseudoClass::Has(compiled)
         }
         PseudoClass::Root => InternedPseudoClass::Root,
+        PseudoClass::Scope => InternedPseudoClass::Scope,
         PseudoClass::FirstChild => {
             flags.has_structural_pseudo = true;
             InternedPseudoClass::FirstChild

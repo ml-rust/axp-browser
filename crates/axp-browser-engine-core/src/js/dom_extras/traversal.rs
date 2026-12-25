@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::css::selector_list_matches;
+use crate::css::selector_list_matches_with_scope;
 use crate::dom::{NO_NODE, NodeKind, NodeSlot};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_index::{
@@ -595,7 +595,12 @@ fn query_selector_handles(
         try_descendants_list_indexed(st, handle.slot, handle.doc_id, &list, limit).unwrap_or_else(
             || {
                 find_descendants(&st.dom, handle.slot, handle.doc_id, limit, |slot| {
-                    selector_list_matches(&st.dom, slot.slot_index, &list)
+                    selector_list_matches_with_scope(
+                        &st.dom,
+                        slot.slot_index,
+                        &list,
+                        Some(handle.slot),
+                    )
                 })
             },
         )
@@ -763,4 +768,56 @@ pub(super) fn el_replace_children(
         cleanup_removed_iframes(vm, parent_doc_id, &removed_iframes);
     }
     Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn query_selector_all_supports_scope_direct_child_and_matches() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+                <div id="region">
+                    <div id="d1" data-region-item="first"></div>
+                    <div id="wrap"><div id="d2" data-region-item="nested"></div></div>
+                    <div id="d3" data-region-item="second"></div>
+                </div>
+                <div id="out"></div>
+            </body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var region = document.getElementById("region");
+                var items = [...region.querySelectorAll(":scope > [data-region-item]")].map(function(el) {
+                    return el.dataset.regionItem;
+                });
+                var docRootScope = document.querySelector(":scope") === document.documentElement;
+                document.getElementById("out").textContent = [
+                    items.join(","),
+                    region.matches(":scope"),
+                    region.closest(":scope") === region,
+                    docRootScope,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval :scope queries");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "first,second|true|true|true"
+        );
+    }
 }
