@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ecmar::{EcmaResult, Handle, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, JsValue, PropertyAttributes, Vm};
 use url::Url;
 
 use super::reflect_table::{
@@ -211,7 +211,7 @@ fn el_get_rows(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return super::html_tables::table_get_rows(vm, this, args);
     }
     let Some(spec) = lookup_reflect_spec("rows", tag.as_deref()) else {
-        return Ok(js_undef());
+        return define_own_expando(vm, this, "rows", args);
     };
     get_by_spec(vm, &handle, spec)
 }
@@ -228,7 +228,7 @@ fn el_set_rows(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             })
     })?;
     let Some(spec) = lookup_reflect_spec("rows", tag.as_deref()) else {
-        return Ok(js_undef());
+        return define_own_expando(vm, this, "rows", args);
     };
     set_by_spec(vm, &handle, args, spec)
 }
@@ -586,6 +586,23 @@ fn read_element_tag(vm: &Vm, handle: &ElementHandle) -> EcmaResult<Option<String
     })
 }
 
+fn define_own_expando(
+    vm: &mut Vm,
+    this: JsValue,
+    prop: &str,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if let Some(obj) = this.as_handle() {
+        vm.define_property(
+            obj,
+            prop,
+            arg(args, 0),
+            PropertyAttributes::new(true, true, true),
+        )?;
+    }
+    Ok(js_undef())
+}
+
 fn install_table_accessor(vm: &mut Vm, proto: Handle, prop: &'static str) -> EcmaResult<()> {
     define_accessor(
         vm,
@@ -603,7 +620,7 @@ fn install_table_accessor(vm: &mut Vm, proto: Handle, prop: &'static str) -> Ecm
             let handle = require_live_handle(vm, this)?;
             let tag = read_element_tag(vm, &handle)?;
             let Some(spec) = lookup_reflect_spec(prop, tag.as_deref()) else {
-                return Ok(js_undef());
+                return define_own_expando(vm, this, prop, args);
             };
             set_by_spec(vm, &handle, args, spec)
         })),

@@ -209,3 +209,34 @@ fn reflected_attributes_match_chrome_table() {
         "Reflected attribute mismatches vs Chrome 159.0.8154.107:\n{mismatches}"
     );
 }
+
+#[test]
+fn non_matching_elements_preserve_expando_for_reflected_prop_names() {
+    let out = eval_on_page(
+        r#"
+        var div = document.createElement('div');
+        div.label = function(key) { return 'lbl:' + key; };
+        div.rows = 7;
+        div.download = 'keep-me';
+
+        var opt = document.createElement('option');
+        opt.label = 'Option Label';
+
+        [
+            typeof div.label,
+            div.label('feedback'),
+            div.getAttribute('label'),
+            String(div.rows),
+            div.getAttribute('rows'),
+            div.download,
+            div.getAttribute('download'),
+            opt.label,
+            opt.getAttribute('label'),
+        ].join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "function|lbl:feedback||7||keep-me||Option Label|Option Label"
+    );
+}
