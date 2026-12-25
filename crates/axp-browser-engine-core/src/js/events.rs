@@ -11,7 +11,7 @@ use crate::js::ecmar_rt::{
     type_error,
 };
 use crate::js::element::{ElementHandle, read_element_handle, require_live_handle};
-pub(crate) use crate::js::event_ctors::{document_create_event, install_event_constructors};
+pub(crate) use crate::js::event_ctors::document_create_event;
 pub(crate) use crate::js::events_dispatch::{
     dispatch_event_on_handle, dispatch_event_with_key, dispatch_event_with_options,
     element_dispatch_event,
@@ -387,6 +387,216 @@ pub(super) fn remove_listener_by_id(id: u64, vm: &mut Vm) {
     }
 }
 
+pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    crate::js::event_ctors::install_event_constructors(vm, window)?;
+    let event_proto = crate::js::event_ctors::event_base_proto(vm);
+    install_extra_event_ctor(vm, window, event_proto, "ErrorEvent", error_event_ctor)?;
+    install_extra_event_ctor(vm, window, event_proto, "MessageEvent", message_event_ctor)?;
+    Ok(())
+}
+
+fn install_extra_event_ctor(
+    vm: &mut Vm,
+    window: Handle,
+    event_proto: Option<Handle>,
+    name: &str,
+    ctor_fn: fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+) -> EcmaResult<()> {
+    let (ctor_h, proto) = vm.create_constructor(Box::new(ctor_fn))?;
+    let ctor_val = JsValue::from_handle(ctor_h);
+    let _ = crate::js::ecmar_rt::set_prop(vm, proto, "constructor", ctor_val);
+    let _ = crate::js::ecmar_rt::set_prop(vm, ctor_h, "prototype", JsValue::from_handle(proto));
+    if let Some(base) = event_proto
+        && let Some(mut obj) = vm.heap.obj_mut(proto)
+    {
+        obj.set_proto(Some(base));
+    }
+    crate::js::ecmar_rt::set_prop(vm, window, name, ctor_val)?;
+    vm.set_global(name, ctor_val);
+    Ok(())
+}
+
+fn construct_extra_event(
+    vm: &mut Vm,
+    this: JsValue,
+    ctor_name: &str,
+    args: &[JsValue],
+) -> EcmaResult<(Handle, Option<Handle>)> {
+    let event_type = crate::js::ecmar_rt::arg_str(vm, args, 0);
+    let init_handle = arg(args, 1).as_handle();
+    let (bubbles, cancelable) = match init_handle {
+        Some(obj) => (
+            get_prop(vm, obj, "bubbles").is_ok_and(|v| vm.is_truthy(v)),
+            get_prop(vm, obj, "cancelable").is_ok_and(|v| vm.is_truthy(v)),
+        ),
+        None => (false, false),
+    };
+    let proto = this
+        .as_handle()
+        .and_then(|h| vm.heap.obj(h))
+        .and_then(|o| o.proto())
+        .or_else(|| {
+            vm.get_global(ctor_name)
+                .and_then(|v| v.as_handle())
+                .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
+                .and_then(|v| v.as_handle())
+        })
+        .or_else(|| vm.object_proto());
+    let ev = crate::js::event_ctors::build_event_object_with_proto(
+        vm,
+        proto,
+        &event_type,
+        bubbles,
+        cancelable,
+        None,
+        crate::js::ecmar_rt::js_null(),
+    )?;
+    if let Some(obj) = init_handle
+        && let Some(composed) = vm.heap.get_own_property(obj, "composed", &vm.shapes)
+    {
+        crate::js::ecmar_rt::set_prop(vm, ev, "composed", composed)?;
+    }
+    Ok((ev, init_handle))
+}
+
+fn error_event_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::js::ecmar_rt::{js_null, js_num, js_str, set_prop};
+    let (ev, init) = construct_extra_event(vm, this, "ErrorEvent", args)?;
+    let empty = js_str(vm, "")?;
+    set_prop(vm, ev, "message", empty)?;
+    set_prop(vm, ev, "filename", empty)?;
+    set_prop(vm, ev, "lineno", js_num(0.0))?;
+    set_prop(vm, ev, "colno", js_num(0.0))?;
+    set_prop(vm, ev, "error", js_null())?;
+    if let Some(obj) = init {
+        for field in ["message", "filename", "lineno", "colno", "error"] {
+            if let Some(val) = vm.heap.get_own_property(obj, field, &vm.shapes) {
+                set_prop(vm, ev, field, val)?;
+            }
+        }
+    }
+    Ok(JsValue::from_handle(ev))
+}
+
+fn message_event_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::js::ecmar_rt::{alloc_array, js_null, js_str, set_prop};
+    let (ev, init) = construct_extra_event(vm, this, "MessageEvent", args)?;
+    let empty = js_str(vm, "")?;
+    let ports = alloc_array(vm, Vec::new())?;
+    set_prop(vm, ev, "data", js_null())?;
+    set_prop(vm, ev, "origin", empty)?;
+    set_prop(vm, ev, "lastEventId", empty)?;
+    set_prop(vm, ev, "source", js_null())?;
+    set_prop(vm, ev, "ports", JsValue::from_handle(ports))?;
+    if let Some(obj) = init {
+        for field in ["data", "origin", "lastEventId", "source", "ports"] {
+            if let Some(val) = vm.heap.get_own_property(obj, field, &vm.shapes) {
+                set_prop(vm, ev, field, val)?;
+            }
+        }
+    }
+    Ok(JsValue::from_handle(ev))
+}
+
+/// Implementation of `Text.prototype.splitText(offset)`.
+pub(crate) fn text_split_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::dom::{NO_NODE, NodeKind};
+    use crate::js::iframe::with_doc_dom;
+    let handle = require_live_handle(vm, this)?;
+    let offset = match args.first().copied() {
+        Some(val) => {
+            let n = vm.to_number(val);
+            if !n.is_finite() || n == 0.0 {
+                0usize
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    n.trunc().rem_euclid(4_294_967_296.0) as u32 as usize
+                }
+            }
+        }
+        None => 0usize,
+    };
+    let text = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        match &node.kind {
+            NodeKind::Text(t) | NodeKind::CDataSection(t) => Some(t.clone()),
+            _ => None,
+        }
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if offset > units.len() {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "IndexSizeError",
+            &format!(
+                "Failed to execute 'splitText' on 'Text': The offset {offset} is larger than the node's length ({}).",
+                units.len()
+            ),
+        ));
+    }
+    let head = String::from_utf16_lossy(&units[..offset]);
+    let tail = String::from_utf16_lossy(&units[offset..]);
+    let (new_handle, insert_info) = with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            match &mut node.kind {
+                NodeKind::Text(buf) | NodeKind::CDataSection(buf) => *buf = head,
+                _ => {}
+            }
+        }
+        let new_slot = state.dom.alloc_slot(NodeKind::Text(tail), Vec::new());
+        let parent = state.dom.get(handle.slot).map_or(NO_NODE, |n| n.parent);
+        let insert_idx = if parent != NO_NODE {
+            let pos = state
+                .dom
+                .get(parent)
+                .and_then(|p| p.children.iter().position(|&c| c == handle.slot));
+            let next_sib = pos.and_then(|i| {
+                state
+                    .dom
+                    .get(parent)
+                    .and_then(|p| p.children.get(i + 1).copied())
+            });
+            match next_sib {
+                Some(anchor) => {
+                    let _ = state.dom.insert_before(parent, new_slot, anchor);
+                }
+                None => state.dom.append_child(parent, new_slot),
+            }
+            pos.map(|i| (parent, i + 1))
+        } else {
+            None
+        };
+        state.dom_mutated = true;
+        let generation = state.dom.get(new_slot).map_or(0, |n| n.generation);
+        (
+            ElementHandle {
+                slot: new_slot,
+                generation,
+                doc_id: handle.doc_id,
+            },
+            insert_idx,
+        )
+    })?;
+    if let Some((parent, idx)) = insert_info {
+        crate::js::focus_forms::notify_ranges_insert(vm, handle.doc_id, parent, idx, 1);
+    }
+    crate::js::focus_forms::notify_ranges_replace_data(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        offset,
+        units.len().saturating_sub(offset),
+        0,
+    );
+    Ok(JsValue::from_handle(
+        crate::js::element::make_element_object(new_handle, vm)?,
+    ))
+}
+
 pub(crate) use crate::js::dom_extras::{
     element_get_content_editable, element_is_content_editable, element_set_content_editable,
 };
@@ -621,5 +831,31 @@ mod tests {
             text_by_id(&dom, "res"),
             "doc-cap:1:true|doc-bub:3:true|doc-cap:1:true||child:true:3"
         );
+    }
+
+    #[test]
+    fn error_event_and_message_event_constructors_inherit_event() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="res"></div></body></html>"#);
+        run_script(
+            &mut dom,
+            r#"
+            const ee = new ErrorEvent('error', { message: 'boom', filename: 'a.js', lineno: 3, colno: 7, error: 'e1' });
+            const eeDef = new ErrorEvent('error');
+            const eeOk = (ee instanceof ErrorEvent) && (ee instanceof Event) &&
+                ee.type === 'error' && ee.message === 'boom' && ee.filename === 'a.js' &&
+                ee.lineno === 3 && ee.colno === 7 && ee.error === 'e1' &&
+                eeDef.message === '' && eeDef.lineno === 0 && eeDef.colno === 0 && eeDef.error === null;
+
+            const me = new MessageEvent('message', { data: 42, origin: 'https://example.test', lastEventId: '9' });
+            const meDef = new MessageEvent('message');
+            const meOk = (me instanceof MessageEvent) && (me instanceof Event) &&
+                me.type === 'message' && me.data === 42 && me.origin === 'https://example.test' &&
+                me.lastEventId === '9' && Array.isArray(me.ports) &&
+                meDef.data === null && meDef.origin === '' && meDef.lastEventId === '' && meDef.source === null;
+
+            document.getElementById('res').textContent = [eeOk, meOk].join('|');
+        "#,
+        );
+        assert_eq!(text_by_id(&dom, "res"), "true|true");
     }
 }

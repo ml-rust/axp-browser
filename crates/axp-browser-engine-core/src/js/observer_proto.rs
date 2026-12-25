@@ -152,18 +152,22 @@ pub(crate) fn element_get_first_element_child(
     }
 }
 
-/// Getter for `el.tagName` returning uppercase ASCII tag for elements, `""` otherwise.
+/// Getter for `el.tagName` returning uppercase ASCII tag for HTML elements,
+/// exact tag for XML or namespaced elements, and `""` otherwise.
 pub(crate) fn element_get_tag_name(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let tag_name = with_live_handle(vm, this, |_state, _handle, node| match node.tag() {
-        Some(tag) if tag.contains(':') => Cow::Owned(tag.to_owned()),
-        Some(tag) => static_upper_tag(tag)
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),
-        None => Cow::Borrowed(""),
+    let tag_name = with_live_handle(vm, this, |state, handle, node| {
+        let is_xml = state.xml_docs.contains(&handle.doc_id);
+        match node.tag() {
+            Some(tag) if is_xml || tag.contains(':') => Cow::Owned(tag.to_owned()),
+            Some(tag) => static_upper_tag(tag)
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),
+            None => Cow::Borrowed(""),
+        }
     })?;
     js_str(vm, &tag_name)
 }

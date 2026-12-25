@@ -510,7 +510,7 @@ mod tests {
         );
         assert_eq!(
             got,
-            "true|5|1|prefix:localname|prefix:localname|localname|prefix|10|ROOT|true|click|true|true|true|42"
+            "true|5|1|prefix:localname|prefix:localname|localname|prefix|10|root|true|click|true|true|true|42"
         );
     }
 

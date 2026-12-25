@@ -193,6 +193,11 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
     Ok(())
 }
 
+/// Return the cached `Event.prototype` handle, if installed.
+pub(crate) fn event_base_proto(vm: &Vm) -> Option<Handle> {
+    lookup_cached_proto(vm, 0)
+}
+
 fn lookup_cached_proto(vm: &Vm, idx: usize) -> Option<Handle> {
     let root = get_vm_data::<EventProtosRoot>(vm)?;
     vm.host_data::<EventProtos>(root.0)?

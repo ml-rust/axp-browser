@@ -37,6 +37,7 @@ pub(crate) use focus::{evict_doc_focus, evict_doc_selection};
 pub(crate) use forms::evict_doc_form_control_state;
 #[cfg(test)]
 pub(crate) use forms::form_control_state_counts;
+pub(crate) use html_forms::install_document_named_access;
 pub(crate) use interaction::{
     doc_caret_position_from_point, doc_caret_range_from_point, doc_exit_fullscreen,
     doc_get_fullscreen_element,

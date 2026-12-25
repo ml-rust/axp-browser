@@ -283,38 +283,22 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 }
 
 fn attach_positional_html_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    use crate::js::dom_html_insert as hi;
     for (name, f) in [
         (
-            "appendHTML",
-            crate::js::dom_bridge_doc::node_append_html as StatelessMethodFn,
+            "setHTMLUnsafe",
+            hi::element_set_html_unsafe as StatelessMethodFn,
         ),
-        (
-            "appendHTMLUnsafe",
-            crate::js::dom_bridge_doc::node_append_html,
-        ),
-        ("prependHTML", crate::js::dom_bridge_doc::node_prepend_html),
-        (
-            "prependHTMLUnsafe",
-            crate::js::dom_bridge_doc::node_prepend_html,
-        ),
-        ("beforeHTML", crate::js::dom_bridge_doc::node_before_html),
-        (
-            "beforeHTMLUnsafe",
-            crate::js::dom_bridge_doc::node_before_html,
-        ),
-        ("afterHTML", crate::js::dom_bridge_doc::node_after_html),
-        (
-            "afterHTMLUnsafe",
-            crate::js::dom_bridge_doc::node_after_html,
-        ),
-        (
-            "replaceWithHTML",
-            crate::js::dom_bridge_doc::node_replace_with_html,
-        ),
-        (
-            "replaceWithHTMLUnsafe",
-            crate::js::dom_bridge_doc::node_replace_with_html,
-        ),
+        ("appendHTML", hi::node_append_html),
+        ("appendHTMLUnsafe", hi::node_append_html_unsafe),
+        ("prependHTML", hi::node_prepend_html),
+        ("prependHTMLUnsafe", hi::node_prepend_html_unsafe),
+        ("beforeHTML", hi::node_before_html),
+        ("beforeHTMLUnsafe", hi::node_before_html_unsafe),
+        ("afterHTML", hi::node_after_html),
+        ("afterHTMLUnsafe", hi::node_after_html_unsafe),
+        ("replaceWithHTML", hi::node_replace_with_html),
+        ("replaceWithHTMLUnsafe", hi::node_replace_with_html_unsafe),
     ] {
         define_stateless_method(vm, proto, name, f)?;
     }
@@ -1257,5 +1241,48 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "PBRFA");
+    }
+
+    #[test]
+    fn set_html_unsafe_parse_html_unsafe_and_safe_script_stripping() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><body><div id="box"></div><div id="safe"></div><div id="unsafe"></div><div id="out"></div></body>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                const box = document.getElementById('box');
+                box.setHTMLUnsafe('<script>var x=1;</script><span>ok</span>');
+                const setUnsafeOk = box.getElementsByTagName('script').length === 1 && box.textContent.indexOf('ok') !== -1;
+
+                const parsed = Document.parseHTMLUnsafe('<p id="u">hi</p><script></script>');
+                const parseUnsafeOk = (parsed instanceof Document) &&
+                    parsed.querySelector('#u').textContent === 'hi' &&
+                    parsed.getElementsByTagName('script').length === 1;
+
+                const safeEl = document.getElementById('safe');
+                safeEl.appendHTML('<script>bad()</script><b>s</b>');
+                const safeStripped = safeEl.getElementsByTagName('script').length === 0 && safeEl.textContent === 's';
+
+                const unsafeEl = document.getElementById('unsafe');
+                unsafeEl.appendHTMLUnsafe('<script>keep()</script><b>u</b>');
+                const unsafeKept = unsafeEl.getElementsByTagName('script').length === 1 && unsafeEl.textContent.indexOf('u') !== -1;
+
+                document.getElementById('out').textContent = [setUnsafeOk, parseUnsafeOk, safeStripped, unsafeKept].join('|');
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval setHTMLUnsafe/parseHTMLUnsafe/safe stripping");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true|true|true|true");
     }
 }

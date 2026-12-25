@@ -415,21 +415,24 @@ pub(super) fn el_get_node_name(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let name = with_live_handle(vm, this, |_st, _h, n| match &n.kind {
-        NodeKind::Element { tag } if tag == "#fragment" => Cow::Borrowed("#document-fragment"),
-        NodeKind::Element { tag } if tag == "#doctype" => {
-            Cow::Owned(n.attr("name").unwrap_or("").to_owned())
+    let name = with_live_handle(vm, this, |st, h, n| {
+        let is_xml = st.xml_docs.contains(&h.doc_id);
+        match &n.kind {
+            NodeKind::Element { tag } if tag == "#fragment" => Cow::Borrowed("#document-fragment"),
+            NodeKind::Element { tag } if tag == "#doctype" => {
+                Cow::Owned(n.attr("name").unwrap_or("").to_owned())
+            }
+            NodeKind::Element { tag } if is_xml || tag.contains(':') => Cow::Owned(tag.clone()),
+            NodeKind::Element { tag } => static_upper_tag(tag)
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),
+            NodeKind::Text(_) => Cow::Borrowed("#text"),
+            NodeKind::CDataSection(_) => Cow::Borrowed("#cdata-section"),
+            NodeKind::ProcessingInstruction { target, .. } => Cow::Owned(target.clone()),
+            NodeKind::Document => Cow::Borrowed("#document"),
+            NodeKind::ShadowRoot(_) => Cow::Borrowed("#document-fragment"),
+            _ => Cow::Borrowed("#comment"),
         }
-        NodeKind::Element { tag } if tag.contains(':') => Cow::Owned(tag.clone()),
-        NodeKind::Element { tag } => static_upper_tag(tag)
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),
-        NodeKind::Text(_) => Cow::Borrowed("#text"),
-        NodeKind::CDataSection(_) => Cow::Borrowed("#cdata-section"),
-        NodeKind::ProcessingInstruction { target, .. } => Cow::Owned(target.clone()),
-        NodeKind::Document => Cow::Borrowed("#document"),
-        NodeKind::ShadowRoot(_) => Cow::Borrowed("#document-fragment"),
-        _ => Cow::Borrowed("#comment"),
     })?;
     js_str(vm, &name)
 }

@@ -652,6 +652,10 @@ pub(crate) fn install_range_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> 
         ("intersectsNode", range_intersects_node),
         ("getBoundingClientRect", range_get_client_rect),
         ("getClientRects", range_get_client_rects),
+        (
+            "createContextualFragment",
+            crate::js::dom_html_insert::range_create_contextual_fragment,
+        ),
         ("toString", range_to_string),
     ];
     for &(name, method) in methods {
@@ -1058,5 +1062,23 @@ mod tests {
             got,
             "-1|-1|-1|-1|-1|-1|-1|NotSupportedError|NotSupportedError"
         );
+    }
+
+    #[test]
+    fn range_create_contextual_fragment_parses_html_into_fragment() {
+        let got = eval_out(
+            r#"<!doctype html><html><body><div id="box">hi</div><div id="out"></div></body></html>"#,
+            r#"
+            var box = document.getElementById("box");
+            var r = document.createRange();
+            r.selectNodeContents(box);
+            var frag = r.createContextualFragment("<b>one</b><span>two</span>");
+            var isFrag = (frag instanceof DocumentFragment) && frag.childNodes.length === 2;
+            var txtOk = frag.childNodes[0].textContent === "one" && frag.childNodes[1].textContent === "two";
+            box.appendChild(frag);
+            document.getElementById("out").textContent = [isFrag, txtOk, box.textContent].join("|");
+            "#,
+        );
+        assert_eq!(got, "true|true|hionetwo");
     }
 }

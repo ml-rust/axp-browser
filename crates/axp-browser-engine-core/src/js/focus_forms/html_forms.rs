@@ -6,15 +6,15 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use super::html_tables::{has_tag, make_handle};
-use crate::dom::{NO_NODE, SlabDom};
+use crate::dom::{NO_NODE, NodeSlot, SlabDom};
 use crate::js::ecmar_rt::{
     alloc_array, arg, arg_f64, arg_str, define_stateless_accessor, define_stateless_method,
-    js_null, js_str, js_undef, set_prop, type_error,
+    get_prop, js_null, js_str, js_undef, set_prop, type_error,
 };
 use crate::js::element::{
     ElementHandle, element_remove, make_element_object, read_handle_from_value, require_live_handle,
 };
-use crate::js::iframe::with_doc_dom;
+use crate::js::iframe::{with_doc_dom, with_target_dom};
 
 /// Install HTML form and control DOM APIs onto `el_proto`.
 ///
@@ -344,7 +344,11 @@ fn form_get_elements(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
             JsValue::from_handle(alloc_array(vm, group)?)
         };
         set_prop(vm, arr, &key, prop_val)?;
-        if let Some(fh) = form_handle {
+        if let Some(fh) = form_handle
+            && vm
+                .get_property(JsValue::from_handle(fh), &key)?
+                .is_undefined()
+        {
             set_prop(vm, fh, &key, prop_val)?;
         }
     }
@@ -425,6 +429,143 @@ fn element_set_hidden(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         }
     })?;
     Ok(js_undef())
+}
+
+fn is_listed_form_ctrl(node: &NodeSlot) -> bool {
+    let Some(t) = node.tag() else { return false };
+    (t.eq_ignore_ascii_case("input")
+        && !node
+            .attr("type")
+            .is_some_and(|v| v.eq_ignore_ascii_case("image")))
+        || [
+            "button", "fieldset", "object", "output", "select", "textarea",
+        ]
+        .iter()
+        .any(|k| t.eq_ignore_ascii_case(k))
+}
+
+fn sync_form_controls(vm: &mut Vm, form_obj: Handle, fh: ElementHandle) -> EcmaResult<()> {
+    let ctrls = with_target_dom(vm, fh.doc_id, |dom, _, _| {
+        let mut out = Vec::new();
+        let Some(root) = dom.get(fh.slot) else {
+            return out;
+        };
+        let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
+        while let Some(slot) = stack.pop() {
+            let Some(n) = dom.get(slot) else { continue };
+            if is_listed_form_ctrl(n) {
+                let name = n.attr("name").filter(|s| !s.is_empty()).map(str::to_owned);
+                let id = n.attr("id").filter(|s| !s.is_empty()).map(str::to_owned);
+                out.push((
+                    ElementHandle {
+                        slot,
+                        generation: n.generation,
+                        doc_id: fh.doc_id,
+                    },
+                    name,
+                    id,
+                ));
+            }
+            stack.extend(n.children.iter().rev().copied());
+        }
+        out
+    })?;
+    let mut named: HashMap<String, Vec<JsValue>> = HashMap::new();
+    let mut order = Vec::new();
+    for (ch, name, id) in ctrls {
+        let el = JsValue::from_handle(make_element_object(ch, vm)?);
+        for key in [name, id].into_iter().flatten() {
+            named
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    order.push(key);
+                    Vec::new()
+                })
+                .push(el);
+        }
+    }
+    for key in order {
+        if let Some(g) = named.remove(&key)
+            && get_prop(vm, form_obj, &key)?.is_undefined()
+        {
+            let v = if g.len() == 1 {
+                g[0]
+            } else {
+                JsValue::from_handle(alloc_array(vm, g)?)
+            };
+            set_prop(vm, form_obj, &key, v)?;
+        }
+    }
+    Ok(())
+}
+
+/// Expose named `form`/`embed`/`applet`/`img`/`object`/`iframe` elements on `document`.
+pub(crate) fn install_document_named_access(
+    vm: &mut Vm,
+    doc_obj: Handle,
+    doc_id: Option<u32>,
+) -> EcmaResult<()> {
+    let entries = with_target_dom(vm, doc_id, |dom, _, _| {
+        let mut by_name: HashMap<String, Vec<(ElementHandle, bool)>> = HashMap::new();
+        let mut order = Vec::new();
+        for node in dom.iter_slots() {
+            let Some(t) = node.tag() else { continue };
+            if !["form", "embed", "applet", "img", "object", "iframe"]
+                .iter()
+                .any(|k| t.eq_ignore_ascii_case(k))
+            {
+                continue;
+            }
+            let h = ElementHandle {
+                slot: node.slot_index,
+                generation: node.generation,
+                doc_id,
+            };
+            for key in [node.attr("name"), node.attr("id")]
+                .into_iter()
+                .flatten()
+                .filter(|k| !k.is_empty() && !k.starts_with("__axp_"))
+            {
+                let e = by_name.entry(key.to_owned()).or_insert_with(|| {
+                    order.push(key.to_owned());
+                    Vec::new()
+                });
+                if !e.iter().any(|(x, _)| x.slot == h.slot) {
+                    e.push((h.clone(), t.eq_ignore_ascii_case("form")));
+                }
+            }
+        }
+        order
+            .into_iter()
+            .filter_map(|k| by_name.remove(&k).map(|v| (k, v)))
+            .collect::<Vec<_>>()
+    })?;
+    for (name, handles) in entries {
+        if matches!(name.as_str(), "adoptedStyleSheets" | "fonts")
+            || vm
+                .heap
+                .get_property_descriptor(doc_obj, &name, &vm.shapes)
+                .is_some()
+            || !get_prop(vm, doc_obj, &name)?.is_undefined()
+        {
+            continue;
+        }
+        let mut vals = Vec::with_capacity(handles.len());
+        for (h, is_form) in handles {
+            let el = make_element_object(h.clone(), vm)?;
+            if is_form {
+                sync_form_controls(vm, el, h)?;
+            }
+            vals.push(JsValue::from_handle(el));
+        }
+        let val = if vals.len() == 1 {
+            vals[0]
+        } else {
+            JsValue::from_handle(crate::js::class_list::alloc_html_collection(vm, vals)?)
+        };
+        set_prop(vm, doc_obj, &name, val)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

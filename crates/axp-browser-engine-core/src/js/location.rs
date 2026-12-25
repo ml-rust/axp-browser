@@ -3,14 +3,13 @@
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
-use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
-use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::dom_bridge::with_bridge;
+pub(crate) use crate::js::dom_parser::install_dom_parser_api;
 use crate::js::ecmar_rt::{
     alloc_object, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_vm_data, get_vm_data_mut, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
+    get_vm_data, get_vm_data_mut, js_str, js_undef, pin_internal_gc_root, set_vm_data,
 };
-use crate::js::element::{ElementHandle, make_element_object};
-use crate::js::iframe::{child_window_store, read_doc_id, with_doc_dom};
+use crate::js::iframe::{child_window_store, read_doc_id};
 pub(crate) use crate::js::post_message::{install_post_message_queue, window_post_message};
 
 /// Register `location` on `window` and global scope.
@@ -233,7 +232,7 @@ pub(crate) fn update_document_url(vm: &mut Vm, next: String) -> EcmaResult<bool>
     })
 }
 
-fn current_url_string(vm: &Vm) -> EcmaResult<String> {
+pub(super) fn current_url_string(vm: &Vm) -> EcmaResult<String> {
     with_bridge(vm, |state| {
         state
             .active_document_url()
@@ -427,124 +426,6 @@ pub(crate) fn document_set_location(
         return crate::js::iframe_nav::child_loc_set_href(vm, loc, args);
     }
     location_set_href(vm, this, args)
-}
-
-/// Register the global `DOMParser` constructor on `window` and global scope.
-pub(crate) fn install_dom_parser_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let (ctor_h, _proto) = vm.create_constructor(Box::new(dom_parser_ctor))?;
-    let ctor = JsValue::from_handle(ctor_h);
-    set_prop(vm, window_obj, "DOMParser", ctor)?;
-    vm.set_global("DOMParser", ctor);
-    Ok(())
-}
-
-fn dom_parser_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let obj = alloc_object(vm)?;
-    define_method(
-        vm,
-        obj,
-        "parseFromString",
-        Box::new(dom_parser_parse_from_string),
-    )?;
-    Ok(JsValue::from_handle(obj))
-}
-
-fn clone_parsed_subtree(
-    src_dom: &SlabDom,
-    src_idx: u32,
-    dst_dom: &mut SlabDom,
-    dst_parent: u32,
-    depth: usize,
-) {
-    if depth > 64 {
-        return;
-    }
-    let Some(node) = src_dom.get(src_idx) else {
-        return;
-    };
-    match &node.kind {
-        NodeKind::Text(text) => {
-            let slot = dst_dom.alloc_slot(NodeKind::Text(text.clone()), Vec::new());
-            dst_dom.append_child(dst_parent, slot);
-        }
-        NodeKind::Element { tag } => {
-            let slot =
-                dst_dom.alloc_slot(NodeKind::Element { tag: tag.clone() }, node.attrs.clone());
-            dst_dom.append_child(dst_parent, slot);
-            for &child in &node.children {
-                clone_parsed_subtree(src_dom, child, dst_dom, slot, depth.saturating_add(1));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn is_xml_mime_type(mime: &str) -> bool {
-    matches!(
-        mime.trim().to_ascii_lowercase().as_str(),
-        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml"
-    )
-}
-
-fn dom_parser_parse_from_string(
-    vm: &mut Vm,
-    _this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let html = arg_str(vm, args, 0);
-    let mime = arg_str(vm, args, 1);
-    let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
-    check_string_limit(&html, max_bytes, "DOMParser.parseFromString")?;
-    if is_xml_mime_type(&mime) {
-        let doc_val = crate::js::dom_extras::document_create_document(vm, js_undef(), &[])?;
-        let new_doc_id = read_doc_id(vm, doc_val);
-        let parsed = parse_html_chunked(&html);
-        let body_children = parsed
-            .iter_slots()
-            .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
-            .map_or_else(Vec::new, |b| b.children.clone());
-        let _ = with_doc_dom(vm, new_doc_id, |st| {
-            let root = st.dom.document_slot();
-            for src_idx in body_children {
-                clone_parsed_subtree(&parsed, src_idx, &mut st.dom, root, 0);
-            }
-        });
-        if let Some(h) = doc_val.as_handle()
-            && let Some(proto_h) =
-                crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.document_proto)
-            && let Some(mut obj) = vm.heap.obj_mut(h)
-        {
-            obj.set_proto(Some(proto_h));
-        }
-        return Ok(doc_val);
-    }
-    let active_doc = with_bridge(vm, |st| st.active_doc)?;
-    let parsed = parse_html_chunked(&html);
-    let body_children = parsed
-        .iter_slots()
-        .find(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("body")))
-        .map_or_else(Vec::new, |b| b.children.clone());
-    let body_handle = with_doc_dom(vm, active_doc, |st| {
-        let body_slot = st.dom.alloc_slot(
-            NodeKind::Element {
-                tag: "body".to_owned(),
-            },
-            Vec::new(),
-        );
-        for src_idx in body_children {
-            clone_parsed_subtree(&parsed, src_idx, &mut st.dom, body_slot, 0);
-        }
-        let generation = st.dom.get(body_slot).map_or(0, |n| n.generation);
-        ElementHandle {
-            slot: body_slot,
-            generation,
-            doc_id: active_doc,
-        }
-    })?;
-    let body_obj = make_element_object(body_handle, vm)?;
-    let doc_obj = alloc_object(vm)?;
-    define_readonly_prop(vm, doc_obj, "body", JsValue::from_handle(body_obj))?;
-    Ok(JsValue::from_handle(doc_obj))
 }
 
 fn check_main_location_receiver(vm: &mut Vm, this: JsValue, prop: &str) -> EcmaResult<()> {
@@ -994,6 +875,84 @@ mod tests {
             f_slot.attr("src"),
             Some("https://site-a.example/child2"),
             "iframe src must be updated to target URL"
+        );
+    }
+
+    #[test]
+    fn dom_parser_returns_real_document_with_url_and_xml_parsererror() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        let base = Some("https://site-a.example/app/index.html");
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    var dp = new DOMParser();
+                    var hdoc = dp.parseFromString('<p id="p">hi</p><!--c-->', 'text/html');
+                    var htmlOk = (hdoc instanceof Document) &&
+                        hdoc.URL === 'https://site-a.example/app/index.html' &&
+                        hdoc.characterSet === 'UTF-8' &&
+                        hdoc.contentType === 'text/html' &&
+                        hdoc.querySelector('#p').textContent === 'hi' &&
+                        !!hdoc.documentElement && !!hdoc.head && !!hdoc.body;
+                    var xdoc = dp.parseFromString('<?xml version="1.0"?><root><!--c--><![CDATA[a<b]]><?pi d?></root>', 'application/xml');
+                    var xmlOk = (xdoc instanceof Document) &&
+                        xdoc.contentType === 'application/xml' &&
+                        xdoc.documentElement.tagName === 'root' &&
+                        xdoc.documentElement.childNodes.length === 3;
+                    var bad = dp.parseFromString('<root><unclosed></root>', 'text/xml');
+                    var errOk = bad.documentElement.tagName.toLowerCase() === 'parsererror';
+                    document.getElementById('out').textContent = [htmlOk, xmlOk, errOk].join('|');
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval DOMParser test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(dom.text_content(out_slot.slot_index), "true|true|true");
+    }
+
+    #[test]
+    fn navigator_register_protocol_handler_validation() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        let base = Some("https://site-a.example/page");
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                    var errName = function(fn) {
+                        try { fn(); return 'ok'; } catch (e) { return e.name; }
+                    };
+                    var ok1 = errName(function() { navigator.registerProtocolHandler('mailto', 'https://site-a.example/mail?u=%s'); });
+                    var ok2 = errName(function() { navigator.registerProtocolHandler('web+app', '/handle?u=%s'); });
+                    var ok3 = errName(function() { navigator.unregisterProtocolHandler('mailto', '/mail?u=%s'); });
+                    var badScheme = errName(function() { navigator.registerProtocolHandler('http', '/h?u=%s'); });
+                    var badWebPlus = errName(function() { navigator.registerProtocolHandler('web+1', '/h?u=%s'); });
+                    var noPercentS = errName(function() { navigator.registerProtocolHandler('mailto', '/h?u=x'); });
+                    var crossOrigin = errName(function() { navigator.registerProtocolHandler('mailto', 'https://other.example/h?u=%s'); });
+                    document.getElementById('out').textContent = [ok1, ok2, ok3, badScheme, badWebPlus, noPercentS, crossOrigin].join('|');
+                "#,
+                JsLimits::default(),
+                base,
+                None,
+                &cache,
+            )
+            .expect("eval registerProtocolHandler test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "ok|ok|ok|SecurityError|SecurityError|SyntaxError|SecurityError"
         );
     }
 }

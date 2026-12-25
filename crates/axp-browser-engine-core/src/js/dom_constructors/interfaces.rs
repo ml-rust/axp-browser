@@ -29,6 +29,14 @@ pub(crate) struct DomInterfaceProtos {
 
 /// Store interface prototypes installed during `install_dom_constructors`.
 pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
+    if let Some(text_proto) = protos.text_proto {
+        let _ = crate::js::ecmar_rt::define_stateless_method(
+            vm,
+            text_proto,
+            "splitText",
+            crate::js::events::text_split_text,
+        );
+    }
     for h in [
         protos.dialog_proto,
         protos.text_proto,
@@ -112,15 +120,15 @@ pub(super) fn install_character_data_proto(vm: &mut Vm, proto: Handle) -> EcmaRe
     define_method(vm, proto, "after", Box::new(char_data_after))?;
     define_method(vm, proto, "replaceWith", Box::new(char_data_replace_with))?;
     define_method(vm, proto, "remove", Box::new(char_data_remove))?;
-    use crate::js::dom_bridge_doc::{node_after_html, node_before_html, node_replace_with_html};
+    use crate::js::dom_html_insert as hi;
     type M = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     for (name, f) in [
-        ("beforeHTML", node_before_html as M),
-        ("beforeHTMLUnsafe", node_before_html),
-        ("afterHTML", node_after_html),
-        ("afterHTMLUnsafe", node_after_html),
-        ("replaceWithHTML", node_replace_with_html),
-        ("replaceWithHTMLUnsafe", node_replace_with_html),
+        ("beforeHTML", hi::node_before_html as M),
+        ("beforeHTMLUnsafe", hi::node_before_html_unsafe),
+        ("afterHTML", hi::node_after_html),
+        ("afterHTMLUnsafe", hi::node_after_html_unsafe),
+        ("replaceWithHTML", hi::node_replace_with_html),
+        ("replaceWithHTMLUnsafe", hi::node_replace_with_html_unsafe),
     ] {
         define_method(vm, proto, name, Box::new(f))?;
     }
@@ -1036,5 +1044,32 @@ mod tests {
         );
         assert!(err.is_none(), "unexpected error: {err:?}");
         assert_eq!(text_by_id(&dom, "out"), "PBMA|PBRA|true|ok|true");
+    }
+
+    #[test]
+    fn text_split_text_splits_inserts_sibling_and_checks_bounds() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="box">hello world</div><div id="out"></div></body></html>"#,
+        );
+        let script = r#"
+            const box = document.getElementById('box');
+            const t = box.firstChild;
+            const tail = t.splitText(6);
+            const splitOk = t.data === 'hello ' && tail.data === 'world' &&
+                box.childNodes.length === 2 && box.childNodes[0] === t && box.childNodes[1] === tail;
+            let errName = 'none';
+            try { t.splitText(99); } catch (e) { errName = e.name; }
+            document.getElementById('out').textContent = [splitOk, errName].join('|');
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(text_by_id(&dom, "out"), "true|IndexSizeError");
     }
 }

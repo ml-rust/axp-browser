@@ -44,9 +44,7 @@ pub(crate) use super::dom_bridge_cookie::{
 };
 use super::dom_bridge_cookie::{document_get_cookie, document_set_cookie};
 use super::dom_html_insert::attach_doc_fragment_html_methods;
-pub(crate) use super::dom_html_insert::{
-    node_after_html, node_append_html, node_before_html, node_prepend_html, node_replace_with_html,
-};
+pub(crate) use super::dom_html_insert::{node_append_html, node_prepend_html};
 
 const MAX_ANCESTOR_STEPS: usize = 65_536;
 
@@ -162,6 +160,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         )?;
     }
     attach_doc_fragment_html_methods(vm);
+    crate::js::focus_forms::install_document_named_access(vm, doc_obj, doc_id)?;
     Ok(doc_obj)
 }
 
@@ -1079,6 +1078,56 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "f<oo:true|f}oo:true|foo}:true|\u{0300}:true|foo:true|::true|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|true|false"
+        );
+    }
+
+    #[test]
+    fn document_named_form_and_form_named_control_access() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+                <form name="frm">
+                    <input name="next2" value="ok"/>
+                    <input name="dup" value="1"/>
+                    <input name="dup" value="2"/>
+                </form>
+                <form name="title"><input name="x"/></form>
+                <iframe id="frame1"></iframe>
+                <div id="out"></div>
+            </body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var f = document.frm;
+                var ctrl = document.frm.next2;
+                var dups = document.frm.dup;
+                document.getElementById("out").textContent = [
+                    f.tagName,
+                    ctrl.tagName,
+                    ctrl.getAttribute("value"),
+                    dups.length,
+                    dups[0].getAttribute("value"),
+                    dups[1].getAttribute("value"),
+                    typeof document.title,
+                    document.frame1.tagName
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval document named form access");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "FORM|INPUT|ok|2|1|2|string|IFRAME"
         );
     }
 }

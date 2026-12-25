@@ -608,19 +608,19 @@ pub(super) fn el_insert_adjacent_html(
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let html = arg_str_cow(vm, args, 1);
     check_string_limit(&html, max_bytes, "insertAdjacentHTML")?;
-    if html.is_empty() {
-        return Ok(js_undef());
-    }
-    with_doc_dom(vm, handle.doc_id, |st| {
+    let outcome = with_doc_dom(vm, handle.doc_id, |st| {
         let Some(node) = st.dom.get_checked(handle.slot, handle.generation) else {
-            return;
+            return Ok(());
         };
         let parent_slot = node.parent;
         let Some((target_parent, before)) =
             adjacent_insert_target(&st.dom, handle.slot, parent_slot, position.as_str())
         else {
-            return;
+            return Err("NoModificationAllowedError");
         };
+        if html.is_empty() {
+            return Ok(());
+        }
         if !html.contains('<') && !html.contains('&') {
             let txt_slot = st
                 .dom
@@ -632,7 +632,7 @@ pub(super) fn el_insert_adjacent_html(
                 None => st.dom.append_child(target_parent, txt_slot),
             }
             st.dom_mutated = true;
-            return;
+            return Ok(());
         }
         let mut tag_buf = [0u8; 32];
         let mut tag_owned = String::new();
@@ -666,7 +666,9 @@ pub(super) fn el_insert_adjacent_html(
             }
         }
         st.dom_mutated = true;
+        Ok(())
     })?;
+    outcome.map_err(|name| throw_dom_exception(vm, name, "The element has no parent."))?;
     Ok(js_undef())
 }
 
@@ -1010,5 +1012,44 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "true|true|true");
+    }
+
+    #[test]
+    fn node_is_equal_node_and_insert_adjacent_html_detached_error() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="a"><span>x</span></div><div id="b"><span>x</span></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var a = document.getElementById("a");
+                var b = document.getElementById("b");
+                var t1 = document.createTextNode("hi");
+                var t2 = document.createTextNode("hi");
+                var c1 = document.createComment("c");
+                var c2 = document.createComment("c");
+                var eqOk = !a.isEqualNode(b) && a.isEqualNode(a.cloneNode(true)) && t1.isEqualNode(t2) && c1.isEqualNode(c2) && !t1.isEqualNode(c1);
+                var detached = document.createElement("div");
+                var errName = "none";
+                try { detached.insertAdjacentHTML("beforebegin", "<b>x</b>"); } catch (e) { errName = e.name; }
+                document.getElementById("out").textContent = [eqOk, errName].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval isEqualNode and detached insertAdjacentHTML");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|NoModificationAllowedError"
+        );
     }
 }
