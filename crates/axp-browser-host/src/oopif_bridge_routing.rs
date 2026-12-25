@@ -11,10 +11,13 @@ use crate::adapter::{CaptureResult, InputResult};
 use crate::error::HostError;
 use crate::process_pool::{ProcessSlotId, SiteInstanceKey, origin_from_url, schemeful_site};
 use crate::socket_adapter::SocketPairAdapter;
+#[cfg(unix)]
 use crate::spawn::spawn_renderer_child_with_profile_and_storage;
 
+#[cfg(unix)]
+use super::oopif_bridge::LiveSiteProcess;
 use super::oopif_bridge::{
-    BridgeState, LiveSiteProcess, OopifFrameBinding, OopifProcessPoolBridge, build_frame_entry,
+    BridgeState, OopifFrameBinding, OopifProcessPoolBridge, build_frame_entry,
     filter_cross_site_referrer,
 };
 use super::oopif_bridge_security::{
@@ -48,7 +51,7 @@ impl BridgeState {
                 } else {
                     binding.child_frame_id
                 };
-                return Some((proc.adapter.clone(), remote_fid));
+                return Some((proc.adapter().clone(), remote_fid));
             }
             if self.parent_slots.get(&binding.top_frame_id) == Some(&binding.slot_id) {
                 let adapter = self.parent_adapters.get(&binding.top_frame_id)?.clone();
@@ -79,7 +82,7 @@ impl BridgeState {
             binding.child_frame_id
         };
         if let Some(proc) = self.processes.get(&binding.slot_id) {
-            return Some((proc.adapter.clone(), remote_fid));
+            return Some((proc.adapter().clone(), remote_fid));
         }
         if self.parent_slots.get(&binding.top_frame_id) == Some(&binding.slot_id) {
             let adapter = self.parent_adapters.get(&binding.top_frame_id)?.clone();
@@ -570,10 +573,10 @@ impl OopifProcessPoolBridge {
                 state.policy.bind_process(slot_id, site_key.clone());
             }
             let _ = state.policy.bind_frame(slot_id, gc_fid);
-            let need_spawn =
-                self.config_clone().is_some() && !state.processes.contains_key(&slot_id);
+            let need_spawn = self.has_spawn_config() && !state.processes.contains_key(&slot_id);
             (gc_fid, slot_id, need_spawn)
         };
+        #[cfg(unix)]
         if need_spawn
             && let Some(cfg) = self.config_clone()
             && let Ok((adapter, child)) = spawn_renderer_child_with_profile_and_storage(
@@ -601,9 +604,11 @@ impl OopifProcessPoolBridge {
                 .entry(slot_id)
                 .or_insert(LiveSiteProcess { adapter, child });
         }
+        #[cfg(not(unix))]
+        let _ = need_spawn;
         let mut state = self.state.lock().await;
         if let Some(p) = state.processes.get(&slot_id) {
-            Some((gc_fid, slot_id, p.adapter.clone(), p.child.pid(), None))
+            Some((gc_fid, slot_id, p.adapter().clone(), p.pid(), None))
         } else {
             let _ = state.alloc_synthetic_pid();
             None
@@ -630,7 +635,7 @@ impl OopifProcessPoolBridge {
             } else {
                 binding.child_frame_id
             };
-            (proc.adapter.clone(), fid)
+            (proc.adapter().clone(), fid)
         };
         target
             .0
@@ -658,7 +663,7 @@ impl OopifProcessPoolBridge {
             } else {
                 binding.child_frame_id
             };
-            (proc.adapter.clone(), fid)
+            (proc.adapter().clone(), fid)
         };
         target
             .0

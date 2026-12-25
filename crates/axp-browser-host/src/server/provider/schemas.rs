@@ -178,15 +178,17 @@ fn register_observe<A: EngineAdapter + 'static>(
             "since_cursor": { "type": "integer", "minimum": 0 },
             "max_nodes": { "type": "integer", "minimum": 1, "maximum": 4096 },
             "quiet_window_ms": { "type": "integer", "minimum": 0, "maximum": 1000 },
-            "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }
+            "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": 10000 },
+            "mode": { "type": "string", "enum": ["nodes", "extract"] },
+            "extract_format": { "type": "string", "enum": ["markdown", "json", "text"] }
         },
         "required": ["tab_id"],
         "additionalProperties": false
     });
     builder.capability_with_meta(
         BROWSER_OBSERVE,
-        "Observe bounded semantic nodes for an open browser tab.",
-        "browser.observe(tab_id: integer, consistency?: string, max_nodes?: integer, quiet_window_ms?: integer, max_wait_ms?: integer): object",
+        "Observe bounded semantic nodes or extract redacted markdown/json/text for an open browser tab.",
+        "browser.observe(tab_id: integer, consistency?: string, max_nodes?: integer, quiet_window_ms?: integer, max_wait_ms?: integer, mode?: string, extract_format?: string): object",
         schema,
         None,
         Some(read_only_ann()),
@@ -552,6 +554,12 @@ fn register_capture<A: EngineAdapter + 'static>(
             "max_side": { "type": "integer", "minimum": 1, "maximum": 2048 },
             "target_ref": { "type": "string" },
             "target": { "type": "string", "enum": ["viewport", "chrome", "window"] },
+            "mode": { "type": "string", "enum": ["screenshot", "pdf", "record", "audio", "stream"] },
+            "output_format": { "type": "string", "enum": ["png", "ppm"] },
+            "duration_secs": { "type": "integer", "minimum": 1, "maximum": 60 },
+            "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+            "sample_rate": { "type": "integer", "minimum": 8000, "maximum": 192000 },
+            "max_frames": { "type": "integer", "minimum": 1, "maximum": 100 },
             "region": {
                 "type": "object",
                 "properties": {
@@ -569,8 +577,8 @@ fn register_capture<A: EngineAdapter + 'static>(
     });
     builder.capability_with_meta(
         BROWSER_CAPTURE,
-        "Capture a redacted, bounded PNG visual snapshot and digest for an open tab.",
-        "browser.capture(tab_id: integer, expected_viewport_rev?: integer, scale?: number, max_side?: integer, region?: object, target_ref?: string, target?: string): object",
+        "Capture redacted visual, PDF, video recording, audio, or loopback stream artifacts for an open tab.",
+        "browser.capture(tab_id: integer, expected_viewport_rev?: integer, scale?: number, max_side?: integer, region?: object, target_ref?: string, target?: string, mode?: string, output_format?: string, duration_secs?: integer, fps?: integer, sample_rate?: integer, max_frames?: integer): object",
         schema,
         None,
         Some(read_only_ann()),

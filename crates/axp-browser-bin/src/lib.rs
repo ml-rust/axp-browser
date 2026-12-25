@@ -19,6 +19,7 @@ mod desktop_transport;
 #[cfg(feature = "ext")]
 mod ext_cli;
 mod extract;
+mod host_cli;
 #[cfg(feature = "media")]
 mod media_cli;
 mod oopif_setup;

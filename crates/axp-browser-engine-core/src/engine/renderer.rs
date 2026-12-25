@@ -9,7 +9,6 @@ use axp_browser_proto::PermissionDecision;
 use crate::css::StyleMap;
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
-#[cfg(target_os = "linux")]
 use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{JsFetchResponse, JsRunOutcome, RafMode};

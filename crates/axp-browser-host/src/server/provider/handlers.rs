@@ -30,6 +30,10 @@ use crate::server::provider::observe_cache::{
     fetch_consistent_observation, fetch_subtree_find_refs, format_observed_node_json,
     invalidate_frame_cache, seal_child_patch_nodes,
 };
+use crate::server::provider::observe_extract::{
+    ObserveMode, extract_format_name, format_observation_extract, parse_extract_format,
+    parse_observe_mode,
+};
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u32, optional_u64, require_str,
     require_u64,
@@ -51,6 +55,8 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
     let consistency = parse_consistency(params)?;
+    let mode = parse_observe_mode(params)?;
+    let extract_format = parse_extract_format(params)?;
     let since_cursor = optional_u64(params, "since_cursor")?;
     let max_nodes = optional_u32(params, "max_nodes")?
         .unwrap_or(DEFAULT_MAX_NODES)
@@ -110,7 +116,16 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
         }
     }
 
-    format_observe_output(
+    let extracted = if mode == ObserveMode::Extract {
+        Some((
+            format_observation_extract(&tab.url, &observation, &child_patches, extract_format)?,
+            extract_format_name(extract_format),
+        ))
+    } else {
+        None
+    };
+
+    let mut payload = format_observe_output(
         state,
         &tab,
         observation,
@@ -118,7 +133,12 @@ pub(crate) async fn handle_observe<A: EngineAdapter + 'static>(
         max_nodes as usize,
         settled_flag,
     )
-    .await
+    .await?;
+    if let (Some((text, fmt)), Some(obj)) = (extracted, payload.as_object_mut()) {
+        obj.insert("extracted_text".to_owned(), Value::String(text));
+        obj.insert("extract_format".to_owned(), Value::String(fmt.to_owned()));
+    }
+    InProcessOutput::json(&payload)
 }
 
 async fn wait_until_settled<A: EngineAdapter + 'static>(
@@ -196,7 +216,7 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
     child_patches: Vec<WireProjectionPatch>,
     max_nodes: usize,
     settled_flag: Option<bool>,
-) -> Result<InProcessOutput, AxpError> {
+) -> Result<Value, AxpError> {
     let tab_id = tab.tab_id;
     let mut payload = match observation {
         WireObservation::ResetRequired {
@@ -293,7 +313,7 @@ async fn format_observe_output<A: EngineAdapter + 'static>(
     if let (Some(settled), Some(obj)) = (settled_flag, payload.as_object_mut()) {
         obj.insert("settled".to_owned(), Value::Bool(settled));
     }
-    InProcessOutput::json(&payload)
+    Ok(payload)
 }
 
 pub(crate) async fn handle_find<A: EngineAdapter + 'static>(

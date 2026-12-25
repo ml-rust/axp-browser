@@ -1,30 +1,17 @@
 //! Multimodal CLI subcommands (`pdf`, `record`, `audio`, `stream`).
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use axp_browser_engine_core::CoreRenderer;
-use axp_browser_host::{EngineAdapter, SocketPairAdapter};
-use axp_browser_ipc::FramedTransport;
-use axp_browser_media::{
-    MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, TabAudioTrack, encode_rgba_to_pdf, encode_wav_pcm16,
-    encode_y4m_frame_from_rgba, encode_y4m_header, mix_tab_audio_f32,
-};
-use axp_browser_net::CookieJar;
-use axp_browser_present::{
-    DamageRect, LoopbackStreamTransport, ModalitySet, RemoteStreamTransport, SensitiveReason,
-    SensitiveRect, SidebandFrameMeta, StreamNegotiation, build_redacted_frame_packet,
-    mask_rgba_for_agent, validate_canvas_budget,
-};
+use axp_browser_media::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+use axp_browser_present::{ModalitySet, validate_canvas_budget};
+use axp_browser_proto::BROWSER_CAPTURE;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::host_cli::EphemeralHost;
 
 const MEDIA_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
-const MEDIA_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const MEDIA_TAB_ID: u64 = 1;
 const MAX_DURATION_SECS: u32 = 60;
 const MAX_RECORD_FPS: u32 = 60;
 const MAX_STREAM_FRAMES: u32 = 100;
@@ -255,9 +242,26 @@ pub async fn pdf_async_with_options(
     proxy: Option<&str>,
     browser_headers: bool,
 ) -> Result<PdfSummary, String> {
-    let (cw, ch, rgba) =
-        capture_redacted_rgba(url, width, height, allow_loopback, proxy, browser_headers).await?;
-    let pdf_bytes = encode_rgba_to_pdf(cw, ch, &rgba, url).map_err(|err| err.to_string())?;
+    validate_canvas_budget(width, height).map_err(|err| err.to_string())?;
+    let (resp, pdf_bytes) = run_media_capture(
+        url,
+        allow_loopback,
+        proxy,
+        browser_headers,
+        |tab_id| {
+            json!({
+                "tab_id": tab_id,
+                "mode": "pdf",
+                "width": width,
+                "height": height,
+                "max_side": width.max(height),
+            })
+        },
+        true,
+    )
+    .await?;
+    let cw = read_u32_field(&resp, "width", width)?;
+    let ch = read_u32_field(&resp, "height", height)?;
     std::fs::write(output, &pdf_bytes)
         .map_err(|err| format!("failed to write PDF {}: {err}", output.display()))?;
     Ok(PdfSummary {
@@ -306,36 +310,40 @@ pub async fn record_async_with_options(
     proxy: Option<&str>,
     browser_headers: bool,
 ) -> Result<RecordSummary, String> {
-    let (cw, ch, rgba) =
-        capture_redacted_rgba(url, width, height, allow_loopback, proxy, browser_headers).await?;
-    let header = encode_y4m_header(cw, ch, fps).map_err(|err| err.to_string())?;
-    let frame_packet = encode_y4m_frame_from_rgba(cw, ch, &rgba).map_err(|err| err.to_string())?;
-    let total_frames = duration_secs.saturating_mul(fps);
-    let file = File::create(output)
-        .map_err(|err| format!("failed to create Y4M {}: {err}", output.display()))?;
-    let mut writer = BufWriter::new(file);
-    writer
-        .write_all(&header)
-        .map_err(|err| format!("failed to write Y4M header {}: {err}", output.display()))?;
-    let mut bytes_written = header.len();
-    for _ in 0..total_frames {
-        writer
-            .write_all(&frame_packet)
-            .map_err(|err| format!("failed to write Y4M frame {}: {err}", output.display()))?;
-        bytes_written = bytes_written
-            .checked_add(frame_packet.len())
-            .ok_or_else(|| "Y4M byte count overflows usize".to_owned())?;
-    }
-    writer
-        .flush()
-        .map_err(|err| format!("failed to flush Y4M {}: {err}", output.display()))?;
+    validate_canvas_budget(width, height).map_err(|err| err.to_string())?;
+    let max_frames = duration_secs.saturating_mul(fps).clamp(1, 100);
+    let (resp, y4m_bytes) = run_media_capture(
+        url,
+        allow_loopback,
+        proxy,
+        browser_headers,
+        |tab_id| {
+            json!({
+                "tab_id": tab_id,
+                "mode": "record",
+                "duration_secs": duration_secs,
+                "fps": fps,
+                "max_frames": max_frames,
+                "width": width,
+                "height": height,
+                "max_side": width.max(height),
+            })
+        },
+        true,
+    )
+    .await?;
+    let cw = read_u32_field(&resp, "width", width)?;
+    let ch = read_u32_field(&resp, "height", height)?;
+    let frames = read_u32_field(&resp, "frame_count", max_frames)?;
+    std::fs::write(output, &y4m_bytes)
+        .map_err(|err| format!("failed to write Y4M {}: {err}", output.display()))?;
     Ok(RecordSummary {
         width: cw,
         height: ch,
         duration_secs,
         fps,
-        frames: total_frames,
-        bytes: bytes_written,
+        frames,
+        bytes: y4m_bytes.len(),
         output: output.display().to_string(),
     })
 }
@@ -348,31 +356,41 @@ pub async fn audio_async(
     output: &Path,
     allow_loopback: bool,
 ) -> Result<AudioSummary, String> {
-    open_and_close_url(url, allow_loopback).await?;
-    let frames = (sample_rate as usize)
-        .checked_mul(duration_secs as usize)
-        .ok_or_else(|| "audio frame count overflows usize".to_owned())?;
-    let track = TabAudioTrack {
-        tab_id: MEDIA_TAB_ID,
-        gain: 1.0,
-        muted: false,
-        samples_f32: vec![0.0_f32; frames],
-    };
-    let mixed = mix_tab_audio_f32(&[track], frames);
-    let wav = encode_wav_pcm16(&mixed, sample_rate, 1).map_err(|err| err.to_string())?;
-    std::fs::write(output, &wav)
+    let (resp, wav_bytes) = run_media_capture(
+        url,
+        allow_loopback,
+        None,
+        false,
+        |tab_id| {
+            json!({
+                "tab_id": tab_id,
+                "mode": "audio",
+                "duration_secs": duration_secs,
+                "sample_rate": sample_rate,
+            })
+        },
+        true,
+    )
+    .await?;
+    let frames = usize::try_from(
+        resp["sample_count"]
+            .as_u64()
+            .unwrap_or(u64::from(sample_rate).saturating_mul(u64::from(duration_secs))),
+    )
+    .map_err(|_| "audio sample_count overflows usize".to_owned())?;
+    std::fs::write(output, &wav_bytes)
         .map_err(|err| format!("failed to write WAV {}: {err}", output.display()))?;
     Ok(AudioSummary {
         sample_rate,
         duration_secs,
         channels: 1,
         frames,
-        bytes: wav.len(),
+        bytes: wav_bytes.len(),
         output: output.display().to_string(),
     })
 }
 
-/// Negotiate a multimodal stream over [`LoopbackStreamTransport`] and optionally send redacted video frames.
+/// Negotiate a multimodal stream over `browser.capture` (`mode: "stream"`) and return its summary.
 pub async fn stream_async(
     url: &str,
     video: bool,
@@ -381,71 +399,52 @@ pub async fn stream_async(
     fps: u32,
     allow_loopback: bool,
 ) -> Result<StreamSummary, String> {
-    let transport = LoopbackStreamTransport::new(max_frames.max(1) as usize);
-    let req = StreamNegotiation {
-        session_id: format!("stream-{MEDIA_TAB_ID}"),
+    let (resp, _) = run_media_capture(
+        url,
+        allow_loopback,
+        None,
+        false,
+        |tab_id| {
+            json!({
+                "tab_id": tab_id,
+                "mode": "stream",
+                "video": video,
+                "audio": audio,
+                "fps": fps,
+                "max_frames": max_frames.max(1),
+                "stream_frames": max_frames.max(1),
+                "width": STREAM_DEFAULT_WIDTH,
+                "height": STREAM_DEFAULT_HEIGHT,
+                "max_side": STREAM_DEFAULT_WIDTH.max(STREAM_DEFAULT_HEIGHT),
+            })
+        },
+        false,
+    )
+    .await?;
+    let stream = &resp["stream"];
+    let video_enabled = stream["video_enabled"].as_bool().unwrap_or(video);
+    let audio_enabled = stream["audio_enabled"].as_bool().unwrap_or(audio);
+    let frames_sent = u32::try_from(stream["frames_sent"].as_u64().unwrap_or(0))
+        .map_err(|_| "stream frames_sent overflows u32".to_owned())?;
+    let last_frame_bytes = usize::try_from(stream["last_frame_bytes"].as_u64().unwrap_or(0))
+        .map_err(|_| "stream last_frame_bytes overflows usize".to_owned())?;
+    let negotiated_fps = read_u32_field(stream, "negotiated_fps", fps)?;
+    let session_id = stream["session_id"]
+        .as_str()
+        .unwrap_or("capture-stream")
+        .to_owned();
+    Ok(StreamSummary {
+        session_id,
         modalities: ModalitySet {
             semantic: true,
-            image: video,
-            video,
-            audio,
-            events: true,
+            image: video_enabled,
+            video: video_enabled,
+            audio: audio_enabled,
+            events: false,
         },
-        max_fps: fps,
-        adaptive_fps: true,
-        audio_codec: audio.then(|| "pcm16".to_owned()),
-        video_codec: video.then(|| "y4m-c420jpeg".to_owned()),
-    };
-    let accepted = transport.negotiate(&req).map_err(|err| err.to_string())?;
-
-    let mut frames_sent = 0_u32;
-    let mut last_frame_bytes = 0_usize;
-    if video {
-        let (cw, ch, rgba, sensitive_rects) = capture_redacted_rgba_with_rects(
-            url,
-            STREAM_DEFAULT_WIDTH,
-            STREAM_DEFAULT_HEIGHT,
-            allow_loopback,
-            None,
-            false,
-        )
-        .await?;
-        let byte_len =
-            u64::try_from(rgba.len()).map_err(|_| "frame byte length overflows u64".to_owned())?;
-        for frame_id in 1..=max_frames {
-            let meta = SidebandFrameMeta {
-                frame_id: u64::from(frame_id),
-                viewport_revision: 1,
-                width: cw,
-                height: ch,
-                damage: DamageRect {
-                    x: 0,
-                    y: 0,
-                    width: cw,
-                    height: ch,
-                },
-                byte_len,
-                devtools: None,
-            };
-            let packet = build_redacted_frame_packet(meta, rgba.clone(), &sensitive_rects)
-                .map_err(|err| err.to_string())?;
-            last_frame_bytes = packet.rgba().len();
-            transport
-                .send_redacted_frame(packet)
-                .map_err(|err| err.to_string())?;
-            frames_sent += 1;
-        }
-    } else {
-        open_and_close_url(url, allow_loopback).await?;
-    }
-    let _ = transport.close();
-
-    Ok(StreamSummary {
-        session_id: accepted.session_id,
-        modalities: accepted.modalities,
-        max_fps: accepted.max_fps,
+        max_fps: negotiated_fps,
         frames_sent,
-        audio_enabled: accepted.modalities.audio,
+        audio_enabled,
         last_frame_bytes,
     })
 }
@@ -483,141 +482,44 @@ where
     }
 }
 
-async fn capture_redacted_rgba(
+async fn run_media_capture<F>(
     url: &str,
-    width: u32,
-    height: u32,
     allow_loopback: bool,
     proxy: Option<&str>,
     browser_headers: bool,
-) -> Result<(u32, u32, Vec<u8>), String> {
-    let (cw, ch, rgba, _) = capture_redacted_rgba_with_rects(
-        url,
-        width,
-        height,
+    build_params: F,
+    read_artifact: bool,
+) -> Result<(Value, Vec<u8>), String>
+where
+    F: FnOnce(u64) -> Value,
+{
+    let host = EphemeralHost::spawn(
+        MEDIA_BUILD_ID,
         allow_loopback,
+        false,
         proxy,
         browser_headers,
     )
     .await?;
-    Ok((cw, ch, rgba))
-}
-
-async fn capture_redacted_rgba_with_rects(
-    url: &str,
-    width: u32,
-    height: u32,
-    allow_loopback: bool,
-    proxy: Option<&str>,
-    browser_headers: bool,
-) -> Result<(u32, u32, Vec<u8>, Vec<SensitiveRect>), String> {
-    validate_canvas_budget(width, height).map_err(|err| err.to_string())?;
-    let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
-    let mut renderer = CoreRenderer::new();
-    let mut renderer_task = tokio::spawn(async move {
-        let _ = renderer.serve_loop(renderer_tx, MEDIA_BUILD_ID).await;
-    });
-
-    let adapter = match connect_adapter(host_tx, allow_loopback, proxy, browser_headers).await {
-        Ok(adapter) => adapter,
-        Err(err) => {
-            shutdown_renderer(&mut renderer_task).await;
-            return Err(err);
-        }
-    };
-
-    let capture_res = async {
-        let nav = adapter
-            .open_url(MEDIA_TAB_ID, url)
-            .await
-            .map_err(|err| err.to_string())?;
-        let mut capture = adapter
-            .capture(nav.frame_id, width, height)
-            .await
-            .map_err(|err| err.to_string())?;
-        let _ = adapter.close(MEDIA_TAB_ID).await;
-        let sensitive_rects: Vec<SensitiveRect> = capture
-            .sensitive_rects
-            .iter()
-            .map(|r| SensitiveRect {
-                rect: DamageRect {
-                    x: r.x,
-                    y: r.y,
-                    width: r.width,
-                    height: r.height,
-                },
-                reason: SensitiveReason::HostPolicyRule,
-            })
-            .collect();
-        mask_rgba_for_agent(
-            capture.width,
-            capture.height,
-            &mut capture.rgba,
-            &sensitive_rects,
-        )
-        .map_err(|err| err.to_string())?;
-        Ok::<_, String>((capture.width, capture.height, capture.rgba, sensitive_rects))
+    let result = async {
+        let tab_id = host.open_tab(url).await?;
+        let params = build_params(tab_id);
+        let resp_res = host.call(BROWSER_CAPTURE, &params).await;
+        host.close_tab(tab_id).await;
+        let resp = resp_res?;
+        let bytes = if read_artifact {
+            host.read_artifact_bytes(&resp)?
+        } else {
+            Vec::new()
+        };
+        Ok::<_, String>((resp, bytes))
     }
     .await;
-
-    shutdown_renderer(&mut renderer_task).await;
-    capture_res
+    host.shutdown().await;
+    result
 }
 
-async fn open_and_close_url(url: &str, allow_loopback: bool) -> Result<(), String> {
-    let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
-    let mut renderer = CoreRenderer::new();
-    let mut renderer_task = tokio::spawn(async move {
-        let _ = renderer.serve_loop(renderer_tx, MEDIA_BUILD_ID).await;
-    });
-
-    let adapter = match connect_adapter(host_tx, allow_loopback, None, false).await {
-        Ok(adapter) => adapter,
-        Err(err) => {
-            shutdown_renderer(&mut renderer_task).await;
-            return Err(err);
-        }
-    };
-
-    let nav_res = async {
-        let _ = adapter
-            .open_url(MEDIA_TAB_ID, url)
-            .await
-            .map_err(|err| err.to_string())?;
-        let _ = adapter.close(MEDIA_TAB_ID).await;
-        Ok::<_, String>(())
-    }
-    .await;
-
-    shutdown_renderer(&mut renderer_task).await;
-    nav_res
-}
-
-async fn connect_adapter(
-    host_tx: FramedTransport,
-    allow_loopback: bool,
-    proxy: Option<&str>,
-    browser_headers: bool,
-) -> Result<SocketPairAdapter, String> {
-    let cookie_jar = Arc::new(Mutex::new(CookieJar::new()));
-    SocketPairAdapter::connect_with_cookie_jar_and_options(
-        host_tx,
-        MEDIA_BUILD_ID,
-        allow_loopback,
-        cookie_jar,
-        proxy,
-        browser_headers,
-    )
-    .await
-    .map_err(|err| err.to_string())
-}
-
-async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
-    if tokio::time::timeout(MEDIA_SHUTDOWN_TIMEOUT, &mut *task)
-        .await
-        .is_err()
-    {
-        task.abort();
-        let _ = task.await;
-    }
+fn read_u32_field(value: &Value, field: &str, fallback: u32) -> Result<u32, String> {
+    let raw = value[field].as_u64().unwrap_or(u64::from(fallback));
+    u32::try_from(raw).map_err(|_| format!("response field `{field}` exceeds u32 range"))
 }

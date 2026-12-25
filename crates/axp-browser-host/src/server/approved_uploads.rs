@@ -101,7 +101,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::Read as _;
     use std::os::unix::fs::DirBuilderExt as _;

@@ -2,21 +2,17 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use axp_browser_engine_core::CoreRenderer;
-use axp_browser_host::{EngineAdapter, SocketPairAdapter};
-use axp_browser_ipc::{FramedTransport, WireNodeEntry, WireObservation};
-use axp_browser_net::CookieJar;
+use axp_browser_ipc::{WireNodeEntry, WireObservation};
 use axp_browser_present::{classify_sensitive_field, mask_semantic_value};
+use axp_browser_proto::BROWSER_OBSERVE;
 use serde::Serialize;
+use serde_json::json;
 
 use crate::cli::ExtractFormat;
+use crate::host_cli::EphemeralHost;
 
 const EXTRACT_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
-const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const EXTRACT_TAB_ID: u64 = 1;
 
 #[derive(Debug, Serialize)]
 struct ExtractJsonNode {
@@ -117,45 +113,41 @@ pub async fn extract_async_with_options(
     proxy: Option<&str>,
     browser_headers: bool,
 ) -> Result<String, String> {
-    let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
-    let mut renderer = CoreRenderer::new();
-    let mut renderer_task = tokio::spawn(async move {
-        let _ = renderer.serve_loop(renderer_tx, EXTRACT_BUILD_ID).await;
-    });
-
-    let cookie_jar = Arc::new(Mutex::new(CookieJar::new()));
-    let adapter_res = SocketPairAdapter::connect_with_cookie_jar_and_options(
-        host_tx,
+    let host = EphemeralHost::spawn(
         EXTRACT_BUILD_ID,
         allow_loopback,
-        cookie_jar,
+        false,
         proxy,
         browser_headers,
     )
-    .await;
-    let adapter = match adapter_res {
-        Ok(adapter) => adapter,
-        Err(err) => {
-            shutdown_renderer(&mut renderer_task).await;
-            return Err(err.to_string());
-        }
+    .await?;
+    let extract_format = match format {
+        ExtractFormat::Markdown => "markdown",
+        ExtractFormat::Json => "json",
+        ExtractFormat::Text => "text",
     };
-
     let result = async {
-        let nav = adapter
-            .open_url(EXTRACT_TAB_ID, url)
-            .await
-            .map_err(|err| err.to_string())?;
-        let obs = adapter
-            .observe(nav.frame_id, None, max_nodes)
-            .await
-            .map_err(|err| err.to_string())?;
-        let _ = adapter.close(EXTRACT_TAB_ID).await;
-        format_observation(&nav.url, &obs, format)
+        let tab_id = host.open_tab(url).await?;
+        let obs_res = host
+            .call(
+                BROWSER_OBSERVE,
+                &json!({
+                    "tab_id": tab_id,
+                    "max_nodes": max_nodes,
+                    "mode": "extract",
+                    "extract_format": extract_format,
+                }),
+            )
+            .await;
+        host.close_tab(tab_id).await;
+        let obs = obs_res?;
+        obs["extracted_text"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "browser.observe extract response missing extracted_text".to_owned())
     }
     .await;
-
-    shutdown_renderer(&mut renderer_task).await;
+    host.shutdown().await;
     result
 }
 
@@ -285,14 +277,4 @@ fn format_text(nodes: &[WireNodeEntry]) -> String {
         }
     }
     out
-}
-
-async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
-    if tokio::time::timeout(RENDERER_SHUTDOWN_TIMEOUT, &mut *task)
-        .await
-        .is_err()
-    {
-        task.abort();
-        let _ = task.await;
-    }
 }

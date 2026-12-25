@@ -118,7 +118,7 @@ pub fn adopt_inherited_stream(raw_fd: i32) -> io::Result<UnixStream> {
         ));
     }
 
-    let domain = get_socket_opt(raw_fd, libc::SO_DOMAIN)?;
+    let domain = get_socket_domain(raw_fd)?;
     if domain != libc::AF_UNIX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -161,6 +161,34 @@ fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn get_socket_domain(fd: RawFd) -> io::Result<libc::c_int> {
+    get_socket_opt(fd, libc::SO_DOMAIN)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn get_socket_domain(fd: RawFd) -> io::Result<libc::c_int> {
+    let mut addr = MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `addr` and `len` point to valid writable stack storage for `libc::getsockname`.
+    let rc =
+        unsafe { libc::getsockname(fd, addr.as_mut_ptr().cast::<libc::sockaddr>(), &raw mut len) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let min_len = (std::mem::offset_of!(libc::sockaddr_storage, ss_family)
+        + std::mem::size_of::<libc::sa_family_t>()) as libc::socklen_t;
+    if len < min_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected getsockname length {len}"),
+        ));
+    }
+    // SAFETY: `getsockname` succeeded and initialized at least through `ss_family`.
+    let addr = unsafe { addr.assume_init() };
+    Ok(libc::c_int::from(addr.ss_family))
 }
 
 fn get_socket_opt(fd: RawFd, optname: libc::c_int) -> io::Result<libc::c_int> {

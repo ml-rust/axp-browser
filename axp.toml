@@ -1,7 +1,7 @@
 [app]
 org = "ml-rust"
 name = "axp-browser"
-version = "0.1.0"
+version = "0.0.0-alpha.1"
 repository = "https://github.com/ml-rust/axp-browser"
 
 [conformance]
@@ -13,3 +13,15 @@ fixture_plan = "assess/fixture-plan.json"
 counterfactual_plan = "assess/counterfactual-plan.json"
 restart_spec = "assess/restart-probe.json"
 no_resources = true
+
+[coverage.internal]
+"cli.renderer_child" = "Internal out-of-process renderer worker spawned by the host over an inherited IPC descriptor."
+"cli.bench_core" = "Developer benchmark harness for core renderer fixtures (B01-B15), not an application operation."
+"cli.bench_url" = "Developer interactive URL benchmark runner, not an application operation."
+
+[coverage.human_only]
+"cli.serve" = "Process lifecycle command that starts the AXP browser host service itself."
+"cli.version" = "CLI metadata command; runtime browser version is exposed via browser.lifecycle."
+"cli.desktop" = "GUI process launcher for the optional desktop shell window."
+"cli.attach" = "Local presentation sideband transport client, not a browser domain operation."
+"cli.viewer" = "Direct presentation sideband frame viewer and local input replay client."

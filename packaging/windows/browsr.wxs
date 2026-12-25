@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <?ifndef Version?>
-    <?define Version="0.1.0.0"?>
+    <?define Version="0.0.0.0"?>
   <?endif?>
   <Package
     Name="Browsr"
