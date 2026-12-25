@@ -26,16 +26,61 @@ pub struct HarReplayResponse {
     pub body: Vec<u8>,
 }
 
+#[derive(Debug, Default)]
+struct CorsPreflightHint {
+    allow_origin: String,
+    allow_credentials: bool,
+    allow_methods: Vec<String>,
+    allow_headers: Vec<String>,
+}
+
+impl CorsPreflightHint {
+    fn to_response(&self) -> HarReplayResponse {
+        let mut headers = vec![(
+            "access-control-allow-origin".to_owned(),
+            self.allow_origin.clone(),
+        )];
+        if self.allow_credentials {
+            headers.push((
+                "access-control-allow-credentials".to_owned(),
+                "true".to_owned(),
+            ));
+        }
+        if !self.allow_methods.is_empty() {
+            headers.push((
+                "access-control-allow-methods".to_owned(),
+                self.allow_methods.join(", "),
+            ));
+        }
+        if !self.allow_headers.is_empty() {
+            headers.push((
+                "access-control-allow-headers".to_owned(),
+                self.allow_headers.join(", "),
+            ));
+        }
+        HarReplayResponse {
+            status: 204,
+            headers,
+            body: Vec::new(),
+        }
+    }
+}
+
 /// Offline HAR 1.2 replay store mapping `(METHOD_UPPER, URL)` to decoded responses.
 ///
 /// Lookup order:
 /// 1. Exact `(METHOD_UPPER, exact_url)`.
 /// 2. Fallback `(METHOD_UPPER, url_without_query)` with `?.*` and `#.*` stripped.
-/// 3. Miss: records `"METHOD_UPPER url"` in [`Self::unrecorded_requests`] and returns an error.
+/// 3. For `OPTIONS` preflight requests only: synthesize a 204 CORS preflight response if a
+///    recorded entry for the same URL (exact or without query) carried
+///    `access-control-allow-origin`.
+/// 4. Miss: records `"METHOD_UPPER url"` in [`Self::unrecorded_requests`] and returns an error.
 #[derive(Debug)]
 pub struct HarReplayStore {
     exact: HashMap<(String, String), HarReplayResponse>,
     without_query: HashMap<(String, String), HarReplayResponse>,
+    cors_by_url: HashMap<String, CorsPreflightHint>,
+    cors_without_query: HashMap<String, CorsPreflightHint>,
     unrecorded: Mutex<Vec<String>>,
 }
 
@@ -60,6 +105,8 @@ struct HarEntry {
 struct HarRequest {
     method: String,
     url: String,
+    #[serde(default)]
+    headers: Vec<HarHeader>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +140,8 @@ impl HarReplayStore {
             serde_json::from_str(json).map_err(|err| NetError::Json(err.to_string()))?;
         let mut exact = HashMap::with_capacity(parsed.log.entries.len());
         let mut without_query = HashMap::with_capacity(parsed.log.entries.len());
+        let mut cors_by_url: HashMap<String, CorsPreflightHint> = HashMap::new();
+        let mut cors_without_query: HashMap<String, CorsPreflightHint> = HashMap::new();
 
         for entry in parsed.log.entries {
             if !(100..=599).contains(&entry.response.status) {
@@ -101,7 +150,23 @@ impl HarReplayStore {
             let method = entry.request.method.to_ascii_uppercase();
             let raw_url = entry.request.url;
             let stripped_url = strip_query_and_fragment(&raw_url).to_owned();
+            let req_headers = entry.request.headers;
             let response = decode_har_response(entry.response)?;
+
+            record_cors_hint(
+                &mut cors_by_url,
+                raw_url.clone(),
+                &method,
+                &req_headers,
+                &response.headers,
+            );
+            record_cors_hint(
+                &mut cors_without_query,
+                stripped_url.clone(),
+                &method,
+                &req_headers,
+                &response.headers,
+            );
 
             insert_har_entry(&mut exact, (method.clone(), raw_url), response.clone());
             insert_har_entry(&mut without_query, (method, stripped_url), response);
@@ -110,6 +175,8 @@ impl HarReplayStore {
         Ok(Self {
             exact,
             without_query,
+            cors_by_url,
+            cors_without_query,
             unrecorded: Mutex::new(Vec::new()),
         })
     }
@@ -141,6 +208,14 @@ impl HarReplayStore {
         {
             return Ok(resp.clone());
         }
+        if method_upper == "OPTIONS"
+            && let Some(hint) = self
+                .cors_by_url
+                .get(url)
+                .or_else(|| self.cors_without_query.get(base_url))
+        {
+            return Ok(hint.to_response());
+        }
         let miss = format!("{method_upper} {url}");
         let mut guard = self
             .unrecorded
@@ -157,6 +232,60 @@ impl HarReplayStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+fn push_unique_str(list: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !list.iter().any(|existing| existing == &value) {
+        list.push(value);
+    }
+}
+
+fn record_cors_hint(
+    map: &mut HashMap<String, CorsPreflightHint>,
+    url: String,
+    method: &str,
+    req_headers: &[HarHeader],
+    resp_headers: &[(String, String)],
+) {
+    let Some((_, allow_origin)) = resp_headers
+        .iter()
+        .find(|(k, v)| k == "access-control-allow-origin" && !v.trim().is_empty())
+    else {
+        return;
+    };
+    let allow_credentials = resp_headers.iter().any(|(k, v)| {
+        k == "access-control-allow-credentials" && v.trim().eq_ignore_ascii_case("true")
+    });
+    let hint = map.entry(url).or_insert_with(|| CorsPreflightHint {
+        allow_origin: allow_origin.trim().to_owned(),
+        allow_credentials,
+        allow_methods: Vec::new(),
+        allow_headers: Vec::new(),
+    });
+    if allow_credentials {
+        hint.allow_credentials = true;
+    }
+    push_unique_str(&mut hint.allow_methods, method.to_owned());
+    for (k, v) in resp_headers {
+        if k == "access-control-allow-headers" {
+            for token in v.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+                push_unique_str(&mut hint.allow_headers, token);
+            }
+        }
+    }
+    for hdr in req_headers {
+        let lower = hdr.name.trim().to_ascii_lowercase();
+        if lower.is_empty()
+            || lower.starts_with(':')
+            || matches!(
+                lower.as_str(),
+                "accept" | "accept-language" | "content-language" | "origin"
+            )
+        {
+            continue;
+        }
+        push_unique_str(&mut hint.allow_headers, lower);
     }
 }
 
@@ -399,5 +528,73 @@ mod tests {
             .expect("lookup editor.main.js");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"console.log('ready');");
+    }
+
+    #[test]
+    fn har_replay_synthesizes_options_preflight_only_for_cors_entries() {
+        let json = r#"{
+            "log": {
+                "entries": [
+                    {
+                        "request": {
+                            "method": "QUERY",
+                            "url": "https://api.example.test/products",
+                            "headers": [
+                                { "name": ":method", "value": "QUERY" },
+                                { "name": "content-type", "value": "application/json" },
+                                { "name": "origin", "value": "https://app.example.test" }
+                            ]
+                        },
+                        "response": {
+                            "status": 200,
+                            "headers": [
+                                { "name": "Access-Control-Allow-Origin", "value": "*" }
+                            ],
+                            "content": { "text": "[]", "mimeType": "application/json" }
+                        }
+                    },
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": "https://same.example.test/private",
+                            "headers": [
+                                { "name": "x-custom", "value": "1" }
+                            ]
+                        },
+                        "response": {
+                            "status": 200,
+                            "headers": [],
+                            "content": { "text": "secret", "mimeType": "text/plain" }
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let store = HarReplayStore::from_json(json).expect("parse HAR");
+        let preflight = store
+            .lookup("OPTIONS", "https://api.example.test/products")
+            .expect("synthesize CORS preflight");
+        assert_eq!(preflight.status, 204);
+        assert!(
+            preflight
+                .headers
+                .contains(&("access-control-allow-origin".to_owned(), "*".to_owned()))
+        );
+        assert!(preflight.headers.contains(&(
+            "access-control-allow-methods".to_owned(),
+            "QUERY".to_owned()
+        )));
+        assert!(
+            preflight
+                .headers
+                .iter()
+                .any(|(k, v)| k == "access-control-allow-headers" && v.contains("content-type"))
+        );
+        assert!(store.unrecorded_requests().is_empty());
+
+        let err = store
+            .lookup("OPTIONS", "https://same.example.test/private")
+            .expect_err("non-CORS entry must not synthesize preflight");
+        assert!(err.to_string().contains("offline HAR replay miss"));
     }
 }
