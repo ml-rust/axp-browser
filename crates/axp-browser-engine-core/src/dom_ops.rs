@@ -364,7 +364,10 @@ impl SlabDom {
             return String::new();
         };
         match &root.kind {
-            NodeKind::Text(text) | NodeKind::CDataSection(text) | NodeKind::Comment(text) => {
+            NodeKind::Text(text)
+            | NodeKind::CDataSection(text)
+            | NodeKind::Comment(text)
+            | NodeKind::ProcessingInstruction { data: text, .. } => {
                 return text.clone();
             }
             NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
@@ -399,7 +402,7 @@ impl SlabDom {
                         stack.push(child);
                     }
                 }
-                NodeKind::Comment(_) => {}
+                NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => {}
             }
         }
         out

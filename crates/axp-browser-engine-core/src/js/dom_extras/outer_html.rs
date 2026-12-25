@@ -2,7 +2,7 @@
 
 use ecmar::{EcmaResult, JsValue, Vm};
 
-use crate::dom::{NO_NODE, NodeKind};
+use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{arg, dom_exception, js_str, js_undef, to_dom_string};
@@ -10,7 +10,48 @@ use crate::js::element::{ElementHandle, reclaim_unwrapped_subtrees, require_live
 use crate::js::iframe::with_doc_dom;
 use crate::js::web_apis::arg_str_cow;
 
-use super::element::serialize_node;
+pub(super) fn serialize_node(dom: &SlabDom, idx: u32, out: &mut String, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    let Some(node) = dom.get(idx) else {
+        return;
+    };
+    match &node.kind {
+        NodeKind::Text(text) => out.push_str(text),
+        NodeKind::CDataSection(text) => {
+            out.push_str("<![CDATA[");
+            out.push_str(text);
+            out.push_str("]]>");
+        }
+        NodeKind::ProcessingInstruction { target, data } => {
+            out.push_str("<?");
+            out.push_str(target);
+            out.push(' ');
+            out.push_str(data);
+            out.push_str("?>");
+        }
+        NodeKind::Element { tag, .. } => {
+            out.push('<');
+            out.push_str(tag);
+            for (k, v) in &node.attrs {
+                out.push(' ');
+                out.push_str(k);
+                out.push_str("=\"");
+                out.push_str(&v.replace('"', "&quot;"));
+                out.push('"');
+            }
+            out.push('>');
+            for &child in &node.children {
+                serialize_node(dom, child, out, depth.saturating_add(1));
+            }
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+        _ => {}
+    }
+}
 
 pub(super) fn element_get_outer_html(
     vm: &mut Vm,

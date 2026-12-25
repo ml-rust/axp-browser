@@ -51,6 +51,13 @@ pub enum NodeKind {
     Text(String),
     /// XML CDATA section node.
     CDataSection(String),
+    /// Processing instruction node (`<?target data?>`).
+    ProcessingInstruction {
+        /// Processing instruction target name.
+        target: String,
+        /// Processing instruction data payload.
+        data: String,
+    },
     /// HTML comment node.
     Comment(String),
 }
@@ -683,10 +690,11 @@ impl TreeSink for SlabDomSink<'_> {
     }
 
     fn create_pi(&self, target: StrTendril, data: StrTendril) -> Self::Handle {
-        let slot = self
-            .dom
-            .borrow_mut()
-            .alloc_slot(NodeKind::Comment(format!("{target} {data}")), Vec::new());
+        let kind = NodeKind::ProcessingInstruction {
+            target: target.to_string(),
+            data: data.to_string(),
+        };
+        let slot = self.dom.borrow_mut().alloc_slot(kind, Vec::new());
         DomHandle {
             slot,
             qual_name: empty_qual_name(),

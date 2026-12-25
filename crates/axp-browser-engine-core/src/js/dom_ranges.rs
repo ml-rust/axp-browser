@@ -55,6 +55,10 @@ fn snapshot_node_subtree(
         NodeKind::Element { tag } => NodeKind::Element { tag: tag.clone() },
         NodeKind::Text(t) => NodeKind::Text(t.clone()),
         NodeKind::CDataSection(t) => NodeKind::CDataSection(t.clone()),
+        NodeKind::ProcessingInstruction { target, data } => NodeKind::ProcessingInstruction {
+            target: target.clone(),
+            data: data.clone(),
+        },
         NodeKind::Comment(c) => NodeKind::Comment(c.clone()),
         NodeKind::Document | NodeKind::ShadowRoot(_) => return None,
     };
@@ -456,9 +460,12 @@ impl HostData for RangeState {
 
 fn node_max_offset(dom: &SlabDom, slot: u32) -> usize {
     match dom.get(slot).map(|n| &n.kind) {
-        Some(NodeKind::Text(t) | NodeKind::CDataSection(t) | NodeKind::Comment(t)) => {
-            t.encode_utf16().count()
-        }
+        Some(
+            NodeKind::Text(t)
+            | NodeKind::CDataSection(t)
+            | NodeKind::Comment(t)
+            | NodeKind::ProcessingInstruction { data: t, .. },
+        ) => t.encode_utf16().count(),
         Some(NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_)) => {
             dom.get(slot).map_or(0, |n| n.children.len())
         }
@@ -467,14 +474,7 @@ fn node_max_offset(dom: &SlabDom, slot: u32) -> usize {
 }
 
 pub(crate) fn utf16_offset_to_byte(s: &str, utf16_idx: usize) -> usize {
-    let mut units = 0usize;
-    for (byte_idx, ch) in s.char_indices() {
-        if units >= utf16_idx {
-            return byte_idx;
-        }
-        units = units.saturating_add(ch.len_utf16());
-    }
-    s.len()
+    crate::dom::utf16_to_utf8_offset(s, utf16_idx).unwrap_or(s.len())
 }
 
 pub(crate) fn clamp_node_offset(vm: &Vm, handle: &ElementHandle, raw: usize) -> usize {

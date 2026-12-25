@@ -4,7 +4,7 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
+use crate::dom::{NO_NODE, NodeKind, NodeSlot};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::dom_ranges::element_append_child_impl;
@@ -450,7 +450,10 @@ fn element_get_node_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     let val = with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         match &node.kind {
-            NodeKind::Text(s) | NodeKind::CDataSection(s) | NodeKind::Comment(s) => Some(s.clone()),
+            NodeKind::Text(s)
+            | NodeKind::CDataSection(s)
+            | NodeKind::Comment(s)
+            | NodeKind::ProcessingInstruction { data: s, .. } => Some(s.clone()),
             _ => None,
         }
     })?;
@@ -470,7 +473,10 @@ fn element_set_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             && node.generation == handle.generation
         {
             match &mut node.kind {
-                NodeKind::Text(s) | NodeKind::CDataSection(s) | NodeKind::Comment(s) => {
+                NodeKind::Text(s)
+                | NodeKind::CDataSection(s)
+                | NodeKind::Comment(s)
+                | NodeKind::ProcessingInstruction { data: s, .. } => {
                     *s = val;
                     state.dom_mutated = true;
                 }
@@ -545,7 +551,7 @@ fn element_get_inner_html(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
         if let Some(node) = state.dom.get_checked(handle.slot, handle.generation) {
             let children = node.children.clone();
             for child in children {
-                serialize_node(&state.dom, child, &mut out, 0);
+                super::outer_html::serialize_node(&state.dom, child, &mut out, 0);
             }
         }
         out
@@ -611,42 +617,6 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         upgrade_custom_elements_in_subtree(vm, handle)?;
     }
     Ok(js_undef())
-}
-
-pub(super) fn serialize_node(dom: &SlabDom, idx: u32, out: &mut String, depth: usize) {
-    if depth > 64 {
-        return;
-    }
-    let Some(node) = dom.get(idx) else {
-        return;
-    };
-    match &node.kind {
-        NodeKind::Text(text) => out.push_str(text),
-        NodeKind::CDataSection(text) => {
-            out.push_str("<![CDATA[");
-            out.push_str(text);
-            out.push_str("]]>");
-        }
-        NodeKind::Element { tag, .. } => {
-            out.push('<');
-            out.push_str(tag);
-            for (k, v) in &node.attrs {
-                out.push(' ');
-                out.push_str(k);
-                out.push_str("=\"");
-                out.push_str(&v.replace('"', "&quot;"));
-                out.push('"');
-            }
-            out.push('>');
-            for &child in &node.children {
-                serialize_node(dom, child, out, depth.saturating_add(1));
-            }
-            out.push_str("</");
-            out.push_str(tag);
-            out.push('>');
-        }
-        _ => {}
-    }
 }
 
 fn element_get_width(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

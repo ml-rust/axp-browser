@@ -323,7 +323,9 @@ impl Bridge<'_> {
 pub(super) fn should_skip_slot(slot: &NodeSlot, styles: &StyleMap) -> bool {
     if matches!(
         slot.kind,
-        NodeKind::Comment(_) | NodeKind::ShadowRoot(ShadowMode::Closed)
+        NodeKind::Comment(_)
+            | NodeKind::ProcessingInstruction { .. }
+            | NodeKind::ShadowRoot(ShadowMode::Closed)
     ) {
         return true;
     }

@@ -227,6 +227,7 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             dialog_proto: protos.get("HTMLDialogElement").copied(),
             text_proto: protos.get("Text").copied(),
             cdata_section_proto: protos.get("CDATASection").copied(),
+            processing_instruction_proto: protos.get("ProcessingInstruction").copied(),
             comment_proto: protos.get("Comment").copied(),
             document_proto: protos.get("Document").copied(),
             doc_fragment_proto: protos.get("DocumentFragment").copied(),
@@ -343,6 +344,9 @@ fn install_ctor_extras(vm: &mut Vm, name: &str, ctor: Handle, proto: Handle) -> 
         }
         "CharacterData" => {
             super::interfaces::install_character_data_proto(vm, proto)?;
+        }
+        "ProcessingInstruction" => {
+            super::interfaces::install_processing_instruction_proto(vm, proto)?;
         }
         "Range" => {
             crate::js::dom_ranges::install_range_proto(vm, proto)?;

@@ -42,7 +42,10 @@ fn boundary_first_node(dom: &SlabDom, slot: u32, offset: usize) -> Option<u32> {
     let node = dom.get(slot)?;
     if matches!(
         node.kind,
-        NodeKind::Text(_) | NodeKind::CDataSection(_) | NodeKind::Comment(_)
+        NodeKind::Text(_)
+            | NodeKind::CDataSection(_)
+            | NodeKind::Comment(_)
+            | NodeKind::ProcessingInstruction { .. }
     ) {
         return Some(slot);
     }
@@ -76,7 +79,10 @@ fn collect_range_text(
     let end_is_text = dom.get(end_slot).is_some_and(|n| {
         matches!(
             n.kind,
-            NodeKind::Text(_) | NodeKind::CDataSection(_) | NodeKind::Comment(_)
+            NodeKind::Text(_)
+                | NodeKind::CDataSection(_)
+                | NodeKind::Comment(_)
+                | NodeKind::ProcessingInstruction { .. }
         )
     });
     let end_stop = if end_is_text {
@@ -127,7 +133,10 @@ fn delete_range_between(
     let end_is_text = dom.get(end_slot).is_some_and(|n| {
         matches!(
             n.kind,
-            NodeKind::Text(_) | NodeKind::CDataSection(_) | NodeKind::Comment(_)
+            NodeKind::Text(_)
+                | NodeKind::CDataSection(_)
+                | NodeKind::Comment(_)
+                | NodeKind::ProcessingInstruction { .. }
         )
     });
     let end_stop = if end_is_text {
@@ -189,6 +198,10 @@ fn clone_slot_subtree(dom: &mut SlabDom, slot: u32, depth: usize) -> Option<u32>
             NodeKind::Element { tag } => NodeKind::Element { tag: tag.clone() },
             NodeKind::Text(t) => NodeKind::Text(t.clone()),
             NodeKind::CDataSection(t) => NodeKind::CDataSection(t.clone()),
+            NodeKind::ProcessingInstruction { target, data } => NodeKind::ProcessingInstruction {
+                target: target.clone(),
+                data: data.clone(),
+            },
             NodeKind::Comment(c) => NodeKind::Comment(c.clone()),
             _ => return None,
         };

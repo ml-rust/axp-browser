@@ -302,6 +302,13 @@ fn serialize_node(dom: &SlabDom, slot: u32, out: &mut String, depth: usize, visi
             out.push_str(c);
             out.push_str("-->");
         }
+        NodeKind::ProcessingInstruction { target, data } => {
+            out.push_str("<?");
+            out.push_str(target);
+            out.push(' ');
+            out.push_str(data);
+            out.push_str("?>");
+        }
         NodeKind::Document | NodeKind::ShadowRoot(_) => {
             for &child in &node.children {
                 serialize_node(dom, child, out, depth.saturating_add(1), visited);

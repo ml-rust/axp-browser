@@ -15,6 +15,7 @@ pub(super) const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("Text", Some("CharacterData")),
     ("CDATASection", Some("Text")),
     ("Comment", Some("CharacterData")),
+    ("ProcessingInstruction", Some("CharacterData")),
     ("Element", Some("Node")),
     ("HTMLElement", Some("Element")),
     ("SVGElement", Some("Element")),

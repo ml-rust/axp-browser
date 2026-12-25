@@ -701,6 +701,13 @@ fn serialize_node<'a>(
             out.push_str(comment);
             out.push_str("-->");
         }
+        NodeKind::ProcessingInstruction { target, data } => {
+            out.push_str("<?");
+            out.push_str(target);
+            out.push(' ');
+            out.push_str(data);
+            out.push_str("?>");
+        }
         NodeKind::Element { tag } => {
             write_open_tag(out, tag, &node.attrs);
             if !is_void_html_element(tag) {

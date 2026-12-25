@@ -157,7 +157,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 41] = [
+    let methods: [(&str, DocMethod); 42] = [
         ("appendChild", crate::js::element::element_append_child),
         ("insertBefore", dr::element_insert_before_impl),
         ("removeChild", ex::element_remove_child),
@@ -180,6 +180,10 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         }),
         ("createComment", |vm, t, a| create_data_node(vm, t, a, true)),
         ("createCDATASection", document_create_cdata_section),
+        (
+            "createProcessingInstruction",
+            document_create_processing_instruction,
+        ),
         ("createEvent", document_create_event),
         ("createDocumentFragment", document_create_document_fragment),
         ("importNode", dr::document_import_node),
@@ -654,6 +658,44 @@ fn document_create_cdata_section(
     )
 }
 
+fn document_create_processing_instruction(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if args.len() < 2 {
+        return Err(type_error(
+            "Failed to execute 'createProcessingInstruction' on 'Document': 2 arguments required",
+        ));
+    }
+    let doc_id = read_doc_id(vm, this);
+    let target = read_str_arg(vm, args, 0);
+    let data = read_str_arg(vm, args, 1);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&target, max_bytes, "processing instruction target")?;
+    check_string_limit(&data, max_bytes, "processing instruction data")?;
+    if !crate::js::dom_extras::is_valid_xml_name(&target) {
+        return Err(throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "The target provided is not a valid XML Name.",
+        ));
+    }
+    if data.contains("?>") {
+        return Err(throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "Processing instruction data must not contain '?>'.",
+        ));
+    }
+    alloc_dom_node(
+        vm,
+        doc_id,
+        NodeKind::ProcessingInstruction { target, data },
+        "createProcessingInstruction limit exceeded",
+    )
+}
+
 fn create_data_node(
     vm: &mut Vm,
     this: JsValue,
@@ -789,6 +831,87 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "html:NotSupportedError|implHtml:NotSupportedError|missing:TypeError|bad:InvalidCharacterError|4|#cdata-section|hello|hello|hello|true|true|ell|4:x|ctor:TypeError"
+        );
+    }
+
+    #[test]
+    fn create_processing_instruction_spec_semantics() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [];
+                try {
+                    document.createProcessingInstruction("foo");
+                    out.push("missing:no-throw");
+                } catch (e) {
+                    out.push("missing:" + e.name);
+                }
+                try {
+                    document.createProcessingInstruction("1bad", "data");
+                    out.push("badtarget:no-throw");
+                } catch (e) {
+                    out.push("badtarget:" + e.name);
+                }
+                try {
+                    document.createProcessingInstruction("ok", "a?>b");
+                    out.push("baddata:no-throw");
+                } catch (e) {
+                    out.push("baddata:" + e.name);
+                }
+                var pi = document.createProcessingInstruction("my-target", "hello");
+                out.push(pi.nodeType);
+                out.push(pi.nodeName);
+                out.push(pi.target);
+                out.push(pi.data);
+                out.push(pi.nodeValue);
+                out.push(pi.textContent);
+                out.push(pi instanceof ProcessingInstruction);
+                out.push(pi instanceof CharacterData);
+                out.push(pi instanceof Node);
+                out.push(pi.substringData(1, 3));
+                pi.appendData("!");
+                pi.insertData(5, " world");
+                pi.deleteData(0, 1);
+                pi.replaceData(0, 4, "H");
+                out.push(pi.data);
+                var xmlDoc = document.implementation.createDocument(null, "root", null);
+                var xmlPi = xmlDoc.createProcessingInstruction("somePI", "abc def");
+                xmlDoc.appendChild(xmlPi);
+                var s = new XMLSerializer().serializeToString(xmlPi);
+                out.push(s);
+                var r = xmlDoc.createRange();
+                r.setStart(xmlPi, 1);
+                r.setEnd(xmlPi, 4);
+                out.push(r.startOffset + ":" + r.endOffset);
+                var w = xmlDoc.createTreeWalker(xmlDoc, NodeFilter.SHOW_PROCESSING_INSTRUCTION);
+                var found = w.nextNode();
+                out.push(found === xmlPi);
+                try {
+                    new ProcessingInstruction();
+                    out.push("ctor:no-throw");
+                } catch (e) {
+                    out.push("ctor:" + e.name);
+                }
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval createProcessingInstruction");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "missing:TypeError|badtarget:InvalidCharacterError|baddata:InvalidCharacterError|7|my-target|my-target|hello|hello|hello|true|true|true|ell|H world!|<?somePI abc def?>|1:4|true|ctor:TypeError"
         );
     }
 

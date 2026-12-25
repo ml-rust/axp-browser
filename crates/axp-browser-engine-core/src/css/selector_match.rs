@@ -433,7 +433,7 @@ fn simple_pseudo_matches(
                 return true;
             };
             match &child.kind {
-                NodeKind::Comment(_) => true,
+                NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => true,
                 NodeKind::Text(t) | NodeKind::CDataSection(t) => t.is_empty(),
                 NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => false,
             }

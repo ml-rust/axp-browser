@@ -70,7 +70,7 @@ impl CompiledStylesheet {
             let is_target = idx == last_idx;
             let slot = dom.get(slot_idx)?;
             match &slot.kind {
-                NodeKind::Comment(_) => return None,
+                NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => return None,
                 NodeKind::Text(_) | NodeKind::CDataSection(_) => {
                     return is_target.then(|| (text_child_style(&parent_style), parent_props));
                 }

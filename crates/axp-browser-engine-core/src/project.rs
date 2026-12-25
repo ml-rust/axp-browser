@@ -524,7 +524,7 @@ fn should_emit_slot(slot: &NodeSlot) -> bool {
         NodeKind::Element { tag } => !matches!(tag.as_str(), "script" | "style" | "meta"),
         NodeKind::ShadowRoot(_) => false,
         NodeKind::Text(text) | NodeKind::CDataSection(text) => !text.trim().is_empty(),
-        NodeKind::Comment(_) => false,
+        NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => false,
     }
 }
 
@@ -534,6 +534,7 @@ pub(super) fn semantic_role(slot: &NodeSlot) -> &'static str {
         NodeKind::ShadowRoot(_) => "shadow-root",
         NodeKind::Text(_) | NodeKind::CDataSection(_) => "text",
         NodeKind::Comment(_) => "comment",
+        NodeKind::ProcessingInstruction { .. } => "processing-instruction",
         NodeKind::Element { tag } => match tag.as_str() {
             "button" => "button",
             t if t.eq_ignore_ascii_case("input") => {
@@ -695,7 +696,7 @@ pub(super) fn accessible_label(
         NodeKind::Document => document_title(dom).unwrap_or_else(|| "document".to_owned()),
         NodeKind::ShadowRoot(_) => String::new(),
         NodeKind::Text(text) | NodeKind::CDataSection(text) => truncate_label(text.trim()),
-        NodeKind::Comment(_) => String::new(),
+        NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => String::new(),
         NodeKind::Element { tag } => {
             if matches!(tag.as_str(), "input" | "textarea" | "select" | "button")
                 && let Some(id) = slot.attr("id")

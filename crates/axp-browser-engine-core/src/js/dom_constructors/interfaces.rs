@@ -19,6 +19,7 @@ pub(crate) struct DomInterfaceProtos {
     pub(crate) dialog_proto: Option<Handle>,
     pub(crate) text_proto: Option<Handle>,
     pub(crate) cdata_section_proto: Option<Handle>,
+    pub(crate) processing_instruction_proto: Option<Handle>,
     pub(crate) comment_proto: Option<Handle>,
     pub(crate) document_proto: Option<Handle>,
     pub(crate) doc_fragment_proto: Option<Handle>,
@@ -31,6 +32,7 @@ pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
         protos.dialog_proto,
         protos.text_proto,
         protos.cdata_section_proto,
+        protos.processing_instruction_proto,
         protos.comment_proto,
         protos.document_proto,
         protos.doc_fragment_proto,
@@ -71,7 +73,13 @@ pub(super) fn install_dialog_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
     Ok(())
 }
 
-/// Install `CharacterData.prototype` members (`data`, `length`, `before`, `after`, `replaceWith`, `remove`).
+/// Install `ProcessingInstruction.prototype` members (`target`).
+pub(super) fn install_processing_instruction_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    define_accessor(vm, proto, "target", Some(Box::new(pi_get_target)), None)?;
+    Ok(())
+}
+
+/// Install `CharacterData.prototype` members (`data`, `length`, `substringData`, `appendData`, `insertData`, `deleteData`, `replaceData`, `before`, `after`, `replaceWith`, `remove`).
 pub(super) fn install_character_data_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_accessor(
         vm,
@@ -87,6 +95,11 @@ pub(super) fn install_character_data_proto(vm: &mut Vm, proto: Handle) -> EcmaRe
         Some(Box::new(char_data_get_length)),
         None,
     )?;
+    define_method(vm, proto, "substringData", Box::new(char_data_substring))?;
+    define_method(vm, proto, "appendData", Box::new(char_data_append))?;
+    define_method(vm, proto, "insertData", Box::new(char_data_insert))?;
+    define_method(vm, proto, "deleteData", Box::new(char_data_delete))?;
+    define_method(vm, proto, "replaceData", Box::new(char_data_replace))?;
     define_method(vm, proto, "before", Box::new(char_data_before))?;
     define_method(vm, proto, "after", Box::new(char_data_after))?;
     define_method(vm, proto, "replaceWith", Box::new(char_data_replace_with))?;
@@ -277,13 +290,31 @@ fn dialog_close(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     Ok(js_undef())
 }
 
+fn pi_get_target(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let target = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        match &node.kind {
+            NodeKind::ProcessingInstruction { target, .. } => Some(target.clone()),
+            _ => None,
+        }
+    })?;
+    let Some(t) = target else {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    };
+    js_str(vm, &t)
+}
+
 fn read_char_data(vm: &Vm, handle: &ElementHandle) -> EcmaResult<String> {
     with_doc_dom(vm, handle.doc_id, |state| {
         let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
             return String::new();
         };
         match &node.kind {
-            NodeKind::Text(t) | NodeKind::CDataSection(t) | NodeKind::Comment(t) => t.clone(),
+            NodeKind::Text(t)
+            | NodeKind::CDataSection(t)
+            | NodeKind::Comment(t)
+            | NodeKind::ProcessingInstruction { data: t, .. } => t.clone(),
             _ => state.dom.text_content(handle.slot),
         }
     })
@@ -295,9 +326,7 @@ fn char_data_get_data(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     js_str(vm, &text)
 }
 
-fn char_data_set_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let text = arg_str(vm, args, 0);
+fn write_char_data(vm: &mut Vm, handle: &ElementHandle, text: String) -> EcmaResult<()> {
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "CharacterData.data")?;
     with_doc_dom(vm, handle.doc_id, |state| {
@@ -305,14 +334,114 @@ fn char_data_set_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
             && node.generation == handle.generation
         {
             match &mut node.kind {
-                NodeKind::Text(buf) | NodeKind::CDataSection(buf) | NodeKind::Comment(buf) => {
+                NodeKind::Text(buf)
+                | NodeKind::CDataSection(buf)
+                | NodeKind::Comment(buf)
+                | NodeKind::ProcessingInstruction { data: buf, .. } => {
                     *buf = text;
                     state.dom_mutated = true;
                 }
                 _ => {}
             }
         }
-    })?;
+    })
+}
+
+fn char_data_set_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let text = arg_str(vm, args, 0);
+    write_char_data(vm, &handle, text)?;
+    Ok(js_undef())
+}
+
+fn to_u32_arg(vm: &Vm, args: &[JsValue], idx: usize) -> usize {
+    let Some(val) = args.get(idx).copied() else {
+        return 0;
+    };
+    let n = vm.to_number(val);
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let u = n.trunc().rem_euclid(4_294_967_296.0) as u32;
+    u as usize
+}
+
+fn utf16_slice_bounds(
+    vm: &mut Vm,
+    s: &str,
+    offset: usize,
+    count: Option<usize>,
+    method: &str,
+) -> EcmaResult<(usize, usize)> {
+    let utf16_len = s.encode_utf16().count();
+    if offset > utf16_len {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "IndexSizeError",
+            &format!(
+                "Failed to execute '{method}' on 'CharacterData': The offset {offset} is larger than the node's length ({utf16_len})."
+            ),
+        ));
+    }
+    let start_b = crate::js::dom_ranges::utf16_offset_to_byte(s, offset);
+    let end_u = match count {
+        Some(c) => offset.saturating_add(c).min(utf16_len),
+        None => offset,
+    };
+    let end_b = crate::js::dom_ranges::utf16_offset_to_byte(s, end_u);
+    Ok((start_b, end_b))
+}
+
+fn char_data_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let offset = to_u32_arg(vm, args, 0);
+    let count = to_u32_arg(vm, args, 1);
+    let cur = read_char_data(vm, &handle)?;
+    let (start_b, end_b) = utf16_slice_bounds(vm, &cur, offset, Some(count), "substringData")?;
+    js_str(vm, &cur[start_b..end_b])
+}
+
+fn char_data_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let added = arg_str(vm, args, 0);
+    let mut cur = read_char_data(vm, &handle)?;
+    cur.push_str(&added);
+    write_char_data(vm, &handle, cur)?;
+    Ok(js_undef())
+}
+
+fn char_data_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let offset = to_u32_arg(vm, args, 0);
+    let data = arg_str(vm, args, 1);
+    let mut cur = read_char_data(vm, &handle)?;
+    let (start_b, _) = utf16_slice_bounds(vm, &cur, offset, None, "insertData")?;
+    cur.insert_str(start_b, &data);
+    write_char_data(vm, &handle, cur)?;
+    Ok(js_undef())
+}
+
+fn char_data_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let offset = to_u32_arg(vm, args, 0);
+    let count = to_u32_arg(vm, args, 1);
+    let mut cur = read_char_data(vm, &handle)?;
+    let (start_b, end_b) = utf16_slice_bounds(vm, &cur, offset, Some(count), "deleteData")?;
+    cur.replace_range(start_b..end_b, "");
+    write_char_data(vm, &handle, cur)?;
+    Ok(js_undef())
+}
+
+fn char_data_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let offset = to_u32_arg(vm, args, 0);
+    let count = to_u32_arg(vm, args, 1);
+    let data = arg_str(vm, args, 2);
+    let mut cur = read_char_data(vm, &handle)?;
+    let (start_b, end_b) = utf16_slice_bounds(vm, &cur, offset, Some(count), "replaceData")?;
+    cur.replace_range(start_b..end_b, &data);
+    write_char_data(vm, &handle, cur)?;
     Ok(js_undef())
 }
 

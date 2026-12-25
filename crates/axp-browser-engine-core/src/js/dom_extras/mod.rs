@@ -39,5 +39,5 @@ pub(crate) use window::{
     document_close, document_create_element_ns, document_element_from_point,
     document_get_document_element, document_get_title, document_open, document_set_title,
     document_write, document_writeln, install_console_extras, install_window_extras,
-    is_valid_element_local_name, node_has_child_nodes, sync_scroll_globals,
+    is_valid_element_local_name, is_valid_xml_name, node_has_child_nodes, sync_scroll_globals,
 };

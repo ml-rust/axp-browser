@@ -343,6 +343,10 @@ fn clone_node_same_dom(
             NodeKind::Element { tag } => NodeKind::Element { tag: tag.clone() },
             NodeKind::Text(text) => NodeKind::Text(text.clone()),
             NodeKind::CDataSection(text) => NodeKind::CDataSection(text.clone()),
+            NodeKind::ProcessingInstruction { target, data } => NodeKind::ProcessingInstruction {
+                target: target.clone(),
+                data: data.clone(),
+            },
             NodeKind::Comment(text) => NodeKind::Comment(text.clone()),
             _ => return None,
         };

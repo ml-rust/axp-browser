@@ -64,7 +64,7 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                             state.writer.block_boundary(1);
                         }
                     }
-                    NodeKind::Comment(_) => {}
+                    NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => {}
                     NodeKind::Document | NodeKind::ShadowRoot(_) => {
                         for &child in slot.children.iter().rev() {
                             state.stack.push(Frame::Enter {

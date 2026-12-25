@@ -28,6 +28,7 @@ pub(super) const MAX_ANCESTOR_HOPS: usize = 512;
 pub(super) const SHOW_ALL: u32 = 0xFFFF_FFFF;
 const SHOW_ELEMENT: u32 = 0x1;
 const SHOW_TEXT: u32 = 0x4;
+const SHOW_PROCESSING_INSTRUCTION: u32 = 0x40;
 const SHOW_COMMENT: u32 = 0x80;
 const SHOW_DOCUMENT: u32 = 0x100;
 const SHOW_DOCUMENT_TYPE: u32 = 0x200;
@@ -62,6 +63,7 @@ fn node_show_mask(kind: &NodeKind) -> u32 {
         NodeKind::Element { tag } if tag == "#fragment" => SHOW_DOCUMENT_FRAGMENT,
         NodeKind::Element { .. } => SHOW_ELEMENT,
         NodeKind::Text(_) | NodeKind::CDataSection(_) => SHOW_TEXT,
+        NodeKind::ProcessingInstruction { .. } => SHOW_PROCESSING_INSTRUCTION,
         NodeKind::Comment(_) => SHOW_COMMENT,
         NodeKind::Document => SHOW_DOCUMENT,
         NodeKind::ShadowRoot(_) => SHOW_DOCUMENT_FRAGMENT,
@@ -708,6 +710,10 @@ pub(crate) fn install_dom_ranges_globals(
         ("SHOW_ALL", f64::from(SHOW_ALL)),
         ("SHOW_ELEMENT", f64::from(SHOW_ELEMENT)),
         ("SHOW_TEXT", f64::from(SHOW_TEXT)),
+        (
+            "SHOW_PROCESSING_INSTRUCTION",
+            f64::from(SHOW_PROCESSING_INSTRUCTION),
+        ),
         ("SHOW_COMMENT", f64::from(SHOW_COMMENT)),
         ("SHOW_DOCUMENT", f64::from(SHOW_DOCUMENT)),
         ("SHOW_DOCUMENT_TYPE", f64::from(SHOW_DOCUMENT_TYPE)),

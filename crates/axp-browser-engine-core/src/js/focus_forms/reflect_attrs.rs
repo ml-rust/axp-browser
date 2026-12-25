@@ -185,7 +185,10 @@ fn el_get_data_or_node_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         }
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
         match &node.kind {
-            NodeKind::Text(s) | NodeKind::CDataSection(s) | NodeKind::Comment(s) => Some(s.clone()),
+            NodeKind::Text(s)
+            | NodeKind::CDataSection(s)
+            | NodeKind::Comment(s)
+            | NodeKind::ProcessingInstruction { data: s, .. } => Some(s.clone()),
             _ => None,
         }
     })?;
@@ -215,7 +218,10 @@ fn el_set_data_or_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
             && node.generation == handle.generation
         {
             match &mut node.kind {
-                NodeKind::Text(s) | NodeKind::CDataSection(s) | NodeKind::Comment(s) => {
+                NodeKind::Text(s)
+                | NodeKind::CDataSection(s)
+                | NodeKind::Comment(s)
+                | NodeKind::ProcessingInstruction { data: s, .. } => {
                     *s = val;
                     state.dom_mutated = true;
                 }
