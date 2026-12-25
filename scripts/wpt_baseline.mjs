@@ -89,7 +89,6 @@ const HARNESS_HOOK_JS = `
           if (!el) {
             el = document.createElement("div");
             el.id = "wpt-results-json";
-            el.setAttribute("style", "display:none");
             var target = document.body || document.documentElement;
             if (target) target.appendChild(el);
           }
@@ -99,7 +98,6 @@ const HARNESS_HOOK_JS = `
           window.__wptResults = { status: -2, message: String(err), tests: [] };
           var fel = document.createElement("div");
           fel.id = "wpt-results-json";
-          fel.setAttribute("style", "display:none");
           fel.textContent = fallback;
           if (document.body || document.documentElement) {
             (document.body || document.documentElement).appendChild(fel);
