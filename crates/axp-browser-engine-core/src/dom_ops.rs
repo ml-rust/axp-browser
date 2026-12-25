@@ -23,18 +23,10 @@ pub(crate) enum DomIndexEvent {
         id: Option<String>,
         class: Option<String>,
     },
-    /// Connected element changed its `id` attribute from `old` to `new`.
-    IdChanged {
-        slot: u32,
-        old: Option<String>,
-        new: Option<String>,
-    },
-    /// Connected element changed its `class` attribute from `old` to `new`.
-    ClassChanged {
-        slot: u32,
-        old: Option<String>,
-        new: Option<String>,
-    },
+    /// Connected element changed its `id` attribute from `old`.
+    IdChanged { slot: u32, old: Option<String> },
+    /// Connected element changed its `class` attribute from `old`.
+    ClassChanged { slot: u32, old: Option<String> },
 }
 
 /// Per-`SlabDom` changelog tracking incremental updates for `DomLookupIndex`.
@@ -297,17 +289,9 @@ impl SlabDom {
             return;
         }
         let event = if is_id {
-            DomIndexEvent::IdChanged {
-                slot,
-                old: old_val,
-                new: new_val,
-            }
+            DomIndexEvent::IdChanged { slot, old: old_val }
         } else {
-            DomIndexEvent::ClassChanged {
-                slot,
-                old: old_val,
-                new: new_val,
-            }
+            DomIndexEvent::ClassChanged { slot, old: old_val }
         };
         self.index_tracker.events.push(event);
     }
