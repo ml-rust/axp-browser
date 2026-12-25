@@ -101,7 +101,7 @@ fn top_frame_for(state: &BridgeState, frame_id: u64) -> u64 {
 /// Resolve the authoritative OS PID (or registered synthetic PID) for `sender_slot`.
 fn pid_for_slot(state: &BridgeState, sender_slot: ProcessSlotId, sender_fid: u64) -> Option<u32> {
     if let Some(proc) = state.processes.get(&sender_slot) {
-        return Some(proc.child.pid());
+        return Some(proc.pid());
     }
     if let Some(binding) = state.bindings.get(&sender_fid)
         && binding.slot_id == sender_slot

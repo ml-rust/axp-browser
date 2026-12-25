@@ -501,8 +501,12 @@ jobs:
           export ARTIFACT_URL SHA256
 
           if [[ "${REF_NAME}" == refs/tags/v* && -z "${BROWSR_UPDATE_SIGNING_KEY}" ]]; then
-            echo "error: BROWSR_UPDATE_SIGNING_KEY must be set for tagged releases (${REF_NAME})" >&2
-            exit 1
+            if [[ "${REF_NAME}" == refs/tags/v*-alpha* ]]; then
+              echo "warning: BROWSR_UPDATE_SIGNING_KEY not set; emitting unsigned update manifest for alpha prerelease" >&2
+            else
+              echo "error: BROWSR_UPDATE_SIGNING_KEY must be set for tagged releases (${REF_NAME})" >&2
+              exit 1
+            fi
           fi
 
           if [[ -n "${BROWSR_UPDATE_SIGNING_KEY}" ]]; then

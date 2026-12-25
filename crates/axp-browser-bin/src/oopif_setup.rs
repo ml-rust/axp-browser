@@ -1,12 +1,18 @@
 //! Shared helper to construct a host-owned [`OopifProcessPoolBridge`] for CLI commands.
 
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use axp_browser_host::{ChildRendererConfig, OopifProcessPoolBridge};
+#[cfg(unix)]
 use axp_browser_net::{CookieJar, PartitionedStorage};
 
+#[cfg(unix)]
 const DEFAULT_OOPIF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Resolve the executable path used to spawn `renderer-child` site processes.
