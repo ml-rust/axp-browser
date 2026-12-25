@@ -12,7 +12,7 @@ use crate::subresource::CompletedSubresource;
 
 use super::bench::is_tracked_script_url;
 use super::frame_state::{
-    SubresourceKind, append_external_stylesheet, apply_script_to_frame_with_limits,
+    SubresourceKind, append_external_stylesheet, apply_script_to_frame_with_current,
     classify_subresource, diff_local_storage, normalized_origin, parse_fetch_subresource_meta,
     replay_document_scripts, target_frame_id, wrap_stylesheet_media_query,
 };
@@ -385,9 +385,10 @@ impl CoreRenderer {
             super::frame_state::schemeful_site(&frame.url),
             normalized_origin(&frame.url),
         );
-        let already_executed = url_opt
-            .as_deref()
-            .is_some_and(|raw_url| mark_script_slots_executed(frame, raw_url));
+        let (already_executed, current_script) =
+            url_opt.as_deref().map_or((false, None), |raw_url| {
+                mark_script_slots_executed(frame, raw_url)
+            });
         let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let before_local_storage = local_storage.clone();
         if !already_executed && !source.trim().is_empty() {
@@ -401,9 +402,10 @@ impl CoreRenderer {
                     local_storage,
                 )
             } else {
-                apply_script_to_frame_with_limits(
+                apply_script_to_frame_with_current(
                     frame,
                     source,
+                    current_script,
                     limits,
                     &self.fetch_cache,
                     local_storage,
@@ -458,8 +460,12 @@ impl CoreRenderer {
 }
 
 /// Mark all connected `<script src=...>` slots matching `raw_url` as executed.
-/// Returns `true` if matching slots existed and all were already executed.
-fn mark_script_slots_executed(frame: &mut super::frame_state::FrameState, raw_url: &str) -> bool {
+/// Returns `(already_executed, current_script_slot)` where `current_script_slot`
+/// is the first newly-executed matching slot.
+fn mark_script_slots_executed(
+    frame: &mut super::frame_state::FrameState,
+    raw_url: &str,
+) -> (bool, Option<(u32, u32)>) {
     let resolved = resolve_url_against_base(&frame.url, raw_url);
     let matching_slots: Vec<(u32, u32)> = frame
         .dom
@@ -477,15 +483,15 @@ fn mark_script_slots_executed(frame: &mut super::frame_state::FrameState, raw_ur
         })
         .collect();
     if matching_slots.is_empty() {
-        return false;
+        return (false, None);
     }
-    let mut ran_new = false;
+    let mut first_new = None;
     for pair in matching_slots {
-        if frame.executed_script_slots.insert(pair) {
-            ran_new = true;
+        if frame.executed_script_slots.insert(pair) && first_new.is_none() {
+            first_new = Some(pair);
         }
     }
-    !ran_new
+    (first_new.is_none(), first_new)
 }
 
 /// Resolve `raw` against `base_url` if possible, falling back to `raw`.
@@ -1069,6 +1075,91 @@ mod tests {
         };
         assert!(found);
         assert_eq!(text.as_deref(), Some("/chunks/runtime.js?v=1"));
+    }
+
+    #[test]
+    fn document_current_script_src_during_untracked_async_script() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html>
+<html><body>
+<div id="out">none</div>
+<script src="/chunks/async.js" async></script>
+</body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let async_js = CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/chunks/async.js".to_owned(),
+                ),
+            ],
+            body: br#"var cs = document.currentScript; document.getElementById('out').textContent = cs ? cs.getAttribute('src') : 'null';"#.to_vec(),
+        };
+        let _ = renderer.ingest_completed_subresource(async_js);
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("/chunks/async.js"));
+    }
+
+    #[test]
+    fn document_scrolling_element_matches_document_element() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body><div id="out">none</div><script>
+            const ok = document.scrollingElement === document.documentElement;
+            const st = document.scrollingElement.scrollTop;
+            document.getElementById('out').textContent = ok + ':' + (typeof st);
+        </script></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("true:number"));
+    }
+
+    #[test]
+    fn document_type_constructor_prototype_exists() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body><div id="out">none</div><script>
+            document.getElementById('out').textContent =
+                (typeof DocumentType) + ':' + (DocumentType.prototype instanceof Node);
+        </script></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("function:true"));
     }
 
     #[test]

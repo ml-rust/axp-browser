@@ -273,9 +273,10 @@ pub(crate) fn build_fetch_response_object(
     let ok = (200..300).contains(&resp.status);
     let url_str = resp.url.clone();
     let status = resp.status;
+    let proto = crate::js::web_modern::response_proto(vm);
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        proto,
         FetchResponseData {
             status,
             url: resp.url,
@@ -313,9 +314,10 @@ pub(crate) fn make_streaming_response(
     let headers_obj = build_fetch_headers_object(vm, headers.clone())?;
     let ok = (200..300).contains(&status);
     let url_str = url.clone();
+    let proto = crate::js::web_modern::response_proto(vm);
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        proto,
         FetchResponseData {
             status,
             url,
@@ -667,9 +669,10 @@ fn resp_clone(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
         let headers_obj = build_fetch_headers_object(vm, headers.clone())?;
         let ok = (200..300).contains(&status);
         let url_str = url.clone();
+        let proto = crate::js::web_modern::response_proto(vm);
         let obj = install_host_data_object(
             vm,
-            vm.object_proto(),
+            proto,
             FetchResponseData {
                 status,
                 url,

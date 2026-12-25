@@ -114,6 +114,7 @@ const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("CharacterData", Some("Node")),
     ("Document", Some("Node")),
     ("DocumentFragment", Some("Node")),
+    ("DocumentType", Some("Node")),
     ("ShadowRoot", Some("Node")),
     ("Text", Some("CharacterData")),
     ("Comment", Some("CharacterData")),

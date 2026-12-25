@@ -114,6 +114,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         ("body", document_get_body),
         ("activeElement", document_get_body),
         ("documentElement", document_get_document_element),
+        ("scrollingElement", document_get_document_element),
         ("readyState", document_get_ready_state),
         ("baseURI", document_get_base_uri),
         ("URL", document_get_base_uri),

@@ -177,6 +177,17 @@ pub(super) fn apply_script_to_frame_with_limits(
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
+    apply_script_to_frame_with_current(frame, source, None, limits, fetch_cache, local_storage)
+}
+
+pub(super) fn apply_script_to_frame_with_current(
+    frame: &mut FrameState,
+    source: &str,
+    current_script: Option<(u32, u32)>,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+) -> Result<JsRunOutcome, CoreEngineError> {
     let epoch = frame.document_epoch;
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
@@ -187,9 +198,10 @@ pub(super) fn apply_script_to_frame_with_limits(
     let actor = frame
         .js_actor
         .get_or_insert_with(|| JsRealmActor::new(epoch));
-    let (returned, result) = actor.eval_script(
+    let (returned, result) = actor.eval_script_with_current(
         turn_state,
         source.to_owned(),
+        current_script,
         limits,
         Some(url),
         Arc::clone(fetch_cache),

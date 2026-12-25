@@ -59,6 +59,7 @@ pub(crate) fn install_modern_web_apis(vm: &mut Vm, window: Handle, doc: Handle) 
         set_prop(vm, window, name, val)?;
         vm.set_global(name, val);
     }
+    crate::js::web_modern::install_response_ctor(vm, window)?;
 
     install_cookie_store(vm, window)?;
     define_method(
@@ -187,5 +188,35 @@ mod tests {
         let _ = realm.drain_microtasks();
         let summary = realm.eval("summary").unwrap();
         assert_eq!(realm.format_value(summary), "sid=abc;sa=true;sz=5");
+    }
+
+    #[test]
+    fn response_constructor_and_instanceof_work() {
+        let mut realm = setup();
+        let res = realm
+            .eval(
+                r#"
+            const r = new Response('hello', { status: 201 });
+            const j = Response.json({ ok: true }, { status: 200 });
+            const rd = Response.redirect('https://example.com/next', 301);
+            const e = Response.error();
+            [
+                r instanceof Response,
+                r.status,
+                r.ok,
+                j instanceof Response,
+                j.headers.get('content-type'),
+                rd.status,
+                rd.headers.get('location'),
+                e.status,
+                e.ok,
+            ].join('|');
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            realm.format_value(res),
+            "true|201|true|true|application/json|301|https://example.com/next|0|false"
+        );
     }
 }

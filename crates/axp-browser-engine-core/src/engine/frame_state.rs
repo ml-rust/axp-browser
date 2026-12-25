@@ -548,7 +548,7 @@ pub(super) use super::frame_font::primary_document_font_style;
 
 pub(super) use super::frame_state_scripts::{
     SubresourceKind, apply_isolated_scripts_to_frame, apply_script_to_frame,
-    apply_script_to_frame_with_limits, apply_turn_side_effects, classify_subresource,
-    dispatch_dom_event_to_frame, is_module_script_url, parse_fetch_subresource_meta,
-    replay_document_scripts, target_frame_id,
+    apply_script_to_frame_with_current, apply_turn_side_effects,
+    classify_subresource, dispatch_dom_event_to_frame, is_module_script_url,
+    parse_fetch_subresource_meta, replay_document_scripts, target_frame_id,
 };
