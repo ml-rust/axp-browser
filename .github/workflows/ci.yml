@@ -91,10 +91,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - name: Clippy sandbox crate
         run: cargo clippy -p axp-browser-sandbox --all-targets -- -D warnings
       - name: Test sandbox crate
-        run: cargo test -p axp-browser-sandbox
+        run: cargo nextest run -p axp-browser-sandbox --profile ci
       - name: Clippy desktop binary
         if: runner.os == 'Linux'
         run: cargo clippy -p axp-browser-bin --features desktop --all-targets -- -D warnings
