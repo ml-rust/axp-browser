@@ -106,7 +106,8 @@ pub(super) fn build_writable_obj(
         s.closed_resolve = Some(closed_res);
         s.ready_promise = ready_p.as_handle();
     }
-    let obj = install_host_data_object(vm, vm.object_proto(), WritableData(state))?;
+    let proto = super::helpers::writable_stream_proto(vm);
+    let obj = install_host_data_object(vm, proto, WritableData(state))?;
     define_accessor(
         vm,
         obj,

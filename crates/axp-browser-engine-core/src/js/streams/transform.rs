@@ -135,7 +135,8 @@ pub(super) fn transform_stream_ctor(
             &[JsValue::from_handle(ctrl)],
         )?;
     }
-    let obj = alloc_object(vm)?;
+    let proto = super::helpers::transform_stream_proto(vm);
+    let obj = vm.heap.alloc_object(proto)?;
     define_readonly_prop(vm, obj, "readable", JsValue::from_handle(readable))?;
     define_readonly_prop(vm, obj, "writable", JsValue::from_handle(writable))?;
     Ok(JsValue::from_handle(obj))
@@ -439,6 +440,26 @@ mod tests {
         let _ = realm.drain_microtasks();
         let out = realm.eval("got").unwrap();
         assert_eq!(realm.format_value(out), "20,30");
+    }
+
+    #[test]
+    fn writable_and_transform_stream_instanceof() {
+        let mut realm = setup();
+        let out = realm
+            .eval(
+                r#"
+                const ws = new WritableStream();
+                const ts = new TransformStream();
+                [
+                    ws instanceof WritableStream,
+                    ts instanceof TransformStream,
+                    ts.readable instanceof ReadableStream,
+                    ts.writable instanceof WritableStream,
+                ].join(',');
+                "#,
+            )
+            .unwrap();
+        assert_eq!(realm.format_value(out), "true,true,true,true");
     }
 
     #[test]
