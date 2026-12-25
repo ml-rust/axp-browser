@@ -126,6 +126,16 @@ pub(crate) fn abort_pending_fetches_for_signal(
     Ok(())
 }
 
+pub(super) fn peek_pending_fetch_doc_id(vm: &Vm, request_id: u64) -> Option<Option<u32>> {
+    let root = get_vm_data::<PendingFetchRoot>(vm)?;
+    let store = vm.host_data::<PendingFetchPromises>(root.0)?;
+    store
+        .entries
+        .iter()
+        .find(|e| e.request_id == request_id)
+        .map(|e| e.doc_id)
+}
+
 pub(super) fn take_pending_fetch_entry(vm: &mut Vm, request_id: u64) -> Option<PendingFetchEntry> {
     let root = get_vm_data::<PendingFetchRoot>(vm).copied()?;
     let store = vm.host_data_mut::<PendingFetchPromises>(root.0)?;
@@ -329,15 +339,16 @@ fn record_pending_fetch_promise(
 /// Settle any pending `fetch()` promises whose unique `request_id` response has arrived,
 /// consuming and dropping each delivered response once settled.
 pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
+    let mut resolved_count = stream::drain_streaming_fetches(vm)?;
     let Some(root) = get_vm_data::<PendingFetchRoot>(vm).copied() else {
-        return Ok(0);
+        return Ok(resolved_count);
     };
     let drained: Vec<PendingFetchEntry> = vm
         .host_data_mut::<PendingFetchPromises>(root.0)
         .map(|store| std::mem::take(&mut store.entries))
         .unwrap_or_default();
     if drained.is_empty() {
-        return Ok(0);
+        return Ok(resolved_count);
     }
     let mut ready: Vec<(PendingFetchEntry, JsFetchResponse)> = Vec::new();
     let mut still_pending: Vec<PendingFetchEntry> = Vec::new();
@@ -354,7 +365,7 @@ pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
         store.entries = still_pending;
     }
 
-    let resolved_count = ready.len();
+    resolved_count += ready.len();
     let mark = save_gc_roots(vm);
     for (entry, _) in &ready {
         push_gc_root(vm, entry.resolve);
