@@ -1,7 +1,6 @@
 //! Targeted `O(depth)` single-element CSS cascade and reusable compiled stylesheet state.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::dom::{NO_NODE, NodeKind, ShadowMode, SlabDom};
@@ -11,6 +10,7 @@ use super::at_rules_ext::ContainerSize;
 use super::cascade::{
     CascadeContext, CascadeScratch, compute_container_size, resolve_element_style, text_child_style,
 };
+use super::custom_props::CustomPropScope;
 use super::rule_index::{CompiledRuleSet, get_or_compile_ruleset};
 use super::types::{ComputedStyle, InteractionState};
 
@@ -24,7 +24,7 @@ pub struct CompiledStylesheet {
 }
 
 /// Resolved computed style paired with optional inherited/declared CSS custom properties.
-pub type ResolvedElementStyle = (ComputedStyle, Option<Arc<HashMap<String, String>>>);
+pub type ResolvedElementStyle = (ComputedStyle, Option<Arc<CustomPropScope>>);
 
 impl CompiledStylesheet {
     /// Compile all connected `<style>` elements in `dom` plus `extra_css` against `env`.
@@ -60,7 +60,7 @@ impl CompiledStylesheet {
             env: &self.env,
         };
         let mut parent_style = ComputedStyle::default();
-        let mut parent_props: Option<Arc<HashMap<String, String>>> = None;
+        let mut parent_props: Option<Arc<CustomPropScope>> = None;
         let mut containers: Vec<ContainerSize> = Vec::new();
         let mut scratch = CascadeScratch::default();
         scratch.rule_scratch.ensure_len(self.compiled.rules.len());
@@ -346,9 +346,9 @@ mod tests {
             )
             .expect("override slot resolved");
         let props = props.expect("override slot has custom properties");
-        assert_eq!(props.get("--fg").map(String::as_str), Some("#123456"));
-        assert_eq!(props.get("--accent").map(String::as_str), Some("#224466"));
-        assert_eq!(props.get("--extra-var").map(String::as_str), Some("42px"));
+        assert_eq!(props.get("--fg"), Some("#123456"));
+        assert_eq!(props.get("--accent"), Some("#224466"));
+        assert_eq!(props.get("--extra-var"), Some("42px"));
     }
 
     #[test]

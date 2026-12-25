@@ -10,8 +10,8 @@ use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, HostData, JsValue, Vm};
 
 use crate::css::{
-    Color, ColorScheme, CompiledStylesheet, ComputedStyle, Display, FlexDirection, FlexWrap,
-    GridTrack, InteractionState, JustifyContent, Length, Position, Visibility,
+    Color, ColorScheme, CompiledStylesheet, ComputedStyle, CustomPropScope, Display, FlexDirection,
+    FlexWrap, GridTrack, InteractionState, JustifyContent, Length, Position, Visibility,
 };
 use crate::dom::{NO_NODE, SlabDom};
 use crate::js::cssom_sheet::active_adopted_css_for_doc;
@@ -44,7 +44,7 @@ impl HostData for ComputedStyleData {
 #[derive(Clone)]
 struct CachedElementStyle {
     style: ComputedStyle,
-    custom_props: Option<Arc<HashMap<String, String>>>,
+    custom_props: Option<Arc<CustomPropScope>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -342,7 +342,7 @@ fn serialize_for_node(
     style: &ComputedStyle,
     width_attr: Option<&str>,
     height_attr: Option<&str>,
-    custom_props: Option<&HashMap<String, String>>,
+    custom_props: Option<&CustomPropScope>,
 ) -> ComputedStyleData {
     let rw = resolve_axis_length(style.width, width_attr, DEFAULT_VIEWPORT_WIDTH);
     let rh = resolve_axis_length(style.height, height_attr, DEFAULT_VIEWPORT_HEIGHT);
@@ -353,7 +353,7 @@ fn serialize_computed_style(
     s: &ComputedStyle,
     resolved_width: String,
     resolved_height: String,
-    custom_props: Option<&HashMap<String, String>>,
+    custom_props: Option<&CustomPropScope>,
 ) -> ComputedStyleData {
     let mut props = HashMap::new();
     let mut ordered_keys = Vec::new();
@@ -385,8 +385,8 @@ fn serialize_computed_style(
     }
     lookup_flex_grid_style_prop(s, &mut push);
     if let Some(custom) = custom_props {
-        for (k, v) in custom {
-            push(k, v.clone());
+        for (k, v) in custom.to_entries() {
+            push(k, v.to_owned());
         }
     }
     ComputedStyleData {

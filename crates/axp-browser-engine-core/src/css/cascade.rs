@@ -1,19 +1,18 @@
 //! UA defaults, selector matching, specificity sorting, and inheritance cascade.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
 use super::at_rules::MediaEnv;
 use super::at_rules_ext::{ContainerSize, element_in_scope, eval_container_query};
-use super::custom_props::resolve_var_references;
+use super::custom_props::{CustomPropScope, resolve_var_references};
 use super::intern::ElementAtomCache;
 use super::intern_match::selector_matches_slot_indexed;
 use super::parser::{apply_declaration, apply_declaration_normalized, parse_declaration_list};
 use super::property_registry::{PropertyRegistry, validate_syntax_value};
 use super::rule_index::{RuleScratch, RuleSet, get_or_compile_ruleset};
-use super::style_map::{StyleInterner, StyleMap};
+use super::style_map::{FxHashMap, StyleInterner, StyleMap};
 use super::types::{
     ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
 };
@@ -168,7 +167,7 @@ fn walk_cascade(
     dom: &SlabDom,
     slot_idx: u32,
     parent_style: &ComputedStyle,
-    parent_props: Option<&Arc<HashMap<String, String>>>,
+    parent_props: Option<&Arc<CustomPropScope>>,
     cctx: &CascadeContext<'_>,
     containers: &mut Vec<ContainerSize>,
     scratch: &mut CascadeScratch,
@@ -327,11 +326,11 @@ pub(super) fn resolve_element_style(
     slot: &NodeSlot,
     tag: &str,
     parent_style: &ComputedStyle,
-    parent_props: Option<&Arc<HashMap<String, String>>>,
+    parent_props: Option<&Arc<CustomPropScope>>,
     cctx: &CascadeContext<'_>,
     containers: &[ContainerSize],
     scratch: &mut CascadeScratch,
-) -> (ComputedStyle, Option<Arc<HashMap<String, String>>>) {
+) -> (ComputedStyle, Option<Arc<CustomPropScope>>) {
     let (mut style, direction_set) = ua_default_style(tag, slot, parent_style);
     let mut flags = InheritedFlags {
         direction_set,
@@ -349,7 +348,7 @@ pub(super) fn resolve_element_style(
 
     let parent_map = parent_props.map(Arc::as_ref);
     let own_props = collect_custom_props(
-        parent_map,
+        parent_props,
         cctx.properties,
         scratch.normal_sheet.iter().filter_map(|(_, r, d)| {
             cctx.rules
@@ -484,7 +483,7 @@ fn apply_non_custom_decls<'a>(
     style: &mut ComputedStyle,
     flags: &mut InheritedFlags,
     decls: impl IntoIterator<Item = &'a Declaration>,
-    props: Option<&HashMap<String, String>>,
+    props: Option<&CustomPropScope>,
 ) {
     for decl in decls {
         if !decl.property.starts_with("--") {
@@ -528,44 +527,27 @@ fn apply_inherited_fallbacks(
 }
 
 fn collect_custom_props<'a>(
-    parent_props: Option<&HashMap<String, String>>,
+    parent_props: Option<&Arc<CustomPropScope>>,
     registry: &PropertyRegistry,
     normal_sheet: impl Iterator<Item = &'a Declaration>,
     normal_inline: impl Iterator<Item = &'a Declaration>,
     important_sheet: impl Iterator<Item = &'a Declaration>,
     important_inline: impl Iterator<Item = &'a Declaration>,
-) -> Option<Arc<HashMap<String, String>>> {
-    let mut own: Option<HashMap<String, String>> = None;
-    let init_map = |parent: Option<&HashMap<String, String>>, reg: &PropertyRegistry| {
-        let mut map = HashMap::new();
-        if let Some(p) = parent {
-            for (k, v) in p {
-                let inherits = reg.get(k).is_none_or(|def| def.inherits);
-                if inherits {
-                    map.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        for (name, def) in reg.iter() {
-            if !map.contains_key(name)
-                && let Some(ref init) = def.initial_value
-            {
-                map.insert(name.clone(), init.clone());
-            }
-        }
-        map
-    };
+) -> Option<Arc<CustomPropScope>> {
+    let parent_scope = parent_props.map(Arc::as_ref);
+    let mut own: Option<FxHashMap<String, Option<String>>> = None;
 
     let mut record = |decl: &'a Declaration| {
-        if decl.property.starts_with("--") {
-            if let Some(def) = registry.get(&decl.property)
-                && !validate_syntax_value(def.syntax, &decl.value)
-            {
-                return;
-            }
-            let map = own.get_or_insert_with(|| init_map(parent_props, registry));
-            map.insert(decl.property.clone(), decl.value.clone());
+        if !decl.property.starts_with("--") {
+            return;
         }
+        if let Some(def) = registry.get(&decl.property)
+            && !validate_syntax_value(def.syntax, &decl.value)
+        {
+            return;
+        }
+        let map = own.get_or_insert_with(FxHashMap::default);
+        map.insert(decl.property.clone(), Some(decl.value.clone()));
     };
     for decl in normal_sheet {
         record(decl);
@@ -579,32 +561,54 @@ fn collect_custom_props<'a>(
     for decl in important_inline {
         record(decl);
     }
-    if own.is_none() && !registry.is_empty() && needs_registry_prop_map(parent_props, registry) {
-        own = Some(init_map(parent_props, registry));
+
+    if !registry.is_empty() {
+        apply_registry_custom_props(parent_scope, registry, &mut own);
     }
-    own.map(Arc::new)
+
+    let mut delta = own?;
+    delta.retain(|k, v| parent_scope.and_then(|p| p.get(k)) != v.as_deref());
+    if delta.is_empty() {
+        return None;
+    }
+    Some(CustomPropScope::new(parent_props.cloned(), delta))
 }
 
-fn needs_registry_prop_map(
-    parent_props: Option<&HashMap<String, String>>,
+fn apply_registry_custom_props(
+    parent_scope: Option<&CustomPropScope>,
     registry: &PropertyRegistry,
-) -> bool {
-    if let Some(p) = parent_props
-        && p.keys()
-            .any(|k| registry.get(k).is_some_and(|def| !def.inherits))
-    {
-        return true;
+    own: &mut Option<FxHashMap<String, Option<String>>>,
+) {
+    if let Some(parent) = parent_scope {
+        let mut non_inherited: Vec<String> = Vec::new();
+        parent.for_each_effective_key(|k| {
+            if registry.get(k).is_some_and(|def| !def.inherits)
+                && own.as_ref().is_none_or(|m| !m.contains_key(k))
+            {
+                non_inherited.push(k.to_owned());
+            }
+        });
+        for key in non_inherited {
+            let init = registry.get(&key).and_then(|def| def.initial_value.clone());
+            own.get_or_insert_with(FxHashMap::default).insert(key, init);
+        }
     }
-    registry.iter().any(|(name, def)| {
-        def.initial_value.is_some() && parent_props.is_none_or(|p| !p.contains_key(name))
-    })
+    for (name, def) in registry.iter() {
+        if def.initial_value.is_some()
+            && own.as_ref().is_none_or(|m| !m.contains_key(name))
+            && parent_scope.and_then(|p| p.get(name)).is_none()
+        {
+            own.get_or_insert_with(FxHashMap::default)
+                .insert(name.clone(), def.initial_value.clone());
+        }
+    }
 }
 
 fn apply_with_vars(
     style: &mut ComputedStyle,
     flags: &mut InheritedFlags,
     decl: &Declaration,
-    props: Option<&HashMap<String, String>>,
+    props: Option<&CustomPropScope>,
 ) {
     if decl.has_var {
         let Some(val) = resolve_var_references(&decl.value, props) else {

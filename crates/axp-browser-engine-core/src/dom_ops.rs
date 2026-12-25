@@ -364,8 +364,7 @@ impl SlabDom {
             return String::new();
         };
         match &root.kind {
-            NodeKind::Text(text) => return text.clone(),
-            NodeKind::Comment(_) => return String::new(),
+            NodeKind::Text(text) | NodeKind::Comment(text) => return text.clone(),
             NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
                 match root.children.as_slice() {
                     [] => return String::new(),
@@ -495,5 +494,25 @@ mod tests {
                 "epoch changed on bailout: {html}"
             );
         }
+    }
+
+    #[test]
+    fn comment_text_content_returns_data_while_element_excludes_comments() {
+        let mut dom = SlabDom::new();
+        let div = dom.alloc_slot(
+            NodeKind::Element {
+                tag: "div".to_owned(),
+            },
+            Vec::new(),
+        );
+        let before = dom.alloc_slot(NodeKind::Text("hello ".to_owned()), Vec::new());
+        let comment = dom.alloc_slot(NodeKind::Comment("nghm".to_owned()), Vec::new());
+        let after = dom.alloc_slot(NodeKind::Text("world".to_owned()), Vec::new());
+        dom.append_child(div, before);
+        dom.append_child(div, comment);
+        dom.append_child(div, after);
+
+        assert_eq!(dom.text_content(comment), "nghm");
+        assert_eq!(dom.text_content(div), "hello world");
     }
 }

@@ -1,6 +1,8 @@
 //! CSS custom property (`--*`) resolution and bounded `var()` expansion.
 
-use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::style_map::FxHashMap;
 
 /// Maximum recursive `var()` expansion depth.
 pub(crate) const MAX_VAR_DEPTH: usize = 16;
@@ -10,6 +12,79 @@ pub(crate) const MAX_VAR_OUTPUT_BYTES: usize = 4_096;
 
 /// Maximum number of `var()` expansion steps allowed per declaration value.
 const MAX_VAR_STEPS: usize = 256;
+
+/// Parent-chained delta scope for CSS custom properties (`--*`).
+///
+/// Elements that declare or override custom properties allocate only their own
+/// changed entries in an `FxHashMap`, avoiding cloning the full inherited map.
+#[derive(Debug, Clone)]
+pub struct CustomPropScope {
+    parent: Option<Arc<CustomPropScope>>,
+    /// Element-local overrides. `None` shadows a non-inherited `@property`
+    /// that has no `initial-value`.
+    own: FxHashMap<String, Option<String>>,
+}
+
+impl CustomPropScope {
+    /// Wrap a non-empty delta map chained onto an optional `parent` scope.
+    #[must_use]
+    pub(super) fn new(
+        parent: Option<Arc<CustomPropScope>>,
+        own: FxHashMap<String, Option<String>>,
+    ) -> Arc<Self> {
+        Arc::new(Self { parent, own })
+    }
+
+    /// Look up the effective value of `key`, walking from this scope to ancestors.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let mut current = Some(self);
+        while let Some(scope) = current {
+            if let Some(entry) = scope.own.get(key) {
+                return entry.as_deref();
+            }
+            current = scope.parent.as_deref();
+        }
+        None
+    }
+
+    /// Materialize all effective `(name, value)` pairs from this scope and its ancestors.
+    ///
+    /// Child overrides shadow ancestor definitions. Shadowed non-inherited entries
+    /// are omitted.
+    #[must_use]
+    pub fn to_entries(&self) -> Vec<(&str, &str)> {
+        let mut seen: FxHashMap<&str, ()> = FxHashMap::default();
+        let mut out = Vec::new();
+        let mut current = Some(self);
+        while let Some(scope) = current {
+            for (k, v) in &scope.own {
+                if seen.insert(k.as_str(), ()).is_none()
+                    && let Some(val) = v.as_deref()
+                {
+                    out.push((k.as_str(), val));
+                }
+            }
+            current = scope.parent.as_deref();
+        }
+        out
+    }
+
+    /// Collect all keys that currently have an effective (non-shadowed) value
+    /// in this scope or any ancestor.
+    pub(crate) fn for_each_effective_key(&self, mut f: impl FnMut(&str)) {
+        let mut seen: FxHashMap<&str, ()> = FxHashMap::default();
+        let mut current = Some(self);
+        while let Some(scope) = current {
+            for (k, v) in &scope.own {
+                if seen.insert(k.as_str(), ()).is_none() && v.is_some() {
+                    f(k.as_str());
+                }
+            }
+            current = scope.parent.as_deref();
+        }
+    }
+}
 
 /// Return `true` if `value` contains an ASCII case-insensitive `var(` call.
 pub(crate) fn contains_var_call(value: &str) -> bool {
@@ -23,7 +98,7 @@ pub(crate) fn contains_var_call(value: &str) -> bool {
 /// or has malformed syntax.
 pub(crate) fn resolve_var_references(
     value: &str,
-    props: Option<&HashMap<String, String>>,
+    props: Option<&CustomPropScope>,
 ) -> Option<String> {
     if !contains_var_call(value) {
         return Some(value.to_owned());
@@ -37,7 +112,7 @@ pub(crate) fn resolve_var_references(
 
 fn resolve_into<'a>(
     input: &'a str,
-    props: Option<&'a HashMap<String, String>>,
+    props: Option<&'a CustomPropScope>,
     active: &mut Vec<&'a str>,
     depth: usize,
     remaining_steps: &mut usize,
@@ -62,16 +137,9 @@ fn resolve_into<'a>(
             return None;
         }
 
-        if let Some(raw_val) = props.and_then(|map| map.get(name)) {
+        if let Some(raw_val) = props.and_then(|scope| scope.get(name)) {
             active.push(name);
-            let res = resolve_into(
-                raw_val.as_str(),
-                props,
-                active,
-                depth + 1,
-                remaining_steps,
-                out,
-            );
+            let res = resolve_into(raw_val, props, active, depth + 1, remaining_steps, out);
             active.pop();
             res?;
         } else {
@@ -204,11 +272,45 @@ fn split_first_top_level_comma(s: &str) -> (&str, Option<&str>) {
 mod tests {
     use super::*;
 
-    fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect()
+    fn props(pairs: &[(&str, &str)]) -> Arc<CustomPropScope> {
+        let mut own = FxHashMap::default();
+        for (k, v) in pairs {
+            own.insert((*k).to_owned(), Some((*v).to_owned()));
+        }
+        CustomPropScope::new(None, own)
+    }
+
+    #[test]
+    fn custom_prop_scope_inherits_and_overrides_without_mutating_parent() {
+        let parent = props(&[("--a", "10px"), ("--b", "var(--a)")]);
+        let mut child_own = FxHashMap::default();
+        child_own.insert("--a".to_owned(), Some("24px".to_owned()));
+        child_own.insert("--c".to_owned(), Some("red".to_owned()));
+        let child = CustomPropScope::new(Some(Arc::clone(&parent)), child_own);
+
+        assert_eq!(parent.get("--a"), Some("10px"));
+        assert_eq!(parent.get("--c"), None);
+        assert_eq!(child.get("--a"), Some("24px"));
+        assert_eq!(child.get("--b"), Some("var(--a)"));
+        assert_eq!(child.get("--c"), Some("red"));
+        assert_eq!(
+            resolve_var_references("var(--b)", Some(&parent)).as_deref(),
+            Some("10px")
+        );
+        assert_eq!(
+            resolve_var_references("var(--b)", Some(&child)).as_deref(),
+            Some("24px")
+        );
+
+        let mut grand_own = FxHashMap::default();
+        grand_own.insert("--c".to_owned(), None);
+        let grand = CustomPropScope::new(Some(Arc::clone(&child)), grand_own);
+        assert_eq!(grand.get("--c"), None);
+        assert_eq!(child.get("--c"), Some("red"));
+        let entries = grand.to_entries();
+        assert!(entries.contains(&("--a", "24px")));
+        assert!(entries.contains(&("--b", "var(--a)")));
+        assert!(!entries.iter().any(|(k, _)| *k == "--c"));
     }
 
     #[test]
@@ -238,24 +340,26 @@ mod tests {
         let cycle = props(&[("--a", "var(--b)"), ("--b", "var(--a)")]);
         assert_eq!(resolve_var_references("var(--a)", Some(&cycle)), None);
 
-        let mut bomb = HashMap::new();
-        bomb.insert("--x0".to_owned(), "0123456789abcdef".to_owned());
+        let mut bomb_own = FxHashMap::default();
+        bomb_own.insert("--x0".to_owned(), Some("0123456789abcdef".to_owned()));
         for i in 1..=12 {
-            bomb.insert(
+            bomb_own.insert(
                 format!("--x{i}"),
-                format!("var(--x{}) var(--x{})", i - 1, i - 1),
+                Some(format!("var(--x{}) var(--x{})", i - 1, i - 1)),
             );
         }
+        let bomb = CustomPropScope::new(None, bomb_own);
         assert_eq!(resolve_var_references("var(--x12)", Some(&bomb)), None);
 
-        let mut empty_bomb = HashMap::new();
-        empty_bomb.insert("--e0".to_owned(), String::new());
+        let mut empty_own = FxHashMap::default();
+        empty_own.insert("--e0".to_owned(), Some(String::new()));
         for i in 1..=10 {
-            empty_bomb.insert(
+            empty_own.insert(
                 format!("--e{i}"),
-                format!("var(--e{})var(--e{})", i - 1, i - 1),
+                Some(format!("var(--e{})var(--e{})", i - 1, i - 1)),
             );
         }
+        let empty_bomb = CustomPropScope::new(None, empty_own);
         assert_eq!(
             resolve_var_references("var(--e10)", Some(&empty_bomb)),
             None

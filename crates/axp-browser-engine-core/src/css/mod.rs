@@ -32,6 +32,7 @@ pub use cascade::{
     compute_styles, compute_styles_with_cosmetic, compute_styles_with_media,
     compute_styles_with_state,
 };
+pub use custom_props::CustomPropScope;
 pub use incremental::recompute_styles_incremental;
 pub(crate) use incremental::recompute_styles_incremental_with_extra;
 pub use property_registry::{

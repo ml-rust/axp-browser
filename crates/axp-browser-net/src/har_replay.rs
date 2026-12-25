@@ -3,6 +3,7 @@
 //! Only compiled when the default-off `site-replay` Cargo feature is enabled.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -102,12 +103,8 @@ impl HarReplayStore {
             let stripped_url = strip_query_and_fragment(&raw_url).to_owned();
             let response = decode_har_response(entry.response)?;
 
-            exact
-                .entry((method.clone(), raw_url))
-                .or_insert_with(|| response.clone());
-            without_query
-                .entry((method, stripped_url))
-                .or_insert(response);
+            insert_har_entry(&mut exact, (method.clone(), raw_url), response.clone());
+            insert_har_entry(&mut without_query, (method, stripped_url), response);
         }
 
         Ok(Self {
@@ -160,6 +157,26 @@ impl HarReplayStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+fn insert_har_entry(
+    map: &mut HashMap<(String, String), HarReplayResponse>,
+    key: (String, String),
+    response: HarReplayResponse,
+) {
+    match map.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(response);
+        }
+        Entry::Occupied(mut slot) => {
+            let existing_empty = slot.get().body.is_empty();
+            let new_non_empty_2xx =
+                !response.body.is_empty() && (200..300).contains(&response.status);
+            if existing_empty && new_non_empty_2xx {
+                slot.insert(response);
+            }
+        }
     }
 }
 
@@ -344,5 +361,43 @@ mod tests {
         assert_eq!(resp.redirects_followed, 1);
         assert_eq!(resp.body, b"<h1>Done</h1>");
         assert!(store.unrecorded_requests().is_empty());
+    }
+
+    #[test]
+    fn har_replay_replaces_empty_200_entry_with_later_non_empty_200() {
+        let json = r#"{
+            "log": {
+                "entries": [
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": "https://example.test/editor.main.js"
+                        },
+                        "response": {
+                            "status": 200,
+                            "headers": [],
+                            "content": { "text": "", "mimeType": "application/javascript" }
+                        }
+                    },
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": "https://example.test/editor.main.js"
+                        },
+                        "response": {
+                            "status": 200,
+                            "headers": [],
+                            "content": { "text": "console.log('ready');", "mimeType": "application/javascript" }
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let store = HarReplayStore::from_json(json).expect("parse HAR");
+        let resp = store
+            .lookup("GET", "https://example.test/editor.main.js")
+            .expect("lookup editor.main.js");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"console.log('ready');");
     }
 }

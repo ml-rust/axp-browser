@@ -29,7 +29,7 @@ use super::runtime::{
 };
 
 const MAX_WORKERS: usize = 32;
-const MAX_WORKER_IMPORT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WORKER_IMPORT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct WorkerRegistry {
@@ -447,7 +447,7 @@ fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
             }
             let next = used.saturating_add(resp.body_bytes.len());
             if next > MAX_WORKER_IMPORT_CACHE_BYTES {
-                break;
+                continue;
             }
             used = next;
             map.insert(
@@ -461,7 +461,7 @@ fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
             }
             let next = used.saturating_add(entry.response.body_bytes.len());
             if next > MAX_WORKER_IMPORT_CACHE_BYTES {
-                break;
+                continue;
             }
             used = next;
             map.insert(

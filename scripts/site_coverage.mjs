@@ -344,26 +344,90 @@ function getProcessTreePids(rootPid) {
   return result;
 }
 
-function sumTreeVmHwmKb(_rootPid, _marker) {
-  let total = 0;
+function findChromeRootPid(parentPid) {
+  const childrenMap = new Map();
+  let entries;
   try {
-    for (const name of fs.readdirSync("/proc")) {
-      if (!/^\d+$/.test(name)) continue;
-      try {
-        const cmdline = fs.readFileSync(`/proc/${name}/cmdline`, "utf8");
-        if (!cmdline.includes("chrome")) continue;
-        if (cmdline.includes("chrome_crashpad")) continue;
-        const status = fs.readFileSync(`/proc/${name}/status`, "utf8");
-        const match = status.match(/^VmHWM:\s+(\d+)\s+kB/m);
-        if (match) total += Number(match[1]);
-      } catch {
-        // Process may have exited.
-      }
-    }
+    entries = fs.readdirSync("/proc");
   } catch {
-    // Ignore /proc errors.
+    return null;
   }
-  return total;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen === -1) continue;
+      const ppid = Number(stat.slice(closeParen + 2).split(" ")[1]);
+      if (!childrenMap.has(ppid)) childrenMap.set(ppid, []);
+      childrenMap.get(ppid).push(pid);
+    } catch {
+      // Process may have exited.
+    }
+  }
+
+  const queue = [...(childrenMap.get(parentPid) ?? [])];
+  const seen = new Set([parentPid]);
+  while (queue.length > 0) {
+    const pid = queue.shift();
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    try {
+      const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      const argv0 = cmdline.split("\0", 1)[0] ?? "";
+      if (argv0.toLowerCase().includes("chrom") && !argv0.includes("chrome_crashpad")) {
+        return pid;
+      }
+    } catch {
+      // Process may have exited.
+    }
+    const kids = childrenMap.get(pid);
+    if (kids) {
+      for (const k of kids) queue.push(k);
+    }
+  }
+  return null;
+}
+
+function readPidPssKb(pid) {
+  let rollup = null;
+  try {
+    rollup = fs.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8");
+  } catch {
+    // Process may have exited, lack smaps_rollup, or deny permission.
+  }
+  if (rollup !== null) {
+    const match = rollup.match(/^Pss:\s+(\d+)\s+kB/m);
+    if (match) return Number(match[1]);
+  }
+  try {
+    const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+    const match = status.match(/^VmRSS:\s+(\d+)\s+kB/m);
+    if (match) return Number(match[1]);
+  } catch {
+    // Process may have exited or deny permission.
+  }
+  return null;
+}
+
+function sumTreePssKb(rootPid) {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return null;
+  const pids = getProcessTreePids(rootPid);
+  let total = 0;
+  let sampled = 0;
+  for (const pid of pids) {
+    const pssKb = readPidPssKb(pid);
+    if (pssKb !== null) {
+      total += pssKb;
+      sampled += 1;
+    }
+  }
+  return sampled > 0 ? total : null;
+}
+
+function kbToMib(kb) {
+  return kb === null || kb === undefined ? null : Number((kb / 1024).toFixed(2));
 }
 
 function removeDirQuietly(dir) {
@@ -391,7 +455,7 @@ async function runChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeEx
   let firstScriptError = null;
   let browser = null;
   let context = null;
-  let peakRssKb = 0;
+  let peakPssKb = null;
   let sampler = null;
   let status = "ok";
   let visibleText = "";
@@ -418,13 +482,18 @@ async function runChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeEx
     });
 
     const browserProc = typeof browser.process === "function" ? browser.process() : null;
-    const rootPid = browserProc?.pid ?? null;
-    const sampleRss = () => {
-      const current = sumTreeVmHwmKb(rootPid, tempRoot);
-      if (current > peakRssKb) peakRssKb = current;
+    let rootPid = browserProc?.pid ?? findChromeRootPid(process.pid);
+    const samplePss = () => {
+      if (rootPid === null) {
+        rootPid = findChromeRootPid(process.pid);
+      }
+      const current = sumTreePssKb(rootPid);
+      if (current !== null && (peakPssKb === null || current > peakPssKb)) {
+        peakPssKb = current;
+      }
     };
-    sampleRss();
-    sampler = setInterval(sampleRss, 100);
+    samplePss();
+    sampler = setInterval(samplePss, 100);
 
     context = await browser.newContext({
       viewport: VIEWPORT,
@@ -490,7 +559,7 @@ async function runChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeEx
       timeout: timeoutSecs * 1000,
     });
     await page.waitForTimeout(1000);
-    sampleRss();
+    samplePss();
 
     visibleText = await page.evaluate(() => (document.body ? document.body.innerText : ""));
     loadTimeMs = Date.now() - startMs;
@@ -500,7 +569,7 @@ async function runChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeEx
       fullPage: false,
       timeout: Math.max(5000, timeoutSecs * 1000),
     });
-    sampleRss();
+    samplePss();
   } catch (err) {
     loadTimeMs = Date.now() - startMs;
     const msg = err?.message ? String(err.message) : String(err);
@@ -518,7 +587,9 @@ async function runChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeEx
   return {
     status,
     load_time_ms: loadTimeMs,
-    peak_rss_kb: peakRssKb,
+    peak_pss_kb: peakPssKb,
+    peak_pss_mib: kbToMib(peakPssKb),
+    peak_rss_kb: peakPssKb ?? 0,
     visible_text: visibleText,
     first_script_error: firstScriptError,
     unrecorded_requests: unrecordedRequests,
@@ -526,21 +597,26 @@ async function runChromeSite(row, harPath, screenshotPath, timeoutSecs, chromeEx
   };
 }
 
-function parseMaxRssKb(timeOutput) {
-  const match = timeOutput.match(/Maximum resident set size \(kbytes\):\s*(\d+)/);
-  return match ? Number(match[1]) : 0;
-}
-
-function runCommandWithTimeout(cmd, args, timeoutMs) {
+function runCommandWithTimeout(cmd, args, timeoutMs, sampleIntervalMs = 50) {
   return new Promise((resolve) => {
     const startMs = Date.now();
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let peakPssKb = null;
 
     const child = spawn(cmd, args, {
       stdio: ["ignore", "pipe", "pipe"],
     });
+
+    const samplePss = () => {
+      const current = sumTreePssKb(child.pid);
+      if (current !== null && (peakPssKb === null || current > peakPssKb)) {
+        peakPssKb = current;
+      }
+    };
+    samplePss();
+    const sampler = setInterval(samplePss, sampleIntervalMs);
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -555,11 +631,13 @@ function runCommandWithTimeout(cmd, args, timeoutMs) {
     });
 
     child.on("error", (err) => {
+      clearInterval(sampler);
       clearTimeout(timer);
       resolve({
         exitCode: null,
         signal: null,
         timedOut,
+        peakPssKb,
         stdout,
         stderr: stderr + (err?.message ? String(err.message) : String(err)),
         elapsedMs: Date.now() - startMs,
@@ -567,11 +645,13 @@ function runCommandWithTimeout(cmd, args, timeoutMs) {
     });
 
     child.on("close", (code, signal) => {
+      clearInterval(sampler);
       clearTimeout(timer);
       resolve({
         exitCode: code,
         signal,
         timedOut,
+        peakPssKb,
         stdout,
         stderr,
         elapsedMs: Date.now() - startMs,
@@ -582,16 +662,8 @@ function runCommandWithTimeout(cmd, args, timeoutMs) {
 
 async function runAxpBrowserSite(binaryPath, row, harPath, screenshotPath, timeoutSecs) {
   fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
-  const timeFile = path.join(
-    os.tmpdir(),
-    `axp-site-cov-time-${process.pid}-${row.id}-${Date.now()}.txt`
-  );
 
   const args = [
-    "-v",
-    "-o",
-    timeFile,
-    binaryPath,
     "bench-url",
     row.url,
     "--replay-har",
@@ -610,17 +682,8 @@ async function runAxpBrowserSite(binaryPath, row, harPath, screenshotPath, timeo
   ];
 
   const hardTimeoutMs = (timeoutSecs + 15) * 1000;
-  const proc = await runCommandWithTimeout("/usr/bin/time", args, hardTimeoutMs);
-
-  let peakRssKb = 0;
-  try {
-    if (fs.existsSync(timeFile)) {
-      peakRssKb = parseMaxRssKb(fs.readFileSync(timeFile, "utf8"));
-      fs.unlinkSync(timeFile);
-    }
-  } catch {
-    // Ignore time file read errors.
-  }
+  const proc = await runCommandWithTimeout(binaryPath, args, hardTimeoutMs);
+  const peakPssKb = proc.peakPssKb;
 
   let parsed = null;
   const trimmedOut = proc.stdout.trim();
@@ -657,7 +720,9 @@ async function runAxpBrowserSite(binaryPath, row, harPath, screenshotPath, timeo
     exit_code: proc.exitCode,
     timed_out: proc.timedOut,
     load_time_ms: loadTimeMs,
-    peak_rss_kb: peakRssKb,
+    peak_pss_kb: peakPssKb,
+    peak_pss_mib: kbToMib(peakPssKb),
+    peak_rss_kb: peakPssKb ?? 0,
     visible_text: typeof parsed?.visible_text === "string" ? parsed.visible_text : "",
     first_script_error: parsed?.first_script_error ?? null,
     last_script_error: parsed?.last_script_error ?? null,
@@ -1015,8 +1080,10 @@ async function main() {
       browsr,
     });
 
+    const chromePss = chrome.peak_pss_mib !== null ? `${chrome.peak_pss_mib.toFixed(1)}MiB` : "n/a";
+    const browsrPss = browsr.peak_pss_mib !== null ? `${browsr.peak_pss_mib.toFixed(1)}MiB` : "n/a";
     console.log(
-      `${row.id}: ${grade.result} | overlap=${(grade.word_overlap * 100).toFixed(1)}% | cause=${grade.first_cause}`
+      `${row.id}: ${grade.result} | overlap=${(grade.word_overlap * 100).toFixed(1)}% | pss(chrome=${chromePss}, browsr=${browsrPss}) | cause=${grade.first_cause}`
     );
   }
 
@@ -1028,6 +1095,7 @@ async function main() {
     snapshot: opts.snapshot,
     recorded_at: runAt,
     run_at: runAt,
+    memory_metric: "pss_smaps_rollup",
     browsers: {
       chrome: getChromeVersion(chromeExecutable),
       browsr_binary: binaryPath,

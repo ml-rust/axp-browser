@@ -1,6 +1,5 @@
 //! Incremental subtree CSS restyle reusing cached [`StyleMap`] entries and rule indices.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::dom::{NO_NODE, NodeKind, ShadowMode, SlabDom};
@@ -11,6 +10,7 @@ use super::cascade::{
     CascadeContext, CascadeScratch, compute_container_size, compute_styles_with_state_and_extra,
     resolve_element_style, text_child_style,
 };
+use super::custom_props::CustomPropScope;
 use super::rule_index::{CompiledRuleSet, get_or_compile_ruleset};
 use super::selector::{SelectorList, parse_selector_list_strict, selector_list_matches};
 use super::single_style::build_ancestor_chain;
@@ -241,7 +241,7 @@ fn resolve_ancestor_context(
     compiled: &CompiledRuleSet,
     cctx: &CascadeContext<'_>,
     scratch: &mut CascadeScratch,
-) -> (Option<Arc<HashMap<String, String>>>, Vec<ContainerSize>) {
+) -> (Option<Arc<CustomPropScope>>, Vec<ContainerSize>) {
     if !compiled.has_custom_props && !compiled.has_container_queries {
         return (None, Vec::new());
     }
@@ -253,7 +253,7 @@ fn resolve_ancestor_context(
     };
 
     let mut parent_style = ComputedStyle::default();
-    let mut parent_props: Option<Arc<HashMap<String, String>>> = None;
+    let mut parent_props: Option<Arc<CustomPropScope>> = None;
     let mut containers: Vec<ContainerSize> = Vec::new();
     for &slot_idx in &chain {
         let Some(slot) = dom.get(slot_idx) else {
@@ -288,7 +288,7 @@ fn resolve_ancestor_context(
     (parent_props, containers)
 }
 
-type ResolvedWalkStyle = (ComputedStyle, Option<Arc<HashMap<String, String>>>);
+type ResolvedWalkStyle = (ComputedStyle, Option<Arc<CustomPropScope>>);
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_slot_style_for_walk(
@@ -296,7 +296,7 @@ fn resolve_slot_style_for_walk(
     slot_idx: u32,
     slot: &crate::dom::NodeSlot,
     parent_style: &ComputedStyle,
-    parent_props: Option<&Arc<HashMap<String, String>>>,
+    parent_props: Option<&Arc<CustomPropScope>>,
     cctx: &CascadeContext<'_>,
     containers: &[ContainerSize],
     scratch: &mut CascadeScratch,
@@ -344,7 +344,7 @@ fn walk_subtree_incremental(
     dom: &SlabDom,
     slot_idx: u32,
     parent_style: &ComputedStyle,
-    parent_props: Option<&Arc<HashMap<String, String>>>,
+    parent_props: Option<&Arc<CustomPropScope>>,
     cctx: &CascadeContext<'_>,
     has_custom_props: bool,
     direct_dirty: &FxHashMap<u32, ()>,
