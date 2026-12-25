@@ -501,12 +501,16 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     }
     let tag = raw_tag.to_ascii_lowercase();
     let is_custom = tag.contains('-');
+    let is_script = tag == "script";
     let el = alloc_dom_node(
         vm,
         doc_id,
         NodeKind::Element { tag },
         "createElement limit exceeded",
     )?;
+    if is_script && let Some(h) = read_handle_from_value(vm, el) {
+        crate::js::focus_forms::mark_script_force_async(vm, &h);
+    }
     if is_custom && let Some(h) = read_handle_from_value(vm, el) {
         crate::js::dom_constructors::try_upgrade_custom_element(vm, h)?;
     }

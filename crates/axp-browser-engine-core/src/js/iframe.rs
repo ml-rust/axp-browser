@@ -545,7 +545,11 @@ pub(crate) fn element_get_iframe_src(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    get_iframe_attr(vm, this, "src")
+    let handle = require_live_handle(vm, this)?;
+    let out = with_doc_dom(vm, handle.doc_id, |state| {
+        crate::js::focus_forms::resolve_url_attr(state, &handle, "src", false)
+    })?;
+    js_str(vm, &out)
 }
 
 fn set_iframe_attr(vm: &mut Vm, h: &ElementHandle, attr: &str, value: &str) -> EcmaResult<()> {

@@ -14,6 +14,9 @@ mod interaction;
 mod intersection;
 mod node_iterator;
 mod range_ops;
+mod reflect_attrs;
+#[cfg(test)]
+mod reflect_attrs_tests;
 mod window_env;
 
 pub(crate) use animate::element_animate;
@@ -38,4 +41,5 @@ pub(crate) use range_ops::{
     range_compare_boundary_points, range_delete_contents, range_extract_contents,
     range_insert_node, range_to_string,
 };
+pub(crate) use reflect_attrs::{mark_script_force_async, resolve_url_attr};
 pub(crate) use window_env::{cancel_doc_idle_callbacks, install_section5_apis};

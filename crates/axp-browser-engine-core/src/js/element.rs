@@ -518,7 +518,9 @@ pub(super) fn element_is_disabled(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    Ok(js_bool(with_live_node(vm, this, |_, _, n| n.disabled)?))
+    Ok(js_bool(with_live_node(vm, this, |_, _, n| {
+        n.disabled || n.attr("disabled").is_some()
+    })?))
 }
 
 pub(super) fn element_set_disabled(
@@ -528,11 +530,14 @@ pub(super) fn element_set_disabled(
 ) -> EcmaResult<JsValue> {
     let disabled = arg_bool(vm, args, 0);
     with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
-        if dom.get(handle.slot).is_some_and(|n| n.disabled != disabled)
-            && let Some(node) = dom.get_mut(handle.slot)
+        if let Some(node) = dom.get_mut(handle.slot)
+            && node.generation == handle.generation
         {
-            node.disabled = disabled;
-            *mutated = true;
+            let attr_changed = set_presence_attr(node, "disabled", disabled);
+            if node.disabled != disabled || attr_changed {
+                node.disabled = disabled;
+                *mutated = true;
+            }
         }
     })?;
     Ok(JsValue::undefined())

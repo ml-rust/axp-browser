@@ -527,7 +527,9 @@ fn media_can_play_type(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 
 fn media_get_src(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let src = read_media_state(&handle, vm, |st| st.src.clone())?;
+    let src = with_doc_dom(vm, handle.doc_id, |state| {
+        crate::js::focus_forms::resolve_url_attr(state, &handle, "src", false)
+    })?;
     js_str(vm, &src)
 }
 

@@ -266,25 +266,7 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 fn element_get_src(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let val = with_doc_dom(vm, handle.doc_id, |state| {
-        let raw = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr("src"))
-            .unwrap_or("");
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-        if let Ok(parsed) = url::Url::parse(trimmed) {
-            return parsed.to_string();
-        }
-        if let Some(base) = state.document_base_url_for(handle.doc_id)
-            && let Ok(base_url) = url::Url::parse(base)
-            && let Ok(resolved) = base_url.join(trimmed)
-        {
-            return resolved.to_string();
-        }
-        raw.to_owned()
+        crate::js::focus_forms::resolve_url_attr(state, &handle, "src", false)
     })?;
     js_str(vm, &val)
 }

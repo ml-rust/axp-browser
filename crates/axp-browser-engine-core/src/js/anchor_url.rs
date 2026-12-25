@@ -79,12 +79,15 @@ fn read_raw_and_resolved_href(
 }
 
 fn anchor_get_href(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (raw, parsed) = read_raw_and_resolved_href(vm, this)?;
-    let out = match (parsed, raw) {
-        (Some(url), _) => url.to_string(),
-        (None, Some(raw)) => raw,
-        (None, None) => String::new(),
-    };
+    let handle = require_live_handle(vm, this)?;
+    let out = with_doc_dom(vm, handle.doc_id, |state| {
+        let is_base = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("base"));
+        crate::js::focus_forms::resolve_url_attr(state, &handle, "href", is_base)
+    })?;
     js_str(vm, &out)
 }
 

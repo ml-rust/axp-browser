@@ -202,6 +202,13 @@ fn element_set_title(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     set_reflected_attr(vm, this, args, "title")
 }
 fn label_get_html_for(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let is_output = with_doc_dom(vm, handle.doc_id, |state| {
+        has_tag(&state.dom, handle.slot, "output")
+    })?;
+    if is_output {
+        return crate::js::class_list::element_get_token_list(vm, this, "for");
+    }
     get_reflected_attr(vm, this, "for")
 }
 fn label_set_html_for(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
