@@ -3,19 +3,26 @@
 use std::any::Any;
 
 use ecmar::heap::{HeapObject, JsProxy};
-use ecmar::{EcmaResult, HeapKind, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::dom::NodeKind;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_stateless_method, dom_exception, get_this_data,
-    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop,
+    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef,
+    pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::iframe::with_doc_dom;
 use crate::js::observer::record_attribute_mutation;
 
 const RESERVED_MAP_PROPS: [&str; 4] = ["item", "getNamedItem", "removeNamedItem", "setNamedItem"];
+
+#[derive(Clone, Copy)]
+struct NamedNodeMapShared {
+    proto: Handle,
+    handler: Handle,
+}
 
 struct NamedNodeMapData {
     owner: Option<ElementHandle>,
@@ -56,30 +63,21 @@ pub(crate) fn element_get_attributes(
     build_named_node_map(vm, owner, this)
 }
 
-fn build_named_node_map(
-    vm: &mut Vm,
-    owner: Option<ElementHandle>,
-    owner_val: JsValue,
-) -> EcmaResult<JsValue> {
-    let target = install_host_data_object(
-        vm,
-        vm.object_proto(),
-        NamedNodeMapData {
-            owner: owner.clone(),
-            owner_val,
-        },
-    )?;
-    define_stateless_method(vm, target, "item", named_node_map_item)?;
-    define_stateless_method(vm, target, "getNamedItem", named_node_map_get_named_item)?;
+fn named_node_map_shared(vm: &mut Vm) -> EcmaResult<NamedNodeMapShared> {
+    if let Some(shared) = get_vm_data::<NamedNodeMapShared>(vm).copied() {
+        return Ok(shared);
+    }
+    let proto = alloc_object(vm)?;
+    define_stateless_method(vm, proto, "item", named_node_map_item)?;
+    define_stateless_method(vm, proto, "getNamedItem", named_node_map_get_named_item)?;
     define_stateless_method(
         vm,
-        target,
+        proto,
         "removeNamedItem",
         named_node_map_remove_named_item,
     )?;
 
-    let handler =
-        install_host_data_object(vm, vm.object_proto(), NamedNodeMapData { owner, owner_val })?;
+    let handler = alloc_object(vm)?;
     define_stateless_method(vm, handler, "get", named_node_map_proxy_get)?;
     define_stateless_method(vm, handler, "has", named_node_map_proxy_has)?;
     define_stateless_method(
@@ -90,9 +88,27 @@ fn build_named_node_map(
     )?;
     define_stateless_method(vm, handler, "ownKeys", named_node_map_proxy_own_keys)?;
 
+    pin_internal_gc_root(vm, proto);
+    pin_internal_gc_root(vm, handler);
+    let shared = NamedNodeMapShared { proto, handler };
+    set_vm_data(vm, shared);
+    Ok(shared)
+}
+
+fn build_named_node_map(
+    vm: &mut Vm,
+    owner: Option<ElementHandle>,
+    owner_val: JsValue,
+) -> EcmaResult<JsValue> {
+    let shared = named_node_map_shared(vm)?;
+    let target = install_host_data_object(
+        vm,
+        Some(shared.proto),
+        NamedNodeMapData { owner, owner_val },
+    )?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
-        handler: JsValue::from_handle(handler),
+        handler: JsValue::from_handle(shared.handler),
         revoked: false,
         callable: false,
     }))?;
@@ -170,12 +186,12 @@ fn make_configurable_data_desc(
     Ok(JsValue::from_handle(desc))
 }
 
-fn named_node_map_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (owner, owner_val) = match get_this_data::<NamedNodeMapData>(vm, this) {
+fn named_node_map_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let (owner, owner_val) = match get_this_data::<NamedNodeMapData>(vm, target) {
         Some(data) => (data.owner.clone(), data.owner_val),
         None => return Ok(js_undef()),
     };
-    let target = arg(args, 0);
     let key_val = arg(args, 1);
     let key = arg_str(vm, args, 1);
     if key == "length" {
@@ -198,8 +214,9 @@ fn named_node_map_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     vm.get_property(target, &key)
 }
 
-fn named_node_map_proxy_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(data) = get_this_data::<NamedNodeMapData>(vm, this) else {
+fn named_node_map_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let Some(data) = get_this_data::<NamedNodeMapData>(vm, target) else {
         return Ok(js_bool(false));
     };
     let owner = data.owner.clone();
@@ -222,10 +239,11 @@ fn named_node_map_proxy_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 
 fn named_node_map_proxy_get_own_desc(
     vm: &mut Vm,
-    this: JsValue,
+    _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let (owner, owner_val) = match get_this_data::<NamedNodeMapData>(vm, this) {
+    let target = arg(args, 0);
+    let (owner, owner_val) = match get_this_data::<NamedNodeMapData>(vm, target) {
         Some(data) => (data.owner.clone(), data.owner_val),
         None => return Ok(js_undef()),
     };
@@ -257,10 +275,11 @@ fn named_node_map_proxy_get_own_desc(
 
 fn named_node_map_proxy_own_keys(
     vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
+    _this: JsValue,
+    args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let owner = get_this_data::<NamedNodeMapData>(vm, this).and_then(|d| d.owner.clone());
+    let target = arg(args, 0);
+    let owner = get_this_data::<NamedNodeMapData>(vm, target).and_then(|d| d.owner.clone());
     let len = read_live_attr_len(vm, &owner)?;
     let mut keys = Vec::with_capacity(len);
     for idx in 0..len {
@@ -364,4 +383,72 @@ fn named_node_map_remove_named_item(
     };
     record_attribute_mutation(vm, handle, &orig_name);
     alloc_attr_object(vm, &orig_name, &value, js_null())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn named_node_map_shared_proto_and_handler_methods_and_traps() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var a = document.createElement("div");
+                a.setAttribute("id", "first");
+                a.setAttribute("data-x", "1");
+                var b = document.createElement("span");
+                b.setAttribute("class", "second");
+                var item0 = a.attributes.item(0).name + "=" + a.attributes.item(0).value;
+                var got = a.attributes.getNamedItem("data-x").value;
+                var removed = a.attributes.removeNamedItem("data-x");
+                var afterLen = a.attributes.length;
+                var hasId = "id" in a.attributes;
+                var hasZero = "0" in a.attributes;
+                var hasLen = "length" in a.attributes;
+                var hasItem = "item" in a.attributes;
+                var hasRemoved = "data-x" in a.attributes;
+                var desc0 = Object.getOwnPropertyDescriptor(a.attributes, "0");
+                var descLen = Object.getOwnPropertyDescriptor(a.attributes, "length");
+                var keysA = Object.keys(a.attributes).join(",");
+                var bItem = b.attributes.item(0).name + "=" + b.attributes.getNamedItem("class").value;
+                var sameMethod = a.attributes.item === b.attributes.item;
+                document.getElementById("out").textContent = [
+                    item0,
+                    got,
+                    removed.name + "=" + removed.value,
+                    afterLen,
+                    hasId,
+                    hasZero,
+                    hasLen,
+                    hasItem,
+                    hasRemoved,
+                    desc0.enumerable + ":" + desc0.value.name,
+                    descLen.enumerable + ":" + descLen.value,
+                    keysA,
+                    bItem,
+                    sameMethod,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval shared NamedNodeMap");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "id=first|1|data-x=1|1|true|true|true|true|false|true:id|false:1|0|class=second|true"
+        );
+    }
 }
