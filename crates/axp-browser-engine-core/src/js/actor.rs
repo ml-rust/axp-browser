@@ -10,6 +10,14 @@ use std::thread::{self, JoinHandle};
 
 static NEXT_ACTOR_ID: AtomicU64 = AtomicU64::new(1);
 
+/// OS thread stack size for each dedicated `axp-js-realm-*` worker thread.
+///
+/// The default Linux spawned-thread stack (2 MiB) overflows before `ecmar` reaches
+/// `JsLimits::benchmark().max_recursion_depth` (1,024) on deep `new`/JIT call chains.
+/// 16 MiB is demand-paged and leaves headroom so `max_call_depth` throws a catchable
+/// JS `RangeError` instead of aborting the process.
+const JS_REALM_THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
+
 thread_local! {
     static LOCAL_REALMS: RefCell<HashMap<u64, FrameJsRealm>> = RefCell::new(HashMap::new());
 }
@@ -323,6 +331,7 @@ impl JsRealmActor {
             let epoch = self.epoch;
             match thread::Builder::new()
                 .name(format!("axp-js-realm-{epoch}"))
+                .stack_size(JS_REALM_THREAD_STACK_SIZE)
                 .spawn(move || run_actor_loop(epoch, rx))
             {
                 Ok(handle) => {
@@ -761,5 +770,58 @@ impl JsRealmActor {
                 let _ = reply_rx.recv();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_in_actor(script: &str, limits: JsLimits) -> Result<String, CoreEngineError> {
+        let mut actor = JsRealmActor::new(1);
+        let state = empty_turn_state();
+        let (_state, _outcome, res) = actor.eval_script_with_value(
+            state,
+            script.to_owned(),
+            limits,
+            None,
+            Arc::new(FetchCacheMap::default()),
+            Arc::new(HashMap::new()),
+            Arc::new(ImportMap::default()),
+            RafMode::Efficient,
+            None,
+        );
+        res
+    }
+
+    #[test]
+    fn deep_js_recursion_throws_range_error_instead_of_aborting() {
+        let script = r#"
+            function recurse() { return recurse() + 1; }
+            try { recurse(); "no-error"; } catch (e) { e.name; }
+        "#;
+        let res = eval_in_actor(script, JsLimits::benchmark());
+        assert_eq!(res.unwrap(), "RangeError");
+    }
+
+    #[test]
+    fn deep_js_constructor_recursion_throws_range_error_instead_of_aborting() {
+        let script = r#"
+            function Node() { return new Node(); }
+            try { new Node(); "no-error"; } catch (e) { e.name; }
+        "#;
+        let res = eval_in_actor(script, JsLimits::benchmark());
+        assert_eq!(res.unwrap(), "RangeError");
+    }
+
+    #[test]
+    fn jit_warmed_constructor_recursion_throws_range_error_instead_of_aborting() {
+        let script = r#"
+            function C(n) { if (n <= 0) return this; return new C(n - 1); }
+            for (var i = 0; i < 4200; i++) { new C(0); }
+            try { new C(5000); "no-error"; } catch (e) { e.name; }
+        "#;
+        let res = eval_in_actor(script, JsLimits::benchmark());
+        assert_eq!(res.unwrap(), "RangeError");
     }
 }
