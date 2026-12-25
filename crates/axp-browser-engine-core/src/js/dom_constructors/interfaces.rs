@@ -367,14 +367,15 @@ fn to_u32_arg(vm: &Vm, args: &[JsValue], idx: usize) -> usize {
     u as usize
 }
 
-fn utf16_slice_bounds(
+fn utf16_units_and_bounds(
     vm: &mut Vm,
     s: &str,
     offset: usize,
     count: Option<usize>,
     method: &str,
-) -> EcmaResult<(usize, usize)> {
-    let utf16_len = s.encode_utf16().count();
+) -> EcmaResult<(Vec<u16>, usize, usize)> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let utf16_len = units.len();
     if offset > utf16_len {
         return Err(crate::js::ecmar_rt::throw_dom_exception(
             vm,
@@ -384,13 +385,11 @@ fn utf16_slice_bounds(
             ),
         ));
     }
-    let start_b = crate::js::dom_ranges::utf16_offset_to_byte(s, offset);
     let end_u = match count {
         Some(c) => offset.saturating_add(c).min(utf16_len),
         None => offset,
     };
-    let end_b = crate::js::dom_ranges::utf16_offset_to_byte(s, end_u);
-    Ok((start_b, end_b))
+    Ok((units, offset, end_u))
 }
 
 fn char_data_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -398,8 +397,10 @@ fn char_data_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let offset = to_u32_arg(vm, args, 0);
     let count = to_u32_arg(vm, args, 1);
     let cur = read_char_data(vm, &handle)?;
-    let (start_b, end_b) = utf16_slice_bounds(vm, &cur, offset, Some(count), "substringData")?;
-    js_str(vm, &cur[start_b..end_b])
+    let (units, start_u, end_u) =
+        utf16_units_and_bounds(vm, &cur, offset, Some(count), "substringData")?;
+    let slice = String::from_utf16_lossy(&units[start_u..end_u]);
+    js_str(vm, &slice)
 }
 
 fn char_data_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -415,10 +416,10 @@ fn char_data_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let handle = require_live_handle(vm, this)?;
     let offset = to_u32_arg(vm, args, 0);
     let data = arg_str(vm, args, 1);
-    let mut cur = read_char_data(vm, &handle)?;
-    let (start_b, _) = utf16_slice_bounds(vm, &cur, offset, None, "insertData")?;
-    cur.insert_str(start_b, &data);
-    write_char_data(vm, &handle, cur)?;
+    let cur = read_char_data(vm, &handle)?;
+    let (mut units, start_u, _) = utf16_units_and_bounds(vm, &cur, offset, None, "insertData")?;
+    units.splice(start_u..start_u, data.encode_utf16());
+    write_char_data(vm, &handle, String::from_utf16_lossy(&units))?;
     Ok(js_undef())
 }
 
@@ -426,10 +427,11 @@ fn char_data_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let handle = require_live_handle(vm, this)?;
     let offset = to_u32_arg(vm, args, 0);
     let count = to_u32_arg(vm, args, 1);
-    let mut cur = read_char_data(vm, &handle)?;
-    let (start_b, end_b) = utf16_slice_bounds(vm, &cur, offset, Some(count), "deleteData")?;
-    cur.replace_range(start_b..end_b, "");
-    write_char_data(vm, &handle, cur)?;
+    let cur = read_char_data(vm, &handle)?;
+    let (mut units, start_u, end_u) =
+        utf16_units_and_bounds(vm, &cur, offset, Some(count), "deleteData")?;
+    units.drain(start_u..end_u);
+    write_char_data(vm, &handle, String::from_utf16_lossy(&units))?;
     Ok(js_undef())
 }
 
@@ -438,10 +440,11 @@ fn char_data_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     let offset = to_u32_arg(vm, args, 0);
     let count = to_u32_arg(vm, args, 1);
     let data = arg_str(vm, args, 2);
-    let mut cur = read_char_data(vm, &handle)?;
-    let (start_b, end_b) = utf16_slice_bounds(vm, &cur, offset, Some(count), "replaceData")?;
-    cur.replace_range(start_b..end_b, &data);
-    write_char_data(vm, &handle, cur)?;
+    let cur = read_char_data(vm, &handle)?;
+    let (mut units, start_u, end_u) =
+        utf16_units_and_bounds(vm, &cur, offset, Some(count), "replaceData")?;
+    units.splice(start_u..end_u, data.encode_utf16());
+    write_char_data(vm, &handle, String::from_utf16_lossy(&units))?;
     Ok(js_undef())
 }
 
