@@ -17,6 +17,7 @@ use super::types::{
     ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
 };
 use super::ua_defaults::{parse_font_style, parse_font_weight, ua_default_style};
+use super::values_ext::content_ends_with_collapsible_ws;
 
 pub(super) struct CascadeContext<'a> {
     pub(super) rules: &'a [StyleRule],
@@ -33,6 +34,8 @@ pub(super) struct CascadeScratch {
     matched_rules: Vec<usize>,
     normal_sheet: Vec<(NormalSortKey, usize, usize)>,
     important_sheet: Vec<(ImportantSortKey, usize, usize)>,
+    after_normal_sheet: Vec<(NormalSortKey, usize, usize)>,
+    after_important_sheet: Vec<(ImportantSortKey, usize, usize)>,
 }
 
 /// Compute cascaded styles for every live node in `dom` using default media values.
@@ -389,6 +392,8 @@ pub(super) fn resolve_element_style(
     apply_non_custom_decls(&mut style, &mut flags, important_inline, effective_props);
 
     apply_inherited_fallbacks(&mut style, flags, parent_style);
+    style.after_ends_with_space =
+        resolve_after_ends_with_space(cctx.rules, scratch, effective_props);
     (style, own_props)
 }
 
@@ -448,12 +453,29 @@ fn collect_matching_rules(
 fn partition_rule_decls(rules: &[StyleRule], scratch: &mut CascadeScratch) {
     scratch.normal_sheet.clear();
     scratch.important_sheet.clear();
+    scratch.after_normal_sheet.clear();
+    scratch.after_important_sheet.clear();
     for &rule_idx in &scratch.matched_rules {
         let Some(rule) = rules.get(rule_idx) else {
             continue;
         };
         let n_key = normal_sort_key(rule);
         let i_key = important_sort_key(rule);
+        if rule.selector.is_after_pseudo {
+            for (decl_idx, decl) in rule.declarations.iter().enumerate() {
+                if decl.property != "content" {
+                    continue;
+                }
+                if decl.important {
+                    scratch
+                        .after_important_sheet
+                        .push((i_key, rule_idx, decl_idx));
+                } else {
+                    scratch.after_normal_sheet.push((n_key, rule_idx, decl_idx));
+                }
+            }
+            continue;
+        }
         for (decl_idx, decl) in rule.declarations.iter().enumerate() {
             if decl.important {
                 scratch.important_sheet.push((i_key, rule_idx, decl_idx));
@@ -464,6 +486,41 @@ fn partition_rule_decls(rules: &[StyleRule], scratch: &mut CascadeScratch) {
     }
     scratch.normal_sheet.sort_by_key(|(key, _, _)| *key);
     scratch.important_sheet.sort_by_key(|(key, _, _)| *key);
+    scratch.after_normal_sheet.sort_by_key(|(key, _, _)| *key);
+    scratch
+        .after_important_sheet
+        .sort_by_key(|(key, _, _)| *key);
+}
+
+fn resolve_after_ends_with_space(
+    rules: &[StyleRule],
+    scratch: &CascadeScratch,
+    props: Option<&CustomPropScope>,
+) -> bool {
+    let mut ends_with_space = false;
+    for &(_, r, d) in scratch
+        .after_normal_sheet
+        .iter()
+        .chain(scratch.after_important_sheet.iter())
+    {
+        let Some(decl) = rules.get(r).and_then(|rule| rule.declarations.get(d)) else {
+            continue;
+        };
+        let resolved;
+        let value = if decl.has_var {
+            let Some(v) = resolve_var_references(&decl.value, props) else {
+                continue;
+            };
+            resolved = v;
+            resolved.as_str()
+        } else {
+            decl.value.as_str()
+        };
+        if let Some(flag) = content_ends_with_collapsible_ws(value) {
+            ends_with_space = flag;
+        }
+    }
+    ends_with_space
 }
 
 fn partition_inline_decls(inline_decls: &[Declaration]) -> (Vec<&Declaration>, Vec<&Declaration>) {

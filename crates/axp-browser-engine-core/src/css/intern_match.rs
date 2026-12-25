@@ -51,7 +51,10 @@ fn selector_matches_indexed_at_depth(
     depth: usize,
     remaining_steps: &mut usize,
 ) -> bool {
-    if depth > MAX_SELECTOR_DEPTH || !take_step(remaining_steps) {
+    if depth > MAX_SELECTOR_DEPTH
+        || (depth > 0 && selector.is_after_pseudo)
+        || !take_step(remaining_steps)
+    {
         return false;
     }
     let Some(slot) = dom.get(slot_idx) else {

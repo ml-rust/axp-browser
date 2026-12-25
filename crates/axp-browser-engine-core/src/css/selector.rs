@@ -86,6 +86,7 @@ pub(crate) struct CompoundSelector {
     pub(crate) attrs: Vec<AttrSelector>,
     pub(crate) pseudos: Vec<PseudoClass>,
     pub(crate) never_match: bool,
+    pub(crate) is_after_pseudo: bool,
 }
 
 /// Complex selector stored right-to-left for direct matching against a candidate element.
@@ -96,6 +97,8 @@ pub(crate) struct Selector {
     pub(crate) links: Vec<(Combinator, CompoundSelector)>,
     /// CSS specificity tuple `(id_count, class_attr_pseudo_count, tag_count)`.
     pub(crate) specificity: (u32, u32, u32),
+    /// True when the subject targets the `::after` / `:after` pseudo-element.
+    pub(crate) is_after_pseudo: bool,
 }
 
 /// Parse a comma-separated CSS selector list, skipping invalid entries.
@@ -276,14 +279,19 @@ fn parse_selector(src: &str, depth: usize) -> Option<Selector> {
         parts.push((None, current));
     }
     let (_, subject) = parts.pop()?;
+    let is_after_pseudo = subject.is_after_pseudo;
     let mut links = Vec::with_capacity(parts.len());
-    for (comb_opt, compound) in parts.into_iter().rev() {
+    for (comb_opt, mut compound) in parts.into_iter().rev() {
+        if compound.is_after_pseudo {
+            compound.never_match = true;
+        }
         links.push((comb_opt.unwrap_or(Combinator::Descendant), compound));
     }
     Some(Selector {
         subject,
         links,
         specificity: spec,
+        is_after_pseudo,
     })
 }
 
@@ -379,13 +387,21 @@ fn parse_pseudo_selector(
     if let Some(name) = fn_name {
         return parse_functional_pseudo(&name, parser, current, depth);
     }
-    // Pseudo-element (e.g. ::before) does not match real DOM elements.
-    current.never_match = true;
-    if let Ok(Token::Function(_)) = parser.next_including_whitespace() {
-        let _ = parser.parse_nested_block(|nested| {
-            while nested.next().is_ok() {}
-            Ok::<_, ParseError<()>>(())
-        });
+    // Track `::after` for generated-content whitespace collapsing; other pseudo-elements never match.
+    match parser.next_including_whitespace() {
+        Ok(Token::Ident(name)) if name.eq_ignore_ascii_case("after") => {
+            current.is_after_pseudo = true;
+        }
+        Ok(Token::Function(_)) => {
+            current.never_match = true;
+            let _ = parser.parse_nested_block(|nested| {
+                while nested.next().is_ok() {}
+                Ok::<_, ParseError<()>>(())
+            });
+        }
+        _ => {
+            current.never_match = true;
+        }
     }
     Some((0, 0, 1))
 }
@@ -407,6 +423,10 @@ fn parse_simple_pseudo(name: &str, current: &mut CompoundSelector) -> Option<(u3
         "focus" => PseudoClass::Focus,
         "active" => PseudoClass::Active,
         "checked" => PseudoClass::Checked,
+        "after" => {
+            current.is_after_pseudo = true;
+            return Some((0, 0, 1));
+        }
         _ => {
             current.never_match = true;
             return Some((0, 1, 0));

@@ -637,6 +637,8 @@ pub struct ComputedStyle {
     pub cursor: Cursor,
     /// Inherited `-webkit-text-security` flag marking masked sensitive input text.
     pub webkit_text_security: bool,
+    /// Whether generated `::after` content ends with collapsible ASCII whitespace.
+    pub after_ends_with_space: bool,
     /// Whether `isolation: isolate` creates a stacking context.
     pub isolation_isolate: bool,
     /// Whether a non-`none` `transform` creates a stacking context.
@@ -735,6 +737,7 @@ impl Default for ComputedStyle {
             text_transform: TextTransform::None,
             cursor: Cursor::Auto,
             webkit_text_security: false,
+            after_ends_with_space: false,
             isolation_isolate: false,
             has_transform: false,
             transform: Transform2D::default(),

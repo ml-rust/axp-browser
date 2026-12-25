@@ -259,7 +259,7 @@ impl DomLookupIndex {
     #[must_use]
     pub(crate) fn candidates_for_selector(&self, sel: &Selector) -> Option<&[u32]> {
         let subject = &sel.subject;
-        if subject.never_match {
+        if subject.never_match || sel.is_after_pseudo {
             return Some(&[]);
         }
         if let Some(id) = subject.id.as_deref() {

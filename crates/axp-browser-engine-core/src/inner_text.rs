@@ -84,6 +84,7 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                 is_table_cell,
                 in_flex_or_grid,
                 decrement_pre,
+                after_ends_with_space,
             } => {
                 if decrement_pre {
                     state.pre_depth = state.pre_depth.saturating_sub(1);
@@ -94,6 +95,8 @@ pub fn extract_inner_text(dom: &SlabDom, slot_index: u32, styles: Option<&StyleM
                     state.writer.block_boundary(break_count);
                 } else if in_flex_or_grid {
                     state.writer.block_boundary(1);
+                } else if after_ends_with_space && state.pre_depth == 0 {
+                    state.writer.suppress_next_ws();
                 }
             }
         }
@@ -139,11 +142,13 @@ impl WalkState {
             self.pre_depth = self.pre_depth.saturating_add(1);
         }
 
+        let after_ends_with_space = style.is_some_and(|s| s.after_ends_with_space) && !is_pre;
         self.stack.push(Frame::Exit {
             break_count,
             is_table_cell,
             in_flex_or_grid: parent_in_flex_or_grid,
             decrement_pre: is_pre,
+            after_ends_with_space,
         });
         for &child in slot.children.iter().rev() {
             self.stack.push(Frame::Enter {
@@ -180,6 +185,7 @@ enum Frame {
         is_table_cell: bool,
         in_flex_or_grid: bool,
         decrement_pre: bool,
+        after_ends_with_space: bool,
     },
 }
 
@@ -194,6 +200,7 @@ enum PendingSep {
 struct InnerTextWriter {
     out: String,
     pending_sep: PendingSep,
+    suppress_next_ws: bool,
 }
 
 impl InnerTextWriter {
@@ -201,7 +208,12 @@ impl InnerTextWriter {
         Self {
             out: String::new(),
             pending_sep: PendingSep::None,
+            suppress_next_ws: false,
         }
+    }
+
+    fn suppress_next_ws(&mut self) {
+        self.suppress_next_ws = true;
     }
 
     fn flush_sep(&mut self) {
@@ -225,6 +237,7 @@ impl InnerTextWriter {
     fn write_text(&mut self, text: &str, preserve_ws: bool) {
         if preserve_ws {
             if !text.is_empty() {
+                self.suppress_next_ws = false;
                 self.flush_sep();
                 self.out.push_str(text);
             }
@@ -232,10 +245,14 @@ impl InnerTextWriter {
         }
         for ch in text.chars() {
             if is_html_ascii_whitespace(ch) {
-                if !self.out.is_empty() && self.pending_sep == PendingSep::None {
+                if !self.suppress_next_ws
+                    && !self.out.is_empty()
+                    && self.pending_sep == PendingSep::None
+                {
                     self.pending_sep = PendingSep::Space;
                 }
             } else {
+                self.suppress_next_ws = false;
                 self.flush_sep();
                 self.out.push(ch);
             }
@@ -243,6 +260,7 @@ impl InnerTextWriter {
     }
 
     fn break_line(&mut self) {
+        self.suppress_next_ws = false;
         if self.out.is_empty() {
             return;
         }
@@ -259,6 +277,7 @@ impl InnerTextWriter {
     }
 
     fn block_boundary(&mut self, count: u8) {
+        self.suppress_next_ws = false;
         if self.out.is_empty() || count == 0 {
             return;
         }
@@ -273,6 +292,7 @@ impl InnerTextWriter {
     }
 
     fn table_cell_boundary(&mut self) {
+        self.suppress_next_ws = false;
         if !self.out.is_empty() && !matches!(self.pending_sep, PendingSep::RequiredNewlines(_)) {
             self.pending_sep = PendingSep::Tab;
         }
@@ -567,6 +587,21 @@ mod tests {
             "flex_wrap_ul",
             "<style>ul{display:flex}li{display:inline}</style><ul><li><a>Animals</a></li>\n<li><a>Fossils</a></li>\n<li><a>Landscapes</a></li></ul>",
             "Animals\nFossils\nLandscapes",
+        ),
+        (
+            "hlist_after_trailing_space",
+            "<style>.hlist li{display:inline}.hlist li::after{content:\" · \"}.hlist li:last-child::after{content:none}</style><div class=\"hlist\"><ul><li><a>RSS feed</a></li>\n<li><a>Subscribe</a></li>\n<li><a>Previous</a></li></ul></div>",
+            "RSS feedSubscribePrevious",
+        ),
+        (
+            "hlist_after_no_trailing_space",
+            "<style>.hlist li{display:inline}.hlist li::after{content:\"·\"}.hlist li:last-child::after{content:none}</style><div class=\"hlist\"><ul><li><a>RSS feed</a></li>\n<li><a>Subscribe</a></li>\n<li><a>Previous</a></li></ul></div>",
+            "RSS feed Subscribe Previous",
+        ),
+        (
+            "hlist_after_content_none",
+            "<style>.hlist li{display:inline}.hlist li::after{content:none}</style><div class=\"hlist\"><ul><li><a>RSS feed</a></li>\n<li><a>Subscribe</a></li>\n<li><a>Previous</a></li></ul></div>",
+            "RSS feed Subscribe Previous",
         ),
     ];
 

@@ -231,6 +231,7 @@ pub(super) struct InternedCompound {
 pub(super) struct InternedSelector {
     pub(super) subject: InternedCompound,
     pub(super) links: Vec<(Combinator, InternedCompound)>,
+    pub(super) is_after_pseudo: bool,
 }
 
 /// Compile a parsed [`Selector`] into an [`InternedSelector`], updating `interner` and `flags`.
@@ -250,7 +251,11 @@ pub(super) fn compile_selector(
         }
         links.push((*comb, compile_compound(compound, interner, flags)));
     }
-    InternedSelector { subject, links }
+    InternedSelector {
+        subject,
+        links,
+        is_after_pseudo: selector.is_after_pseudo,
+    }
 }
 
 fn compile_compound(

@@ -271,6 +271,38 @@ fn unquote(raw: &str) -> &str {
         .trim()
 }
 
+/// Return `Some(true)` if a CSS `content` value ends with a collapsible ASCII
+/// whitespace character, `Some(false)` if it disables or ends without one, or
+/// `None` if it cannot be parsed.
+pub(super) fn content_ends_with_collapsible_ws(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("normal") {
+        return Some(false);
+    }
+    let mut parser = cssparser::Parser::new(trimmed);
+    let mut last: Option<bool> = None;
+    while let Ok(tok) = parser.next() {
+        match tok {
+            cssparser::Token::QuotedString(s) => {
+                if s.is_empty() {
+                    if last.is_none() {
+                        last = Some(false);
+                    }
+                } else {
+                    last = s
+                        .chars()
+                        .next_back()
+                        .map(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000c}'));
+                }
+            }
+            _ => {
+                last = Some(false);
+            }
+        }
+    }
+    last
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
