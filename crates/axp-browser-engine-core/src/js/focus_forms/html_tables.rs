@@ -338,7 +338,7 @@ fn collect_rows_for_target(dom: &SlabDom, slot: u32, doc_id: Option<u32>) -> Vec
     }
 }
 
-fn table_get_rows(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn table_get_rows(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let rows = with_doc_dom(vm, handle.doc_id, |state| {
         collect_rows_for_target(&state.dom, handle.slot, handle.doc_id)

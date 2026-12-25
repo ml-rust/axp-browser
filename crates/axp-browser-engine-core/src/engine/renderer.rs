@@ -1088,6 +1088,9 @@ mod tests {
             eof: true,
         });
 
+        if let Some(frame) = renderer.frames.get_mut(&frame_id) {
+            frame.ensure_layout_fresh();
+        }
         assert_eq!(
             renderer
                 .styles(frame_id)

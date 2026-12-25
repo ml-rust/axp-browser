@@ -26,15 +26,9 @@ pub(super) fn scan_dynamic_link_subresource(
         return;
     };
     if is_modulepreload_rel(rel) {
-        queue_dynamic_modulepreload_hint(frame, &href.to_owned(), newly_found);
+        queue_dynamic_modulepreload_hint(frame, href, newly_found);
     } else if is_stylesheet_rel(rel) {
-        queue_dynamic_stylesheet_hint(
-            frame,
-            slot.slot_index,
-            slot.generation,
-            &href.to_owned(),
-            newly_found,
-        );
+        queue_dynamic_stylesheet_hint(frame, slot.slot_index, slot.generation, href, newly_found);
     }
 }
 

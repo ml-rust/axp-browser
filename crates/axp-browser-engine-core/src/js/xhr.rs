@@ -541,6 +541,61 @@ pub(crate) fn complete_xhr_failure(
     dispatch_xhr_event(vm, this_handle, prop_name, event_type)
 }
 
+fn dispatch_xhr_lookup(
+    vm: &mut Vm,
+    this_handle: Handle,
+    inner_rc: Rc<RefCell<XhrInner>>,
+    method: String,
+    lookup: Result<Option<JsFetchResponse>, u64>,
+) -> EcmaResult<()> {
+    match lookup {
+        Ok(Some(resp)) if resp.timed_out => {
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                    prop_name: "ontimeout",
+                    event_type: "timeout",
+                },
+            )?;
+        }
+        Ok(Some(resp)) if resp.status != 0 => {
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Success { resp, method },
+            )?;
+        }
+        Ok(_) => {
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                    prop_name: "onerror",
+                    event_type: "error",
+                },
+            )?;
+        }
+        Err(request_id) => {
+            if !enqueue_pending_xhr(vm, request_id, this_handle, inner_rc.clone(), method)? {
+                crate::js::xhr_pending::schedule_xhr_completion(
+                    vm,
+                    this_handle,
+                    inner_rc,
+                    crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                        prop_name: "onerror",
+                        event_type: "error",
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (this_handle, inner_rc) = require_xhr(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
@@ -610,51 +665,7 @@ fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         }
     };
 
-    match lookup {
-        Ok(Some(resp)) if resp.timed_out => {
-            crate::js::xhr_pending::schedule_xhr_completion(
-                vm,
-                this_handle,
-                inner_rc,
-                crate::js::xhr_pending::XhrImmediateOutcome::Failure {
-                    prop_name: "ontimeout",
-                    event_type: "timeout",
-                },
-            )?;
-        }
-        Ok(Some(resp)) if resp.status != 0 => {
-            crate::js::xhr_pending::schedule_xhr_completion(
-                vm,
-                this_handle,
-                inner_rc,
-                crate::js::xhr_pending::XhrImmediateOutcome::Success { resp, method },
-            )?;
-        }
-        Ok(_) => {
-            crate::js::xhr_pending::schedule_xhr_completion(
-                vm,
-                this_handle,
-                inner_rc,
-                crate::js::xhr_pending::XhrImmediateOutcome::Failure {
-                    prop_name: "onerror",
-                    event_type: "error",
-                },
-            )?;
-        }
-        Err(request_id) => {
-            if !enqueue_pending_xhr(vm, request_id, this_handle, inner_rc.clone(), method)? {
-                crate::js::xhr_pending::schedule_xhr_completion(
-                    vm,
-                    this_handle,
-                    inner_rc,
-                    crate::js::xhr_pending::XhrImmediateOutcome::Failure {
-                        prop_name: "onerror",
-                        event_type: "error",
-                    },
-                )?;
-            }
-        }
-    }
+    dispatch_xhr_lookup(vm, this_handle, inner_rc, method, lookup)?;
     Ok(js_undef())
 }
 

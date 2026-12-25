@@ -3598,9 +3598,9 @@ fn unit6_resize_observer_delivers_entries_and_honors_unobserve_disconnect()
                 ro.disconnect();
                 ro2.observe(box);
                 ro.observe(other);
-                Promise.resolve().then(function() {
+                setTimeout(function() {
                     console.log("ro:" + events.join(","));
-                });
+                }, 0);
             </script>
         </body></html>"#,
     );

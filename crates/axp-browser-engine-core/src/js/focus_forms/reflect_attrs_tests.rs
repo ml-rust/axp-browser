@@ -32,10 +32,8 @@ fn eval_on_page(script: &str) -> String {
     vm.format_value(val)
 }
 
-#[test]
-fn reflected_attributes_match_chrome_table() {
-    // tag|prop|attr|missing_is_base
-    const URL_ROWS: &str = "\
+// tag|prop|attr|missing_is_base
+const URL_ROWS: &str = "\
 a|href|href|0
 area|href|href|0
 link|href|href|0
@@ -59,8 +57,8 @@ q|cite|cite|0
 ins|cite|cite|0
 del|cite|cite|0";
 
-    // tag|prop|attr|init|after_true|attr_after_true|after_false|attr_after_false
-    const BOOL_ROWS: &str = "\
+// tag|prop|attr|init|after_true|attr_after_true|after_false|attr_after_false
+const BOOL_ROWS: &str = "\
 input|disabled|disabled|false|true|''|false|null
 button|disabled|disabled|false|true|''|false|null
 input|checked|checked|false|true|null|false|null
@@ -93,8 +91,8 @@ img|isMap|ismap|false|true|''|false|null
 div|inert|inert|false|true|''|false|null
 iframe|allowFullscreen|allowfullscreen|false|true|''|false|null";
 
-    // tag|prop|attr|raw=expected,...
-    const ENUM_ROWS: &str = "\
+// tag|prop|attr|raw=expected,...
+const ENUM_ROWS: &str = "\
 input|type|type|<missing>=text,=text,EMAIL=email,bogus=text,checkbox=checkbox
 button|type|type|<missing>=submit,=submit,BUTTON=button,bogus=submit,reset=reset
 form|method|method|<missing>=get,=get,POST=post,dialog=dialog,bogus=get
@@ -110,8 +108,8 @@ div|dir|dir|<missing>=,=,RTL=rtl,auto=auto,bogus=
 div|autocapitalize|autocapitalize|<missing>=,=,WORDS=words,none=none,characters=characters,bogus=sentences
 ol|type|type|<missing>=,=,a=a,A=A,i=i,I=I,1=1,bogus=bogus";
 
-    // tag|prop|attr|raw=expected,...
-    const NUM_ROWS: &str = "\
+// tag|prop|attr|raw=expected,...
+const NUM_ROWS: &str = "\
 div|tabIndex|tabindex|<missing>=-1,=-1,-5=-5,3=3,abc=-1
 a|tabIndex|tabindex|<missing>=0,=0,2=2,abc=0
 button|tabIndex|tabindex|<missing>=0,=0,2=2
@@ -134,14 +132,16 @@ img|height|height|<missing>=0,=0,-5=0,80=80,abc=0
 canvas|width|width|<missing>=300,=300,-5=300,640=640,abc=300
 canvas|height|height|<missing>=150,=150,-5=150,480=480,abc=150";
 
-    const TOKEN_ROWS: &[(&str, &str, &str)] = &[
-        ("div", "classList", "class"),
-        ("a", "relList", "rel"),
-        ("link", "relList", "rel"),
-        ("iframe", "sandbox", "sandbox"),
-        ("output", "htmlFor", "for"),
-    ];
+const TOKEN_ROWS: &[(&str, &str, &str)] = &[
+    ("div", "classList", "class"),
+    ("a", "relList", "rel"),
+    ("link", "relList", "rel"),
+    ("iframe", "sandbox", "sandbox"),
+    ("output", "htmlFor", "for"),
+];
 
+#[test]
+fn reflected_attributes_match_chrome_table() {
     let mut js = String::from(
         "var fails = [];\nfunction eq(l, g, w) { if (g !== w) fails.push(l + ': got=' + JSON.stringify(g) + ' want=' + JSON.stringify(w)); }\n",
     );

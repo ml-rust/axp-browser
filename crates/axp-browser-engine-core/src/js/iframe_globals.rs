@@ -530,6 +530,42 @@ pub(crate) fn record_decl_globals(
     }
 }
 
+fn apply_target_window_globals(
+    vm: &mut Vm,
+    target_doc_id: Option<u32>,
+    target_win: JsValue,
+    target_doc: JsValue,
+    target_loc: JsValue,
+) {
+    let unwrapped_target = unwrap_window_target(vm, target_win);
+    let (target_parent, target_top, target_frame_el) = if target_doc_id.is_some()
+        && let Some(cw) = unwrapped_target
+    {
+        (
+            get_prop(vm, cw, "parent").unwrap_or(target_win),
+            get_prop(vm, cw, "top").unwrap_or(target_win),
+            get_prop(vm, cw, "frameElement").unwrap_or_else(|_| JsValue::null()),
+        )
+    } else {
+        (target_win, target_win, JsValue::null())
+    };
+    for (k, v) in [
+        ("document", target_doc),
+        ("location", target_loc),
+        ("window", target_win),
+        ("self", target_win),
+        ("globalThis", target_win),
+        ("parent", target_parent),
+        ("top", target_top),
+        ("frameElement", target_frame_el),
+        ("frames", target_win),
+    ] {
+        vm.set_global(k, v);
+    }
+    crate::js::dom_extras::sync_active_viewport_globals(vm);
+    crate::js::location::sync_active_origin_global(vm);
+}
+
 pub(crate) fn swap_window_globals(
     vm: &mut Vm,
     target_doc_id: Option<u32>,
@@ -581,33 +617,7 @@ pub(crate) fn swap_window_globals(
             push_gc_root(vm, v);
         }
     }
-    let unwrapped_target = unwrap_window_target(vm, target_win);
-    let (target_parent, target_top, target_frame_el) = if target_doc_id.is_some()
-        && let Some(cw) = unwrapped_target
-    {
-        (
-            get_prop(vm, cw, "parent").unwrap_or(target_win),
-            get_prop(vm, cw, "top").unwrap_or(target_win),
-            get_prop(vm, cw, "frameElement").unwrap_or_else(|_| JsValue::null()),
-        )
-    } else {
-        (target_win, target_win, JsValue::null())
-    };
-    for (k, v) in [
-        ("document", target_doc),
-        ("location", target_loc),
-        ("window", target_win),
-        ("self", target_win),
-        ("globalThis", target_win),
-        ("parent", target_parent),
-        ("top", target_top),
-        ("frameElement", target_frame_el),
-        ("frames", target_win),
-    ] {
-        vm.set_global(k, v);
-    }
-    crate::js::dom_extras::sync_active_viewport_globals(vm);
-    crate::js::location::sync_active_origin_global(vm);
+    apply_target_window_globals(vm, target_doc_id, target_win, target_doc, target_loc);
     let (target_child_win, extra) = if let Some(doc_id) = target_doc_id
         && prev_doc_id != Some(doc_id)
     {

@@ -373,6 +373,18 @@ fn pseudo_matches(
                 remaining_steps,
             )
         }),
+        other => simple_pseudo_matches(dom, slot, other, state, scope_slot),
+    }
+}
+
+fn simple_pseudo_matches(
+    dom: &SlabDom,
+    slot: &NodeSlot,
+    pseudo: &PseudoClass,
+    state: &InteractionState,
+    scope_slot: Option<u32>,
+) -> bool {
+    match pseudo {
         PseudoClass::Root => {
             matches!(slot.kind, NodeKind::Element { .. })
                 && slot.parent != NO_NODE
@@ -442,6 +454,9 @@ fn pseudo_matches(
         PseudoClass::Focus => state.focused_slot == Some(slot.slot_index),
         PseudoClass::Active => is_same_or_ancestor(dom, state.active_slot, slot.slot_index),
         PseudoClass::Checked => is_checked_element(slot),
+        PseudoClass::Is(_) | PseudoClass::Where(_) | PseudoClass::Not(_) | PseudoClass::Has(_) => {
+            false
+        }
     }
 }
 

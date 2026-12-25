@@ -547,11 +547,37 @@ fn install_numeric_attrs(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(el_get_tab_index),
         Some(|vm, this, args| set_signed_int_attr(vm, this, args, "tabindex")),
     )?;
+    define_accessor(
+        vm,
+        proto,
+        "rows",
+        Some(Box::new(|vm, this, args| {
+            let handle = require_live_handle(vm, this)?;
+            let is_table = with_doc_dom(vm, handle.doc_id, |state| {
+                state
+                    .dom
+                    .get_checked(handle.slot, handle.generation)
+                    .is_some_and(|n| {
+                        matches!(
+                            &n.kind,
+                            NodeKind::Element { tag }
+                                if matches!(tag.as_str(), "table" | "thead" | "tbody" | "tfoot")
+                        )
+                    })
+            })?;
+            if is_table {
+                return super::html_tables::table_get_rows(vm, this, args);
+            }
+            get_clamped_int_attr(vm, this, "rows", 2, 1, i64::MAX)
+        })),
+        Some(Box::new(|vm, this, args| {
+            set_signed_int_attr(vm, this, args, "rows")
+        })),
+    )?;
     for (prop, attr, default, min, max) in [
         ("maxLength", "maxlength", -1i64, 0i64, i64::MAX),
         ("minLength", "minlength", -1, 0, i64::MAX),
         ("size", "size", 20, 1, i64::MAX),
-        ("rows", "rows", 2, 1, i64::MAX),
         ("cols", "cols", 20, 1, i64::MAX),
         ("colSpan", "colspan", 1, 1, 1000),
         ("rowSpan", "rowspan", 1, 0, 65534),

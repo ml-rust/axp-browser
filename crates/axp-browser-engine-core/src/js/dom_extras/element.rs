@@ -1221,7 +1221,7 @@ mod tests {
             .expect("out div");
         assert_eq!(
             dom.text_content(out_slot.slot_index),
-            "https://microsoft.github.io/monaco-editor/runtime.js|runtime.js||"
+            "https://microsoft.github.io/monaco-editor/runtime.js|runtime.js|https://microsoft.github.io/monaco-editor/|"
         );
     }
 }
