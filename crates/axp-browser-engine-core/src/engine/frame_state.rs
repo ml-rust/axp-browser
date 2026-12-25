@@ -100,6 +100,7 @@ pub(super) struct FrameState {
     pub(super) pending_dialogs: Vec<axp_browser_ipc::WireDialogEvent>,
     pub(super) pending_navigation: Option<(String, bool)>,
     pub(super) cosmetic_selectors: Vec<String>,
+    pub(super) font_faces: crate::font_face::FontFaceRegistry,
 }
 
 impl FrameState {

@@ -17,6 +17,8 @@ pub enum WireSubresourceKind {
     Fetch,
     /// Same-origin HTML document subresource referenced by an `<iframe>`.
     Document,
+    /// Webfont subresource referenced by CSS `@font-face` or JS `FontFace`.
+    Font,
 }
 
 /// Fetch and XMLHttpRequest credentials mode governing cookie attachment and CORS checks.

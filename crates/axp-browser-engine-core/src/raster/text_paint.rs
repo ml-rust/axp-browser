@@ -5,6 +5,7 @@ use vello_cpu::RenderContext;
 use vello_cpu::kurbo::{BezPath, Rect as KRect};
 
 use crate::layout::{LayoutBox, line_height_px, wrap_text_lines};
+use crate::shaping_metrics::VariableAxisConfig;
 use crate::text_shaping::{
     ScriptKind, ShapedRun, TextDirection, detect_base_direction, is_combining_mark,
     shape_paragraph, unshape_arabic_to_base,
@@ -88,6 +89,14 @@ fn reverse_rtl_graphemes(text: &str) -> String {
     out
 }
 
+fn visual_run_text(run: &ShapedRun) -> std::borrow::Cow<'_, str> {
+    if run.direction == TextDirection::Rtl {
+        std::borrow::Cow::Owned(reverse_rtl_graphemes(&run.text))
+    } else {
+        std::borrow::Cow::Borrowed(&run.text)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_shaped_run(
     font: &FontRef<'_>,
@@ -100,13 +109,12 @@ fn paint_shaped_run(
     italic: bool,
     path: &mut BezPath,
 ) -> (bool, f64) {
+    let axes = VariableAxisConfig::from_css(weight, 100.0)
+        .with_italic(italic)
+        .with_optical_size(font_px);
     let mut resolve_fb =
         |ch: char| crate::engine::resolve_system_fallback_for_char(ch, weight, italic);
-    let visual: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
-        std::borrow::Cow::Owned(reverse_rtl_graphemes(&run.text))
-    } else {
-        std::borrow::Cow::Borrowed(&run.text)
-    };
+    let visual = visual_run_text(run);
     let (emitted, next_x) = append_text_run_advancing_with_fallback(
         font,
         &visual,
@@ -114,6 +122,7 @@ fn paint_shaped_run(
         pen_x,
         baseline_y,
         max_x,
+        axes,
         path,
         &mut resolve_fb,
     );
@@ -136,7 +145,30 @@ fn paint_shaped_run(
         pen_x,
         baseline_y,
         max_x,
+        axes,
         path,
         &mut resolve_fb,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_run_text_preserves_ltr_digits_and_latin_inside_rtl() {
+        let runs = shape_paragraph("مرحبا ABC 123 عالم", TextDirection::Rtl, 16.0);
+        let rendered: Vec<String> = runs
+            .iter()
+            .map(|r| visual_run_text(r).into_owned())
+            .collect();
+        assert!(
+            rendered.iter().any(|s| s.contains("ABC")),
+            "expected ABC unreversed in {rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|s| s.contains("123")),
+            "expected 123 unreversed in {rendered:?}"
+        );
+    }
 }

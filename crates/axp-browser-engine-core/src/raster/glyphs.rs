@@ -7,6 +7,8 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use vello_cpu::kurbo::BezPath;
 
+use crate::shaping_metrics::VariableAxisConfig;
+
 /// Maximum number of glyphs processed for a single text run to bound CPU time.
 const MAX_GLYPHS_PER_RUN: usize = 2_048;
 
@@ -34,6 +36,7 @@ pub(super) fn append_text_run_advancing(
         start_x,
         baseline_y,
         max_x,
+        VariableAxisConfig::default(),
         out,
         &mut no_fallback,
     )
@@ -48,6 +51,7 @@ pub(super) fn append_text_run_advancing_with_fallback(
     start_x: f64,
     baseline_y: f64,
     max_x: f64,
+    axes: VariableAxisConfig,
     out: &mut BezPath,
     resolve_fallback: &mut dyn FnMut(char) -> Option<Arc<[u8]>>,
 ) -> (bool, f64) {
@@ -61,7 +65,8 @@ pub(super) fn append_text_run_advancing_with_fallback(
         return (false, start_x);
     }
     let size = Size::new(font_px);
-    let location = LocationRef::default();
+    let primary_loc = axes.skrifa_location(font);
+    let location = LocationRef::from(&primary_loc);
     let charmap = font.charmap();
     let fallback_advance = f64::from(font_px) * 0.5;
 
@@ -89,11 +94,12 @@ pub(super) fn append_text_run_advancing_with_fallback(
             && let Ok(fb_font) = FontRef::from_index(&fb_bytes, 0)
             && let Some(fb_gid) = fb_font.charmap().map(ch).filter(|g| g.to_u32() != 0)
         {
+            let fb_loc = axes.skrifa_location(&fb_font);
             draw_glyph_and_advance(
                 &fb_font,
                 fb_gid,
                 size,
-                location,
+                LocationRef::from(&fb_loc),
                 pen_x,
                 baseline_y,
                 fallback_advance,

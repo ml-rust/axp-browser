@@ -65,10 +65,7 @@ async fn observe_find_query_act_batch_and_wait_agree_with_tab_snapshot() -> Test
 
     // browser.query
     let queried = h
-        .call(
-            BROWSER_QUERY,
-            json!({ "tab": tab_id, "limit": 10 }),
-        )
+        .call(BROWSER_QUERY, json!({ "tab": tab_id, "limit": 10 }))
         .await?;
     assert_eq!(queried["tab"].as_u64(), Some(tab_id));
     assert_eq!(queried["content_trust"].as_str(), Some("untrusted_web"));

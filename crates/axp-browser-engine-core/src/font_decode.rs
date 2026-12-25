@@ -9,22 +9,22 @@ use thiserror::Error;
 /// Maximum permitted compressed input size (16 MiB).
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum permitted decompressed font output size (16 MiB).
-const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of tables accepted in a WOFF1/WOFF2 header.
-const MAX_TABLES: usize = 256;
+pub(super) const MAX_TABLES: usize = 256;
 /// Fixed WOFF1 header size in bytes.
 const WOFF1_HEADER_LEN: usize = 44;
 /// Fixed WOFF1 table directory entry size in bytes.
 const WOFF1_DIR_ENTRY_LEN: usize = 20;
 /// Fixed WOFF2 header size in bytes.
-const WOFF2_HEADER_LEN: usize = 48;
+pub(super) const WOFF2_HEADER_LEN: usize = 48;
 /// SFNT offset table size in bytes.
-const SFNT_HEADER_LEN: usize = 12;
+pub(super) const SFNT_HEADER_LEN: usize = 12;
 /// SFNT table record size in bytes.
-const SFNT_RECORD_LEN: usize = 16;
+pub(super) const SFNT_RECORD_LEN: usize = 16;
 
 /// Known table tags for WOFF2 directory decoding (RFC / W3C WOFF2 Table 1).
-const WOFF2_KNOWN_TAGS: usize = 63;
+pub(super) const WOFF2_KNOWN_TAGS: usize = 63;
 
 /// Errors returned by [`decode_web_font`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -74,7 +74,7 @@ pub fn decode_web_font(bytes: &[u8]) -> Result<Vec<u8>, FontDecodeError> {
     match magic {
         b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1" => decode_sfnt(bytes),
         b"wOFF" => decode_woff1(bytes),
-        b"wOF2" => decode_woff2(bytes),
+        b"wOF2" => crate::font_decode_woff2::decode_woff2(bytes),
         _ => Err(FontDecodeError::UnknownFormat),
     }
 }
@@ -92,7 +92,7 @@ struct Woff1TableEntry {
     orig_checksum: u32,
 }
 
-fn read_u16_be(bytes: &[u8], offset: usize) -> Result<u16, FontDecodeError> {
+pub(super) fn read_u16_be(bytes: &[u8], offset: usize) -> Result<u16, FontDecodeError> {
     let slice = bytes
         .get(offset..offset + 2)
         .ok_or(FontDecodeError::MalformedHeader("truncated u16"))?;
@@ -102,7 +102,7 @@ fn read_u16_be(bytes: &[u8], offset: usize) -> Result<u16, FontDecodeError> {
     Ok(u16::from_be_bytes(arr))
 }
 
-fn read_u32_be(bytes: &[u8], offset: usize) -> Result<u32, FontDecodeError> {
+pub(super) fn read_u32_be(bytes: &[u8], offset: usize) -> Result<u32, FontDecodeError> {
     let slice = bytes
         .get(offset..offset + 4)
         .ok_or(FontDecodeError::MalformedHeader("truncated u32"))?;
@@ -292,7 +292,7 @@ fn assemble_sfnt(
     Ok(out)
 }
 
-fn read_uint_base128(bytes: &[u8], pos: &mut usize) -> Result<u32, FontDecodeError> {
+pub(super) fn read_uint_base128(bytes: &[u8], pos: &mut usize) -> Result<u32, FontDecodeError> {
     let mut accum: u32 = 0;
     for i in 0..5 {
         let &byte = bytes
@@ -314,89 +314,6 @@ fn read_uint_base128(bytes: &[u8], pos: &mut usize) -> Result<u32, FontDecodeErr
     }
     Err(FontDecodeError::MalformedTable(
         "UIntBase128 exceeds 5 bytes",
-    ))
-}
-
-fn skip_woff2_directory(bytes: &[u8], num_tables: usize) -> Result<usize, FontDecodeError> {
-    let mut pos = WOFF2_HEADER_LEN;
-    for _ in 0..num_tables {
-        let &flags = bytes
-            .get(pos)
-            .ok_or(FontDecodeError::MalformedTable("truncated WOFF2 flags"))?;
-        pos += 1;
-        let tag_index = (flags & 0x3F) as usize;
-        if tag_index == WOFF2_KNOWN_TAGS {
-            if pos.checked_add(4).is_none_or(|end| end > bytes.len()) {
-                return Err(FontDecodeError::MalformedTable("truncated WOFF2 tag"));
-            }
-            pos += 4;
-        }
-        let transform_ver = (flags >> 6) & 0x03;
-        let _orig_len = read_uint_base128(bytes, &mut pos)?;
-        // glyf (10) and loca (11) are transformed when transform_ver == 0;
-        // other tables are transformed when transform_ver != 0.
-        let is_glyf_or_loca = tag_index == 10 || tag_index == 11;
-        let has_transform = if is_glyf_or_loca {
-            transform_ver == 0
-        } else {
-            transform_ver != 0
-        };
-        if has_transform {
-            let _xform_len = read_uint_base128(bytes, &mut pos)?;
-        }
-    }
-    Ok(pos)
-}
-
-fn decode_woff2(bytes: &[u8]) -> Result<Vec<u8>, FontDecodeError> {
-    if bytes.len() < WOFF2_HEADER_LEN {
-        return Err(FontDecodeError::MalformedHeader("WOFF2 header truncated"));
-    }
-    let declared_len = read_u32_be(bytes, 8)? as usize;
-    let num_tables = read_u16_be(bytes, 12)? as usize;
-    let reserved = read_u16_be(bytes, 14)?;
-    let total_sfnt_size = read_u32_be(bytes, 16)? as usize;
-    let total_comp_size = read_u32_be(bytes, 20)? as usize;
-
-    if declared_len > bytes.len() {
-        return Err(FontDecodeError::MalformedHeader(
-            "declared WOFF2 length exceeds input",
-        ));
-    }
-    if reserved != 0 {
-        return Err(FontDecodeError::MalformedHeader("reserved field non-zero"));
-    }
-    if num_tables == 0 || num_tables > MAX_TABLES {
-        return Err(FontDecodeError::MalformedHeader("invalid table count"));
-    }
-    if total_sfnt_size > MAX_DECODED_BYTES {
-        return Err(FontDecodeError::TooLarge);
-    }
-
-    let payload_start = skip_woff2_directory(bytes, num_tables)?;
-    let payload_end = payload_start
-        .checked_add(total_comp_size)
-        .ok_or(FontDecodeError::MalformedHeader("payload offset overflow"))?;
-    let payload = bytes
-        .get(payload_start..payload_end)
-        .ok_or(FontDecodeError::MalformedHeader(
-            "WOFF2 Brotli payload truncated",
-        ))?;
-
-    let mut decompressor =
-        brotli::Decompressor::new(payload, 4096).take((MAX_DECODED_BYTES as u64).saturating_add(1));
-    let mut decompressed = Vec::new();
-    decompressor
-        .read_to_end(&mut decompressed)
-        .map_err(|e| FontDecodeError::DecompressFailed(e.to_string()))?;
-    if decompressed.len() > MAX_DECODED_BYTES {
-        return Err(FontDecodeError::TooLarge);
-    }
-    if FontRef::new(&decompressed).is_ok() {
-        return Ok(decompressed);
-    }
-    Err(FontDecodeError::UnsupportedWoff2(
-        "Brotli payload decoded cleanly but SFNT table reconstruction is pending",
     ))
 }
 
@@ -559,6 +476,6 @@ mod tests {
         buf.extend_from_slice(&comp);
 
         let res = decode_web_font(&buf);
-        assert!(matches!(res, Err(FontDecodeError::UnsupportedWoff2(_))));
+        assert!(res.is_ok(), "unexpected error: {res:?}");
     }
 }

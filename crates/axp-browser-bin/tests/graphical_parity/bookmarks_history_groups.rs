@@ -23,7 +23,10 @@ async fn bookmarks_and_history_match_snapshots_and_events() -> TestResult {
             }),
         )
         .await?;
-    let bm_id = added["id"].as_str().ok_or("missing bookmark id")?.to_owned();
+    let bm_id = added["id"]
+        .as_str()
+        .ok_or("missing bookmark id")?
+        .to_owned();
     let bm_snap = h.snapshot_json("state://browser/bookmarks").await?;
     assert!(
         bm_snap["bookmarks"]
@@ -64,14 +67,15 @@ async fn bookmarks_and_history_match_snapshots_and_events() -> TestResult {
         )
         .await?;
     let hist = h.call(BROWSER_HISTORY, json!({ "action": "list" })).await?;
-    assert!(
-        hist["entries"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|e| e["url"].as_str() == Some("https://example.test/hist")))
-    );
+    assert!(hist["entries"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|e| e["url"].as_str() == Some("https://example.test/hist"))
+    }));
     let hist_snap = h.snapshot_json("state://browser/history").await?;
     assert!(hist_snap["total_count"].as_u64().unwrap_or(0) >= 1);
-    let _cleared = h.call(BROWSER_HISTORY, json!({ "action": "clear" })).await?;
+    let _cleared = h
+        .call(BROWSER_HISTORY, json!({ "action": "clear" }))
+        .await?;
     let hist_after = h.snapshot_json("state://browser/history").await?;
     assert_eq!(hist_after["total_count"].as_u64(), Some(0));
 
@@ -112,7 +116,10 @@ async fn tab_groups_and_workspaces_match_snapshots_and_events() -> TestResult {
     let grp_id = grp["id"].as_str().ok_or("missing group id")?.to_owned();
     let grp_snap = h.snapshot_json("state://browser/tab_groups").await?;
     assert_eq!(grp_snap["total_count"].as_u64(), Some(1));
-    assert_eq!(grp_snap["tab_groups"][0]["id"].as_str(), Some(grp_id.as_str()));
+    assert_eq!(
+        grp_snap["tab_groups"][0]["id"].as_str(),
+        Some(grp_id.as_str())
+    );
 
     // browser.workspaces create -> switch -> snapshot -> negative missing id
     let ws = h
@@ -130,12 +137,10 @@ async fn tab_groups_and_workspaces_match_snapshots_and_events() -> TestResult {
         .await?;
     assert_eq!(switched["active"].as_bool(), Some(true));
     let ws_snap = h.snapshot_json("state://browser/workspaces").await?;
-    assert!(
-        ws_snap["workspaces"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|w| w["id"].as_str() == Some(&ws_id)
-                && w["active"].as_bool() == Some(true)))
-    );
+    assert!(ws_snap["workspaces"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|w| w["id"].as_str() == Some(&ws_id) && w["active"].as_bool() == Some(true))
+    }));
     assert!(
         h.call(
             BROWSER_WORKSPACES,

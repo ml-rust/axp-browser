@@ -83,21 +83,21 @@ async fn downloads_permissions_and_credentials_parity() -> TestResult {
     let _ = h.call(BROWSER_OPEN, json!({ "url": url })).await?;
 
     // browser.downloads list + snapshot + negative missing id
-    let dl_list = h.call(BROWSER_DOWNLOADS, json!({ "action": "list" })).await?;
+    let dl_list = h
+        .call(BROWSER_DOWNLOADS, json!({ "action": "list" }))
+        .await?;
     let dl_snap = h.snapshot_json("state://browser/downloads").await?;
     assert_eq!(
         dl_list["downloads"].as_array().map(Vec::len),
         dl_snap["downloads"].as_array().map(Vec::len)
     );
     assert!(
-        h.call(
-            BROWSER_DOWNLOADS,
-            json!({ "action": "get", "id": 999_999 }),
-        )
-        .await
-        .is_err()
+        h.call(BROWSER_DOWNLOADS, json!({ "action": "get", "id": 999_999 }),)
+            .await
+            .is_err()
     );
-    let dl_cmd = ParityHarness::roundtrip_shell_cmd(&ShellControlCommand::CancelDownload { id: 42 })?;
+    let dl_cmd =
+        ParityHarness::roundtrip_shell_cmd(&ShellControlCommand::CancelDownload { id: 42 })?;
     assert_eq!(dl_cmd, ShellControlCommand::CancelDownload { id: 42 });
 
     // browser.permissions list + ShellControlCommand wire parity + negative invalid decision

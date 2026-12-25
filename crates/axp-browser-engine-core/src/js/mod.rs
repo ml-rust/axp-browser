@@ -12,6 +12,7 @@ mod class_list;
 mod cross_origin;
 mod crypto;
 mod css_api;
+mod cssom_fonts;
 mod cssom_sheet;
 mod data_url;
 mod dom_bridge;
@@ -92,7 +93,7 @@ pub use autoplay::{
 };
 
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
-pub(crate) use data_url::decode_data_url_script;
+pub(crate) use data_url::{decode_data_url, decode_data_url_script};
 pub(crate) use dom_bridge::FetchCacheMap;
 pub use dom_bridge::JsPendingFetch;
 pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};

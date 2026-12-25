@@ -23,8 +23,8 @@ use tokio::task::JoinHandle;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 mod frame_isolation;
-mod real_w01_and_capture;
 mod graphical_parity;
+mod real_w01_and_capture;
 
 const DEMO_BUILD_ID: &str = "axp-browser-m4-demo";
 const PORTAL_HTML: &str = r#"<!doctype html>

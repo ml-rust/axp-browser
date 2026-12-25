@@ -421,6 +421,7 @@ impl CoreRenderer {
             pending_dialogs: Vec::new(),
             pending_navigation: prep.built.pending_navigation,
             cosmetic_selectors: Vec::new(),
+            font_faces: crate::font_face::FontFaceRegistry::new(),
         };
         self.frames.insert(frame_id, frame);
         self.last_active_frame_id = Some(frame_id);

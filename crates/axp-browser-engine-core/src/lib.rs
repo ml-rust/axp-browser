@@ -8,6 +8,7 @@ mod dom_ops;
 mod engine;
 mod error;
 mod font_decode;
+mod font_decode_woff2;
 mod font_face;
 mod font_fallback;
 mod fonts;
@@ -25,6 +26,8 @@ mod shaping_metrics;
 mod storage_engine;
 mod subresource;
 mod svg;
+mod text_bidi;
+mod text_bidi_classify;
 mod text_shaping;
 mod url_pattern;
 mod webgl2;
@@ -116,8 +119,8 @@ pub use svg::{
     parse_svg_transform, parse_viewbox, rasterize_svg_display_list_cpu,
 };
 pub use text_shaping::{
-    ScriptKind, ShapedRun, TextDirection, detect_base_direction, mirror_paired_bracket,
-    needs_shaping, shape_paragraph,
+    ScriptKind, ShapedRun, TextDirection, detect_base_direction, group_devanagari_clusters,
+    mirror_paired_bracket, needs_shaping, shape_paragraph,
 };
 pub use url_pattern::{
     UrlPattern, UrlPatternComponentResult, UrlPatternError, UrlPatternInit, UrlPatternResult,

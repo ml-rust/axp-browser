@@ -3,8 +3,6 @@
 
 use std::sync::Arc;
 
-use url::Url;
-
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
 use crate::js::JsFetchResponse;
@@ -58,6 +56,10 @@ impl CoreRenderer {
             Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
             Some(SubresourceKind::Image) => {
                 self.ingest_image_subresource(&completed);
+                Vec::new()
+            }
+            Some(SubresourceKind::Font) => {
+                self.ingest_font_subresource(&completed);
                 Vec::new()
             }
             _ if !(200..300).contains(&completed.status) => Vec::new(),
@@ -276,6 +278,7 @@ impl CoreRenderer {
             .and_then(|raw_url| wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css));
         let effective_css = wrapped_css.as_deref().unwrap_or(css);
         append_external_stylesheet(&mut frame.dom, effective_css);
+        super::subresource_ingest_helpers::register_font_faces_from_css(frame, effective_css);
         let interaction = frame.interaction_state();
         frame.styles = compute_styles_with_state(
             &frame.dom,
@@ -288,6 +291,43 @@ impl CoreRenderer {
         frame.layout_dirty = false;
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
+    }
+
+    fn ingest_font_subresource(&mut self, completed: &CompletedSubresource) {
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return;
+        };
+        let Some(url_opt) = super::bench_subresources::subresource_url_header(&completed.headers)
+        else {
+            return;
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        let resolved = resolve_url_against_base(&frame.url, &url_opt);
+        let base_url = frame.url.clone();
+        let match_fn = |candidate: &str| {
+            candidate == url_opt || resolve_url_against_base(&base_url, candidate) == resolved
+        };
+        if !(200..300).contains(&completed.status) {
+            let _ = frame.font_faces.mark_error_by_url(match_fn);
+            return;
+        }
+        match crate::font_decode::decode_web_font(&completed.body) {
+            Ok(sfnt) => {
+                let updated = frame.font_faces.mark_loaded_by_url(match_fn, &sfnt);
+                if updated > 0 {
+                    frame.styles_dirty = true;
+                    frame.layout_dirty = true;
+                    frame.ensure_layout_fresh();
+                    frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+                    frame.cursor = frame.cursor.saturating_add(1);
+                }
+            }
+            Err(_) => {
+                let _ = frame.font_faces.mark_error_by_url(match_fn);
+            }
+        }
     }
 
     fn ingest_failed_script_subresource(
@@ -745,18 +785,7 @@ impl CoreRenderer {
     }
 }
 
-/// Resolve `raw` against `base_url` if possible, falling back to `raw`.
-pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if Url::parse(trimmed).is_ok() {
-        return trimmed.to_owned();
-    }
-    Url::parse(base_url)
-        .ok()
-        .and_then(|base| base.join(trimmed).ok())
-        .map_or_else(|| trimmed.to_owned(), |u| u.to_string())
-}
-
+pub(super) use super::subresource_ingest_helpers::resolve_url_against_base;
 pub(super) use crate::js::http_cache::strip_url_fragment;
 
 #[cfg(test)]

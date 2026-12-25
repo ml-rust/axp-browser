@@ -122,7 +122,10 @@ async fn ui_chrome_controls_shortcuts_and_menus_parity() -> TestResult {
     // browser.ui.chrome_control_invoke (new_tab) + negative unknown handle
     let new_tab_id = control_arr
         .iter()
-        .find(|c| c["role"].as_str() == Some("button") && c["id"].as_str().is_some_and(|id| id.contains("new_tab")))
+        .find(|c| {
+            c["role"].as_str() == Some("button")
+                && c["id"].as_str().is_some_and(|id| id.contains("new_tab"))
+        })
         .and_then(|c| c["id"].as_str())
         .map(str::to_owned);
     if let Some(id) = new_tab_id {
@@ -158,9 +161,7 @@ async fn ui_chrome_controls_shortcuts_and_menus_parity() -> TestResult {
 
     // browser.ui.menu_list + browser.ui.menu_invoke + negative unknown menu_id
     let menu = h.call(BROWSER_UI_MENU_LIST, json!({})).await?;
-    let menu_arr = menu["menus"]
-        .as_array()
-        .ok_or("missing menus array")?;
+    let menu_arr = menu["menus"].as_array().ok_or("missing menus array")?;
     assert!(!menu_arr.is_empty());
     let first_menu_id = menu_arr[0]["id"]
         .as_str()

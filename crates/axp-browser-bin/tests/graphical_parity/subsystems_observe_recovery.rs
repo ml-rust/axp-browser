@@ -38,7 +38,8 @@ async fn frames_devtools_diagnostics_extensions_and_lifecycle_parity() -> TestRe
         )
         .await?;
     assert!(dt.is_object());
-    let dt_cmd = ParityHarness::roundtrip_shell_cmd(&ShellControlCommand::SetDevToolsOpen { open: true })?;
+    let dt_cmd =
+        ParityHarness::roundtrip_shell_cmd(&ShellControlCommand::SetDevToolsOpen { open: true })?;
     assert_eq!(dt_cmd, ShellControlCommand::SetDevToolsOpen { open: true });
 
     // browser.diagnostics summary

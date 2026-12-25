@@ -1,7 +1,20 @@
 //! Script-slot tracking and OOPIF attachment helpers for [`super::subresource_ingest`].
 
+use url::Url;
+
 use super::frame_state::{FrameState, normalized_origin};
-use super::subresource_ingest::resolve_url_against_base;
+
+/// Resolve `raw` against `base_url` if possible, falling back to `raw`.
+pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if Url::parse(trimmed).is_ok() {
+        return trimmed.to_owned();
+    }
+    Url::parse(base_url)
+        .ok()
+        .and_then(|base| base.join(trimmed).ok())
+        .map_or_else(|| trimmed.to_owned(), |u| u.to_string())
+}
 
 /// Mark all connected `<script src=...>` slots matching `raw_url` as executed.
 /// Returns `true` if matching slots existed and all were already executed.
@@ -74,5 +87,80 @@ pub(super) fn attach_oopif_remote_child(
             effective_base_url,
             &oopif_origin,
         );
+    }
+}
+
+fn extract_font_face_blocks(css: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = css;
+    while let Some(idx) = rest.find('@') {
+        let after_at = &rest[idx + 1..];
+        let is_font_face = after_at
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("font-face"));
+        if !is_font_face {
+            rest = after_at;
+            continue;
+        }
+        let after_kw = &after_at[9..];
+        let Some(open) = after_kw.find('{') else {
+            break;
+        };
+        let body = &after_kw[open + 1..];
+        let Some(close) = body.find('}') else {
+            break;
+        };
+        blocks.push(&body[..close]);
+        rest = &body[close + 1..];
+    }
+    blocks
+}
+
+/// Extract `@font-face` rules from `css`, register them on `frame.font_faces`, decode inline
+/// `data:` URLs immediately, and queue deduplicated `WireSubresourceKind::Font` hints.
+pub(super) fn register_font_faces_from_css(frame: &mut FrameState, css: &str) {
+    for block in extract_font_face_blocks(css) {
+        let Some(mut rule) = crate::font_face::parse_font_face_rule(block) else {
+            continue;
+        };
+        if frame.font_faces.contains_rule(&rule) {
+            continue;
+        }
+        let Some(raw_url) = rule.preferred_font_src_url().map(str::to_owned) else {
+            continue;
+        };
+        if raw_url
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            match crate::js::decode_data_url(&raw_url, 16 * 1024 * 1024)
+                .and_then(|resp| crate::font_decode::decode_web_font(&resp.body_bytes).ok())
+            {
+                Some(sfnt) => {
+                    rule.bytes = Some(sfnt);
+                    rule.load_state = crate::font_face::FontFaceLoadState::Loaded;
+                    frame.styles_dirty = true;
+                    frame.layout_dirty = true;
+                }
+                None => {
+                    rule.bytes = None;
+                    rule.load_state = crate::font_face::FontFaceLoadState::Error;
+                }
+            }
+            frame.font_faces.register(rule);
+            continue;
+        }
+        rule.load_state = crate::font_face::FontFaceLoadState::Loading;
+        frame.font_faces.register(rule);
+        let resolved = resolve_url_against_base(&frame.url, &raw_url);
+        let dedup_key = format!("font:{resolved}");
+        if frame.seen_subresource_urls.insert(dedup_key) {
+            frame
+                .pending_tick_subresources
+                .push(axp_browser_ipc::WireSubresourceHint::get(
+                    axp_browser_ipc::WireSubresourceKind::Font,
+                    resolved,
+                ));
+        }
     }
 }

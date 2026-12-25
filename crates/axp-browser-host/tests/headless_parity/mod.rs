@@ -174,16 +174,15 @@ async fn headless_query_positive_and_negative() -> TestResult {
         }),
     )
     .await;
-    assert!(bad_select.is_err(), "expected oversized select list to fail");
+    assert!(
+        bad_select.is_err(),
+        "expected oversized select list to fail"
+    );
 
     // Negative: missing grant fails closed under default options.
     let restricted = make_restricted_state()?;
-    let denied = dispatch_browser_capability(
-        &restricted,
-        "browser.query",
-        &json!({ "tab": tab_id }),
-    )
-    .await;
+    let denied =
+        dispatch_browser_capability(&restricted, "browser.query", &json!({ "tab": tab_id })).await;
     assert!(denied.is_err(), "expected ungranted query to fail");
 
     Ok(())
@@ -665,36 +664,33 @@ async fn headless_undo_positive_and_negative() -> TestResult {
     )
     .await?;
     assert_eq!(dry["dry_run"], true);
-    assert_eq!(state.get_tab(tab_id).await?.url, "https://example.test/undo-second");
+    assert_eq!(
+        state.get_tab(tab_id).await?.url,
+        "https://example.test/undo-second"
+    );
 
     // Positive: undo navigate restores previous URL.
-    let undone_nav = dispatch_browser_capability(
-        &state,
-        "browser.undo",
-        &json!({ "undo_token": nav_token }),
-    )
-    .await?;
+    let undone_nav =
+        dispatch_browser_capability(&state, "browser.undo", &json!({ "undo_token": nav_token }))
+            .await?;
     assert_eq!(undone_nav["undone"], true);
     assert_eq!(undone_nav["kind"], "navigate");
     assert_eq!(undone_nav["url"], "https://example.test/undo-start");
-    assert_eq!(state.get_tab(tab_id).await?.url, "https://example.test/undo-start");
+    assert_eq!(
+        state.get_tab(tab_id).await?.url,
+        "https://example.test/undo-start"
+    );
 
     // Negative: already-consumed token is rejected on replay.
-    let replayed = dispatch_browser_capability(
-        &state,
-        "browser.undo",
-        &json!({ "undo_token": nav_token }),
-    )
-    .await;
+    let replayed =
+        dispatch_browser_capability(&state, "browser.undo", &json!({ "undo_token": nav_token }))
+            .await;
     assert!(replayed.is_err(), "expected replayed undo_token to fail");
 
     // Positive: undo open closes the tab and removes it from browser.tabs.
-    let undone_open = dispatch_browser_capability(
-        &state,
-        "browser.undo",
-        &json!({ "undo_token": open_token }),
-    )
-    .await?;
+    let undone_open =
+        dispatch_browser_capability(&state, "browser.undo", &json!({ "undo_token": open_token }))
+            .await?;
     assert_eq!(undone_open["undone"], true);
     assert_eq!(undone_open["kind"], "open");
     assert_eq!(undone_open["closed"], true);

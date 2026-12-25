@@ -78,7 +78,9 @@ impl ParityHarness {
         );
     }
 
-    pub(crate) fn roundtrip_shell_cmd(cmd: &ShellControlCommand) -> TestResult<ShellControlCommand> {
+    pub(crate) fn roundtrip_shell_cmd(
+        cmd: &ShellControlCommand,
+    ) -> TestResult<ShellControlCommand> {
         let frame = encode_control_frame(cmd)?;
         Ok(decode_control_frame(&frame)?)
     }

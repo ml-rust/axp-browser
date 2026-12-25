@@ -21,7 +21,9 @@ impl UnicodeRange {
 /// Loading lifecycle state for a registered `@font-face`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum FontFaceLoadState {
-    /// Face has been declared but its bytes are not yet loaded.
+    /// Face has been constructed but loading has not started yet.
+    Unloaded,
+    /// Face has been declared and its bytes are being fetched or decoded.
     #[default]
     Loading,
     /// Face bytes are loaded and ready for shaping and rasterization.
@@ -89,6 +91,55 @@ impl FontFaceRule {
         } else {
             0
         }
+    }
+
+    /// Return the preferred `url(...)` source, ranking `woff2` > `woff` > `truetype`/`opentype`.
+    #[must_use]
+    pub fn preferred_font_src_url(&self) -> Option<&str> {
+        let mut best: Option<(u8, &str)> = None;
+        for src in &self.sources {
+            let FontFaceSrc::Url { url, format } = src else {
+                continue;
+            };
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rank = font_src_format_rank(trimmed, format.as_deref());
+            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                best = Some((rank, trimmed));
+            }
+        }
+        best.map(|(_, url)| url)
+    }
+}
+
+fn font_src_format_rank(url: &str, format: Option<&str>) -> u8 {
+    if let Some(fmt) = format {
+        let lower = fmt.trim().to_ascii_lowercase();
+        if lower == "woff2" {
+            return 0;
+        }
+        if lower == "woff" {
+            return 1;
+        }
+        if lower == "truetype" || lower == "opentype" {
+            return 2;
+        }
+    }
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    if path.ends_with(".woff2") {
+        0
+    } else if path.ends_with(".woff") {
+        1
+    } else if path.ends_with(".ttf") || path.ends_with(".otf") {
+        2
+    } else {
+        3
     }
 }
 
@@ -187,6 +238,63 @@ impl FontFaceRegistry {
         best.map(|(_, face)| face)
     }
 
+    /// Return mutable access to all registered faces in insertion order.
+    pub fn faces_mut(&mut self) -> &mut [FontFaceRule] {
+        &mut self.faces
+    }
+
+    /// Return `true` when an identical `(family, weight_min, weight_max, italic, preferred_url)`
+    /// face is already registered.
+    #[must_use]
+    pub fn contains_rule(&self, rule: &FontFaceRule) -> bool {
+        let pref = rule.preferred_font_src_url();
+        self.faces.iter().any(|existing| {
+            existing.family.eq_ignore_ascii_case(&rule.family)
+                && existing.weight_min == rule.weight_min
+                && existing.weight_max == rule.weight_max
+                && existing.italic == rule.italic
+                && existing.preferred_font_src_url() == pref
+        })
+    }
+
+    /// Mark all faces matching `raw_or_resolved_url` as loaded with `bytes`.
+    pub fn mark_loaded_by_url(
+        &mut self,
+        mut matches_url: impl FnMut(&str) -> bool,
+        bytes: &[u8],
+    ) -> usize {
+        let mut count = 0usize;
+        for face in &mut self.faces {
+            let hit = face.sources.iter().any(|src| match src {
+                FontFaceSrc::Url { url, .. } => matches_url(url.trim()),
+                FontFaceSrc::Local(_) => false,
+            });
+            if hit {
+                face.bytes = Some(bytes.to_vec());
+                face.load_state = FontFaceLoadState::Loaded;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Mark all faces matching `raw_or_resolved_url` as failed.
+    pub fn mark_error_by_url(&mut self, mut matches_url: impl FnMut(&str) -> bool) -> usize {
+        let mut count = 0usize;
+        for face in &mut self.faces {
+            let hit = face.sources.iter().any(|src| match src {
+                FontFaceSrc::Url { url, .. } => matches_url(url.trim()),
+                FontFaceSrc::Local(_) => false,
+            });
+            if hit {
+                face.bytes = None;
+                face.load_state = FontFaceLoadState::Error;
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Resolve the best matching loaded face bytes for `(family, weight, italic, ch)`.
     #[must_use]
     pub fn resolve_bytes(
@@ -202,6 +310,29 @@ impl FontFaceRegistry {
         } else {
             None
         }
+    }
+
+    /// Resolve the best matching loaded face bytes for `(family, weight, italic)` regardless of glyph.
+    #[must_use]
+    pub fn resolve_style_bytes(&self, family: &str, weight: u16, italic: bool) -> Option<&[u8]> {
+        let mut best: Option<((u8, u16), &[u8])> = None;
+        for face in &self.faces {
+            if face.load_state != FontFaceLoadState::Loaded
+                || !face.family.eq_ignore_ascii_case(family)
+            {
+                continue;
+            }
+            let Some(bytes) = face.bytes.as_deref() else {
+                continue;
+            };
+            let style_rank = u8::from(face.italic != italic);
+            let weight_dist = face.weight_distance(weight);
+            let key = (style_rank, weight_dist);
+            if best.is_none_or(|(best_key, _)| key < best_key) {
+                best = Some((key, bytes));
+            }
+        }
+        best.map(|(_, bytes)| bytes)
     }
 }
 
