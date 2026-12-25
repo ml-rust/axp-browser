@@ -213,20 +213,90 @@ async fn handle_diagnostics_monitor<A: EngineAdapter + 'static>(
     }))
 }
 
-/// Handle `browser.extensions` (`list`).
+/// Handle `browser.extensions` (`list`, `ext`, `install_mv3`, `uninstall`, `check_url`).
 pub(crate) async fn handle_extensions<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
     check_cap(state, BROWSER_EXTENSIONS)?;
     let action = optional_str(params, "action")?.unwrap_or("list");
+    let explicit_data_dir = optional_str(params, "data_dir")?;
+    let data_dir = std::path::PathBuf::from(explicit_data_dir.unwrap_or(".axp-browser"));
     match action {
-        "list" => {
+        "list" | "ext" => {
+            #[cfg(feature = "ext")]
+            if let Some(dir) = explicit_data_dir {
+                let extensions =
+                    crate::ext_list(std::path::Path::new(dir)).map_err(map_host_err)?;
+                return InProcessOutput::json(&json!({
+                    "extensions": extensions,
+                    "total_count": extensions.len(),
+                    "data_dir": dir,
+                }));
+            }
             let extensions = state.commands().list_extensions().map_err(map_host_err)?;
             InProcessOutput::json(&json!({
                 "extensions": extensions,
                 "total_count": extensions.len(),
             }))
+        }
+        "install_mv3" => {
+            let manifest_path = require_str(params, "manifest_path")?;
+            let rules_path = optional_str(params, "rules_path")?;
+            #[cfg(feature = "ext")]
+            {
+                let summary = crate::ext_install_mv3(
+                    &data_dir,
+                    std::path::Path::new(manifest_path),
+                    rules_path.map(std::path::Path::new),
+                )
+                .map_err(map_host_err)?;
+                InProcessOutput::json(&json!({
+                    "extension": summary,
+                    "data_dir": data_dir.display().to_string(),
+                }))
+            }
+            #[cfg(not(feature = "ext"))]
+            {
+                let _ = (manifest_path, rules_path, &data_dir);
+                Err(AxpError::ExecutionFailed {
+                    reason: "browser.extensions install_mv3 requires the `ext` feature".to_owned(),
+                })
+            }
+        }
+        "uninstall" => {
+            let id = require_str(params, "id")?;
+            #[cfg(feature = "ext")]
+            {
+                let removed = crate::ext_uninstall(&data_dir, id).map_err(map_host_err)?;
+                InProcessOutput::json(&json!({
+                    "id": id,
+                    "removed": removed,
+                    "data_dir": data_dir.display().to_string(),
+                }))
+            }
+            #[cfg(not(feature = "ext"))]
+            {
+                let _ = (id, &data_dir);
+                Err(AxpError::ExecutionFailed {
+                    reason: "browser.extensions uninstall requires the `ext` feature".to_owned(),
+                })
+            }
+        }
+        "check_url" => {
+            let url = require_str(params, "url")?;
+            #[cfg(feature = "ext")]
+            {
+                let report = crate::ext_check_url(&data_dir, url).map_err(map_host_err)?;
+                InProcessOutput::json(&report)
+            }
+            #[cfg(not(feature = "ext"))]
+            {
+                let _ = (url, &data_dir);
+                Err(AxpError::ExecutionFailed {
+                    reason: "browser.extensions check_url requires the `ext` feature".to_owned(),
+                })
+            }
         }
         other => Err(invalid_params(format!(
             "unsupported browser.extensions action `{other}`"

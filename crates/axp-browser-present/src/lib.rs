@@ -7,6 +7,7 @@ mod capture;
 mod error;
 mod hit_test;
 mod masking;
+mod pdf_encode;
 mod png_encode;
 mod pool;
 mod remote;
@@ -35,6 +36,7 @@ pub use masking::{
     SensitiveReason, SensitiveRect, classify_sensitive_field, mask_rgba_for_agent,
     mask_semantic_value,
 };
+pub use pdf_encode::encode_rgba_pdf;
 pub use png_encode::{
     DEFAULT_CAPTURE_MAX_SIDE, HARD_CAPTURE_MAX_SIDE, MAX_ENCODED_CAPTURE_BYTES, crop_rgba,
     decode_rgba_png, downscale_rgba_max_side, downscale_rgba_max_side_cow, encode_rgba_png,
