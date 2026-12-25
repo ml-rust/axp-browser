@@ -9,18 +9,19 @@ use std::rc::Rc;
 use crate::js::autoplay::{AutoplayDecision, check_and_record_autoplay};
 use crate::js::dom_bridge::{JsPendingFetch, check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_f64, arg_str, define_accessor, define_method, dom_exception, get_prop,
-    get_vm_data, get_vm_data_mut, js_bool, js_null, js_num, js_str, js_undef,
-    make_dom_exception_obj, make_rejected_promise, make_resolved_promise, set_prop, set_vm_data,
-    type_error,
+    arg, arg_bool, arg_f64, arg_str, define_accessor, define_method, get_prop, get_vm_data,
+    get_vm_data_mut, js_bool, js_null, js_num, js_str, js_undef, make_dom_exception_obj,
+    make_rejected_promise, make_resolved_promise, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::with_doc_dom;
-use crate::js::media_mse::{
-    MediaSourceState, MseAppendedChunk, build_time_ranges_object, byte_ranges_to_time_ranges,
-    estimate_seek_range, is_http_media_url, merge_byte_range,
+use crate::js::media_mse::{MediaSourceState, MseAppendedChunk};
+use crate::js::media_ranges::{
+    INITIAL_RANGE_BYTES, build_time_ranges_object, estimate_seek_range, is_http_media_url,
 };
+#[cfg(test)]
+use crate::js::media_ranges::{advance_media_playback, ingest_media_range_response};
 
 const MIN_PLAYBACK_RATE: f64 = 0.25;
 const MAX_PLAYBACK_RATE: f64 = 4.0;
@@ -29,18 +30,14 @@ const NETWORK_IDLE: u32 = 1;
 const HAVE_NOTHING: u32 = 0;
 const HAVE_METADATA: u32 = 1;
 const HAVE_CURRENT_DATA: u32 = 2;
-const HAVE_FUTURE_DATA: u32 = 3;
 const HAVE_ENOUGH_DATA: u32 = 4;
-const INITIAL_RANGE_BYTES: u64 = 65_536;
-const MAX_RANGE_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_MEDIA_FETCHES: usize = 16;
-const BYTES_PER_SECOND_ESTIMATE: f64 = 65_536.0;
-const FUTURE_DATA_MIN_SECS: f64 = 0.25;
-const ENOUGH_DATA_MIN_SECS: f64 = 1.0;
 
 /// Per-element state for `<video>` and `<audio>` nodes.
 #[derive(Debug, Clone)]
 pub(crate) struct MediaElementState {
+    pub(crate) doc_id: Option<u32>,
+    pub(crate) generation: u32,
     pub(crate) src: String,
     pub(crate) current_src: String,
     pub(crate) paused: bool,
@@ -63,6 +60,8 @@ pub(crate) struct MediaElementState {
 impl Default for MediaElementState {
     fn default() -> Self {
         Self {
+            doc_id: None,
+            generation: 0,
             src: String::new(),
             current_src: String::new(),
             paused: true,
@@ -246,7 +245,7 @@ fn attach_media_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
-fn ensure_media_state(
+pub(super) fn ensure_media_state(
     handle: &ElementHandle,
     vm: &mut Vm,
     f: impl FnOnce(&mut MediaElementState),
@@ -272,7 +271,11 @@ fn ensure_media_state(
     let store = get_vm_data_mut::<MediaStore>(vm)
         .ok_or_else(|| type_error("media store not initialized"))?;
     let entry = store.elements.entry(handle.slot).or_insert_with(|| {
-        let mut st = MediaElementState::default();
+        let mut st = MediaElementState {
+            doc_id: handle.doc_id,
+            generation: handle.generation,
+            ..MediaElementState::default()
+        };
         if let Some((src_attr, w_attr, h_attr)) = dom_meta {
             if let Some(src) = src_attr {
                 st.current_src.clone_from(&src);
@@ -382,102 +385,6 @@ fn queue_media_range_fetch(vm: &mut Vm, url: &str, start_byte: u64, end_byte: u6
             });
         }
     });
-}
-
-/// Apply an HTTP `206` byte-range chunk response to an `HTMLMediaElement`, updating
-/// buffered ranges, advancing `readyState`, and dispatching media lifecycle events.
-#[allow(dead_code)]
-pub(crate) fn ingest_media_range_response(
-    vm: &mut Vm,
-    doc_id: Option<u32>,
-    slot: u32,
-    start_byte: u64,
-    total_bytes: Option<u64>,
-    chunk: &[u8],
-) -> EcmaResult<()> {
-    if chunk.len() > MAX_RANGE_CHUNK_BYTES {
-        return Err(dom_exception(
-            "QuotaExceededError",
-            "media range chunk exceeds maximum size (16 MiB)",
-        ));
-    }
-    let Some(generation) = with_doc_dom(vm, doc_id, |state| {
-        state.dom.get(slot).map(|node| node.generation)
-    })?
-    else {
-        return Ok(());
-    };
-    let handle = ElementHandle {
-        doc_id,
-        slot,
-        generation,
-    };
-    let mut fire_loadedmetadata = false;
-    let mut fire_canplay = false;
-    let mut fire_canplaythrough = false;
-    let has_bytes = !chunk.is_empty();
-
-    ensure_media_state(&handle, vm, |st| {
-        let prev_ready = st.ready_state;
-        let had_metadata = st.metadata_loaded;
-        if let Some(total) = total_bytes {
-            st.total_bytes = Some(total);
-        }
-        if has_bytes {
-            let end_byte = start_byte.saturating_add(chunk.len() as u64);
-            merge_byte_range(&mut st.buffered_bytes, start_byte, end_byte);
-        }
-        let max_byte_end = st.buffered_bytes.iter().map(|&(_, e)| e).max().unwrap_or(0);
-        if !st.duration.is_finite()
-            && let Some(total) = st.total_bytes
-            && total > 0
-        {
-            st.duration = (total as f64 / BYTES_PER_SECOND_ESTIMATE)
-                .max(max_byte_end as f64 / BYTES_PER_SECOND_ESTIMATE);
-        }
-        st.buffered = byte_ranges_to_time_ranges(&st.buffered_bytes, st.total_bytes, st.duration);
-        let max_secs = st.buffered.iter().map(|&(_, e)| e).fold(0.0_f64, f64::max);
-        let covers_all = st.total_bytes.is_some_and(|total| {
-            total > 0 && st.buffered_bytes.iter().any(|&(s, e)| s == 0 && e >= total)
-        });
-        let computed_ready = if covers_all || max_secs >= ENOUGH_DATA_MIN_SECS {
-            HAVE_ENOUGH_DATA
-        } else if max_secs >= FUTURE_DATA_MIN_SECS {
-            HAVE_FUTURE_DATA
-        } else if has_bytes || max_secs > 0.0 {
-            HAVE_CURRENT_DATA
-        } else if st.total_bytes.is_some() {
-            HAVE_METADATA
-        } else {
-            HAVE_NOTHING
-        };
-        st.ready_state = st.ready_state.max(computed_ready);
-        st.network_state = NETWORK_IDLE;
-        if !had_metadata && st.ready_state >= HAVE_METADATA {
-            st.metadata_loaded = true;
-            fire_loadedmetadata = true;
-        }
-        if prev_ready < HAVE_FUTURE_DATA && st.ready_state >= HAVE_FUTURE_DATA {
-            fire_canplay = true;
-        }
-        if prev_ready < HAVE_ENOUGH_DATA && st.ready_state >= HAVE_ENOUGH_DATA {
-            fire_canplaythrough = true;
-        }
-    })?;
-
-    if fire_loadedmetadata {
-        let _ = dispatch_event_on_handle(handle.clone(), "loadedmetadata", vm)?;
-    }
-    if fire_canplay {
-        let _ = dispatch_event_on_handle(handle.clone(), "canplay", vm)?;
-    }
-    if fire_canplaythrough {
-        let _ = dispatch_event_on_handle(handle.clone(), "canplaythrough", vm)?;
-    }
-    if has_bytes {
-        let _ = dispatch_event_on_handle(handle, "timeupdate", vm)?;
-    }
-    Ok(())
 }
 
 fn media_load(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1108,5 +1015,84 @@ mod tests {
         assert_eq!(realm.format_value(v), "resolved");
         let v = realm.eval("v.paused").unwrap();
         assert_eq!(realm.format_value(v), "false");
+    }
+
+    #[test]
+    fn mse_append_wav_header_probes_metadata_and_fires_events() {
+        let (_state, mut realm, _video_slot) = make_video_test_realm();
+        let js = r#"
+            var v = document.getElementById('v');
+            var events = [];
+            v.addEventListener('loadedmetadata', function() { events.push('loadedmetadata'); });
+            v.addEventListener('canplay', function() { events.push('canplay'); });
+            v.addEventListener('timeupdate', function() { events.push('timeupdate'); });
+            v.addEventListener('ended', function() { events.push('ended'); });
+            var ms = new MediaSource();
+            var url = URL.createObjectURL(ms);
+            v.src = url;
+            var sb = ms.addSourceBuffer('audio/wav');
+            // Minimal valid 44-byte WAV header: 2ch, 48000Hz, 16-bit PCM, 2.0s data (384000 bytes).
+            var wav = new Uint8Array([
+                0x52,0x49,0x46,0x46, 0x24,0xDC,0x05,0x00, 0x57,0x41,0x56,0x45,
+                0x66,0x6D,0x74,0x20, 0x10,0x00,0x00,0x00, 0x01,0x00, 0x02,0x00,
+                0x80,0xBB,0x00,0x00, 0x00,0xEE,0x02,0x00, 0x04,0x00, 0x10,0x00,
+                0x64,0x61,0x74,0x61, 0x00,0xDC,0x05,0x00
+            ]);
+            sb.appendBuffer(wav);
+            v.muted = true;
+            v.play();
+        "#;
+        realm.eval(js).unwrap();
+        let dur_v = realm.eval("v.duration").unwrap();
+        let dur: f64 = realm.format_value(dur_v).parse().unwrap();
+        let end_v = realm.eval("v.buffered.end(0)").unwrap();
+        let buf_end: f64 = realm.format_value(end_v).parse().unwrap();
+        let ready_v = realm.eval("v.readyState").unwrap();
+        let ready = realm.format_value(ready_v);
+        let events_v = realm.eval("events.join(',')").unwrap();
+        let events = realm.format_value(events_v);
+        assert!((dur - 2.0).abs() < 1e-6, "expected duration 2.0, got {dur}");
+        assert!(
+            (buf_end - 2.0).abs() < 1e-6,
+            "expected buffered.end(0) 2.0, got {buf_end}"
+        );
+        assert_eq!(ready, "4");
+        assert!(
+            events.contains("loadedmetadata"),
+            "missing loadedmetadata in {events}"
+        );
+        assert!(events.contains("canplay"), "missing canplay in {events}");
+
+        super::advance_media_playback(realm.vm_mut(), 1.25).unwrap();
+        let ct_v = realm.eval("v.currentTime").unwrap();
+        let ct: f64 = realm.format_value(ct_v).parse().unwrap();
+        assert!(
+            (ct - 1.25).abs() < 1e-6,
+            "expected currentTime 1.25, got {ct}"
+        );
+        let ended_v = realm.eval("v.ended").unwrap();
+        assert_eq!(realm.format_value(ended_v), "false");
+
+        super::advance_media_playback(realm.vm_mut(), 5.0).unwrap();
+        let ct_end_v = realm.eval("v.currentTime").unwrap();
+        let ct_end: f64 = realm.format_value(ct_end_v).parse().unwrap();
+        assert!(
+            (ct_end - 2.0).abs() < 1e-6,
+            "expected clamped currentTime 2.0, got {ct_end}"
+        );
+        let ended2_v = realm.eval("v.ended").unwrap();
+        assert_eq!(realm.format_value(ended2_v), "true");
+        let paused_v = realm.eval("v.paused").unwrap();
+        assert_eq!(realm.format_value(paused_v), "true");
+        let events2_v = realm.eval("events.join(',')").unwrap();
+        let events_after = realm.format_value(events2_v);
+        assert!(
+            events_after.contains("timeupdate"),
+            "missing timeupdate in {events_after}"
+        );
+        assert!(
+            events_after.contains("ended"),
+            "missing ended in {events_after}"
+        );
     }
 }

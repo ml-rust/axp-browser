@@ -6,18 +6,41 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ecmar::heap::{HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
+#[cfg(test)]
+use crate::js::ecmar_rt::alloc_object;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_f64, arg_str, define_accessor, define_method,
-    define_readonly_prop, get_prop, get_this_data, install_host_data_object, js_bool, js_null,
-    js_num, js_str, js_undef, make_resolved_promise, range_error, set_prop, type_error,
+    arg, arg_f64, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
+    get_this_data, install_host_data_object, js_num, js_str, js_undef, make_resolved_promise,
+    range_error, set_prop, type_error,
+};
+use crate::js::webaudio_dsp::{
+    AudioGraph, DEFAULT_SAMPLE_RATE, MAX_AUDIO_CHANNELS, MAX_OFFLINE_FRAMES, NodeState,
+    RenderConfig, SharedAudioChannels, SharedBufferSlot, render_audio_graph,
+};
+use crate::js::webaudio_nodes::{
+    audio_worklet_node_ctor, ctx_create_buffer, ctx_create_buffer_source,
+    make_audio_buffer_from_channels,
 };
 
-const DEFAULT_SAMPLE_RATE: f64 = 44_100.0;
-const MAX_AUDIO_CHANNELS: usize = 32;
-const MAX_BUFFER_FRAMES: usize = 1_048_576;
+macro_rules! impl_host_data {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl HostData for $ty {
+            fn as_any(&self) -> &dyn Any { self }
+            fn as_any_mut(&mut self) -> &mut dyn Any { self }
+        }
+    )+};
+}
+
+#[derive(Clone)]
+struct AudioParamData(Rc<Cell<f64>>);
+
+#[derive(Clone)]
+pub(super) struct AudioBufferData {
+    pub(super) channels: SharedAudioChannels,
+    pub(super) sample_rate: f64,
+}
 
 struct AudioCtxState {
     sample_rate: f64,
@@ -26,61 +49,70 @@ struct AudioCtxState {
     channels: usize,
     length: usize,
     worklet_modules: RefCell<Vec<String>>,
+    graph: Rc<RefCell<AudioGraph>>,
 }
 
 #[derive(Clone)]
 struct AudioCtxData(Rc<AudioCtxState>);
 
-impl HostData for AudioCtxData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-struct AudioParamData {
-    value: Cell<f64>,
-}
-
-impl HostData for AudioParamData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-struct AudioBufferData {
-    channels: Vec<Vec<f32>>,
-}
-
-impl HostData for AudioBufferData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+#[derive(Clone)]
+pub(super) struct NodeHandleData {
+    pub(super) id: usize,
+    pub(super) graph: Rc<RefCell<AudioGraph>>,
 }
 
 struct AnalyserData {
-    fft_size: Cell<u32>,
+    node: NodeHandleData,
+    fft_size: Rc<Cell<u32>>,
+    samples: Rc<RefCell<Vec<f32>>>,
 }
 
-impl HostData for AnalyserData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+struct OscData {
+    node: NodeHandleData,
+    waveform: Rc<RefCell<String>>,
+    start_time: Rc<Cell<f64>>,
+    stop_time: Rc<Cell<Option<f64>>>,
+}
 
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+pub(super) struct BufferSourceData {
+    pub(super) node: NodeHandleData,
+    pub(super) buffer: SharedBufferSlot,
+    pub(super) looping: Rc<Cell<bool>>,
+    pub(super) start_time: Rc<Cell<f64>>,
+    pub(super) stop_time: Rc<Cell<Option<f64>>>,
+}
+
+struct BiquadData {
+    node: NodeHandleData,
+    filter_type: Rc<RefCell<String>>,
+}
+
+impl_host_data!(
+    AudioParamData,
+    AudioBufferData,
+    AudioCtxData,
+    NodeHandleData,
+    AnalyserData,
+    OscData,
+    BufferSourceData,
+    BiquadData,
+);
+
+fn node_id_of(vm: &Vm, val: JsValue) -> Option<NodeHandleData> {
+    let h = val.as_handle()?;
+    if let Some(d) = vm.host_data::<NodeHandleData>(h) {
+        return Some(d.clone());
     }
+    if let Some(d) = vm.host_data::<AnalyserData>(h) {
+        return Some(d.node.clone());
+    }
+    if let Some(d) = vm.host_data::<OscData>(h) {
+        return Some(d.node.clone());
+    }
+    if let Some(d) = vm.host_data::<BufferSourceData>(h) {
+        return Some(d.node.clone());
+    }
+    vm.host_data::<BiquadData>(h).map(|d| d.node.clone())
 }
 
 /// Register Web Audio API constructors on `window` and global scope.
@@ -107,6 +139,23 @@ pub(crate) fn install_webaudio_apis(vm: &mut Vm, window: Handle) -> EcmaResult<(
     Ok(())
 }
 
+fn new_ctx_state(
+    sample_rate: f64,
+    state: &str,
+    channels: usize,
+    length: usize,
+) -> Rc<AudioCtxState> {
+    Rc::new(AudioCtxState {
+        sample_rate,
+        current_time: Cell::new(0.0),
+        state: RefCell::new(state.to_owned()),
+        channels,
+        length,
+        worklet_modules: RefCell::new(Vec::new()),
+        graph: Rc::new(RefCell::new(AudioGraph::new())),
+    })
+}
+
 fn audio_context_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let sample_rate = arg(args, 0)
         .as_handle()
@@ -114,14 +163,7 @@ fn audio_context_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
         .map(|v| vm.to_number(v))
         .filter(|sr| sr.is_finite() && *sr > 0.0)
         .unwrap_or(DEFAULT_SAMPLE_RATE);
-    let state = Rc::new(AudioCtxState {
-        sample_rate,
-        current_time: Cell::new(0.0),
-        state: RefCell::new("running".to_owned()),
-        channels: 2,
-        length: 0,
-        worklet_modules: RefCell::new(Vec::new()),
-    });
+    let state = new_ctx_state(sample_rate, "running", 2, 0);
     Ok(JsValue::from_handle(build_audio_ctx_obj(vm, state, false)?))
 }
 
@@ -136,7 +178,7 @@ fn offline_audio_context_ctor(
                 .map(|v| vm.to_number(v).clamp(1.0, MAX_AUDIO_CHANNELS as f64) as usize)
                 .unwrap_or(1),
             get_prop(vm, opts, "length")
-                .map(|v| vm.to_number(v).clamp(1.0, MAX_BUFFER_FRAMES as f64) as usize)
+                .map(|v| vm.to_number(v).clamp(1.0, MAX_OFFLINE_FRAMES as f64) as usize)
                 .unwrap_or(1),
             match get_prop(vm, opts, "sampleRate") {
                 Ok(v) => {
@@ -156,20 +198,13 @@ fn offline_audio_context_ctor(
             .clamp(1.0, MAX_AUDIO_CHANNELS as f64) as usize;
         let len = arg_f64(vm, args, 1)
             .unwrap_or(1.0)
-            .clamp(1.0, MAX_BUFFER_FRAMES as f64) as usize;
+            .clamp(1.0, MAX_OFFLINE_FRAMES as f64) as usize;
         let sr = arg_f64(vm, args, 2)
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(DEFAULT_SAMPLE_RATE);
         (ch, len, sr)
     };
-    let state = Rc::new(AudioCtxState {
-        sample_rate,
-        current_time: Cell::new(0.0),
-        state: RefCell::new("suspended".to_owned()),
-        channels,
-        length,
-        worklet_modules: RefCell::new(Vec::new()),
-    });
+    let state = new_ctx_state(sample_rate, "suspended", channels, length);
     Ok(JsValue::from_handle(build_audio_ctx_obj(vm, state, true)?))
 }
 
@@ -178,7 +213,13 @@ fn build_audio_ctx_obj(
     state: Rc<AudioCtxState>,
     is_offline: bool,
 ) -> EcmaResult<Handle> {
-    let dest = make_base_node(vm, 1, 0)?;
+    let dest_data = NodeHandleData {
+        id: 0,
+        graph: Rc::clone(&state.graph),
+    };
+    let dest = install_host_data_object(vm, vm.object_proto(), dest_data)?;
+    attach_node_io(vm, dest, 1, 0)?;
+
     let worklet = install_host_data_object(vm, vm.object_proto(), AudioCtxData(Rc::clone(&state)))?;
     define_method(vm, worklet, "addModule", Box::new(worklet_add_module))?;
 
@@ -196,25 +237,64 @@ fn build_audio_ctx_obj(
         None,
     )?;
     define_accessor(vm, obj, "state", Some(Box::new(ctx_state)), None)?;
-    define_method(vm, obj, "createGain", Box::new(ctx_create_gain))?;
-    define_method(vm, obj, "createAnalyser", Box::new(ctx_create_analyser))?;
-    define_method(vm, obj, "createBiquadFilter", Box::new(ctx_create_biquad))?;
-    define_method(vm, obj, "createOscillator", Box::new(ctx_create_oscillator))?;
-    define_method(vm, obj, "createBuffer", Box::new(ctx_create_buffer))?;
-    define_method(
-        vm,
-        obj,
-        "createBufferSource",
-        Box::new(ctx_create_buffer_source),
-    )?;
-    define_method(vm, obj, "resume", Box::new(ctx_resume))?;
-    define_method(vm, obj, "suspend", Box::new(ctx_suspend))?;
-    define_method(vm, obj, "close", Box::new(ctx_close))?;
+    for (name, f) in [
+        (
+            "createGain",
+            Box::new(ctx_create_gain) as ecmar::HostMethodFn,
+        ),
+        ("createAnalyser", Box::new(ctx_create_analyser)),
+        ("createBiquadFilter", Box::new(ctx_create_biquad)),
+        ("createOscillator", Box::new(ctx_create_oscillator)),
+        ("createBuffer", Box::new(ctx_create_buffer)),
+        ("createBufferSource", Box::new(ctx_create_buffer_source)),
+        ("resume", Box::new(ctx_resume)),
+        ("suspend", Box::new(ctx_suspend)),
+        ("close", Box::new(ctx_close)),
+    ] {
+        define_method(vm, obj, name, f)?;
+    }
     if is_offline {
         define_readonly_prop(vm, obj, "length", js_num(length as f64))?;
         define_method(vm, obj, "startRendering", Box::new(ctx_start_rendering))?;
     }
     Ok(obj)
+}
+
+pub(super) fn attach_node_io(
+    vm: &mut Vm,
+    node: Handle,
+    inputs: u32,
+    outputs: u32,
+) -> EcmaResult<()> {
+    define_readonly_prop(vm, node, "numberOfInputs", js_num(f64::from(inputs)))?;
+    define_readonly_prop(vm, node, "numberOfOutputs", js_num(f64::from(outputs)))?;
+    define_method(vm, node, "connect", Box::new(node_connect))?;
+    define_method(vm, node, "disconnect", Box::new(node_disconnect))?;
+    Ok(())
+}
+
+fn node_connect(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let dest = arg(args, 0);
+    if let (Some(src_n), Some(dst_n)) = (node_id_of(vm, this), node_id_of(vm, dest))
+        && Rc::ptr_eq(&src_n.graph, &dst_n.graph)
+    {
+        src_n.graph.borrow_mut().connect(src_n.id, dst_n.id);
+    }
+    Ok(dest)
+}
+
+fn node_disconnect(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(src_n) = node_id_of(vm, this) {
+        let target = node_id_of(vm, arg(args, 0)).map(|d| d.id);
+        src_n.graph.borrow_mut().disconnect(src_n.id, target);
+    }
+    Ok(js_undef())
+}
+
+pub(super) fn ctx_graph(vm: &Vm, this: JsValue) -> EcmaResult<Rc<RefCell<AudioGraph>>> {
+    let s = get_this_data::<AudioCtxData>(vm, this)
+        .ok_or_else(|| type_error("invalid AudioContext"))?;
+    Ok(Rc::clone(&s.0.graph))
 }
 
 fn ctx_current_time(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -261,24 +341,39 @@ fn worklet_add_module(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 }
 
 fn ctx_start_rendering(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (channels, length, sample_rate) = {
+    let (channels, length, sample_rate, graph_rc) = {
         let s = get_this_data::<AudioCtxData>(vm, this)
             .ok_or_else(|| type_error("invalid OfflineAudioContext"))?;
         *s.0.state.borrow_mut() = "closed".to_owned();
-        (s.0.channels, s.0.length, s.0.sample_rate)
+        s.0.current_time.set(s.0.length as f64 / s.0.sample_rate);
+        (
+            s.0.channels,
+            s.0.length,
+            s.0.sample_rate,
+            Rc::clone(&s.0.graph),
+        )
     };
-    let buf = make_audio_buffer(vm, channels, length, sample_rate)?;
+    let (nodes, edges, dest_id) = graph_rc.borrow().snapshot();
+    let cfg = RenderConfig {
+        channels,
+        frames: length,
+        sample_rate,
+        dest_id,
+    };
+    let output = render_audio_graph(&nodes, &edges, &cfg);
+    graph_rc
+        .borrow()
+        .write_analyser_samples(output.analyser_samples);
+    let buf = make_audio_buffer_from_channels(vm, output.channels, sample_rate)?;
     make_resolved_promise(vm, JsValue::from_handle(buf))
 }
 
-fn make_audio_param(vm: &mut Vm, default_value: f64) -> EcmaResult<Handle> {
-    let p = install_host_data_object(
-        vm,
-        vm.object_proto(),
-        AudioParamData {
-            value: Cell::new(default_value),
-        },
-    )?;
+pub(super) fn make_audio_param(
+    vm: &mut Vm,
+    default_value: f64,
+) -> EcmaResult<(Handle, Rc<Cell<f64>>)> {
+    let cell = Rc::new(Cell::new(default_value));
+    let p = install_host_data_object(vm, vm.object_proto(), AudioParamData(Rc::clone(&cell)))?;
     define_readonly_prop(vm, p, "defaultValue", js_num(default_value))?;
     define_accessor(
         vm,
@@ -287,63 +382,64 @@ fn make_audio_param(vm: &mut Vm, default_value: f64) -> EcmaResult<Handle> {
         Some(Box::new(|vm, this, _| {
             let d = get_this_data::<AudioParamData>(vm, this)
                 .ok_or_else(|| type_error("invalid AudioParam"))?;
-            Ok(js_num(d.value.get()))
+            Ok(js_num(d.0.get()))
         })),
         Some(Box::new(|vm, this, args| {
             let val = vm.to_number(arg(args, 0));
             let d = get_this_data::<AudioParamData>(vm, this)
                 .ok_or_else(|| type_error("invalid AudioParam"))?;
-            d.value.set(val);
+            d.0.set(val);
             Ok(js_num(val))
         })),
     )?;
-    define_method(vm, p, "setValueAtTime", Box::new(param_set_value))?;
-    define_method(vm, p, "linearRampToValueAtTime", Box::new(param_set_value))?;
-    define_method(
-        vm,
-        p,
+    for name in [
+        "setValueAtTime",
+        "linearRampToValueAtTime",
         "exponentialRampToValueAtTime",
-        Box::new(param_set_value),
-    )?;
-    Ok(p)
+    ] {
+        define_method(vm, p, name, Box::new(param_set_value))?;
+    }
+    Ok((p, cell))
 }
 
 fn param_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = vm.to_number(arg(args, 0));
     let d = get_this_data::<AudioParamData>(vm, this)
         .ok_or_else(|| type_error("invalid AudioParam"))?;
-    d.value.set(val);
+    d.0.set(val);
     Ok(this)
 }
 
-fn make_base_node(vm: &mut Vm, inputs: u32, outputs: u32) -> EcmaResult<Handle> {
-    let node = alloc_object(vm)?;
-    define_readonly_prop(vm, node, "numberOfInputs", js_num(f64::from(inputs)))?;
-    define_readonly_prop(vm, node, "numberOfOutputs", js_num(f64::from(outputs)))?;
-    define_method(vm, node, "connect", Box::new(|_, _, args| Ok(arg(args, 0))))?;
-    define_method(vm, node, "disconnect", Box::new(|_, _, _| Ok(js_undef())))?;
-    Ok(node)
-}
-
-fn ctx_create_gain(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let node = make_base_node(vm, 1, 1)?;
-    let gain = make_audio_param(vm, 1.0)?;
-    define_readonly_prop(vm, node, "gain", JsValue::from_handle(gain))?;
+fn ctx_create_gain(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let graph = ctx_graph(vm, this)?;
+    let (gain_obj, gain_cell) = make_audio_param(vm, 1.0)?;
+    let id = graph
+        .borrow_mut()
+        .push_node(NodeState::Gain { gain: gain_cell });
+    let node = install_host_data_object(vm, vm.object_proto(), NodeHandleData { id, graph })?;
+    attach_node_io(vm, node, 1, 1)?;
+    define_readonly_prop(vm, node, "gain", JsValue::from_handle(gain_obj))?;
     Ok(JsValue::from_handle(node))
 }
 
-fn ctx_create_analyser(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn ctx_create_analyser(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let graph = ctx_graph(vm, this)?;
+    let fft_size = Rc::new(Cell::new(2048u32));
+    let samples = Rc::new(RefCell::new(Vec::new()));
+    let id = graph.borrow_mut().push_node(NodeState::Analyser {
+        fft_size: Rc::clone(&fft_size),
+        samples: Rc::clone(&samples),
+    });
     let node = install_host_data_object(
         vm,
         vm.object_proto(),
         AnalyserData {
-            fft_size: Cell::new(2048),
+            node: NodeHandleData { id, graph },
+            fft_size,
+            samples,
         },
     )?;
-    define_readonly_prop(vm, node, "numberOfInputs", js_num(1.0))?;
-    define_readonly_prop(vm, node, "numberOfOutputs", js_num(1.0))?;
-    define_method(vm, node, "connect", Box::new(|_, _, args| Ok(arg(args, 0))))?;
-    define_method(vm, node, "disconnect", Box::new(|_, _, _| Ok(js_undef())))?;
+    attach_node_io(vm, node, 1, 1)?;
     define_accessor(
         vm,
         node,
@@ -379,20 +475,26 @@ fn ctx_create_analyser(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRe
     )?;
     define_method(vm, node, "getByteFrequencyData", Box::new(fill_byte_freq))?;
     define_method(vm, node, "getByteTimeDomainData", Box::new(fill_byte_time))?;
+    define_method(
+        vm,
+        node,
+        "getFloatTimeDomainData",
+        Box::new(fill_float_time),
+    )?;
     define_method(vm, node, "getFloatFrequencyData", Box::new(fill_float_freq))?;
     Ok(JsValue::from_handle(node))
 }
 
 fn fill_typed_array_bytes(vm: &mut Vm, val: JsValue, fill: u8) {
     let Some(h) = val.as_handle() else { return };
-    let (buffer, byte_offset, len) = match vm.heap.typed_array(h) {
-        Some(ta) => (
-            ta.buffer,
-            ta.byte_offset,
-            ta.length.saturating_mul(ta.kind.byte_width()),
-        ),
-        None => return,
+    let Some(ta) = vm.heap.typed_array(h) else {
+        return;
     };
+    let (buffer, byte_offset, len) = (
+        ta.buffer,
+        ta.byte_offset,
+        ta.length.saturating_mul(ta.kind.byte_width()),
+    );
     if let Some(buf) = vm.heap.buffer_bytes_mut(buffer)
         && let Some(dst) = buf.get_mut(byte_offset..byte_offset + len)
     {
@@ -405,8 +507,49 @@ fn fill_byte_freq(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     Ok(js_undef())
 }
 
-fn fill_byte_time(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    fill_typed_array_bytes(vm, arg(args, 0), 128);
+fn fill_byte_time(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let samples = get_this_data::<AnalyserData>(vm, this)
+        .map(|d| d.samples.borrow().clone())
+        .unwrap_or_default();
+    let Some(h) = arg(args, 0).as_handle() else {
+        return Ok(js_undef());
+    };
+    let (buffer, byte_offset, length) = match vm.heap.typed_array(h) {
+        Some(ta) => (ta.buffer, ta.byte_offset, ta.length),
+        None => return Ok(js_undef()),
+    };
+    if let Some(buf) = vm.heap.buffer_bytes_mut(buffer) {
+        for i in 0..length {
+            let s = samples.get(i).copied().unwrap_or(0.0);
+            let b = ((s * 128.0) + 128.0).clamp(0.0, 255.0).round() as u8;
+            if let Some(dst) = buf.get_mut(byte_offset + i) {
+                *dst = b;
+            }
+        }
+    }
+    Ok(js_undef())
+}
+
+fn fill_float_time(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let samples = get_this_data::<AnalyserData>(vm, this)
+        .map(|d| d.samples.borrow().clone())
+        .unwrap_or_default();
+    let Some(h) = arg(args, 0).as_handle() else {
+        return Ok(js_undef());
+    };
+    let (buffer, byte_offset, length) = match vm.heap.typed_array(h) {
+        Some(ta) => (ta.buffer, ta.byte_offset, ta.length),
+        None => return Ok(js_undef()),
+    };
+    if let Some(buf) = vm.heap.buffer_bytes_mut(buffer) {
+        for i in 0..length {
+            let s = samples.get(i).copied().unwrap_or(0.0);
+            let off = byte_offset + i * 4;
+            if let Some(dst) = buf.get_mut(off..off + 4) {
+                dst.copy_from_slice(&s.to_le_bytes());
+            }
+        }
+    }
     Ok(js_undef())
 }
 
@@ -430,120 +573,127 @@ fn fill_float_freq(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     Ok(js_undef())
 }
 
-fn ctx_create_biquad(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let node = make_base_node(vm, 1, 1)?;
-    let kind = js_str(vm, "lowpass")?;
-    let freq = make_audio_param(vm, 350.0)?;
-    let q = make_audio_param(vm, 1.0)?;
-    let gain = make_audio_param(vm, 0.0)?;
-    set_prop(vm, node, "type", kind)?;
-    define_readonly_prop(vm, node, "frequency", JsValue::from_handle(freq))?;
-    define_readonly_prop(vm, node, "Q", JsValue::from_handle(q))?;
-    define_readonly_prop(vm, node, "gain", JsValue::from_handle(gain))?;
-    Ok(JsValue::from_handle(node))
-}
-
-fn ctx_create_oscillator(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let node = make_base_node(vm, 0, 1)?;
-    let kind = js_str(vm, "sine")?;
-    let freq = make_audio_param(vm, 440.0)?;
-    let detune = make_audio_param(vm, 0.0)?;
-    set_prop(vm, node, "type", kind)?;
-    define_readonly_prop(vm, node, "frequency", JsValue::from_handle(freq))?;
-    define_readonly_prop(vm, node, "detune", JsValue::from_handle(detune))?;
-    define_method(vm, node, "start", Box::new(|_, _, _| Ok(js_undef())))?;
-    define_method(vm, node, "stop", Box::new(|_, _, _| Ok(js_undef())))?;
-    Ok(JsValue::from_handle(node))
-}
-
-fn make_audio_buffer(
-    vm: &mut Vm,
-    num_channels: usize,
-    length: usize,
-    sample_rate: f64,
-) -> EcmaResult<Handle> {
-    let ch = num_channels.clamp(1, MAX_AUDIO_CHANNELS);
-    let len = length.clamp(1, MAX_BUFFER_FRAMES);
-    let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
-        sample_rate
-    } else {
-        DEFAULT_SAMPLE_RATE
-    };
-    let duration = len as f64 / sr;
-    let buf = install_host_data_object(
+fn ctx_create_biquad(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let graph = ctx_graph(vm, this)?;
+    let filter_type = Rc::new(RefCell::new("lowpass".to_owned()));
+    let (freq_obj, freq_cell) = make_audio_param(vm, 350.0)?;
+    let (q_obj, q_cell) = make_audio_param(vm, 1.0)?;
+    let (gain_obj, _gain_cell) = make_audio_param(vm, 0.0)?;
+    let id = graph.borrow_mut().push_node(NodeState::BiquadFilter {
+        filter_type: Rc::clone(&filter_type),
+        frequency: freq_cell,
+        q: q_cell,
+    });
+    let node = install_host_data_object(
         vm,
         vm.object_proto(),
-        AudioBufferData {
-            channels: vec![vec![0.0f32; len]; ch],
+        BiquadData {
+            node: NodeHandleData { id, graph },
+            filter_type,
         },
     )?;
-    define_readonly_prop(vm, buf, "numberOfChannels", js_num(ch as f64))?;
-    define_readonly_prop(vm, buf, "length", js_num(len as f64))?;
-    define_readonly_prop(vm, buf, "sampleRate", js_num(sr))?;
-    define_readonly_prop(vm, buf, "duration", js_num(duration))?;
-    define_method(vm, buf, "getChannelData", Box::new(buffer_get_channel_data))?;
-    Ok(buf)
-}
-
-fn ctx_create_buffer(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ch = arg_f64(vm, args, 0).unwrap_or(1.0) as usize;
-    let len = arg_f64(vm, args, 1).unwrap_or(1.0) as usize;
-    let sr = arg_f64(vm, args, 2).unwrap_or(DEFAULT_SAMPLE_RATE);
-    Ok(JsValue::from_handle(make_audio_buffer(vm, ch, len, sr)?))
-}
-
-fn buffer_get_channel_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let ch = arg_f64(vm, args, 0).unwrap_or(0.0) as usize;
-    let samples = {
-        let d = get_this_data::<AudioBufferData>(vm, this)
-            .ok_or_else(|| type_error("invalid AudioBuffer"))?;
-        d.channels
-            .get(ch)
-            .cloned()
-            .ok_or_else(|| range_error("channel index out of range"))?
-    };
-    let mut raw = Vec::with_capacity(samples.len() * 4);
-    for s in &samples {
-        raw.extend_from_slice(&s.to_le_bytes());
-    }
-    let ab = vm
-        .heap
-        .alloc(HeapObject::ArrayBuffer(Box::new(JsArrayBuffer {
-            data: raw,
-            max_byte_length: None,
-            detached: false,
-            immutable: false,
-            dirty: false,
-            on_before_read: None,
-        })))?;
-    let ta = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
-        kind: TypedArrayKind::Float32,
-        buffer: ab,
-        byte_offset: 0,
-        length: samples.len(),
-        auto_length: false,
-    }))?;
-    Ok(JsValue::from_handle(ta))
-}
-
-fn ctx_create_buffer_source(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let node = make_base_node(vm, 0, 1)?;
-    let rate = make_audio_param(vm, 1.0)?;
-    set_prop(vm, node, "buffer", js_null())?;
-    set_prop(vm, node, "loop", js_bool(false))?;
-    define_readonly_prop(vm, node, "playbackRate", JsValue::from_handle(rate))?;
-    define_method(vm, node, "start", Box::new(|_, _, _| Ok(js_undef())))?;
-    define_method(vm, node, "stop", Box::new(|_, _, _| Ok(js_undef())))?;
+    attach_node_io(vm, node, 1, 1)?;
+    define_accessor(
+        vm,
+        node,
+        "type",
+        Some(Box::new(|vm, this, _| {
+            let t = get_this_data::<BiquadData>(vm, this)
+                .ok_or_else(|| type_error("invalid BiquadFilterNode"))?
+                .filter_type
+                .borrow()
+                .clone();
+            js_str(vm, &t)
+        })),
+        Some(Box::new(|vm, this, args| {
+            let next = arg_str(vm, args, 0);
+            let d = get_this_data::<BiquadData>(vm, this)
+                .ok_or_else(|| type_error("invalid BiquadFilterNode"))?;
+            *d.filter_type.borrow_mut() = next.clone();
+            js_str(vm, &next)
+        })),
+    )?;
+    define_readonly_prop(vm, node, "frequency", JsValue::from_handle(freq_obj))?;
+    define_readonly_prop(vm, node, "Q", JsValue::from_handle(q_obj))?;
+    define_readonly_prop(vm, node, "gain", JsValue::from_handle(gain_obj))?;
     Ok(JsValue::from_handle(node))
 }
 
-fn audio_worklet_node_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let node = make_base_node(vm, 1, 1)?;
-    let port = alloc_object(vm)?;
-    define_method(vm, port, "postMessage", Box::new(|_, _, _| Ok(js_undef())))?;
-    let params = alloc_array(vm, Vec::new())?;
-    define_readonly_prop(vm, node, "port", JsValue::from_handle(port))?;
-    define_readonly_prop(vm, node, "parameters", JsValue::from_handle(params))?;
+fn ctx_create_oscillator(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let graph = ctx_graph(vm, this)?;
+    let waveform = Rc::new(RefCell::new("sine".to_owned()));
+    let (freq_obj, freq_cell) = make_audio_param(vm, 440.0)?;
+    let (detune_obj, detune_cell) = make_audio_param(vm, 0.0)?;
+    let start_time = Rc::new(Cell::new(0.0));
+    let stop_time = Rc::new(Cell::new(None));
+    let id = graph.borrow_mut().push_node(NodeState::Oscillator {
+        waveform: Rc::clone(&waveform),
+        frequency: freq_cell,
+        detune: detune_cell,
+        start_time: Rc::clone(&start_time),
+        stop_time: Rc::clone(&stop_time),
+    });
+    let node = install_host_data_object(
+        vm,
+        vm.object_proto(),
+        OscData {
+            node: NodeHandleData { id, graph },
+            waveform,
+            start_time,
+            stop_time,
+        },
+    )?;
+    attach_node_io(vm, node, 0, 1)?;
+    define_accessor(
+        vm,
+        node,
+        "type",
+        Some(Box::new(|vm, this, _| {
+            let t = get_this_data::<OscData>(vm, this)
+                .ok_or_else(|| type_error("invalid OscillatorNode"))?
+                .waveform
+                .borrow()
+                .clone();
+            js_str(vm, &t)
+        })),
+        Some(Box::new(|vm, this, args| {
+            let next = arg_str(vm, args, 0);
+            let d = get_this_data::<OscData>(vm, this)
+                .ok_or_else(|| type_error("invalid OscillatorNode"))?;
+            *d.waveform.borrow_mut() = next.clone();
+            js_str(vm, &next)
+        })),
+    )?;
+    define_readonly_prop(vm, node, "frequency", JsValue::from_handle(freq_obj))?;
+    define_readonly_prop(vm, node, "detune", JsValue::from_handle(detune_obj))?;
+    define_method(
+        vm,
+        node,
+        "start",
+        Box::new(|vm, this, args| {
+            let when = arg_f64(vm, args, 0)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            if let Some(d) = get_this_data::<OscData>(vm, this) {
+                d.start_time.set(when);
+            }
+            Ok(js_undef())
+        }),
+    )?;
+    define_method(
+        vm,
+        node,
+        "stop",
+        Box::new(|vm, this, args| {
+            let when = arg_f64(vm, args, 0)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            if let Some(d) = get_this_data::<OscData>(vm, this) {
+                d.stop_time.set(Some(when));
+            }
+            Ok(js_undef())
+        }),
+    )?;
     Ok(JsValue::from_handle(node))
 }
 
@@ -593,5 +743,119 @@ mod tests {
         assert_eq!(realm.format_value(res), "48000|0.5|128|128");
         let rendered = realm.eval("out").unwrap();
         assert_eq!(realm.format_value(rendered), "2x512@48000");
+    }
+
+    #[test]
+    fn offline_oscillator_gain_and_analyser_produce_real_pcm() {
+        let mut realm = setup();
+        realm
+            .eval(
+                r#"
+                const off = new OfflineAudioContext(1, 480, 48000);
+                const osc = off.createOscillator();
+                osc.type = 'sine';
+                osc.frequency.value = 1000;
+                const gain = off.createGain();
+                gain.gain.value = 0.5;
+                const analyser = off.createAnalyser();
+                analyser.fftSize = 128;
+                osc.connect(gain);
+                gain.connect(analyser);
+                analyser.connect(off.destination);
+                osc.start(0);
+                let peak = 0;
+                let s0 = 0;
+                let s12 = 0;
+                let tdFloat = new Float32Array(64);
+                let tdByte = new Uint8Array(64);
+                let nonZeroByte = false;
+                off.startRendering().then(buf => {
+                    const ch = buf.getChannelData(0);
+                    s0 = ch[0];
+                    s12 = ch[12];
+                    for (let i = 0; i < ch.length; i++) {
+                        const a = Math.abs(ch[i]);
+                        if (a > peak) peak = a;
+                    }
+                    analyser.getFloatTimeDomainData(tdFloat);
+                    analyser.getByteTimeDomainData(tdByte);
+                    for (let i = 0; i < tdByte.length; i++) {
+                        if (tdByte[i] !== 128) { nonZeroByte = true; break; }
+                    }
+                });
+                "#,
+            )
+            .unwrap();
+        realm.drain_microtasks().unwrap();
+        let peak_v = realm.eval("peak").unwrap();
+        let peak: f64 = realm.format_value(peak_v).parse().unwrap();
+        let s0_v = realm.eval("s0").unwrap();
+        let s0: f64 = realm.format_value(s0_v).parse().unwrap();
+        let s12_v = realm.eval("s12").unwrap();
+        let s12: f64 = realm.format_value(s12_v).parse().unwrap();
+        let nzb_v = realm.eval("nonZeroByte").unwrap();
+        let non_zero_byte = realm.format_value(nzb_v);
+        assert!(
+            (peak - 0.5).abs() < 0.02,
+            "expected gain-scaled peak ~0.5, got {peak}"
+        );
+        assert!(s0.abs() < 1e-4, "expected sine start at ~0, got {s0}");
+        // At 48kHz, 1000Hz has period 48 samples; sample 12 is quarter cycle = +0.5 after gain.
+        assert!(
+            (s12 - 0.5).abs() < 0.02,
+            "expected quarter-cycle ~0.5, got {s12}"
+        );
+        assert_eq!(non_zero_byte, "true");
+    }
+
+    #[test]
+    fn biquad_lowpass_attenuates_high_frequency() {
+        let mut realm = setup();
+        realm
+            .eval(
+                r#"
+                function measureRms(freq, useFilter) {
+                    const off = new OfflineAudioContext(1, 2048, 48000);
+                    const osc = off.createOscillator();
+                    osc.type = 'sine';
+                    osc.frequency.value = freq;
+                    if (useFilter) {
+                        const flt = off.createBiquadFilter();
+                        flt.type = 'lowpass';
+                        flt.frequency.value = 500;
+                        flt.Q.value = 0.707;
+                        osc.connect(flt);
+                        flt.connect(off.destination);
+                    } else {
+                        osc.connect(off.destination);
+                    }
+                    osc.start(0);
+                    let rms = 0;
+                    off.startRendering().then(buf => {
+                        const ch = buf.getChannelData(0);
+                        let sumSq = 0;
+                        for (let i = 512; i < ch.length; i++) sumSq += ch[i] * ch[i];
+                        rms = Math.sqrt(sumSq / (ch.length - 512));
+                    });
+                    return () => rms;
+                }
+                const getUnfiltered = measureRms(8000, false);
+                const getFiltered = measureRms(8000, true);
+                "#,
+            )
+            .unwrap();
+        realm.drain_microtasks().unwrap();
+        let unf_v = realm.eval("getUnfiltered()").unwrap();
+        let unfiltered: f64 = realm.format_value(unf_v).parse().unwrap();
+        let flt_v = realm.eval("getFiltered()").unwrap();
+        let filtered: f64 = realm.format_value(flt_v).parse().unwrap();
+        assert!(
+            unfiltered > 0.6,
+            "expected strong unfiltered signal, got {unfiltered}"
+        );
+        assert!(
+            filtered < unfiltered * 0.1,
+            "expected lowpass to attenuate 8kHz (<10%), got filtered={filtered} unfiltered={unfiltered}"
+        );
     }
 }
