@@ -78,6 +78,7 @@ pub const BUNDLED_ORLO_FONTS: &[BundledFontFace] = &[
 ];
 
 /// Map a generic CSS font family keyword to its bundled Orlo family name.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn canonical_generic_orlo_family(candidate: &str) -> Option<&'static str> {
     if candidate.eq_ignore_ascii_case("monospace") || candidate.eq_ignore_ascii_case("ui-monospace")
     {

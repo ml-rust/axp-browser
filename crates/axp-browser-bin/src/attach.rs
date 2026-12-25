@@ -90,9 +90,10 @@ pub fn run_attach(
         return ExitCode::from(2);
     }
 
+    #[cfg(target_os = "linux")]
     let explicit_socket = socket.is_some();
     let socket_path = resolve_attach_socket_path(&session, socket);
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     if !explicit_socket
         && let Some(parent) = socket_path.parent()
         && let Err(err) = axp_browser_present::validate_sideband_dir(parent)
