@@ -796,7 +796,7 @@ dependencies = [
  "numr",
  "rand 0.10.5",
  "rayon",
- "regexr",
+ "regexr 0.6.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -1633,12 +1633,12 @@ dependencies = [
 [[package]]
 name = "ecmar"
 version = "0.1.0"
-source = "git+https://github.com/ml-rust/ecmar.git?rev=798611c#798611c8db1c055f806bc2fe5fe256249b55ea27"
+source = "git+https://github.com/ml-rust/ecmar.git?rev=cb08c45#cb08c45556dcd57b8e0dd16307e9047e0fd0e1c6"
 dependencies = [
  "cranelift-codegen 0.137.5",
  "cranelift-frontend 0.137.5",
  "libc",
- "regexr",
+ "regexr 0.6.2 (git+https://github.com/ml-rust/regexr?rev=af8e0b1b99042cc07cdfa4b5324ff9ee7eec9b68)",
  "target-lexicon",
 ]
 
@@ -4101,6 +4101,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "regexr"
+version = "0.6.2"
+source = "git+https://github.com/ml-rust/regexr?rev=af8e0b1b99042cc07cdfa4b5324ff9ee7eec9b68#af8e0b1b99042cc07cdfa4b5324ff9ee7eec9b68"
+dependencies = [
+ "aho-corasick",
+ "dynasm",
+ "dynasmrt",
+ "memchr",
+]
+
+[[package]]
 name = "rend"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4580,7 +4591,7 @@ dependencies = [
  "lru",
  "memchr",
  "rayon",
- "regexr",
+ "regexr 0.6.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "rustc-hash 2.1.5",
  "serde",
  "serde_json",
