@@ -406,6 +406,8 @@ pub(super) fn apply_declaration_normalized(
         "width" => style.width = clamp_non_negative_length(parse_length(v)),
         "height" => style.height = clamp_non_negative_length(parse_length(v)),
         "top" => style.top = parse_length(v),
+        "right" => style.right = parse_length(v),
+        "bottom" => style.bottom = parse_length(v),
         "left" => style.left = parse_length(v),
         "margin" => style.margin = parse_box_edges(v),
         "margin-top" => style.margin.top = parse_px(v),

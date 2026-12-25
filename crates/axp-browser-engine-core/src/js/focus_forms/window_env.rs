@@ -42,6 +42,7 @@ pub(crate) fn install_section5_apis(
     install_html_table_apis(vm, el_proto)?;
     install_html_form_control_apis(vm, el_proto)?;
     super::reflect_attrs::install_reflected_attrs(vm, el_proto)?;
+    super::aria_reflect::install_aria_mixin_attrs(vm, el_proto)?;
     install_window_lifecycle_apis(vm, window)?;
     install_screen_orientation(vm, window)?;
     install_data_transfer(vm, window)?;

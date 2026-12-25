@@ -36,13 +36,35 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
         "getComputedStyle",
         Box::new(|vm, args| window_get_computed_style(vm, js_undef(), args)),
     )?;
-    for name in ["scrollTo", "scrollBy", "scroll"] {
-        if get_prop(vm, window, name).is_ok_and(|v| v.is_undefined()) {
-            define_method(vm, window, name, Box::new(console_noop))?;
-        }
-        if vm.get_global(name).is_none_or(|v| v.is_undefined()) {
-            vm.register_host_fn(name, Box::new(|_vm, _args| Ok(js_undef())))?;
-        }
+    for name in ["scrollTo", "scroll"] {
+        define_method(vm, window, name, Box::new(window_scroll_to))?;
+        vm.register_host_fn(
+            name,
+            Box::new(|vm, args| window_scroll_to(vm, js_undef(), args)),
+        )?;
+    }
+    define_method(vm, window, "scrollBy", Box::new(window_scroll_by))?;
+    vm.register_host_fn(
+        "scrollBy",
+        Box::new(|vm, args| window_scroll_by(vm, js_undef(), args)),
+    )?;
+    for (name, getter) in [
+        (
+            "scrollX",
+            (|vm, _, _| Ok(js_num(f64::from(current_scroll_pos(vm).0))))
+                as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+        ),
+        ("pageXOffset", |vm, _, _| {
+            Ok(js_num(f64::from(current_scroll_pos(vm).0)))
+        }),
+        ("scrollY", |vm, _, _| {
+            Ok(js_num(f64::from(current_scroll_pos(vm).1)))
+        }),
+        ("pageYOffset", |vm, _, _| {
+            Ok(js_num(f64::from(current_scroll_pos(vm).1)))
+        }),
+    ] {
+        define_accessor(vm, window, name, Some(Box::new(getter)), None)?;
     }
 
     let w = js_num(DEFAULT_VIEWPORT_WIDTH);
@@ -66,6 +88,8 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
     ] {
         define_accessor(vm, window, name, Some(Box::new(getter)), None)?;
     }
+    let (sx, sy) = current_scroll_pos(vm);
+    sync_scroll_globals(vm, sx, sy);
     sync_active_viewport_globals(vm);
     if get_prop(vm, window, "devicePixelRatio").is_ok_and(|v| v.is_undefined()) {
         set_prop(vm, window, "devicePixelRatio", dpr)?;
@@ -155,6 +179,69 @@ fn record_console_entry(vm: &mut Vm, level: &str, args: &[JsValue]) -> EcmaResul
             state.console_logs.push(line);
         }
     })?;
+    Ok(js_undef())
+}
+
+const MAX_SCROLL_COORD: f32 = 1_000_000.0;
+
+pub(crate) fn sync_scroll_globals(vm: &mut Vm, x: f32, y: f32) {
+    let xv = js_num(f64::from(x));
+    let yv = js_num(f64::from(y));
+    vm.set_global("scrollX", xv);
+    vm.set_global("pageXOffset", xv);
+    vm.set_global("scrollY", yv);
+    vm.set_global("pageYOffset", yv);
+}
+
+fn current_scroll_pos(vm: &Vm) -> (f32, f32) {
+    with_bridge(vm, |state| state.scroll_to.unwrap_or((0.0, 0.0))).unwrap_or((0.0, 0.0))
+}
+
+fn read_scroll_args(vm: &mut Vm, args: &[JsValue]) -> (f32, f32) {
+    let clamp = |raw: f64| {
+        if raw.is_finite() { raw as f32 } else { 0.0 }
+    };
+    if let Some(obj) = args.first().copied().and_then(|v| v.as_handle())
+        && matches!(obj.kind(), ecmar::HeapKind::Object | ecmar::HeapKind::Proxy)
+    {
+        let left = get_prop(vm, obj, "left")
+            .ok()
+            .filter(|v| !v.is_undefined())
+            .map_or(0.0, |v| vm.to_number(v));
+        let top = get_prop(vm, obj, "top")
+            .ok()
+            .filter(|v| !v.is_undefined())
+            .map_or(0.0, |v| vm.to_number(v));
+        return (clamp(left), clamp(top));
+    }
+    let x = args.first().copied().map_or(0.0, |v| vm.to_number(v));
+    let y = args.get(1).copied().map_or(0.0, |v| vm.to_number(v));
+    (clamp(x), clamp(y))
+}
+
+fn window_scroll_to(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (x, y) = read_scroll_args(vm, args);
+    let clamped = (
+        x.clamp(0.0, MAX_SCROLL_COORD),
+        y.clamp(0.0, MAX_SCROLL_COORD),
+    );
+    with_bridge(vm, |state| state.scroll_to = Some(clamped))?;
+    sync_scroll_globals(vm, clamped.0, clamped.1);
+    Ok(js_undef())
+}
+
+fn window_scroll_by(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (dx, dy) = read_scroll_args(vm, args);
+    let next = with_bridge(vm, |state| {
+        let (cx, cy) = state.scroll_to.unwrap_or((0.0, 0.0));
+        let next = (
+            (cx + dx).clamp(0.0, MAX_SCROLL_COORD),
+            (cy + dy).clamp(0.0, MAX_SCROLL_COORD),
+        );
+        state.scroll_to = Some(next);
+        next
+    })?;
+    sync_scroll_globals(vm, next.0, next.1);
     Ok(js_undef())
 }
 
@@ -575,5 +662,37 @@ mod tests {
             vec!["true|true|true|hello|line|true|true|true|sub-hello|sub-line|true"]
         );
         assert!(logs.dom_mutated);
+    }
+
+    #[test]
+    fn scroll_x_scroll_y_and_scroll_into_view_update_scroll_position() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+                <div style="height: 300px">spacer</div>
+                <div id="target" style="height: 50px">target</div>
+            </body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        let logs = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var init = [scrollX, scrollY, pageXOffset, pageYOffset].join(",");
+                window.scrollTo(10, 20);
+                var afterTo = [scrollX, scrollY, pageXOffset, pageYOffset].join(",");
+                window.scrollBy(5, 15);
+                var afterBy = [scrollX, scrollY].join(",");
+                document.getElementById("target").scrollIntoView();
+                var afterView = scrollY > 0;
+                console.log(init + "|" + afterTo + "|" + afterBy + "|" + afterView);
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval scrollX/scrollY/scrollIntoView");
+        assert_eq!(logs.console_logs, vec!["0,0,0,0|10,20,10,20|15,35|true"]);
     }
 }

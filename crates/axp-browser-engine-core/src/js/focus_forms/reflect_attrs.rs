@@ -14,7 +14,6 @@ use crate::js::ecmar_rt::{
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::iframe::with_doc_dom;
-use crate::js::web_apis::arg_str_cow;
 
 type ElementKey = (Option<u32>, u32, u32);
 
@@ -143,13 +142,13 @@ fn set_string_attr(
 ) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let value = arg_str_cow(vm, args, 0);
+    let value = crate::js::ecmar_rt::to_dom_string(vm, arg(args, 0))?;
     check_string_limit(&value, max_bytes, attr)?;
     with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
-            node.set_attr(attr, value.into_owned());
+            node.set_attr(attr, value);
             state.dom.bump_mutation_epoch();
             state.dom_mutated = true;
         }

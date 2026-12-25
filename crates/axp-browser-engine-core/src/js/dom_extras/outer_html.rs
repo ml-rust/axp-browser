@@ -5,7 +5,7 @@ use ecmar::{EcmaResult, JsValue, Vm};
 use crate::dom::{NO_NODE, NodeKind};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
-use crate::js::ecmar_rt::{dom_exception, js_str, js_undef};
+use crate::js::ecmar_rt::{arg, dom_exception, js_str, js_undef, to_dom_string};
 use crate::js::element::{ElementHandle, reclaim_unwrapped_subtrees, require_live_handle};
 use crate::js::iframe::with_doc_dom;
 use crate::js::web_apis::arg_str_cow;
@@ -105,6 +105,59 @@ pub(super) fn element_set_outer_html(
     Ok(js_undef())
 }
 
+pub(super) fn element_get_outer_text(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let text = with_doc_dom(vm, handle.doc_id, |state| state.dom.inner_text(handle.slot))?;
+    js_str(vm, &text)
+}
+
+pub(super) fn element_set_outer_text(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let text = to_dom_string(vm, arg(args, 0))?;
+    check_string_limit(&text, max_bytes, "outerText")?;
+    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return Err("This element has no parent node.");
+        };
+        let parent = node.parent;
+        if parent == NO_NODE {
+            return Err("This element has no parent node.");
+        }
+        let Some(parent_slot) = state.dom.get(parent) else {
+            return Err("This element has no parent node.");
+        };
+        if matches!(parent_slot.kind, NodeKind::Document) {
+            return Err("This element has a Document parent.");
+        }
+        let txt_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
+        let _ = state.dom.insert_before(parent, txt_slot, handle.slot);
+        let iframes = if !state.child_frames.is_empty() {
+            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &[handle.slot])
+        } else {
+            Vec::new()
+        };
+        state.dom.detach(handle.slot);
+        reclaim_unwrapped_subtrees(vm, &mut state.dom, handle.doc_id, &[handle.slot]);
+        state.dom_mutated = true;
+        Ok(iframes)
+    })?;
+    let removed_iframes = match outcome {
+        Ok(v) => v,
+        Err(msg) => return Err(dom_exception("NoModificationAllowedError", msg)),
+    };
+    crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
+    Ok(js_undef())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::dom::parse_html_chunked;
@@ -178,5 +231,40 @@ mod tests {
             .expect("b div");
         assert_eq!(dom.text_content(a_slot.slot_index), "plain");
         assert_eq!(dom.text_content(b_slot.slot_index), "");
+    }
+
+    #[test]
+    fn outer_text_gets_inner_text_and_replaces_element_in_parent() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="host">before <span id="mid">abc</span> after</div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var mid = document.getElementById("mid");
+                var got = mid.outerText;
+                mid.outerText = "XYZ";
+                var host = document.getElementById("host");
+                var stillMid = document.getElementById("mid");
+                document.getElementById("out").textContent =
+                    got + "|" + (stillMid === null) + "|" + host.textContent;
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval outerText");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "abc|true|before XYZ after"
+        );
     }
 }

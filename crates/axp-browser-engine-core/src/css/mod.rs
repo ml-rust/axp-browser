@@ -11,6 +11,7 @@ mod intern;
 mod intern_match;
 mod nesting;
 mod parser;
+mod presentation;
 mod property_registry;
 mod rule_index;
 mod selector;
@@ -36,6 +37,7 @@ pub use cascade::{
 pub use custom_props::CustomPropScope;
 pub use incremental::recompute_styles_incremental;
 pub(crate) use incremental::recompute_styles_incremental_with_extra;
+pub use presentation::{Cursor, Float, TextTransform, WhiteSpace};
 pub use property_registry::{
     PropertyRegistry, PropertySyntax, RegisteredProperty, validate_syntax_value,
 };
@@ -46,10 +48,9 @@ pub(crate) use selector::{
 pub use single_style::{CompiledStylesheet, compute_single_element_style};
 pub use style_map::StyleMap;
 pub use types::{
-    AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Cursor, Display,
-    FlexDirection, FlexWrap, Float, GridLine, GridPlacement, GridTrack, GridTracks,
-    InteractionState, JustifyContent, Length, LinearGradient, MAX_GRID_TRACKS, Position,
-    TextTransform, Transform2D, Visibility, WhiteSpace,
+    AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Display, FlexDirection,
+    FlexWrap, GridLine, GridPlacement, GridTrack, GridTracks, InteractionState, JustifyContent,
+    Length, LinearGradient, MAX_GRID_TRACKS, Position, Transform2D, Visibility,
 };
 pub use values_ext::{
     ImageSetCandidate, SafeAreaInsets, parse_image_set, resolve_env_references, resolve_image_set,

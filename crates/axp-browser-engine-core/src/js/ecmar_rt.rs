@@ -219,6 +219,60 @@ pub fn arg_str(vm: &Vm, args: &[JsValue], idx: usize) -> String {
         .unwrap_or_default()
 }
 
+fn is_js_primitive(val: JsValue) -> bool {
+    val.as_handle()
+        .is_none_or(|h| matches!(h.kind(), ecmar::HeapKind::String | ecmar::HeapKind::Symbol))
+}
+
+fn is_js_symbol(val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
+}
+
+/// Convert a [`JsValue`] to a DOMString using ECMAScript `ToString` (`ToPrimitive(hint: "string")`).
+pub fn to_dom_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if is_js_primitive(val) {
+        if is_js_symbol(val) {
+            return Err(type_error("Cannot convert a Symbol value to a string"));
+        }
+        return Ok(vm.format_value(val));
+    }
+    if let Some(sym_ctor) = vm.get_global("Symbol")
+        && let Ok(sym_tp) = vm.get_property(sym_ctor, "toPrimitive")
+        && !sym_tp.is_undefined()
+        && let Some(reflect) = vm.get_global("Reflect")
+        && let Ok(get_fn) = vm.get_property(reflect, "get")
+        && let Ok(tp_method) = vm.call_value(get_fn, reflect, &[val, sym_tp])
+        && !tp_method.is_nullish()
+    {
+        if !crate::js::iframe_lifecycle::is_callable(tp_method) {
+            return Err(type_error("Symbol.toPrimitive is not a function"));
+        }
+        let hint = js_str(vm, "string")?;
+        let res = vm.call_value(tp_method, val, &[hint])?;
+        if is_js_primitive(res) {
+            if is_js_symbol(res) {
+                return Err(type_error("Cannot convert a Symbol value to a string"));
+            }
+            return Ok(vm.format_value(res));
+        }
+        return Err(type_error("Cannot convert object to primitive value"));
+    }
+    for method_name in ["toString", "valueOf"] {
+        let method = vm.get_property(val, method_name)?;
+        if crate::js::iframe_lifecycle::is_callable(method) {
+            let res = vm.call_value(method, val, &[])?;
+            if is_js_primitive(res) {
+                if is_js_symbol(res) {
+                    return Err(type_error("Cannot convert a Symbol value to a string"));
+                }
+                return Ok(vm.format_value(res));
+            }
+        }
+    }
+    Err(type_error("Cannot convert object to primitive value"))
+}
+
 /// Convert argument `idx` to `Some(String)`, returning `None` for missing or nullish values.
 #[must_use]
 pub fn arg_opt_str(vm: &Vm, args: &[JsValue], idx: usize) -> Option<String> {

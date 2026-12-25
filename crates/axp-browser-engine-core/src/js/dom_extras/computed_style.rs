@@ -254,7 +254,10 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
                     node.attr("height"),
                     cached.custom_props.as_deref(),
                 );
-                return Some((data, CacheUpdate::None));
+                let positioned = (cached.style.display != Display::None
+                    && cached.style.position != Position::Static)
+                    .then(|| cached.style.clone());
+                return Some((data, CacheUpdate::None, positioned));
             }
             let (style, custom_props) =
                 c.compiled
@@ -265,6 +268,8 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
                 node.attr("height"),
                 custom_props.as_deref(),
             );
+            let positioned = (style.display != Display::None && style.position != Position::Static)
+                .then(|| style.clone());
             return Some((
                 data,
                 CacheUpdate::InsertElement {
@@ -275,6 +280,7 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
                         custom_props,
                     }),
                 },
+                positioned,
             ));
         }
 
@@ -288,6 +294,8 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             node.attr("height"),
             custom_props.as_deref(),
         );
+        let positioned = (style.display != Display::None && style.position != Position::Static)
+            .then(|| style.clone());
         let mut element_styles = HashMap::with_capacity(16);
         element_styles.insert(
             handle.slot,
@@ -303,18 +311,82 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             mutation_epoch,
             element_styles,
         };
-        Some((data, CacheUpdate::ReplaceCache(cache)))
+        Some((data, CacheUpdate::ReplaceCache(cache), positioned))
     });
 
     match resolved.ok().flatten() {
-        Some((data, update)) => {
+        Some((mut data, update, positioned)) => {
             apply_cache_update(vm, update);
+            if let Some(style) = positioned {
+                resolve_positioned_insets(vm, handle, &style, &env, &mut data);
+            }
             data
         }
         None => ComputedStyleData {
             props: HashMap::new(),
             ordered_keys: Vec::new(),
         },
+    }
+}
+
+fn resolve_positioned_insets(
+    vm: &mut Vm,
+    handle: &ElementHandle,
+    style: &ComputedStyle,
+    env: &crate::css::MediaEnv,
+    data: &mut ComputedStyleData,
+) {
+    let resolved =
+        crate::js::doc_layout_cache::compute_doc_layout(vm, handle.doc_id, |_dom, tree| {
+            let b = tree.get(handle.slot)?;
+            let (cb_x, cb_y, cb_w, cb_h) = if style.position == Position::Fixed {
+                (0.0, 0.0, env.viewport_width, env.viewport_height)
+            } else if let Some(op_slot) = b.offset_parent_slot
+                && let Some(op) = tree.get(op_slot)
+            {
+                let bw = op.border_width.max(0.0);
+                (
+                    op.bounds.x + bw,
+                    op.bounds.y + bw,
+                    (op.bounds.width - 2.0 * bw).max(0.0),
+                    (op.bounds.height - 2.0 * bw).max(0.0),
+                )
+            } else {
+                (0.0, 0.0, env.viewport_width, env.viewport_height)
+            };
+            let resolve_auto = matches!(style.position, Position::Absolute | Position::Fixed);
+            Some([
+                resolve_inset_side(style.top, cb_h, b.bounds.y - cb_y, resolve_auto),
+                resolve_inset_side(
+                    style.right,
+                    cb_w,
+                    (cb_x + cb_w) - (b.bounds.x + b.bounds.width),
+                    resolve_auto,
+                ),
+                resolve_inset_side(
+                    style.bottom,
+                    cb_h,
+                    (cb_y + cb_h) - (b.bounds.y + b.bounds.height),
+                    resolve_auto,
+                ),
+                resolve_inset_side(style.left, cb_w, b.bounds.x - cb_x, resolve_auto),
+            ])
+        });
+    if let Ok(Some([top, right, bottom, left])) = resolved {
+        data.props.insert("top".to_owned(), top);
+        data.props.insert("right".to_owned(), right);
+        data.props.insert("bottom".to_owned(), bottom);
+        data.props.insert("left".to_owned(), left);
+    }
+}
+
+fn resolve_inset_side(len: Length, basis: f32, auto_px: f32, resolve_auto: bool) -> String {
+    match len {
+        Length::Px(px) => format_px(px),
+        Length::Percent(pct) => format_px(basis * pct / 100.0),
+        Length::Calc { px, pct } => format_px(basis * pct / 100.0 + px),
+        Length::Auto if resolve_auto => format_px(auto_px),
+        Length::Auto => "auto".to_owned(),
     }
 }
 
@@ -457,6 +529,8 @@ fn lookup_box_style_prop(
     push("max-height", format_max_length(s.max_height));
     push("box-sizing", "content-box".to_owned());
     push("top", format_length(s.top));
+    push("right", format_length(s.right));
+    push("bottom", format_length(s.bottom));
     push("left", format_length(s.left));
     push("font-size", format_px(s.font_size));
     push("font-family", s.font_family.clone().unwrap_or_default());
@@ -771,6 +845,39 @@ mod tests {
         assert_eq!(
             realm.format_value(out),
             "pre-wrap|pre-wrap|pre-wrap|right|right|right|none|uppercase|uppercase|uppercase|pointer|pointer|auto|auto"
+        );
+    }
+
+    #[test]
+    fn get_computed_style_resolves_insets_for_static_none_and_absolute() {
+        let html = r#"<!doctype html><html><head><style>
+            #st { position: static; top: 50%; right: 3px; }
+            #hid { display: none; position: absolute; top: 50%; left: 10px; }
+            #cb { position: relative; width: 200px; height: 100px; }
+            #abs { position: absolute; top: 10px; left: 25%; width: 50px; height: 20px; }
+        </style></head><body>
+            <div id="st"></div>
+            <div id="hid"></div>
+            <div id="cb"><div id="abs"></div></div>
+        </body></html>"#;
+        let (mut realm, _state) = setup_realm(html);
+        let out = realm
+            .eval(
+                r#"
+                var st = window.getComputedStyle(document.getElementById("st"));
+                var hid = window.getComputedStyle(document.getElementById("hid"));
+                var abs = window.getComputedStyle(document.getElementById("abs"));
+                [
+                    st.top, st.right, st.bottom, st.left,
+                    hid.top, hid.right, hid.bottom, hid.left,
+                    abs.top, abs.left, abs.right !== "", abs.bottom !== "",
+                ].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            realm.format_value(out),
+            "50%|3px|auto|auto|50%|auto|auto|10px|10px|50px|true|true"
         );
     }
 }

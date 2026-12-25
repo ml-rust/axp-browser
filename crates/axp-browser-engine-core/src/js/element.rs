@@ -315,14 +315,15 @@ pub(super) fn element_set_attribute(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    let name = crate::js::ecmar_rt::to_dom_string(vm, crate::js::ecmar_rt::arg(args, 0))?;
+    let value = crate::js::ecmar_rt::to_dom_string(vm, crate::js::ecmar_rt::arg(args, 1))?;
     let changed = {
-        let (name, value) = (arg_str_cow(vm, args, 0), arg_str_cow(vm, args, 1));
         let h = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
             check_string_limit(&name, limits.max_string_bytes, "attribute name")?;
             check_string_limit(&value, limits.max_string_bytes, "attribute value")?;
             if dom
                 .get(handle.slot)
-                .is_none_or(|n| n.attr(&name) == Some(value.as_ref()))
+                .is_none_or(|n| n.attr(&name) == Some(value.as_str()))
             {
                 return EcmaResult::Ok(None);
             }
@@ -330,12 +331,11 @@ pub(super) fn element_set_attribute(
                 return EcmaResult::Ok(None);
             };
             let old_val = node.attr(&name).map(str::to_owned);
-            let new_val = value.into_owned();
-            node.set_attr(&name, new_val.clone());
+            node.set_attr(&name, value.clone());
             *mutated = true;
-            EcmaResult::Ok(Some((handle, old_val, new_val)))
+            EcmaResult::Ok(Some((handle, old_val, value.clone())))
         })??;
-        h.map(|(h, old_val, new_val)| (h, name.into_owned(), old_val, new_val))
+        h.map(|(h, old_val, new_val)| (h, name, old_val, new_val))
     };
     if let Some((handle, attr_name, old_val, new_val)) = changed {
         if has_active_attribute_observer(vm) {

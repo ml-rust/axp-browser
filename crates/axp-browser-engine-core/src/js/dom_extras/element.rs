@@ -116,6 +116,13 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Some(super::outer_html::element_get_outer_html),
         Some(super::outer_html::element_set_outer_html),
     )?;
+    define_stateless_accessor(
+        vm,
+        proto,
+        "outerText",
+        Some(super::outer_html::element_get_outer_text),
+        Some(super::outer_html::element_set_outer_text),
+    )?;
     define_stateless_accessor(vm, proto, "style", Some(element_get_style), None)?;
     define_stateless_accessor(
         vm,
@@ -177,7 +184,7 @@ fn attach_layout_and_relation_accessors(vm: &mut Vm, proto: Handle) -> EcmaResul
 fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_method(vm, proto, "focus", el_noop)?;
     define_stateless_method(vm, proto, "blur", el_noop)?;
-    define_stateless_method(vm, proto, "scrollIntoView", el_noop)?;
+    define_stateless_method(vm, proto, "scrollIntoView", el_scroll_into_view)?;
     define_stateless_method(vm, proto, "scrollTo", el_noop)?;
     define_stateless_method(vm, proto, "scrollBy", el_noop)?;
     define_stateless_method(vm, proto, "scroll", el_noop)?;
@@ -261,6 +268,25 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         Box::new(el_insert_adjacent_html),
     )?;
     Ok(())
+}
+
+fn el_scroll_into_view(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let bounds =
+        crate::js::doc_layout_cache::compute_doc_layout(vm, handle.doc_id, |_dom, tree| {
+            tree.get(handle.slot).map(|b| b.bounds)
+        })?;
+    if let Some(rect) = bounds {
+        let clamped = (
+            rect.x.clamp(0.0, 1_000_000.0),
+            rect.y.clamp(0.0, 1_000_000.0),
+        );
+        with_bridge(vm, |state| {
+            state.scroll_to = Some(clamped);
+        })?;
+        super::window::sync_scroll_globals(vm, clamped.0, clamped.1);
+    }
+    Ok(js_undef())
 }
 
 fn element_get_src(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -97,7 +97,7 @@ pub(super) fn invalidate_doc_layout_cache(vm: &mut Vm, doc_id: u32) {
 
 /// Compute or reuse the cached [`LayoutTree`] and [`StyleMap`] for `doc_id`,
 /// calling `f` with the document DOM and fresh layout tree.
-pub(super) fn compute_doc_layout<R>(
+pub(crate) fn compute_doc_layout<R>(
     vm: &mut Vm,
     doc_id: Option<u32>,
     f: impl FnOnce(&SlabDom, &LayoutTree) -> R,
