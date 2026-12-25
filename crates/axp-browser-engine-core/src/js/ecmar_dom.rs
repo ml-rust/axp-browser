@@ -130,7 +130,7 @@ fn find_element_by_id(dom: &SlabDom, id: &str) -> Option<u32> {
         return None;
     }
     dom.iter_slots()
-        .find(|slot| matches!(slot.kind, NodeKind::Element { .. }) && slot.attr("id") == Some(id))
+        .find(|slot| slot.is_real_element() && slot.attr("id") == Some(id))
         .map(|slot| slot.slot_index)
 }
 

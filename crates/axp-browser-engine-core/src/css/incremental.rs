@@ -186,7 +186,7 @@ fn expand_dirty_roots(dom: &SlabDom, dirty_roots: &[u32], compiled: &CompiledRul
             for &sib in &parent.children {
                 if dom
                     .get(sib)
-                    .is_some_and(|s| matches!(s.kind, NodeKind::Element { .. }))
+                    .is_some_and(crate::dom::NodeSlot::is_real_element)
                 {
                     root_set.insert(sib, ());
                 }
@@ -260,6 +260,7 @@ fn resolve_ancestor_context(
             break;
         };
         match &slot.kind {
+            NodeKind::Element { tag } if tag.starts_with('#') => break,
             NodeKind::Element { tag } => {
                 let (style, own_props) = resolve_element_style(
                     dom,
@@ -319,6 +320,7 @@ fn resolve_slot_style_for_walk(
             }
             return None;
         }
+        NodeKind::Element { tag } if tag.starts_with('#') => return None,
         NodeKind::Element { tag } => resolve_element_style(
             dom,
             slot,
@@ -331,7 +333,7 @@ fn resolve_slot_style_for_walk(
         ),
     };
 
-    if matches!(slot.kind, NodeKind::Element { .. })
+    if slot.is_real_element()
         && !cosmetic_parsed.is_empty()
         && cosmetic_parsed
             .iter()

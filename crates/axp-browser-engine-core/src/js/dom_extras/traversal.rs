@@ -317,7 +317,7 @@ fn el_sibling_step(
         let mut cur = step(node);
         while cur != NO_NODE {
             let s = st.dom.get(cur)?;
-            if !el_only || matches!(s.kind, NodeKind::Element { .. }) {
+            if !el_only || s.is_real_element() {
                 return Some(ElementHandle {
                     slot: s.slot_index,
                     generation: s.generation,
@@ -348,13 +348,11 @@ fn el_last_child_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaRe
     let found = with_live_handle(vm, this, |st, h, node| {
         node.children.iter().rev().find_map(|&idx| {
             let s = st.dom.get(idx)?;
-            (!elements_only || matches!(s.kind, NodeKind::Element { .. })).then_some(
-                ElementHandle {
-                    slot: s.slot_index,
-                    generation: s.generation,
-                    doc_id: h.doc_id,
-                },
-            )
+            (!elements_only || s.is_real_element()).then_some(ElementHandle {
+                slot: s.slot_index,
+                generation: s.generation,
+                doc_id: h.doc_id,
+            })
         })
     })?;
     handle_to_js_or_null(vm, found)
@@ -452,13 +450,11 @@ fn el_parent_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaResult
         if !elements_only && matches!(parent.kind, NodeKind::Document) {
             return (true, None);
         }
-        let out = (!elements_only || matches!(parent.kind, NodeKind::Element { .. })).then_some(
-            ElementHandle {
-                slot: parent.slot_index,
-                generation: parent.generation,
-                doc_id: h.doc_id,
-            },
-        );
+        let out = (!elements_only || parent.is_real_element()).then_some(ElementHandle {
+            slot: parent.slot_index,
+            generation: parent.generation,
+            doc_id: h.doc_id,
+        });
         (false, out)
     })?;
     if is_doc_parent {
@@ -510,7 +506,7 @@ pub(super) fn el_get_local_name(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let tag: Option<String> =
-        with_live_handle(vm, this, |_, _, node| node.tag().map(str::to_owned))?;
+        with_live_handle(vm, this, |_, _, node| node.element_tag().map(str::to_owned))?;
     match tag {
         Some(t) => js_str(vm, &t),
         None => Ok(js_null()),

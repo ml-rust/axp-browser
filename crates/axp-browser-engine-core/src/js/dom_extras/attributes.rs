@@ -5,7 +5,6 @@ use std::any::Any;
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
-use crate::dom::NodeKind;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_method, define_stateless_method,
@@ -58,7 +57,7 @@ pub(crate) fn element_get_attributes(
         state
             .dom
             .get_checked(handle.slot, handle.generation)
-            .is_some_and(|node| matches!(node.kind, NodeKind::Element { .. }))
+            .is_some_and(crate::dom::NodeSlot::is_real_element)
     })?;
     let owner = is_element.then_some(handle);
     build_named_node_map(vm, owner, this)

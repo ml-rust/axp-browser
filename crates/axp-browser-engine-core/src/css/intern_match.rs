@@ -173,7 +173,7 @@ fn compound_matches_indexed(
     depth: usize,
     remaining_steps: &mut usize,
 ) -> bool {
-    if compound.never_match || !matches!(slot.kind, NodeKind::Element { .. }) {
+    if compound.never_match || !slot.is_real_element() {
         return false;
     }
     let need_atoms =
@@ -280,7 +280,7 @@ fn simple_pseudo_matches(
 ) -> bool {
     match pseudo {
         InternedPseudoClass::Root | InternedPseudoClass::Scope => {
-            matches!(slot.kind, NodeKind::Element { .. })
+            slot.is_real_element()
                 && slot.parent != NO_NODE
                 && dom
                     .get(slot.parent)
@@ -318,6 +318,7 @@ fn simple_pseudo_matches(
             };
             match &child.kind {
                 NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => true,
+                NodeKind::Element { tag } if tag.starts_with('#') => true,
                 NodeKind::Text(t) | NodeKind::CDataSection(t) => t.is_empty(),
                 NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => false,
             }
@@ -369,8 +370,7 @@ fn matches_has_indexed(
     };
     match rel.leading_combinator {
         Combinator::Child => anchor.children.iter().any(|&child_idx| {
-            dom.get(child_idx)
-                .is_some_and(|c| matches!(c.kind, NodeKind::Element { .. }))
+            dom.get(child_idx).is_some_and(NodeSlot::is_real_element)
                 && selector_matches_indexed_at_depth(
                     dom,
                     child_idx,
@@ -451,7 +451,7 @@ fn has_descendant_indexed(
         let Some(slot) = dom.get(cur) else {
             continue;
         };
-        if matches!(slot.kind, NodeKind::Element { .. })
+        if slot.is_real_element()
             && selector_matches_indexed_at_depth(
                 dom,
                 cur,

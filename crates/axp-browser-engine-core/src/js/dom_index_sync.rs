@@ -181,7 +181,7 @@ impl DomLookupIndex {
             if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
                 continue;
             }
-            if let NodeKind::Element { tag } = &slot.kind {
+            if let Some(tag) = slot.element_tag() {
                 self.index_element_sorted(dom, idx, tag, slot);
             }
             self.stack.extend(slot.children.iter().rev().copied());
@@ -199,7 +199,7 @@ impl DomLookupIndex {
             }
             let Some(id_val) = dom
                 .get(slot)
-                .filter(|n| matches!(n.kind, NodeKind::Element { .. }))
+                .filter(|n| n.is_real_element())
                 .and_then(|n| n.attr("id"))
             else {
                 continue;
@@ -226,7 +226,7 @@ impl DomLookupIndex {
             }
             let Some(cls_val) = dom
                 .get(slot)
-                .filter(|n| matches!(n.kind, NodeKind::Element { .. }))
+                .filter(|n| n.is_real_element())
                 .and_then(|n| n.attr("class"))
             else {
                 continue;
@@ -339,7 +339,7 @@ mod tests {
             ) {
                 continue;
             }
-            if matches!(slot.kind, NodeKind::Element { .. }) {
+            if slot.is_real_element() {
                 out.push(idx);
             }
             stack.extend(slot.children.iter().rev().copied());

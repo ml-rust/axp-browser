@@ -116,7 +116,7 @@ pub(super) fn element_set_outer_html(
         for new_node in new_nodes {
             if state.dom.insert_before(parent, new_node, handle.slot)
                 && let Some(slot) = state.dom.get(new_node)
-                && matches!(slot.kind, NodeKind::Element { .. })
+                && slot.is_real_element()
             {
                 inserted_elements.push(ElementHandle {
                     slot: new_node,

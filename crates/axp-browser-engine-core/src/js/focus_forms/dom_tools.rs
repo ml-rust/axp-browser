@@ -70,6 +70,7 @@ impl HostData for TreeWalkerState {
 fn node_show_mask(kind: &NodeKind) -> u32 {
     match kind {
         NodeKind::Element { tag } if tag == "#fragment" => SHOW_DOCUMENT_FRAGMENT,
+        NodeKind::Element { tag } if tag == "#doctype" => SHOW_DOCUMENT_TYPE,
         NodeKind::Element { .. } => SHOW_ELEMENT,
         NodeKind::Text(_) | NodeKind::CDataSection(_) => SHOW_TEXT,
         NodeKind::ProcessingInstruction { .. } => SHOW_PROCESSING_INSTRUCTION,

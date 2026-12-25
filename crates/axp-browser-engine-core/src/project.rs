@@ -510,7 +510,7 @@ fn shadow_root_has_slot(dom: &SlabDom, root_idx: u32) -> bool {
 }
 
 fn is_inert_subtree(slot: &NodeSlot) -> bool {
-    matches!(&slot.kind, NodeKind::Element { tag } if matches!(tag.as_str(), "script" | "style" | "meta"))
+    matches!(&slot.kind, NodeKind::Element { tag } if tag.starts_with('#') || matches!(tag.as_str(), "script" | "style" | "meta"))
         || matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed))
 }
 
@@ -521,7 +521,9 @@ fn visible_text_content(dom: &SlabDom, slot_index: u32) -> String {
 fn should_emit_slot(slot: &NodeSlot) -> bool {
     match &slot.kind {
         NodeKind::Document => true,
-        NodeKind::Element { tag } => !matches!(tag.as_str(), "script" | "style" | "meta"),
+        NodeKind::Element { tag } => {
+            !tag.starts_with('#') && !matches!(tag.as_str(), "script" | "style" | "meta")
+        }
         NodeKind::ShadowRoot(_) => false,
         NodeKind::Text(text) | NodeKind::CDataSection(text) => !text.trim().is_empty(),
         NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => false,

@@ -542,7 +542,7 @@ fn find_in_subtree(
             continue;
         };
         visited = visited.saturating_add(1);
-        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
+        if slot.is_real_element() && predicate(slot) {
             results.push(ElementHandle {
                 slot: slot.slot_index,
                 generation: slot.generation,

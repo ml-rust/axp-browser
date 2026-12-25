@@ -299,7 +299,7 @@ pub(crate) fn find_all_matching(
         if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
             continue;
         }
-        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
+        if slot.is_real_element() && predicate(slot) {
             results.push(ElementHandle {
                 slot: slot.slot_index,
                 generation: slot.generation,

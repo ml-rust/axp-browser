@@ -172,7 +172,7 @@ fn clone_across_doms(
 }
 
 pub(in crate::js::dom_extras) fn is_real_element(slot: &NodeSlot) -> bool {
-    matches!(&slot.kind, NodeKind::Element { tag } if tag != "#doctype" && tag != "#fragment")
+    slot.is_real_element()
 }
 
 fn has_tag_ci(slot: &NodeSlot, target: &str) -> bool {
@@ -620,4 +620,65 @@ fn doc_replace_children(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     })?;
     outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?;
     Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn doctype_is_excluded_from_element_queries_and_collections() {
+        let mut dom = parse_html_chunked("<!doctype html><html><body><div>hi</div></body></html>");
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var dt = document.doctype;
+                var qsa = Array.from(document.querySelectorAll("*"));
+                var gbt = Array.from(document.getElementsByTagName("*"));
+                var all = Array.from(document.all);
+                var kids = Array.from(document.children);
+                var tagNames = function(list) {
+                    return list.map(function(el) { return el.tagName.toLowerCase(); }).join(",");
+                };
+                var allHaveStrTag = function(list) {
+                    return list.every(function(el) { return typeof el.tagName === "string"; });
+                };
+                var res = [
+                    Boolean(dt),
+                    dt.nodeType,
+                    dt.name,
+                    dt.tagName === undefined,
+                    dt.localName === null,
+                    allHaveStrTag(qsa),
+                    tagNames(qsa),
+                    allHaveStrTag(gbt),
+                    tagNames(gbt),
+                    allHaveStrTag(all),
+                    tagNames(all),
+                    allHaveStrTag(kids),
+                    tagNames(kids),
+                    document.firstElementChild.tagName,
+                    document.childElementCount,
+                ].join("|");
+                document.querySelector("div").textContent = res;
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval doctype exclusion check");
+        let div_slot = dom
+            .iter_slots()
+            .find(|s| s.element_tag() == Some("div"))
+            .expect("div element");
+        assert_eq!(
+            dom.text_content(div_slot.slot_index),
+            "true|10|html|true|true|true|html,head,body,div|true|html,head,body,div|true|html,head,body,div|true|html|HTML|1"
+        );
+    }
 }

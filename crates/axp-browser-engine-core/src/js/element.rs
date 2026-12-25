@@ -641,7 +641,7 @@ pub(super) fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
         let (mut cur, mut hops) = (handle.slot, 0usize);
         while cur != NO_NODE && hops < MAX_PARENT_HOPS {
             let node = dom.get(cur)?;
-            if !matches!(node.kind, NodeKind::Element { .. }) {
+            if !node.is_real_element() {
                 return None;
             }
             if selector_list_matches_with_scope(dom, cur, &list, Some(handle.slot)) {

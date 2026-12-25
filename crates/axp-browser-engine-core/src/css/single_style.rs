@@ -81,6 +81,7 @@ impl CompiledStylesheet {
                     }
                     parent_style = style;
                 }
+                NodeKind::Element { tag } if tag.starts_with('#') => return None,
                 NodeKind::Element { tag } => {
                     let (style, own_props) = resolve_element_style(
                         dom,

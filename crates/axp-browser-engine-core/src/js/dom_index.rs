@@ -110,11 +110,16 @@ pub(crate) fn classify_simple_selector(sel: &str) -> Option<SimpleSelector<'_>> 
 #[inline]
 pub(crate) fn simple_selector_matches(slot: &NodeSlot, simple: SimpleSelector<'_>) -> bool {
     match simple {
-        SimpleSelector::Id(id) => slot.attr("id") == Some(id),
-        SimpleSelector::Class(cls) => slot
-            .attr("class")
-            .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == cls)),
-        SimpleSelector::Tag(tag) => slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)),
+        SimpleSelector::Id(id) => slot.is_real_element() && slot.attr("id") == Some(id),
+        SimpleSelector::Class(cls) => {
+            slot.is_real_element()
+                && slot
+                    .attr("class")
+                    .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == cls))
+        }
+        SimpleSelector::Tag(tag) => slot
+            .element_tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case(tag)),
     }
 }
 
@@ -286,7 +291,7 @@ impl DomLookupIndex {
             if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
                 continue;
             }
-            if let NodeKind::Element { tag } = &slot.kind {
+            if let Some(tag) = slot.element_tag() {
                 self.index_element(idx, tag, slot);
             }
             self.stack.extend(slot.children.iter().rev().copied());
@@ -553,7 +558,7 @@ pub(crate) fn find_descendants(
         if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
             continue;
         }
-        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
+        if slot.is_real_element() && predicate(slot) {
             results.push(ElementHandle {
                 slot: slot.slot_index,
                 generation: slot.generation,

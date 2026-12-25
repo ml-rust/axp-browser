@@ -175,7 +175,7 @@ pub(super) fn parent_element_slot(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
         return None;
     }
     let parent = dom.get(slot.parent)?;
-    matches!(parent.kind, NodeKind::Element { .. }).then_some(parent.slot_index)
+    parent.is_real_element().then_some(parent.slot_index)
 }
 
 pub(super) fn prev_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> {
@@ -190,7 +190,7 @@ pub(super) fn prev_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> 
     let mut cur = slot.prev_sibling;
     while cur != NO_NODE {
         let s = dom.get(cur)?;
-        if matches!(s.kind, NodeKind::Element { .. }) {
+        if s.is_real_element() {
             return Some(cur);
         }
         cur = s.prev_sibling;
@@ -210,7 +210,7 @@ fn compound_matches(
     if compound.never_match {
         return false;
     }
-    let Some(tag) = slot.tag() else {
+    let Some(tag) = slot.element_tag() else {
         return false;
     };
     if let Some(ref want_tag) = compound.tag
@@ -386,7 +386,7 @@ fn simple_pseudo_matches(
 ) -> bool {
     match pseudo {
         PseudoClass::Root => {
-            matches!(slot.kind, NodeKind::Element { .. })
+            slot.is_real_element()
                 && slot.parent != NO_NODE
                 && dom
                     .get(slot.parent)
@@ -395,7 +395,7 @@ fn simple_pseudo_matches(
         PseudoClass::Scope => match scope_slot {
             Some(scope) => slot.slot_index == scope,
             None => {
-                matches!(slot.kind, NodeKind::Element { .. })
+                slot.is_real_element()
                     && slot.parent != NO_NODE
                     && dom
                         .get(slot.parent)
@@ -434,6 +434,7 @@ fn simple_pseudo_matches(
             };
             match &child.kind {
                 NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => true,
+                NodeKind::Element { tag } if tag.starts_with('#') => true,
                 NodeKind::Text(t) | NodeKind::CDataSection(t) => t.is_empty(),
                 NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => false,
             }
@@ -462,11 +463,11 @@ fn simple_pseudo_matches(
 }
 
 pub(super) fn has_parent_element_or_shadow_root(dom: &SlabDom, slot: &NodeSlot) -> bool {
-    if slot.parent == NO_NODE || !matches!(slot.kind, NodeKind::Element { .. }) {
+    if slot.parent == NO_NODE || !slot.is_real_element() {
         return false;
     }
     dom.get(slot.parent)
-        .is_some_and(|p| matches!(p.kind, NodeKind::Element { .. } | NodeKind::ShadowRoot(_)))
+        .is_some_and(|p| p.is_real_element() || matches!(p.kind, NodeKind::ShadowRoot(_)))
 }
 
 pub(super) fn match_nth_pseudo(
@@ -550,7 +551,7 @@ pub(super) fn matches_lang(dom: &SlabDom, start: &NodeSlot, target: &str) -> boo
 }
 
 pub(super) fn is_checked_element(slot: &NodeSlot) -> bool {
-    let Some(tag) = slot.tag() else {
+    let Some(tag) = slot.element_tag() else {
         return false;
     };
     if tag.eq_ignore_ascii_case("input") {
@@ -566,7 +567,7 @@ pub(super) fn is_checked_element(slot: &NodeSlot) -> bool {
 }
 
 pub(super) fn is_form_control(slot: &NodeSlot) -> bool {
-    let Some(tag) = slot.tag() else {
+    let Some(tag) = slot.element_tag() else {
         return false;
     };
     matches!(
@@ -626,8 +627,7 @@ fn matches_has_relative(
     };
     match rel.leading_combinator {
         Combinator::Child => anchor.children.iter().any(|&child_idx| {
-            dom.get(child_idx)
-                .is_some_and(|c| matches!(c.kind, NodeKind::Element { .. }))
+            dom.get(child_idx).is_some_and(NodeSlot::is_real_element)
                 && selector_matches_at_depth(
                     dom,
                     child_idx,
@@ -702,7 +702,7 @@ fn has_descendant_match(
         let Some(slot) = dom.get(cur) else {
             continue;
         };
-        if matches!(slot.kind, NodeKind::Element { .. })
+        if slot.is_real_element()
             && selector_matches_at_depth(
                 dom,
                 cur,
@@ -730,7 +730,7 @@ pub(super) fn next_element_sibling(dom: &SlabDom, slot_idx: u32) -> Option<u32> 
     let mut cur = slot.next_sibling;
     while cur != NO_NODE {
         let s = dom.get(cur)?;
-        if matches!(s.kind, NodeKind::Element { .. }) {
+        if s.is_real_element() {
             return Some(cur);
         }
         cur = s.next_sibling;
@@ -748,7 +748,7 @@ fn sibling_element_index(
     if !has_parent_element_or_shadow_root(dom, slot) {
         return None;
     }
-    let want_tag = of_type.then(|| slot.tag()).flatten();
+    let want_tag = of_type.then(|| slot.element_tag()).flatten();
     let mut index = 1i32;
     let mut cur = if from_end {
         slot.next_sibling
@@ -758,8 +758,8 @@ fn sibling_element_index(
     while cur != NO_NODE {
         let s = dom.get(cur)?;
         let matches = match want_tag {
-            Some(tag) => s.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)),
-            None => matches!(s.kind, NodeKind::Element { .. }),
+            Some(tag) => s.element_tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)),
+            None => s.is_real_element(),
         };
         if matches {
             index = index.saturating_add(1);

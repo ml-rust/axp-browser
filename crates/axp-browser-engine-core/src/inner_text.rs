@@ -329,7 +329,8 @@ fn is_skipped_node(slot: &NodeSlot, idx: u32, styles: Option<&StyleMap>) -> bool
 }
 
 fn is_non_rendered_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("script")
+    tag.starts_with('#')
+        || tag.eq_ignore_ascii_case("script")
         || tag.eq_ignore_ascii_case("style")
         || tag.eq_ignore_ascii_case("noscript")
         || tag.eq_ignore_ascii_case("template")

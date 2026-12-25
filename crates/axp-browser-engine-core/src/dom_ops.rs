@@ -8,6 +8,27 @@ use markup5ever::{LocalName, Namespace, QualName};
 use crate::dom::{DomHandle, NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom, SlabDomSink};
 use crate::dom_simple_fragment::{is_safe_fragment_context, try_parse_simple_html_fragment};
 
+impl NodeSlot {
+    /// Return `true` when this node is a real DOM `Element` (`nodeType === 1`),
+    /// excluding internal pseudo-element slots such as `#doctype` and `#fragment`.
+    #[must_use]
+    #[inline]
+    pub fn is_real_element(&self) -> bool {
+        matches!(&self.kind, NodeKind::Element { tag } if !tag.starts_with('#'))
+    }
+
+    /// Return the element tag name if this node is a real DOM `Element`
+    /// (`nodeType === 1`), excluding `#doctype` and `#fragment`.
+    #[must_use]
+    #[inline]
+    pub fn element_tag(&self) -> Option<&str> {
+        match &self.kind {
+            NodeKind::Element { tag } if !tag.starts_with('#') => Some(tag.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// Maximum queued incremental index events before falling back to a full rebuild.
 pub(crate) const MAX_INDEX_EVENTS: usize = 256;
 
@@ -132,7 +153,7 @@ impl SlabDom {
         let Some(node) = self.get(root) else {
             return false;
         };
-        if matches!(node.kind, NodeKind::Element { .. }) {
+        if node.is_real_element() {
             return true;
         }
         if matches!(
@@ -151,7 +172,7 @@ impl SlabDom {
             let Some(n) = self.get(idx) else {
                 continue;
             };
-            if matches!(n.kind, NodeKind::Element { .. }) {
+            if n.is_real_element() {
                 return true;
             }
             if !matches!(n.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
@@ -210,16 +231,12 @@ impl SlabDom {
             if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
                 continue;
             }
-            let event = if let NodeKind::Element { tag } = &slot.kind {
-                Some(DomIndexEvent::ElementRemoved {
-                    slot: idx,
-                    tag: tag.clone(),
-                    id: slot.attr("id").map(str::to_owned),
-                    class: slot.attr("class").map(str::to_owned),
-                })
-            } else {
-                None
-            };
+            let event = slot.element_tag().map(|tag| DomIndexEvent::ElementRemoved {
+                slot: idx,
+                tag: tag.to_owned(),
+                id: slot.attr("id").map(str::to_owned),
+                class: slot.attr("class").map(str::to_owned),
+            });
             stack.extend(slot.children.iter().copied());
             if let Some(ev) = event {
                 if self.index_tracker.events.len() >= MAX_INDEX_EVENTS {
@@ -275,10 +292,7 @@ impl SlabDom {
         if self.index_tracker.full_dirty {
             return;
         }
-        if !self.is_index_connected(slot)
-            || !self
-                .get(slot)
-                .is_some_and(|n| matches!(n.kind, NodeKind::Element { .. }))
+        if !self.is_index_connected(slot) || !self.get(slot).is_some_and(NodeSlot::is_real_element)
         {
             return;
         }
@@ -427,9 +441,7 @@ impl SlabDom {
             && self
                 .get(parent)
                 .is_some_and(|p| p.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
-            && self
-                .get(child)
-                .is_some_and(|c| matches!(c.kind, NodeKind::Element { .. }))
+            && self.get(child).is_some_and(NodeSlot::is_real_element)
         {
             self.has_element_in_style = true;
             self.style_epoch = self.style_epoch.wrapping_add(1);
@@ -508,7 +520,7 @@ impl SlabDom {
             return None;
         }
         let host = self.get(host_slot)?;
-        if !matches!(host.kind, NodeKind::Element { .. }) || host.shadow_root.is_some() {
+        if !host.is_real_element() || host.shadow_root.is_some() {
             return None;
         }
         let root_slot = self.alloc_slot(NodeKind::ShadowRoot(mode), Vec::new());

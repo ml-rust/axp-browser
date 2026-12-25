@@ -154,7 +154,7 @@ fn apply_cosmetic_walk(
     let Some(slot) = dom.get(slot_idx) else {
         return;
     };
-    if matches!(slot.kind, NodeKind::Element { .. })
+    if slot.is_real_element()
         && parsed
             .iter()
             .any(|list| super::selector::selector_list_matches(dom, slot_idx, list))
@@ -195,6 +195,7 @@ fn walk_cascade(
     let (style, own_props) = match &slot.kind {
         NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
         NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => return,
+        NodeKind::Element { tag } if tag.starts_with('#') => return,
         NodeKind::Text(_) | NodeKind::CDataSection(_) => {
             out.insert(slot_idx, text_child_style(parent_style));
             return;
@@ -255,7 +256,7 @@ fn walk_cascade(
             next_depth,
         );
     }
-    if matches!(slot.kind, NodeKind::Element { .. })
+    if slot.is_real_element()
         && let Some(sr_slot) = open_shadow
     {
         walk_cascade(
