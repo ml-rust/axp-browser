@@ -358,6 +358,38 @@ const PATCHABLE_GLOBALS: &[&str] = &[
     "Zone",
 ];
 
+#[inline]
+fn patchable_global_index(k: &str) -> Option<usize> {
+    match k {
+        "Promise" => Some(0),
+        "setTimeout" => Some(1),
+        "clearTimeout" => Some(2),
+        "setInterval" => Some(3),
+        "clearInterval" => Some(4),
+        "requestAnimationFrame" => Some(5),
+        "cancelAnimationFrame" => Some(6),
+        "queueMicrotask" => Some(7),
+        "fetch" => Some(8),
+        "XMLHttpRequest" => Some(9),
+        "MutationObserver" => Some(10),
+        "ResizeObserver" => Some(11),
+        "EventTarget" => Some(12),
+        "addEventListener" => Some(13),
+        "removeEventListener" => Some(14),
+        "onmessage" => Some(15),
+        "onload" => Some(16),
+        "onerror" => Some(17),
+        "onunhandledrejection" => Some(18),
+        "Zone" => Some(19),
+        _ => None,
+    }
+}
+
+#[inline]
+fn patchable_global_static(k: &str) -> Option<&'static str> {
+    patchable_global_index(k).map(|i| PATCHABLE_GLOBALS[i])
+}
+
 const CHILD_EVENT_HANDLER_GLOBALS: &[&str] =
     &["onmessage", "onload", "onerror", "onunhandledrejection"];
 
@@ -403,6 +435,7 @@ struct ExtraGlobalEntry {
 
 /// Snapshot of parent window globals saved by [`swap_window_globals`].
 pub(crate) struct SavedWindowGlobals {
+    skipped: bool,
     prev_doc_id: Option<u32>,
     target_doc_id: Option<u32>,
     prev_base_url: Option<String>,
@@ -410,6 +443,21 @@ pub(crate) struct SavedWindowGlobals {
     target_child_win: Option<Handle>,
     extra: Vec<ExtraGlobalEntry>,
     gc_root_mark: usize,
+}
+
+impl SavedWindowGlobals {
+    fn noop() -> Self {
+        Self {
+            skipped: true,
+            prev_doc_id: None,
+            target_doc_id: None,
+            prev_base_url: None,
+            fixed: [("", None); 14],
+            target_child_win: None,
+            extra: Vec::new(),
+            gc_root_mark: 0,
+        }
+    }
 }
 
 fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
@@ -430,7 +478,7 @@ fn collect_child_win_keys(vm: &Vm, child_win: Handle) -> Vec<Cow<'static, str>> 
         if is_fixed_child_prop(k) {
             return None;
         }
-        if let Some(&static_k) = PATCHABLE_GLOBALS.iter().find(|&&p| p == k) {
+        if let Some(static_k) = patchable_global_static(k) {
             return Some(Cow::Borrowed(static_k));
         }
         Some(Cow::Owned(k.to_owned()))
@@ -458,7 +506,7 @@ fn collect_swap_extras(vm: &mut Vm, child_win: Handle) -> Vec<ExtraGlobalEntry> 
     let mut extra = Vec::with_capacity(child_keys.len() + PATCHABLE_GLOBALS.len());
     let mut seen_patchable = [false; PATCHABLE_GLOBALS.len()];
     for key in child_keys {
-        if let Some(idx) = PATCHABLE_GLOBALS.iter().position(|&p| p == key.as_ref()) {
+        if let Some(idx) = patchable_global_index(key.as_ref()) {
             seen_patchable[idx] = true;
         }
         let prev = vm
@@ -573,6 +621,14 @@ pub(crate) fn swap_window_globals(
     target_doc: JsValue,
     target_loc: JsValue,
 ) -> EcmaResult<SavedWindowGlobals> {
+    let noop = target_doc_id.is_none()
+        && with_bridge(vm, |state| {
+            state.child_frames.is_empty() && state.active_doc.is_none()
+        })
+        .unwrap_or(false);
+    if noop {
+        return Ok(SavedWindowGlobals::noop());
+    }
     let (prev_doc_id, prev_base_url, replaced_id) = with_bridge(vm, |state| {
         let prev_base_url = state.base_url.clone();
         let mut replaced_id = None;
@@ -640,6 +696,7 @@ pub(crate) fn swap_window_globals(
         }
     }
     Ok(SavedWindowGlobals {
+        skipped: false,
         prev_doc_id,
         target_doc_id,
         prev_base_url,
@@ -665,6 +722,9 @@ pub(crate) fn sync_window_globals_to_child(vm: &mut Vm, saved: &SavedWindowGloba
 }
 
 pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
+    if saved.skipped {
+        return;
+    }
     sync_window_globals_to_child(vm, &saved);
     for entry in saved.extra {
         if !entry.is_decl || entry.prev.is_some() {
@@ -682,11 +742,14 @@ pub(crate) fn restore_window_globals(vm: &mut Vm, saved: SavedWindowGlobals) {
             .map(|owned| {
                 owned
                     .iter()
-                    .filter(|(k, v)| {
-                        v.is_some_and(|val| !val.is_undefined())
-                            || PATCHABLE_GLOBALS.contains(&k.as_str())
+                    .filter_map(|(k, &v)| {
+                        let is_patchable = patchable_global_index(k).is_some();
+                        let prev = v.filter(|val| !val.is_undefined());
+                        if prev.is_none() && !is_patchable {
+                            return None;
+                        }
+                        (vm.get_global(k) != prev).then(|| (k.clone(), prev))
                     })
-                    .map(|(k, &v)| (k.clone(), v.filter(|val| !val.is_undefined())))
                     .collect()
             })
             .unwrap_or_default();

@@ -104,17 +104,13 @@ impl NodeSlot {
     /// Look up an attribute value by ASCII case-insensitive name.
     #[must_use]
     pub fn attr(&self, name: &str) -> Option<&str> {
-        if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.attrs
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.as_str())
-        } else {
-            self.attrs
-                .iter()
-                .find(|(k, _)| k.as_str() == name)
-                .map(|(_, v)| v.as_str())
+        if self.attrs.is_empty() {
+            return None;
         }
+        self.attrs
+            .iter()
+            .find(|(k, _)| k.as_str() == name || k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 
     /// Insert or replace an attribute value and update derived flags.

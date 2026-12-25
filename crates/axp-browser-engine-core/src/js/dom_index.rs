@@ -2,6 +2,72 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Fast, non-cryptographic hasher for internal engine lookup tables.
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.add_to_hash(u64::from_ne_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            if let Some(dst) = buf.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.add_to_hash(u64::from_ne_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+/// [`BuildHasherDefault`] alias using [`FxHasher`].
+pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;
+/// [`HashMap`] alias using [`FxHasher`] for non-adversarial internal tables.
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 use crate::css::{Selector, SelectorList, selector_list_matches_with_scope};
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom};
@@ -126,18 +192,30 @@ pub(crate) struct DomLookupIndex {
     built: bool,
     last_query_epoch: u64,
     queries_on_epoch: u32,
-    pub(crate) by_id: HashMap<String, Vec<u32>>,
-    pub(crate) by_tag: HashMap<String, Vec<u32>>,
-    pub(crate) by_class: HashMap<String, Vec<u32>>,
+    stack: Vec<u32>,
+    pub(crate) by_id: FxHashMap<String, Vec<u32>>,
+    pub(crate) by_tag: FxHashMap<String, Vec<u32>>,
+    pub(crate) by_class: FxHashMap<String, Vec<u32>>,
 }
 
-fn push_index_entry(map: &mut HashMap<String, Vec<u32>>, key: &str, idx: u32, dedup_last: bool) {
+fn push_index_entry(map: &mut FxHashMap<String, Vec<u32>>, key: &str, idx: u32, dedup_last: bool) {
     if let Some(list) = map.get_mut(key) {
         if !dedup_last || list.last() != Some(&idx) {
             list.push(idx);
         }
     } else {
         map.insert(key.to_owned(), vec![idx]);
+    }
+}
+
+const PRUNE_MAP_THRESHOLD: usize = 256;
+
+fn prune_if_sparse(map: &mut FxHashMap<String, Vec<u32>>) {
+    if map.len() > PRUNE_MAP_THRESHOLD {
+        let empty = map.values().filter(|v| v.is_empty()).count();
+        if empty.saturating_mul(2) >= map.len() {
+            map.retain(|_, v| !v.is_empty());
+        }
     }
 }
 
@@ -193,9 +271,10 @@ impl DomLookupIndex {
         self.by_tag.values_mut().for_each(Vec::clear);
         self.by_class.values_mut().for_each(Vec::clear);
 
-        let mut stack = vec![self.doc_slot];
+        self.stack.clear();
+        self.stack.push(self.doc_slot);
         let mut visited = 0usize;
-        while let Some(idx) = stack.pop() {
+        while let Some(idx) = self.stack.pop() {
             if visited >= MAX_TRAVERSAL_NODES {
                 break;
             }
@@ -209,11 +288,11 @@ impl DomLookupIndex {
             if let NodeKind::Element { tag } = &slot.kind {
                 self.index_element(idx, tag, slot);
             }
-            stack.extend(slot.children.iter().rev().copied());
+            self.stack.extend(slot.children.iter().rev().copied());
         }
-        self.by_id.retain(|_, v| !v.is_empty());
-        self.by_tag.retain(|_, v| !v.is_empty());
-        self.by_class.retain(|_, v| !v.is_empty());
+        prune_if_sparse(&mut self.by_id);
+        prune_if_sparse(&mut self.by_tag);
+        prune_if_sparse(&mut self.by_class);
     }
 
     #[must_use]

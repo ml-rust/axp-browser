@@ -1,9 +1,208 @@
 //! OpenType shaping metrics: ligatures, kerning, variable axes, and color-emoji clusters.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::{OnceLock, RwLock};
+
+use skrifa::charmap::Charmap;
 use skrifa::instance::{LocationRef, Size};
+use skrifa::metrics::GlyphMetrics;
 use skrifa::{FontRef, MetadataProvider};
 
+use crate::fonts::resolve_bundled_orlo_font;
 use crate::text_shaping::estimate_char_advance;
+
+const CHAR_FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Default)]
+struct CharFxHasher(u64);
+
+impl Hasher for CharFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(CHAR_FX_SEED);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(CHAR_FX_SEED);
+    }
+}
+
+type CharFxHashMap<V> = HashMap<char, V, BuildHasherDefault<CharFxHasher>>;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedGlyphAdvance {
+    em_advance: f32,
+    has_advance: bool,
+    mapped_nonzero: bool,
+}
+
+/// Precomputed glyph advance and line-height metrics for the bundled default font.
+///
+/// Advances are stored in `em` units (`advance_units / units_per_em`) so measuring
+/// at any CSS `font_px` is a single multiply with zero `read_fonts` table lookups.
+pub(crate) struct DefaultFontMetrics {
+    font_bytes: &'static [u8],
+    font: FontRef<'static>,
+    pub(crate) units_per_em: f32,
+    pub(crate) ascii_advances: [f32; 128],
+    ascii_mapped_nonzero: [bool; 128],
+    ascii_has_advance: [bool; 128],
+    pub(crate) line_height_em: f32,
+    non_ascii_advances: RwLock<CharFxHashMap<CachedGlyphAdvance>>,
+}
+
+impl DefaultFontMetrics {
+    fn from_static_bytes(bytes: &'static [u8]) -> Option<Self> {
+        let font = FontRef::new(bytes).ok()?;
+        let unscaled = Size::unscaled();
+        let loc = LocationRef::default();
+        let m = font.metrics(unscaled, loc);
+        let upem = f32::from(m.units_per_em);
+        if !upem.is_finite() || upem <= 0.0 {
+            return None;
+        }
+        let raw_lh = m.ascent - m.descent + m.leading;
+        let line_height_em = if raw_lh.is_finite() && raw_lh > 0.0 {
+            raw_lh / upem
+        } else {
+            0.0
+        };
+        let charmap = font.charmap();
+        let glyph_metrics = font.glyph_metrics(unscaled, loc);
+        let mut ascii_advances = [0.0f32; 128];
+        let mut ascii_mapped_nonzero = [false; 128];
+        let mut ascii_has_advance = [false; 128];
+        for b in 0u8..128u8 {
+            let mapped = charmap.map(b as char);
+            let gid = mapped.unwrap_or_default();
+            ascii_mapped_nonzero[b as usize] = mapped.is_some_and(|g| g.to_u32() != 0);
+            if let Some(w) = glyph_metrics.advance_width(gid)
+                && w.is_finite()
+                && w >= 0.0
+            {
+                ascii_advances[b as usize] = w / upem;
+                ascii_has_advance[b as usize] = true;
+            }
+        }
+        Some(Self {
+            font_bytes: bytes,
+            font,
+            units_per_em: upem,
+            ascii_advances,
+            ascii_mapped_nonzero,
+            ascii_has_advance,
+            line_height_em,
+            non_ascii_advances: RwLock::new(CharFxHashMap::default()),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn matches_font(&self, font: &FontRef<'_>) -> bool {
+        let a = font.data().as_bytes();
+        a.len() == self.font_bytes.len() && std::ptr::eq(a.as_ptr(), self.font_bytes.as_ptr())
+    }
+
+    #[inline]
+    fn glyph_advance(&self, ch: char) -> CachedGlyphAdvance {
+        if ch.is_ascii() {
+            let idx = ch as usize;
+            return CachedGlyphAdvance {
+                em_advance: self.ascii_advances[idx],
+                has_advance: self.ascii_has_advance[idx],
+                mapped_nonzero: self.ascii_mapped_nonzero[idx],
+            };
+        }
+        if let Ok(guard) = self.non_ascii_advances.read()
+            && let Some(&entry) = guard.get(&ch)
+        {
+            return entry;
+        }
+        let mapped = self.font.charmap().map(ch);
+        let gid = mapped.unwrap_or_default();
+        let (em_advance, has_advance) = match self
+            .font
+            .glyph_metrics(Size::unscaled(), LocationRef::default())
+            .advance_width(gid)
+        {
+            Some(w) if w.is_finite() && w >= 0.0 => (w / self.units_per_em, true),
+            _ => (0.0, false),
+        };
+        let entry = CachedGlyphAdvance {
+            em_advance,
+            has_advance,
+            mapped_nonzero: mapped.is_some_and(|g| g.to_u32() != 0),
+        };
+        if let Ok(mut guard) = self.non_ascii_advances.write() {
+            guard.insert(ch, entry);
+        }
+        entry
+    }
+
+    #[inline]
+    pub(crate) fn char_advance_or(&self, ch: char, font_px: f32, fallback: f32) -> f32 {
+        let entry = self.glyph_advance(ch);
+        if entry.has_advance {
+            entry.em_advance * font_px
+        } else {
+            fallback
+        }
+    }
+
+    #[inline]
+    pub(crate) fn measure_char_px(&self, ch: char, font_px: f32) -> f32 {
+        let entry = self.glyph_advance(ch);
+        if entry.mapped_nonzero && entry.has_advance {
+            entry.em_advance * font_px
+        } else {
+            estimate_char_advance(ch, font_px)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_mapped_nonzero(&self, ch: char) -> bool {
+        self.glyph_advance(ch).mapped_nonzero
+    }
+
+    #[inline]
+    pub(crate) fn line_height_px_or(&self, font_px: f32, fallback: f32) -> f32 {
+        if self.line_height_em > 0.0 {
+            self.line_height_em * font_px
+        } else {
+            fallback
+        }
+    }
+}
+
+/// Return the cached [`DefaultFontMetrics`] for the bundled default font.
+#[must_use]
+pub(crate) fn cached_default_font_metrics() -> Option<&'static DefaultFontMetrics> {
+    static DEFAULT_FONT_METRICS: OnceLock<Option<DefaultFontMetrics>> = OnceLock::new();
+    DEFAULT_FONT_METRICS
+        .get_or_init(|| {
+            DefaultFontMetrics::from_static_bytes(resolve_bundled_orlo_font(None, 400, false))
+        })
+        .as_ref()
+}
+
+/// Return [`DefaultFontMetrics`] when `font` is the bundled default font.
+#[inline]
+#[must_use]
+pub(crate) fn default_metrics_for(
+    font: Option<&FontRef<'_>>,
+) -> Option<&'static DefaultFontMetrics> {
+    let f = font?;
+    let m = cached_default_font_metrics()?;
+    m.matches_font(f).then_some(m)
+}
 
 /// Clamped CSS variable font axis settings (`wght` and `wdth`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,6 +274,17 @@ pub fn shape_clusters(
         return Vec::new();
     }
     let scale = axes.advance_scale();
+    let default_metrics = default_metrics_for(font);
+    let hoisted = if default_metrics.is_none() {
+        font.map(|f| {
+            (
+                f.charmap(),
+                f.glyph_metrics(Size::new(font_px), LocationRef::default()),
+            )
+        })
+    } else {
+        None
+    };
     let chars: Vec<char> = text.chars().collect();
     let mut clusters = Vec::new();
     let mut i = 0usize;
@@ -94,7 +304,7 @@ pub fn shape_clusters(
         if let Some(len) = try_ligature_len(&chars[i..]) {
             let raw_adv: f32 = chars[i..i + len]
                 .iter()
-                .map(|&ch| measure_char_px(font, ch, font_px))
+                .map(|&ch| measure_char_px_cached(default_metrics, hoisted.as_ref(), ch, font_px))
                 .sum();
             let lig_adv = raw_adv * 0.90 * scale;
             clusters.push(ShapedCluster {
@@ -109,7 +319,7 @@ pub fn shape_clusters(
         }
 
         let ch = chars[i];
-        let mut adv = measure_char_px(font, ch, font_px);
+        let mut adv = measure_char_px_cached(default_metrics, hoisted.as_ref(), ch, font_px);
         if let Some(&next) = chars.get(i + 1) {
             adv += pair_kerning_em(ch, next) * font_px;
         }
@@ -139,19 +349,43 @@ pub fn measure_shaped_width(
         .sum()
 }
 
-fn measure_char_px(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> f32 {
-    if let Some(f) = font
-        && let Some(gid) = f.charmap().map(ch)
+#[inline]
+fn measure_char_px_cached(
+    default_metrics: Option<&DefaultFontMetrics>,
+    hoisted: Option<&(Charmap<'_>, GlyphMetrics<'_>)>,
+    ch: char,
+    font_px: f32,
+) -> f32 {
+    if let Some(m) = default_metrics {
+        return m.measure_char_px(ch, font_px);
+    }
+    if let Some((charmap, glyph_metrics)) = hoisted
+        && let Some(gid) = charmap.map(ch)
         && gid.to_u32() != 0
-        && let Some(w) = f
-            .glyph_metrics(Size::new(font_px), LocationRef::default())
-            .advance_width(gid)
+        && let Some(w) = glyph_metrics.advance_width(gid)
         && w.is_finite()
         && w >= 0.0
     {
         return w;
     }
     estimate_char_advance(ch, font_px)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn measure_char_px(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> f32 {
+    let default_metrics = default_metrics_for(font);
+    let hoisted = if default_metrics.is_none() {
+        font.map(|f| {
+            (
+                f.charmap(),
+                f.glyph_metrics(Size::new(font_px), LocationRef::default()),
+            )
+        })
+    } else {
+        None
+    };
+    measure_char_px_cached(default_metrics, hoisted.as_ref(), ch, font_px)
 }
 
 fn try_ligature_len(slice: &[char]) -> Option<usize> {

@@ -17,6 +17,7 @@ pub(crate) use crate::js::dom_bridge_doc::{
 };
 pub(crate) use crate::js::dom_bridge_install::{RootWindowRef, install_dom_globals};
 pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event_obj};
+use crate::js::dom_index::FxHashMap;
 use crate::js::ecmar_rt::{
     arg_str, cache_wrapper, evict_wrappers, get_cached_wrapper, get_vm_data, range_error,
     throw_dom_exception,
@@ -90,12 +91,12 @@ pub(crate) struct DomBridgeState {
     pub(crate) written_script_slots: Vec<(u32, u32)>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(crate) frame_tree: EngineFrameTree,
-    pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
-    pub(crate) element_namespaces: HashMap<(Option<u32>, u32, u32), Option<String>>,
+    pub(crate) dom_indices: FxHashMap<Option<u32>, DomLookupIndex>,
+    pub(crate) element_namespaces: FxHashMap<(Option<u32>, u32, u32), Option<String>>,
     /// Documents created as XML documents (`new Document()`, `createDocument()`, XML `DOMParser`).
     pub(crate) xml_docs: HashSet<Option<u32>>,
     /// Explicit effective domain overrides set via `document.domain = ...`, keyed by `doc_id`.
-    pub(crate) effective_domains: HashMap<Option<u32>, String>,
+    pub(crate) effective_domains: FxHashMap<Option<u32>, String>,
     pub(crate) active_doc: Option<u32>,
     /// Active `<script>` element `(doc_id, slot, generation)` while executing a classic script.
     pub(crate) current_script: Option<(Option<u32>, u32, u32)>,
@@ -155,10 +156,10 @@ impl DomBridgeState {
             written_script_slots: Vec::new(),
             child_frames: HashMap::new(),
             frame_tree,
-            dom_indices: HashMap::new(),
-            element_namespaces: HashMap::new(),
+            dom_indices: FxHashMap::default(),
+            element_namespaces: FxHashMap::default(),
             xml_docs: HashSet::new(),
-            effective_domains: HashMap::new(),
+            effective_domains: FxHashMap::default(),
             active_doc: None,
             current_script: None,
             origin: Instant::now(),
