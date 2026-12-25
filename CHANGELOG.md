@@ -20,8 +20,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Streaming `Response.body` readable streams and streaming `TextDecoder` decoding.
 - RFC 6455 `WebSocket` transport wired end-to-end across in-process and multi-process sessions.
 - Persistent origin-partitioned `IndexedDB` storage seeded and synced across renderer processes.
-- `@font-face` webfont decoding (SFNT and WOFF1), CSS `direction` and HTML `dir` inheritance, and system font fallback.
+- `@font-face` webfont decoding (SFNT, WOFF1, and WOFF2) with async loading, Unicode BiDi (UAX #9) reordering, Arabic `Lam-Alef` ligatures, Devanagari cluster shaping, variable font axis metrics, kerning, CSS `direction` and HTML `dir` inheritance, and system font fallback.
 - GPU compositing with automatic software/CPU rasterization fallback.
+- Desktop live state hot-refresh across tabs, bookmarks, history, tab groups, workspaces, downloads, settings, profiles, and sync, paired with clickable toolbar popovers and modal dialogs.
+- Multi-backend encrypted sync supporting local, WebDAV, self-hosted HTTP, and LAN pairing with OS keyring token storage.
+- Full 40/40 headless and cross-mode graphical parity verification across all shipped AXP capabilities.
+- Expanded web platform APIs: `Canvas2D` (`toDataURL`, `toBlob`, `createImageData`, and canvas-to-canvas `drawImage`), expanded Web Worker globals and async scripts, `contenteditable` `execCommand` and `Selection` editing, origin-partitioned Cache API, `navigator.serviceWorker` registration, `FileList`/`DragEvent`, and WebAuthn validation.
+- Media and real-time communications: WebAudio `OfflineAudioContext` DSP synthesis, WAV/MP4 container metadata probing for MediaSource and media elements, and WebRTC `RTCPeerConnection` / `RTCDataChannel`.
+- Cross-OS IPC transport and macOS/Windows CI compilation coverage for core crates and the desktop binary.
 
 ### Changed
 

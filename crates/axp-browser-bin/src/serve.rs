@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axp_browser_engine_core::CoreRenderer;
+#[cfg(unix)]
+use axp_browser_host::serve_browser_unix_with_shutdown;
 use axp_browser_host::{
     BrowserServerOptions, BrowserStore, ProfileContext, ProfileKind, ProfileRegistry,
     ReceiptLedger, SocketPairAdapter, build_browser_app_state_and_state_with_options,
-    serve_browser_unix_with_shutdown, validate_profile_id,
+    validate_profile_id,
 };
 use axp_browser_ipc::FramedTransport;
 use axp_browser_net::{CookieJar, PartitionedStorage, TransferBroker, TransferLimits};
@@ -472,7 +474,16 @@ async fn serve_in_process(
     };
     let shutdown = wait_for_shutdown(shutdown_rx);
     eprintln!("axp-browser serving AXP 1.0 on {}", socket_path.display());
+    #[cfg(unix)]
     let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
+    #[cfg(not(unix))]
+    let serve_result: std::io::Result<()> = {
+        let _ = (app_state, shutdown);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix domain socket serving is only supported on Unix platforms",
+        ))
+    };
     let _ = shutdown_tx.send(true);
     let _ = live_loop.await;
     stop_sideband_server(sideband).await;
