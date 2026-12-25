@@ -66,6 +66,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Enable unprivileged user namespaces for Linux sandbox tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run tests
         run: cargo nextest run --workspace --profile ci
       - name: Run doctests
