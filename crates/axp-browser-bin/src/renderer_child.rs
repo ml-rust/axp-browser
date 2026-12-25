@@ -154,7 +154,7 @@ fn run_renderer_child_inner(
             ..SandboxProfile::default()
         };
         #[cfg(target_os = "linux")]
-        let report = {
+        {
             let base_options =
                 SandboxApplyOptions::strict().with_allow_degraded(allow_degraded_sandbox);
             let options = match parent_pid {
@@ -164,21 +164,27 @@ fn run_renderer_child_inner(
             let raw_fd = u32::try_from(stream.as_raw_fd())
                 .map_err(|_| "adopted ipc fd is negative".to_owned())?;
             let max_kept_fd = raw_fd.max(2);
-            apply_renderer_sandbox(&profile, &options, max_kept_fd)
-                .map_err(|err| format!("failed to apply renderer sandbox: {err}"))?
-        };
+            let report = apply_renderer_sandbox(&profile, &options, max_kept_fd)
+                .map_err(|err| format!("failed to apply renderer sandbox: {err}"))?;
+            if report.degraded {
+                eprintln!(
+                    "WARNING: event=sandbox_degraded_active backend={} landlock_status={:?}",
+                    report.backend.as_str(),
+                    report.landlock_status
+                );
+            }
+        }
         #[cfg(not(target_os = "linux"))]
-        let report = {
+        {
             let _ = (allow_degraded_sandbox, parent_pid, stream.as_raw_fd());
-            axp_browser_sandbox::apply_cross_os_sandbox(&profile)
-                .map_err(|err| format!("failed to apply cross-OS renderer sandbox: {err}"))?
-        };
-        if report.degraded {
-            eprintln!(
-                "WARNING: event=sandbox_degraded_active backend={} landlock_status={:?}",
-                report.backend.as_str(),
-                report.landlock_status
-            );
+            let report = axp_browser_sandbox::apply_cross_os_sandbox(&profile)
+                .map_err(|err| format!("failed to apply cross-OS renderer sandbox: {err}"))?;
+            if !report.is_enforced() {
+                eprintln!(
+                    "WARNING: event=sandbox_degraded_active backend={} status={:?}",
+                    report.backend, report.status
+                );
+            }
         }
     }
 
