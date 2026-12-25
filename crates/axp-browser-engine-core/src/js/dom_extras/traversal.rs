@@ -727,12 +727,15 @@ pub(super) fn el_replace_children(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let _ = require_live_handle(vm, this)?;
+    let parent_handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |st| st.limits.max_string_bytes)?;
     let mut new_items: Vec<(Option<ElementHandle>, Option<String>)> =
         Vec::with_capacity(args.len());
     for &item in args {
         if let Some(child) = read_handle_from_value(vm, item) {
-            new_items.push((Some(child), None));
+            let adopted =
+                crate::js::dom_ranges::adopt_node_into_doc(vm, item, child, parent_handle.doc_id)?;
+            new_items.push((Some(adopted), None));
         } else {
             let text = vm.format_value(item);
             check_string_limit(&text, max_bytes, "replaceChildren text")?;

@@ -141,7 +141,7 @@ fn clone_node_across_docs(
     Ok(Some(handle))
 }
 
-fn adopt_node_into_doc(
+pub(crate) fn adopt_node_into_doc(
     vm: &mut Vm,
     child_val: JsValue,
     child: ElementHandle,
