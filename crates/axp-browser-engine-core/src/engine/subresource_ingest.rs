@@ -1569,4 +1569,66 @@ document.body.appendChild(s);
         assert!(found);
         assert_eq!(text.as_deref(), Some("true|true|loaded"));
     }
+
+    #[test]
+    fn stylesheet_load_event_and_query_selector_text_see_waiting_stylesheet() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <link id="s" rel="stylesheet" href="https://example.test/late.css">
+        </head><body>
+            <div id="box">visible</div>
+            <div id="hidden">secret</div>
+            <div id="out">pending</div>
+            <script>
+              document.getElementById("s").addEventListener("load", function() {
+                var box = document.getElementById("box");
+                var cs = getComputedStyle(box);
+                var rect = box.getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                  cs.color,
+                  cs.width,
+                  Math.round(rect.width),
+                  box.offsetWidth
+                ].join("|");
+              });
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "stylesheet",
+            "https://example.test/late.css",
+            "text/css",
+            "#box { color: rgb(0, 128, 0); width: 240px; } #hidden { display: none; }",
+        ));
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("rgb(0, 128, 0)|240px|240|240"));
+        let RendererToHost::QuerySelectorTextResult {
+            found: body_found,
+            text: body_text,
+        } = renderer
+            .query_selector_text(frame_id, "body")
+            .expect("query body")
+        else {
+            panic!("unexpected body query result");
+        };
+        assert!(body_found);
+        let body_text = body_text.unwrap_or_default();
+        assert!(
+            !body_text.contains("secret"),
+            "expected display:none from waiting stylesheet to hide #hidden, got: {body_text:?}"
+        );
+    }
 }
