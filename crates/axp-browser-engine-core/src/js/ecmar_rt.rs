@@ -615,6 +615,16 @@ pub fn rejected_promise_reason(vm: &Vm, val: JsValue) -> Option<String> {
     }
 }
 
+/// Return cooperative fuel for `limits`: unlimited (`u64::MAX`) for page VMs,
+/// finite budget otherwise so restricted tests and sandboxes still enforce caps.
+fn vm_fuel_for_limits(limits: JsLimits) -> u64 {
+    if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
+        u64::MAX
+    } else {
+        limits.max_loop_iterations
+    }
+}
+
 /// Construct an `ecmar` [`VmConfig`] from shared [`JsLimits`] and an optional [`WatchdogTimer`].
 #[must_use]
 pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmConfig {
@@ -633,7 +643,7 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
     };
     let max_script_cache_bytes = is_page_vm.then_some(256 * 1024 * 1024);
     VmConfig {
-        fuel: limits.max_loop_iterations,
+        fuel: vm_fuel_for_limits(limits),
         max_call_depth: limits.max_recursion_depth,
         max_heap_bytes,
         hot_threshold: 4_096,
@@ -798,7 +808,7 @@ fn value_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
 
 /// Update fuel and call-depth limits on an existing `ecmar` [`Vm`].
 pub fn configure_vm_limits(vm: &mut Vm, limits: JsLimits) {
-    vm.fuel = limits.max_loop_iterations;
+    vm.fuel = vm_fuel_for_limits(limits);
     vm.max_call_depth = limits.max_recursion_depth;
 }
 
@@ -893,5 +903,41 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn page_vm_completes_heavy_loop_beyond_default_fuel() {
+        let limits = JsLimits::benchmark();
+        let watchdog = WatchdogTimer::new(limits);
+        let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog))).unwrap();
+        assert!(realm.fuel() > JsLimits::benchmark().max_loop_iterations);
+        let result = realm
+            .eval("let sum = 0; for (let i = 0; i < 200000; i++) { sum += 1; } sum;")
+            .expect("page VM should not exhaust fuel on normal heavy work");
+        assert_eq!(realm.format_value(result), "200000");
+    }
+
+    #[test]
+    fn page_vm_watchdog_stops_infinite_loop_with_unlimited_fuel() {
+        let limits = JsLimits {
+            hard_turn_ceiling_ms: 100,
+            ..JsLimits::benchmark()
+        };
+        let watchdog = WatchdogTimer::new(limits);
+        let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog))).unwrap();
+        assert!(realm.fuel() > JsLimits::benchmark().max_loop_iterations);
+        let start = std::time::Instant::now();
+        let err = realm
+            .eval("while (true) {}")
+            .expect_err("watchdog must abort infinite loop");
+        assert!(
+            matches!(err, ecmar::EcmaError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "watchdog took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

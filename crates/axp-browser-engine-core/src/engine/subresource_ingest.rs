@@ -13,9 +13,9 @@ use crate::subresource::CompletedSubresource;
 
 use super::bench::is_tracked_script_url;
 use super::frame_state::{
-    SubresourceKind, append_external_stylesheet, apply_script_to_frame, classify_subresource,
-    diff_local_storage, normalized_origin, parse_fetch_subresource_meta, replay_document_scripts,
-    target_frame_id,
+    SubresourceKind, append_external_stylesheet, apply_script_to_frame_with_limits,
+    classify_subresource, diff_local_storage, normalized_origin, parse_fetch_subresource_meta,
+    replay_document_scripts, target_frame_id,
 };
 pub(super) use super::iframe_ingest::collect_iframe_missing_scripts;
 use super::iframe_ingest::{
@@ -395,7 +395,14 @@ impl CoreRenderer {
                     local_storage,
                 )
             } else {
-                apply_script_to_frame(frame, source, &self.fetch_cache, local_storage).map(|_| ())
+                apply_script_to_frame_with_limits(
+                    frame,
+                    source,
+                    limits,
+                    &self.fetch_cache,
+                    local_storage,
+                )
+                .map(|_| ())
             };
             if let Err(err) = res {
                 frame.last_script_error = Some(err.to_string());
