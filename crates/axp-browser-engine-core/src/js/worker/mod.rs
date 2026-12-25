@@ -2,5 +2,6 @@
 
 mod host;
 mod runtime;
+mod xhr;
 
 pub(crate) use host::{install_worker_api, resolve_pending_worker_fetches};

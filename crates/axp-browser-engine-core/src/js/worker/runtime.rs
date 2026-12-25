@@ -27,6 +27,10 @@ use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::http_cache::{FetchCacheMode, next_fetch_request_id};
 use crate::js::web_std::{SerializedValue, deserialize_value, serialize_for_transfer};
 
+use super::xhr::{
+    WorkerPendingXhrEntry, finish_worker_xhr, install_worker_progress_event, install_worker_xhr,
+};
+
 pub(super) const MAX_WORKER_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_WORKER_LISTENERS: usize = 32;
 const MAX_WORKER_MESSAGES: usize = 256;
@@ -77,23 +81,25 @@ struct WorkerPendingPromiseEntry {
 }
 
 #[derive(Default)]
-struct WorkerPendingPromises {
+pub(super) struct WorkerPendingPromises {
     entries: Vec<WorkerPendingPromiseEntry>,
+    pub(super) xhrs: Vec<WorkerPendingXhrEntry>,
 }
 
 impl HostData for WorkerPendingPromises {
     fn as_any(&self) -> &dyn Any {
         self
     }
-
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
-
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         for entry in &self.entries {
             visitor(entry.resolve);
             visitor(entry.reject);
+        }
+        for entry in &self.xhrs {
+            visitor(JsValue::from_handle(entry.xhr));
         }
     }
 }
@@ -120,16 +126,16 @@ impl HostData for WorkerListenerList {
     }
 }
 
-struct WorkerEnv {
-    outbox: Rc<RefCell<WorkerOutbox>>,
-    base_url: Option<String>,
+pub(super) struct WorkerEnv {
+    pub(super) outbox: Rc<RefCell<WorkerOutbox>>,
+    pub(super) base_url: Option<String>,
     origin: Instant,
-    max_string_bytes: usize,
+    pub(super) max_string_bytes: usize,
     imports_used: Cell<usize>,
     import_bytes_used: Cell<usize>,
     scripts: Rc<HashMap<String, Arc<str>>>,
     listeners_holder: Handle,
-    fetches_holder: Handle,
+    pub(super) fetches_holder: Handle,
 }
 
 pub(super) fn is_callable(val: JsValue) -> bool {
@@ -213,6 +219,9 @@ pub(super) fn build_worker_realm(
     define_method(vm, console, "warn", Box::new(worker_console_noop))?;
     define_method(vm, console, "error", Box::new(worker_console_noop))?;
     vm.set_global("console", JsValue::from_handle(console));
+
+    install_worker_progress_event(vm, global)?;
+    install_worker_xhr(vm, global)?;
 
     Ok(realm)
 }
@@ -516,7 +525,13 @@ pub(super) fn worker_pending_fetch_ids(realm: &Realm) -> Vec<u64> {
         return Vec::new();
     };
     vm.host_data::<WorkerPendingPromises>(holder)
-        .map(|s| s.entries.iter().map(|e| e.request_id).collect())
+        .map(|s| {
+            s.entries
+                .iter()
+                .map(|e| e.request_id)
+                .chain(s.xhrs.iter().map(|x| x.request_id))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -530,6 +545,23 @@ pub(super) fn settle_worker_fetch(
     let Some(holder) = get_vm_data::<WorkerEnv>(vm).map(|env| env.fetches_holder) else {
         return;
     };
+    let xhr_handle = vm
+        .host_data_mut::<WorkerPendingPromises>(holder)
+        .and_then(|s| {
+            s.xhrs
+                .iter()
+                .position(|x| x.request_id == request_id)
+                .map(|idx| s.xhrs.remove(idx).xhr)
+        });
+    if let Some(xhr) = xhr_handle {
+        if let Err(err) = finish_worker_xhr(vm, xhr, &resp) {
+            push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+        }
+        if let Err(err) = vm.drain_microtasks() {
+            push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+        }
+        return;
+    }
     let entry = vm
         .host_data_mut::<WorkerPendingPromises>(holder)
         .and_then(|s| {
