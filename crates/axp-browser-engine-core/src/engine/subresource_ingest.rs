@@ -368,6 +368,30 @@ impl CoreRenderer {
         writes
     }
 
+    fn is_script_blocked_for_frame(
+        &self,
+        frame_id: u64,
+        url_opt: Option<&str>,
+        headers: &[(String, String)],
+        source: &str,
+    ) -> Option<bool> {
+        let frame = self.frames.get(&frame_id)?;
+        let is_module = match url_opt {
+            Some(raw_url) => {
+                let resolved = resolve_url_against_base(&frame.url, raw_url);
+                super::frame_state::is_module_script_url(&frame.dom, &frame.url, raw_url)
+                    || super::frame_state::is_module_script_url(&frame.dom, &frame.url, &resolved)
+                    || frame.module_script_urls.contains(&resolved)
+                    || (frame.pending_script_urls.contains(&resolved)
+                        && !is_tracked_script_url(frame, raw_url))
+            }
+            None => false,
+        };
+        Some(should_block_script_response(
+            &frame.url, url_opt, headers, source, is_module,
+        ))
+    }
+
     fn ingest_script_subresource(
         &mut self,
         completed: &CompletedSubresource,
@@ -390,6 +414,22 @@ impl CoreRenderer {
             return Vec::new();
         };
         let source = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        let Some(blocked) = self.is_script_blocked_for_frame(
+            frame_id,
+            url_opt.as_deref(),
+            &completed.headers,
+            source,
+        ) else {
+            return Vec::new();
+        };
+        if blocked {
+            return self.ingest_failed_script_subresource(
+                frame_id,
+                url_opt.as_deref(),
+                limits,
+                max_hints,
+            );
+        }
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
@@ -626,6 +666,96 @@ fn mark_script_slots_executed(
         }
     }
     (first_new.is_none(), first_new)
+}
+
+/// Apply Fetch ORB, `nosniff`, and ES module MIME checks before executing a script response.
+fn should_block_script_response(
+    doc_url: &str,
+    url_opt: Option<&str>,
+    headers: &[(String, String)],
+    body: &str,
+    is_module: bool,
+) -> bool {
+    let mime = extract_mime_essence(headers);
+    if is_module {
+        return match mime.as_deref() {
+            Some(essence) => !is_js_mime_essence(essence),
+            None => has_nosniff_header(headers),
+        };
+    }
+    let Some(raw_url) = url_opt else {
+        return false;
+    };
+    if !is_cross_origin(doc_url, raw_url) {
+        return false;
+    }
+    let Some(essence) = mime.as_deref() else {
+        return false;
+    };
+    let is_json =
+        essence == "application/json" || essence == "text/json" || essence.ends_with("+json");
+    let is_html = essence == "text/html";
+    let is_xml = essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml");
+    if !(is_json || is_html || is_xml) {
+        return false;
+    }
+    if has_nosniff_header(headers) {
+        return true;
+    }
+    let trimmed = body.trim_start();
+    if is_json && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return true;
+    }
+    (is_html || is_xml) && trimmed.starts_with('<')
+}
+
+fn is_cross_origin(doc_url: &str, script_url: &str) -> bool {
+    let resolved = resolve_url_against_base(doc_url, script_url);
+    let (Ok(doc), Ok(script)) = (Url::parse(doc_url), Url::parse(&resolved)) else {
+        return false;
+    };
+    (doc.scheme(), doc.host_str(), doc.port_or_known_default())
+        != (
+            script.scheme(),
+            script.host_str(),
+            script.port_or_known_default(),
+        )
+}
+
+fn extract_mime_essence(headers: &[(String, String)]) -> Option<String> {
+    let raw = headers
+        .iter()
+        .find_map(|(k, v)| k.eq_ignore_ascii_case("content-type").then_some(v.as_str()))?;
+    let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
+    (!essence.is_empty()).then_some(essence)
+}
+
+fn has_nosniff_header(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("x-content-type-options") && v.trim().eq_ignore_ascii_case("nosniff")
+    })
+}
+
+fn is_js_mime_essence(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/javascript"
+            | "application/javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+            | "application/x-javascript"
+            | "text/x-javascript"
+            | "application/x-ecmascript"
+            | "text/x-ecmascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+    )
 }
 
 /// Resolve `raw` against `base_url` if possible, falling back to `raw`.
@@ -1734,5 +1864,91 @@ document.body.appendChild(s);
             !body_text.contains("secret"),
             "expected display:none from waiting stylesheet to hide #hidden, got: {body_text:?}"
         );
+    }
+
+    #[test]
+    fn cross_origin_json_script_blocked_by_orb_fires_error_without_syntax_error() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="out">pending</div>
+            <script id="orb-target" src="https://api.other.test/data.json"></script>
+            <script>
+              document.getElementById("orb-target").addEventListener("error", function() {
+                document.getElementById("out").textContent = "blocked-error";
+              });
+              document.getElementById("orb-target").addEventListener("load", function() {
+                document.getElementById("out").textContent = "unexpected-load";
+              });
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "script",
+            "https://api.other.test/data.json",
+            "application/json; charset=utf-8",
+            r#"{"key": "value"}"#,
+        ));
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("blocked-error"));
+        assert!(
+            renderer
+                .last_script_error(frame_id)
+                .is_none_or(|e| !e.contains("SyntaxError")),
+            "ORB-blocked JSON script must not raise SyntaxError, got: {:?}",
+            renderer.last_script_error(frame_id)
+        );
+    }
+
+    #[test]
+    fn same_origin_and_js_mime_scripts_execute_normally() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="out">init</div>
+            <script src="https://app.example.test/same.js"></script>
+            <script src="https://cdn.other.test/cross.js"></script>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "script",
+            "https://app.example.test/same.js",
+            "application/json",
+            r#"document.getElementById("out").textContent = "same";"#,
+        ));
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            2,
+            frame_id,
+            "script",
+            "https://cdn.other.test/cross.js",
+            "text/javascript; charset=utf-8",
+            r#"document.getElementById("out").textContent += "|cross";"#,
+        ));
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("same|cross"));
     }
 }

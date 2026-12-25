@@ -128,6 +128,9 @@ impl FrameJsRealm {
                     let _ = crate::js::worker::resolve_pending_worker_fetches(vm)
                         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
                     drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+                    let _ = with_bridge(vm, |state| {
+                        state.advance_virtual_ms(advance_ms as f64);
+                    });
                     drain_due_timers(vm, advance_ms, Some(&watchdog))?;
                     let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
                         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
