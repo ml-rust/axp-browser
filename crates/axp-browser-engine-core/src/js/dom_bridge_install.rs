@@ -1,0 +1,305 @@
+//! Global `window`, `document`, and `console` installation for the `ecmar` DOM bridge.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ecmar::heap::{HeapObject, JsProxy};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
+
+use crate::js::crypto::install_crypto_api;
+use crate::js::dom_bridge_doc::build_document_object_for;
+use crate::js::dom_constructors::{
+    LifecycleListenerStore, install_dom_constructors, window_add_event_listener,
+    window_dispatch_event, window_remove_event_listener,
+};
+use crate::js::dom_extras::{install_console_extras, install_window_extras};
+use crate::js::ecmar_rt::{
+    alloc_object, arg_str, define_method, define_stateless_method, js_bool, js_num, js_undef,
+    range_error, set_prop, set_vm_data,
+};
+use crate::js::element::install_dom_prototypes;
+use crate::js::events::{ListenerStore, install_event_constructors};
+use crate::js::location::{
+    install_dom_parser_api, install_post_message_queue, window_post_message,
+};
+use crate::js::media_mse::install_blob_api;
+use crate::js::observer::{install_mutation_observer, install_resize_observer};
+use crate::js::shadow::install_custom_elements_api;
+use crate::js::web_apis::install_window_web_apis;
+use crate::js::web_std::install_web_std_apis;
+use crate::js::web_storage::install_web_storage;
+
+use super::dom_bridge::{BridgeData, DomBridgeState, with_bridge};
+
+const MAX_SCROLL_COORD: f32 = 1_000_000.0;
+
+/// Register `console`, `document`, and `window` globals on `vm`.
+pub(crate) fn install_dom_globals(
+    vm: &mut Vm,
+    state: Rc<RefCell<DomBridgeState>>,
+) -> EcmaResult<Handle> {
+    set_vm_data(vm, BridgeData::new(state));
+    set_vm_data(vm, ListenerStore::default());
+    set_vm_data(vm, LifecycleListenerStore::default());
+    let _ = crate::js::iframe::ensure_child_window_store_root(vm);
+    let _ = install_dom_prototypes(vm)?;
+    if let Some(node_proto) = crate::js::element::dom_prototypes(vm).map(|p| p.node_proto) {
+        define_stateless_method(
+            vm,
+            node_proto,
+            "getRootNode",
+            crate::js::dom_bridge_doc::node_get_root_node,
+        )?;
+    }
+
+    let console_obj = alloc_object(vm)?;
+    define_method(vm, console_obj, "log", Box::new(console_log))?;
+    install_console_extras(vm, console_obj)?;
+    vm.set_global("console", JsValue::from_handle(console_obj));
+    let document_obj = build_document_object_for(vm, None)?;
+    set_vm_data(
+        vm,
+        crate::js::dom_bridge_doc::MainDocumentHandle(document_obj),
+    );
+    let window_obj = vm
+        .get_global("globalThis")
+        .and_then(|v| v.as_handle())
+        .map_or_else(|| alloc_object(vm), Ok)?;
+    define_method(vm, window_obj, "scrollTo", Box::new(window_scroll_to))?;
+    define_stateless_method(
+        vm,
+        window_obj,
+        "addEventListener",
+        window_add_event_listener,
+    )?;
+    define_stateless_method(
+        vm,
+        window_obj,
+        "removeEventListener",
+        window_remove_event_listener,
+    )?;
+    define_stateless_method(vm, window_obj, "dispatchEvent", window_dispatch_event)?;
+    define_method(vm, window_obj, "postMessage", Box::new(window_post_message))?;
+    set_prop(vm, window_obj, "screenX", js_num(0.0))?;
+    set_prop(vm, window_obj, "screenY", js_num(0.0))?;
+    for (k, v) in [("document", document_obj), ("console", console_obj)] {
+        set_prop(vm, window_obj, k, JsValue::from_handle(v))?;
+    }
+
+    install_dom_constructors(vm, window_obj)?;
+    install_dom_parser_api(vm, window_obj)?;
+    install_post_message_queue(vm);
+    install_event_constructors(vm, window_obj)?;
+    install_window_web_apis(vm, window_obj)?;
+    install_web_std_apis(vm, window_obj)?;
+    install_blob_api(vm, window_obj)?;
+    install_web_storage(vm, window_obj)?;
+    install_crypto_api(vm, window_obj)?;
+    install_mutation_observer(vm, window_obj)?;
+    install_resize_observer(vm, window_obj)?;
+    install_custom_elements_api(vm, window_obj)?;
+    install_window_extras(vm, window_obj)?;
+    install_extended_web_apis(vm, window_obj, document_obj)?;
+    vm.set_global("globalThis", JsValue::from_handle(window_obj));
+    crate::js::iframe_globals::record_builtin_global_names(vm, window_obj)?;
+    let win_proxy = wrap_global_window_proxy(vm, window_obj)?;
+    let win_val = JsValue::from_handle(win_proxy);
+    let doc_val = JsValue::from_handle(document_obj);
+    let loc_val = vm.get_global("location").unwrap_or_else(js_undef);
+    crate::js::iframe_globals::record_parent_window_handles(vm, win_val, doc_val, loc_val);
+    install_window_global_bindings(vm, window_obj, win_val, doc_val)?;
+    crate::js::frame_promise::install_frame_promise_then_wrapper(vm)?;
+    #[cfg(feature = "site-replay")]
+    crate::js::replay_env::install_replay_env(vm, window_obj)?;
+    Ok(win_proxy)
+}
+
+/// Pinned handle to the agent's true root `window` object (unaffected by `with_child_frame_globals` swaps).
+#[derive(Clone, Copy)]
+pub(crate) struct RootWindowRef(pub(crate) Handle);
+
+fn install_window_global_bindings(
+    vm: &mut Vm,
+    window_obj: Handle,
+    win_val: JsValue,
+    doc_val: JsValue,
+) -> EcmaResult<()> {
+    set_vm_data(vm, RootWindowRef(window_obj));
+    for name in ["window", "parent", "top", "self", "globalThis", "frames"] {
+        set_prop(vm, window_obj, name, win_val)?;
+        vm.set_global(name, win_val);
+    }
+    set_prop(vm, window_obj, "opener", JsValue::null())?;
+    vm.set_global("opener", JsValue::null());
+    set_prop(vm, window_obj, "closed", js_bool(false))?;
+    vm.set_global("closed", js_bool(false));
+    crate::js::ecmar_rt::define_accessor(
+        vm,
+        window_obj,
+        "name",
+        Some(Box::new(|vm, _this, _args| {
+            let name = with_bridge(vm, |state| {
+                let fid = state
+                    .frame_tree
+                    .frame_id_for_doc(state.active_doc)
+                    .unwrap_or_else(|| state.frame_tree.root_frame_id());
+                state
+                    .frame_tree
+                    .node(fid)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_default()
+            })?;
+            crate::js::ecmar_rt::js_str(vm, &name)
+        })),
+        Some(Box::new(|vm, _this, args| {
+            let name = arg_str(vm, args, 0);
+            with_bridge(vm, |state| {
+                let fid = state
+                    .frame_tree
+                    .frame_id_for_doc(state.active_doc)
+                    .unwrap_or_else(|| state.frame_tree.root_frame_id());
+                state.frame_tree.set_name(fid, &name);
+            })?;
+            Ok(js_undef())
+        })),
+    )?;
+    for name in ["close", "focus", "blur"] {
+        let f = vm.alloc_stateless_method(crate::js::cross_origin::cross_origin_noop_fn)?;
+        set_prop(vm, window_obj, name, f)?;
+        vm.set_global(name, f);
+    }
+    vm.set_global("document", doc_val);
+    vm.register_host_fn(
+        "scrollTo",
+        Box::new(|vm, args| window_scroll_to(vm, js_undef(), args)),
+    )?;
+    for (name, func) in [
+        (
+            "addEventListener",
+            (|vm, _, a| window_add_event_listener(vm, js_undef(), a))
+                as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+        ),
+        ("removeEventListener", |vm, _, a| {
+            window_remove_event_listener(vm, js_undef(), a)
+        }),
+        ("dispatchEvent", |vm, _, a| {
+            window_dispatch_event(vm, js_undef(), a)
+        }),
+    ] {
+        let f = vm.alloc_stateless_method(func)?;
+        vm.set_global(name, f);
+    }
+    vm.register_host_fn(
+        "postMessage",
+        Box::new(|vm, args| window_post_message(vm, js_undef(), args)),
+    )
+}
+
+fn install_extended_web_apis(vm: &mut Vm, win: Handle, doc: Handle) -> EcmaResult<()> {
+    if let Some(p) = crate::js::element::dom_prototypes(vm).map(|p| p.html_element_proto) {
+        crate::js::focus_forms::install_section5_apis(vm, win, doc, p)?;
+        crate::js::cssom_sheet::install_cssom_and_geometry_apis(vm, win, doc, p)?;
+    }
+    crate::js::streams::install_streams_apis(vm, win)?;
+    crate::js::css_api::install_css_api(vm, win)?;
+    crate::js::web_modern::install_modern_web_apis(vm, win, doc)?;
+    crate::js::webaudio::install_webaudio_apis(vm, win)
+}
+
+pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaResult<Handle> {
+    let handler = alloc_object(vm)?;
+    define_method(
+        vm,
+        handler,
+        "get",
+        Box::new(|vm, _this, args| {
+            let target = args.first().copied().unwrap_or_else(js_undef);
+            let key = arg_str(vm, args, 1);
+            if key == "length" {
+                let count = crate::js::cross_origin::connected_iframe_count(vm, None)?;
+                return Ok(crate::js::ecmar_rt::js_num(count as f64));
+            }
+            if !key.is_empty()
+                && key.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(idx) = key.parse::<usize>()
+            {
+                return crate::js::cross_origin::connected_iframe_window_at(vm, None, idx);
+            }
+            let val = vm.get_property(target, &key)?;
+            if !val.is_undefined() {
+                return Ok(val);
+            }
+            Ok(vm.get_global(&key).unwrap_or_else(js_undef))
+        }),
+    )?;
+    define_method(
+        vm,
+        handler,
+        "set",
+        Box::new(|vm, _this, args| {
+            let target = args.first().copied().unwrap_or_else(js_undef);
+            let key = arg_str(vm, args, 1);
+            let val = args.get(2).copied().unwrap_or_else(js_undef);
+            vm.set_property(target, &key, val)?;
+            if key != "location" && !key.starts_with("__axp_") {
+                vm.set_global(key, val);
+            }
+            Ok(js_bool(true))
+        }),
+    )?;
+    define_method(
+        vm,
+        handler,
+        "has",
+        Box::new(|vm, _this, args| {
+            let target = args.first().copied().unwrap_or_else(js_undef);
+            let key = arg_str(vm, args, 1);
+            if !vm.get_property(target, &key)?.is_undefined() {
+                return Ok(js_bool(true));
+            }
+            Ok(js_bool(vm.get_global(&key).is_some()))
+        }),
+    )?;
+    vm.heap.alloc(HeapObject::Proxy(JsProxy {
+        target: JsValue::from_handle(window_obj),
+        handler: JsValue::from_handle(handler),
+        revoked: false,
+        callable: false,
+    }))
+}
+
+fn console_log(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let (mut parts, mut total) = (Vec::with_capacity(args.len()), 0usize);
+    for arg in args {
+        let part = vm.format_value(*arg);
+        total = total.saturating_add(part.len()).saturating_add(1);
+        if total > max_bytes {
+            return Err(range_error(&format!(
+                "console.log message exceeded maximum length of {max_bytes} bytes"
+            )));
+        }
+        parts.push(part);
+    }
+    let line = parts.join(" ");
+    with_bridge(vm, |state| {
+        if state.console_logs.len() < state.limits.max_console_logs {
+            state.console_logs.push(line);
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn window_scroll_to(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let clamp = |idx: usize| {
+        let raw = args.get(idx).copied().map_or(0.0, |v| vm.to_number(v));
+        if raw.is_finite() {
+            (raw as f32).clamp(0.0, MAX_SCROLL_COORD)
+        } else {
+            0.0
+        }
+    };
+    let (x, y) = (clamp(0), clamp(1));
+    with_bridge(vm, |state| state.scroll_to = Some((x, y)))?;
+    Ok(JsValue::undefined())
+}

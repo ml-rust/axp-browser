@@ -9,7 +9,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::{Host, Url};
 
-use crate::client::DEFAULT_USER_AGENT;
+use crate::client_types::DEFAULT_USER_AGENT;
 use crate::content_encoding::DEFAULT_ACCEPT_ENCODING;
 use crate::error::NetError;
 

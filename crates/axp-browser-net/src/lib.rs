@@ -15,6 +15,7 @@ mod client_privacy;
 mod client_proxy;
 mod client_stream;
 mod client_tls;
+mod client_types;
 mod content_encoding;
 mod cookies;
 mod cors;
@@ -46,10 +47,9 @@ pub use byte_range::{
     ByteRangeSpec, ContentRange, format_if_range_header, has_range_header, is_partial_content,
     parse_response_content_range,
 };
-pub use client::{
-    DEFAULT_USER_AGENT, NetworkClient, NetworkClientConfig, NetworkRequest, NetworkResponse,
-};
+pub use client::NetworkClient;
 pub use client_stream::StreamingResponse;
+pub use client_types::{DEFAULT_USER_AGENT, NetworkClientConfig, NetworkRequest, NetworkResponse};
 pub use content_encoding::{
     ContentEncoding, DEFAULT_ACCEPT_ENCODING, decode_response_headers_and_body, decompress_body,
     parse_content_encoding,

@@ -4,9 +4,8 @@ use std::any::Any;
 
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
-use super::element_select::{
-    element_get_options, element_get_selected_index, element_set_selected_index, get_bool_attr,
-    set_bool_attr,
+pub(crate) use super::element_proto::{
+    STANDARD_EVENT_HANDLER_PROPS, dom_prototypes, install_dom_prototypes,
 };
 use crate::css::selector_list_matches;
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
@@ -15,33 +14,21 @@ use crate::js::dom_bridge::{
     DomBridgeState, cache_element_wrapper, check_string_limit, get_cached_element_wrapper,
     with_bridge,
 };
-use crate::js::dom_extras::{attach_extra_element_apis, attach_extra_node_apis, node_normalize};
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
-use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object_with_proto, arg_bool, arg_str, define_accessor,
-    define_stateless_accessor, define_stateless_method, get_this_data, get_vm_data, js_bool,
-    js_str, pin_internal_gc_root, set_prop, set_vm_data, throw_dom_exception, type_error,
+    alloc_array, alloc_object_with_proto, arg_bool, arg_str, get_this_data, js_bool, js_str,
+    throw_dom_exception, type_error,
 };
-use crate::js::events::{
-    dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
-    element_get_content_editable, element_is_content_editable, element_remove_event_listener,
-    element_set_content_editable,
-};
+use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::{
     attach_iframe_accessors, is_iframe_tag, with_doc_dom, with_target_dom, with_target_dom_mut,
 };
 use crate::js::media_api::{attach_media_element_api, is_media_tag};
 use crate::js::observer::{
-    element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
-    element_get_tag_name, element_set_id, element_submit, has_active_attribute_observer,
-    has_active_child_list_observer, record_attribute_mutation, record_child_list_mutation,
+    has_active_attribute_observer, has_active_child_list_observer, record_attribute_mutation,
+    record_child_list_mutation,
 };
-use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
-use crate::js::web_apis::{
-    arg_str_cow, element_get_class_list, element_remove_attribute, parse_selector_cached,
-};
-use crate::js::web_std::element_get_context;
+use crate::js::web_apis::{arg_str_cow, parse_selector_cached};
 
 const MAX_PARENT_HOPS: usize = 512;
 
@@ -61,193 +48,6 @@ impl HostData for ElementHandle {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
-}
-
-/// Shared DOM prototype hierarchy (`EventTarget -> Node -> Element -> HTMLElement`).
-///
-/// Every handle is rooted in `vm.globals` so mark-sweep GC never reclaims it.
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-pub(crate) struct DomPrototypes {
-    pub(crate) event_target_ctor: Handle,
-    pub(crate) node_ctor: Handle,
-    pub(crate) element_ctor: Handle,
-    pub(crate) html_element_ctor: Handle,
-    pub(crate) event_target_proto: Handle,
-    pub(crate) node_proto: Handle,
-    pub(crate) element_proto: Handle,
-    pub(crate) html_element_proto: Handle,
-}
-
-/// Return the shared DOM prototype chain installed on `vm`.
-#[must_use]
-pub(crate) fn dom_prototypes(vm: &Vm) -> Option<DomPrototypes> {
-    get_vm_data::<DomPrototypes>(vm).copied()
-}
-
-/// Allocate and populate the shared `EventTarget -> Node -> Element -> HTMLElement`
-/// prototype chain on `vm`.
-pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
-    use crate::js::dom_constructors::{event_target_ctor, html_element_ctor, illegal_dom_ctor};
-    let (event_target_ctor, event_target_proto) =
-        vm.create_constructor(Box::new(event_target_ctor))?;
-    let (node_ctor, node_proto) = vm.create_constructor(Box::new(illegal_dom_ctor))?;
-    let (element_ctor, element_proto) = vm.create_constructor(Box::new(illegal_dom_ctor))?;
-    let (html_element_ctor, html_element_proto) =
-        vm.create_constructor(Box::new(html_element_ctor))?;
-    for (child, parent) in [
-        (node_proto, event_target_proto),
-        (element_proto, node_proto),
-        (html_element_proto, element_proto),
-    ] {
-        if let Some(mut obj) = vm.heap.obj_mut(child) {
-            obj.set_proto(Some(parent));
-        }
-    }
-    for proto in [
-        event_target_proto,
-        node_proto,
-        element_proto,
-        html_element_proto,
-    ] {
-        pin_internal_gc_root(vm, proto);
-    }
-    type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    for (name, f) in [
-        ("addEventListener", element_add_event_listener as MethodFn),
-        ("removeEventListener", element_remove_event_listener),
-        ("dispatchEvent", element_dispatch_event),
-    ] {
-        define_stateless_method(vm, event_target_proto, name, f)?;
-    }
-    for (name, f) in [
-        ("appendChild", element_append_child as MethodFn),
-        ("insertBefore", element_insert_before_impl),
-        ("hasChildNodes", crate::js::dom_extras::node_has_child_nodes),
-        ("normalize", node_normalize),
-    ] {
-        define_stateless_method(vm, node_proto, name, f)?;
-    }
-    define_stateless_accessor(
-        vm,
-        node_proto,
-        "parentNode",
-        Some(element_get_parent_node),
-        None,
-    )?;
-    define_stateless_accessor(
-        vm,
-        node_proto,
-        "textContent",
-        Some(element_get_text),
-        Some(element_set_text),
-    )?;
-    define_stateless_accessor(
-        vm,
-        html_element_proto,
-        "innerText",
-        Some(element_get_inner_text),
-        Some(element_set_inner_text),
-    )?;
-    attach_extra_node_apis(vm, node_proto)?;
-    attach_element_proto_methods(vm, element_proto)?;
-    attach_element_proto_accessors(vm, element_proto)?;
-    attach_extra_element_apis(vm, element_proto)?;
-    for name in STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
-        set_prop(vm, html_element_proto, name, JsValue::null())?;
-    }
-    let protos = DomPrototypes {
-        event_target_ctor,
-        node_ctor,
-        element_ctor,
-        html_element_ctor,
-        event_target_proto,
-        node_proto,
-        element_proto,
-        html_element_proto,
-    };
-    set_vm_data(vm, protos);
-    Ok(protos)
-}
-
-pub(crate) const STANDARD_EVENT_HANDLER_PROPS: &str = "\
-    onclick ondblclick onmousedown onmouseup onmousemove onmouseover onmouseout \
-    onmouseenter onmouseleave onkeydown onkeyup onkeypress oninput onchange onsubmit \
-    onreset onfocus onblur onfocusin onfocusout onscroll onwheel onload onerror onresize \
-    oncontextmenu onpointerdown onpointerup onpointermove ontouchstart ontouchmove \
-    ontouchend onanimationend ontransitionend onhashchange onpopstate onselectionchange \
-    oncopy oncut onpaste";
-
-fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: &[(&str, MethodFn)] = &[
-        ("getAttribute", element_get_attribute),
-        ("getAttributeNames", element_get_attribute_names),
-        ("hasAttributes", element_has_attributes),
-        ("setAttribute", element_set_attribute),
-        ("removeAttribute", element_remove_attribute),
-        ("toggleAttribute", element_toggle_attribute),
-        ("getText", element_get_text),
-        ("setText", element_set_text),
-        ("getValue", element_get_value),
-        ("setValue", element_set_value),
-        ("isDisabled", element_is_disabled),
-        ("setDisabled", element_set_disabled),
-        ("remove", element_remove),
-        ("click", element_click),
-        ("submit", element_submit),
-        ("attachShadow", element_attach_shadow),
-        ("getContext", element_get_context),
-        ("matches", element_matches),
-        ("closest", element_closest),
-    ];
-    for &(name, func) in methods {
-        define_stateless_method(vm, proto, name, func)?;
-    }
-    Ok(())
-}
-
-fn attach_element_proto_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    type AccFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let accessors: &[(&str, AccFn, Option<AccFn>)] = &[
-        ("value", element_get_value, Some(element_set_value)),
-        ("disabled", element_is_disabled, Some(element_set_disabled)),
-        ("classList", element_get_class_list, None),
-        ("children", element_get_children, None),
-        ("firstElementChild", element_get_first_element_child, None),
-        ("tagName", element_get_tag_name, None),
-        ("id", element_get_id, Some(element_set_id)),
-        ("shadowRoot", element_get_shadow_root, None),
-        (
-            "contentEditable",
-            element_get_content_editable,
-            Some(element_set_content_editable),
-        ),
-        ("isContentEditable", element_is_content_editable, None),
-        ("options", element_get_options, None),
-        (
-            "selectedIndex",
-            element_get_selected_index,
-            Some(element_set_selected_index),
-        ),
-    ];
-    for &(name, get, set) in accessors {
-        define_stateless_accessor(vm, proto, name, Some(get), set)?;
-    }
-    for (name, tag, attr) in [
-        ("multiple", "select", "multiple"),
-        ("selected", "option", "selected"),
-        ("defaultSelected", "option", "selected"),
-    ] {
-        define_accessor(
-            vm,
-            proto,
-            name,
-            Some(Box::new(move |vm, t, _| get_bool_attr(vm, t, tag, attr))),
-            Some(Box::new(move |vm, t, a| set_bool_attr(vm, t, a, tag, attr))),
-        )?;
-    }
-    Ok(())
 }
 
 /// Construct or reuse a cached JS element wrapper backed by [`ElementHandle`] data.
@@ -470,7 +270,11 @@ pub(crate) fn collect_subtree_handles(dom: &SlabDom, root: u32) -> Vec<(u32, u32
     nodes
 }
 
-fn element_get_attribute_names(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_get_attribute_names(
+    vm: &mut Vm,
+    this: JsValue,
+    _: &[JsValue],
+) -> EcmaResult<JsValue> {
     let names = with_live_node(vm, this, |_, _, n| {
         n.attrs.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()
     })?;
@@ -481,7 +285,11 @@ fn element_get_attribute_names(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> Ecm
     Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
-fn element_has_attributes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_has_attributes(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let Some(h) = read_element_handle(vm, this) else {
         return Ok(js_bool(false));
     };
@@ -492,13 +300,21 @@ fn element_has_attributes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     Ok(js_bool(has))
 }
 
-fn element_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_get_attribute(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let name = arg_str_cow(vm, args, 0);
     with_live_node(vm, this, |_, _, n| n.attr(&name).map(str::to_owned))?
         .map_or_else(|| Ok(JsValue::null()), |v| js_str(vm, &v))
 }
 
-fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_attribute(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let changed = {
         let (name, value) = (arg_str_cow(vm, args, 0), arg_str_cow(vm, args, 1));
         let h = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
@@ -547,7 +363,11 @@ pub(super) fn set_presence_attr(node: &mut NodeSlot, attr: &str, on: bool) -> bo
     }
 }
 
-fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_toggle_attribute(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let name = arg_str(vm, args, 0);
     let force = args
         .get(1)
@@ -575,17 +395,29 @@ fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     Ok(js_bool(present))
 }
 
-fn element_get_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_get_text(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let text = with_live_node(vm, this, |dom, h, _| dom.text_content(h.slot))?;
     js_str(vm, &text)
 }
 
-fn element_get_inner_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_get_inner_text(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let text = with_live_node(vm, this, |dom, h, _| dom.inner_text(h.slot))?;
     js_str(vm, &text)
 }
 
-fn element_set_inner_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_inner_text(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let text = arg_str(vm, args, 0);
     let (handle, has_frames) =
         with_live_node_mut(vm, this, |_, _, limits, has_frames, handle| {
@@ -626,7 +458,11 @@ fn element_set_inner_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(JsValue::undefined())
 }
 
-fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_text(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let text = arg_str(vm, args, 0);
     let (handle, has_frames) =
         with_live_node_mut(vm, this, |_, _, limits, has_frames, handle| {
@@ -646,7 +482,11 @@ fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     Ok(JsValue::undefined())
 }
 
-fn element_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_get_value(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let val = with_live_node(vm, this, |_, _, n| {
         n.value
             .as_deref()
@@ -657,7 +497,11 @@ fn element_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     js_str(vm, &val)
 }
 
-fn element_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_value(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let value = arg_str(vm, args, 0);
     with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
         check_string_limit(&value, limits.max_string_bytes, "value")?;
@@ -669,11 +513,19 @@ fn element_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     Ok(JsValue::undefined())
 }
 
-fn element_is_disabled(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_is_disabled(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     Ok(js_bool(with_live_node(vm, this, |_, _, n| n.disabled)?))
 }
 
-fn element_set_disabled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_disabled(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let disabled = arg_bool(vm, args, 0);
     with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
         if dom.get(handle.slot).is_some_and(|n| n.disabled != disabled)
@@ -723,7 +575,7 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     Ok(JsValue::undefined())
 }
 
-fn element_click(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_click(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (handle, onclick_src) = with_live_node(vm, this, |_, handle, node| {
         let src = node
             .attr("onclick")
@@ -745,14 +597,14 @@ fn parse_element_selector(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<crate::cs
         .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))
 }
 
-fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let list = parse_element_selector(vm, args)?;
     Ok(js_bool(with_live_node(vm, this, |dom, h, _| {
         selector_list_matches(dom, h.slot, &list)
     })?))
 }
 
-fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let list = parse_element_selector(vm, args)?;
     let found = with_live_node(vm, this, |dom, handle, _node| {
         let (mut cur, mut hops) = (handle.slot, 0usize);
