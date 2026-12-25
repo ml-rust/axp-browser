@@ -20,9 +20,13 @@ use crate::js::webrtc_sdp::{
     MAX_DATA_CHANNELS_PER_PEER, MAX_ICE_CANDIDATES_PER_PEER, MAX_LABEL_BYTES, MAX_PEER_CONNECTIONS,
     RtcHandlers, RtcProtos, build_ice_candidate, build_session_desc, define_ro_prop,
     generate_fingerprint, generate_host_candidate, generate_ice_pwd, generate_ice_ufrag,
-    generate_sdp, ice_candidate_ctor, ice_candidate_to_json, make_event, make_session_id,
-    parse_sdp, read_ice_candidate_init, read_sdp_init, reject_dom, session_desc_ctor,
-    session_desc_to_json, validate_ice_candidate,
+    generate_sdp_with_tracks, ice_candidate_ctor, ice_candidate_to_json, make_event,
+    make_session_id, parse_sdp, read_ice_candidate_init, read_sdp_init, reject_dom,
+    session_desc_ctor, session_desc_to_json, validate_ice_candidate,
+};
+use crate::js::webrtc_tracks::{
+    collect_local_sdp_tracks, deliver_remote_tracks, pc_add_track, pc_get_receivers,
+    pc_get_senders, pc_remove_track,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -102,13 +106,17 @@ pub(super) struct RtcPeerData {
     remote_desc: Option<(String, String)>,
     remote_session_id: Option<String>,
     paired_peer_id: Option<u64>,
-    signaling_state: String,
+    pub(super) signaling_state: String,
     ice_connection_state: String,
     connection_state: String,
     ice_gathering_state: String,
     ice_candidates: Vec<(String, Option<String>, Option<i64>)>,
     pub(super) local_channel_uids: Vec<u64>,
     pub(super) remote_channel_uids: Vec<u64>,
+    pub(super) senders: Vec<Handle>,
+    pub(super) receivers: Vec<Handle>,
+    pub(super) next_ssrc: u32,
+    pub(super) next_track_mid: usize,
     next_channel_id: u16,
     handlers: RtcHandlers,
 }
@@ -122,6 +130,12 @@ impl HostData for RtcPeerData {
     }
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         self.handlers.trace(visitor);
+        for &h in &self.senders {
+            visitor(JsValue::from_handle(h));
+        }
+        for &h in &self.receivers {
+            visitor(JsValue::from_handle(h));
+        }
     }
 }
 
@@ -255,6 +269,7 @@ fn install_peer_connection_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     for prop in [
         "onicecandidate",
         "ondatachannel",
+        "ontrack",
         "onconnectionstatechange",
         "onsignalingstatechange",
         "oniceconnectionstatechange",
@@ -281,6 +296,10 @@ fn install_peer_connection_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_method(vm, proto, "setRemoteDescription", pc_set_remote_desc)?;
     define_stateless_method(vm, proto, "addIceCandidate", pc_add_ice_candidate)?;
     define_stateless_method(vm, proto, "createDataChannel", pc_create_data_channel)?;
+    define_stateless_method(vm, proto, "addTrack", pc_add_track)?;
+    define_stateless_method(vm, proto, "removeTrack", pc_remove_track)?;
+    define_stateless_method(vm, proto, "getSenders", pc_get_senders)?;
+    define_stateless_method(vm, proto, "getReceivers", pc_get_receivers)?;
     define_stateless_method(vm, proto, "close", pc_close)?;
     define_stateless_method(vm, proto, "addEventListener", pc_add_listener)?;
     define_stateless_method(vm, proto, "removeEventListener", pc_remove_listener)?;
@@ -318,6 +337,10 @@ fn peer_connection_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             ice_candidates: Vec::new(),
             local_channel_uids: Vec::new(),
             remote_channel_uids: Vec::new(),
+            senders: Vec::new(),
+            receivers: Vec::new(),
+            next_ssrc: 1000 + (id as u32) * 100,
+            next_track_mid: 1,
             next_channel_id: 0,
             handlers: RtcHandlers::default(),
         }),
@@ -327,25 +350,33 @@ fn peer_connection_ctor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 }
 
 fn pc_create_offer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(peer) = get_this_data::<RtcPeerData>(vm, this) else {
+    let Some(peer_h) = this.as_handle() else {
+        return Err(type_error("Invalid RTCPeerConnection receiver"));
+    };
+    let Some(peer) = vm.host_data::<RtcPeerData>(peer_h) else {
         return Err(type_error("Invalid RTCPeerConnection receiver"));
     };
     if peer.signaling_state == "closed" {
         return reject_dom(vm, "InvalidStateError", "RTCPeerConnection is closed");
     }
-    let sdp = generate_sdp(
+    let tracks = collect_local_sdp_tracks(vm, peer_h);
+    let sdp = generate_sdp_with_tracks(
         &peer.session_id,
         &peer.ice_ufrag,
         &peer.ice_pwd,
         &peer.fingerprint,
         "actpass",
+        &tracks,
     );
     let desc = build_session_desc(vm, "offer", &sdp)?;
     make_resolved_promise(vm, desc)
 }
 
 fn pc_create_answer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(peer) = get_this_data::<RtcPeerData>(vm, this) else {
+    let Some(peer_h) = this.as_handle() else {
+        return Err(type_error("Invalid RTCPeerConnection receiver"));
+    };
+    let Some(peer) = vm.host_data::<RtcPeerData>(peer_h) else {
         return Err(type_error("Invalid RTCPeerConnection receiver"));
     };
     if peer.signaling_state == "closed" {
@@ -362,12 +393,14 @@ fn pc_create_answer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
         .remote_session_id
         .as_deref()
         .unwrap_or(&peer.session_id);
-    let sdp = generate_sdp(
+    let tracks = collect_local_sdp_tracks(vm, peer_h);
+    let sdp = generate_sdp_with_tracks(
         sid,
         &peer.ice_ufrag,
         &peer.ice_pwd,
         &peer.fingerprint,
         "active",
+        &tracks,
     );
     let desc = build_session_desc(vm, "answer", &sdp)?;
     make_resolved_promise(vm, desc)
@@ -482,6 +515,8 @@ fn try_pair_peers(vm: &mut Vm, offerer_id: u64, offerer_h: Handle, sid: &str) ->
     }
     pair_queued_channels(vm, offerer_h, answerer_h)?;
     pair_queued_channels(vm, answerer_h, offerer_h)?;
+    deliver_remote_tracks(vm, offerer_h, answerer_h)?;
+    deliver_remote_tracks(vm, answerer_h, offerer_h)?;
     Ok(())
 }
 
@@ -658,6 +693,7 @@ mod tests {
             .vm_mut()
             .set_global("window", JsValue::from_handle(window));
         install_webrtc_api(realm.vm_mut(), window).unwrap();
+        crate::js::webrtc_tracks::install_media_stream_api(realm.vm_mut(), window).unwrap();
         realm
     }
 
@@ -731,6 +767,59 @@ mod tests {
         assert!(out.contains("pc2:ping"), "{out}");
         assert!(out.contains("pc1:pong"), "{out}");
         assert!(out.contains("pc1:bin:7,8,9"), "{out}");
+    }
+
+    #[test]
+    fn add_track_emits_video_sdp_and_fires_remote_ontrack() {
+        let mut realm = setup_realm();
+        realm
+            .eval(
+                r#"
+                var trackOut = "";
+                const pc1 = new RTCPeerConnection();
+                const pc2 = new RTCPeerConnection();
+                const vTrack = new MediaStreamTrack({ kind: "video", label: "cam" });
+                const aTrack = new MediaStreamTrack({ kind: "audio", label: "mic" });
+                const stream = new MediaStream([vTrack, aTrack]);
+                const senderV = pc1.addTrack(vTrack, stream);
+                const senderA = pc1.addTrack(aTrack, stream);
+                const received = [];
+                pc2.ontrack = (e) => {
+                    received.push(e.track.kind + ":" + e.track.label + ":" + e.streams.length + ":" + (e.receiver.track === e.track) + ":" + e.streams[0].getTracks().length);
+                };
+                (async () => {
+                    const offer = await pc1.createOffer();
+                    await pc1.setLocalDescription(offer);
+                    await pc2.setRemoteDescription(offer);
+                    const answer = await pc2.createAnswer();
+                    await pc2.setLocalDescription(answer);
+                    await pc1.setRemoteDescription(answer);
+                    const hasVideo = offer.sdp.includes("m=video");
+                    const hasAudio = offer.sdp.includes("m=audio");
+                    const sendersCount = pc1.getSenders().length;
+                    const receiversCount = pc2.getReceivers().length;
+                    const activeBeforeStop = stream.active;
+                    vTrack.stop();
+                    aTrack.stop();
+                    const activeAfterStop = stream.active;
+                    const cloned = vTrack.clone();
+                    pc1.removeTrack(senderV);
+                    trackOut = [
+                        hasVideo, hasAudio, sendersCount, receiversCount,
+                        senderA.track === aTrack, senderV.track === null,
+                        activeBeforeStop, activeAfterStop, cloned.kind,
+                        received.join("|"),
+                    ].join(",");
+                })();
+                "#,
+            )
+            .unwrap();
+        realm.drain_microtasks().unwrap();
+        let val = realm.eval("trackOut").unwrap();
+        assert_eq!(
+            realm.format_value(val),
+            "true,true,2,2,true,true,true,false,video,video:cam:1:true:1|audio:mic:1:true:2"
+        );
     }
 
     #[test]

@@ -26,7 +26,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Multi-backend encrypted sync supporting local, WebDAV, self-hosted HTTP, and LAN pairing with OS keyring token storage.
 - Full 40/40 headless and cross-mode graphical parity verification across all shipped AXP capabilities.
 - Expanded web platform APIs: `Canvas2D` (`toDataURL`, `toBlob`, `createImageData`, and canvas-to-canvas `drawImage`), expanded Web Worker globals and async scripts, `contenteditable` `execCommand` and `Selection` editing, origin-partitioned Cache API, `navigator.serviceWorker` registration, `FileList`/`DragEvent`, and WebAuthn validation.
-- Media and real-time communications: WebAudio `OfflineAudioContext` DSP synthesis, WAV/MP4 container metadata probing for MediaSource and media elements, and WebRTC `RTCPeerConnection` / `RTCDataChannel`.
+- Media and real-time communications: WebAudio `OfflineAudioContext` DSP synthesis, WAV/MP4 container metadata probing for MediaSource and media elements, hardware-accelerated video decode backend selection with software fallback, YUV420p/NV12-to-RGBA8 frame conversion, W3C ClearKey JWK license validation with `keyStatuses` and AES-128-CTR CENC decryption, `HTMLMediaElement.srcObject`, and live UDP/ICE/DTLS/SRTP/SCTP WebRTC sessions with audio and video media tracks, `MediaStream`, `MediaStreamTrack`, `RTCPeerConnection.addTrack` / `ontrack`, and multi-track SDP negotiation.
+- Pure-Rust OpenType `GDEF`/`GSUB`/`GPOS` shaping covering ligatures, Arabic positional forms, Devanagari/Indic features, pair kerning, and mark-to-base/mark-to-ligature/mark-to-mark anchor positioning wired through layout and raster.
 - Cross-OS IPC transport and macOS/Windows CI compilation coverage for core crates and the desktop binary.
 
 ### Changed

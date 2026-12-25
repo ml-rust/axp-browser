@@ -18,6 +18,9 @@ mod js;
 mod layout;
 mod line_break;
 mod multipart;
+mod opentype_gpos;
+mod opentype_gsub;
+mod opentype_shaper;
 mod pdf_viewer;
 mod project;
 mod project_budget;
@@ -93,6 +96,7 @@ pub use line_break::{BreakOpportunity, WhiteSpaceMode, find_line_breaks, wrap_wi
 pub use multipart::{
     MultipartPart, MultipartPayload, encode_multipart, escape_header_param, generate_boundary,
 };
+pub use opentype_shaper::{PositionedGlyph, shape_run_opentype};
 pub use pdf_viewer::{
     MAX_PDF_BYTES, MAX_PDF_PAGES, PdfDocumentSummary, PdfPageSummary, is_pdf_bytes,
     parse_pdf_document, render_pdf_viewer_html,

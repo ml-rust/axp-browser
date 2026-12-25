@@ -5,9 +5,10 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Instant;
 
+pub use rtcr::MediaTrackKind;
 use rtcr::{
-    CandidateType, EncodedMediaPacket, IceCandidate, IceRole, IncomingPacket, MediaTrackKind,
-    PacketRoute, RtcOutput, RtcSession, SRTP_MASTER_KEY_LEN, SRTP_MASTER_SALT_LEN, SessionConfig,
+    CandidateType, EncodedMediaPacket, IceCandidate, IceRole, IncomingPacket, PacketRoute,
+    RtcOutput, RtcSession, SRTP_MASTER_KEY_LEN, SRTP_MASTER_SALT_LEN, SessionConfig,
     SessionDescription, SessionState,
 };
 
@@ -114,12 +115,15 @@ struct WebRtcInner {
     session: RtcSession,
     local_sdp: String,
     video_ssrc: u32,
-    next_seq: u16,
-    next_timestamp: u32,
+    audio_ssrc: u32,
+    next_video_seq: u16,
+    next_video_timestamp: u32,
+    next_audio_seq: u16,
+    next_audio_timestamp: u32,
     closed: bool,
     negotiated: Option<StreamNegotiation>,
     outbound_datagrams: VecDeque<WebRtcDatagram>,
-    received_frames: VecDeque<Vec<u8>>,
+    received_media: VecDeque<(MediaTrackKind, Vec<u8>)>,
     received_inputs: VecDeque<ViewerInputEvent>,
     control_messages: VecDeque<String>,
 }
@@ -156,14 +160,26 @@ impl WebRtcStreamTransport {
         let mut sdp = SessionDescription::new(session_id);
         sdp.ice_ufrag = Some(ice_ufrag);
         sdp.ice_pwd = Some(ice_pwd);
-        let mut media = rtcr::MediaDescription::new(
+        let mut video_media = rtcr::MediaDescription::new(
             rtcr::MediaKind::Video,
             local_addr.port(),
             "UDP/TLS/RTP/SAVPF",
         );
-        media.formats.push(DEFAULT_VIDEO_PAYLOAD_TYPE.to_string());
-        media.candidates.push(candidate);
-        sdp.media.push(media);
+        video_media
+            .formats
+            .push(DEFAULT_VIDEO_PAYLOAD_TYPE.to_string());
+        video_media.candidates.push(candidate.clone());
+        sdp.media.push(video_media);
+        let mut audio_media = rtcr::MediaDescription::new(
+            rtcr::MediaKind::Audio,
+            local_addr.port(),
+            "UDP/TLS/RTP/SAVPF",
+        );
+        audio_media
+            .formats
+            .push(DEFAULT_AUDIO_PAYLOAD_TYPE.to_string());
+        audio_media.candidates.push(candidate);
+        sdp.media.push(audio_media);
         let local_sdp = sdp.to_sdp_string();
 
         Self {
@@ -171,16 +187,29 @@ impl WebRtcStreamTransport {
                 session,
                 local_sdp,
                 video_ssrc,
-                next_seq: 0,
-                next_timestamp: 0,
+                audio_ssrc: video_ssrc.wrapping_add(1),
+                next_video_seq: 0,
+                next_video_timestamp: 0,
+                next_audio_seq: 0,
+                next_audio_timestamp: 0,
                 closed: false,
                 negotiated: None,
                 outbound_datagrams: VecDeque::new(),
-                received_frames: VecDeque::new(),
+                received_media: VecDeque::new(),
                 received_inputs: VecDeque::new(),
                 control_messages: VecDeque::new(),
             }),
         }
+    }
+
+    /// Override the RTP SSRC used for outbound audio packets.
+    pub fn set_audio_ssrc(&self, ssrc: u32) -> Result<(), PresentError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PresentError::Io("webrtc lock poisoned".to_owned()))?;
+        guard.audio_ssrc = ssrc;
+        Ok(())
     }
 
     /// Return the local SDP offer/answer string carrying ICE credentials and candidates.
@@ -307,13 +336,37 @@ impl WebRtcStreamTransport {
         Ok(())
     }
 
-    /// Pop the next decrypted raw media frame payload received via SRTP.
-    pub fn pop_media_payload(&self) -> Result<Option<Vec<u8>>, PresentError> {
+    /// Encrypt and queue a raw audio or video media payload for SRTP transmission.
+    pub fn send_media_payload(
+        &self,
+        kind: MediaTrackKind,
+        payload: Vec<u8>,
+    ) -> Result<(), PresentError> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| PresentError::Io("webrtc lock poisoned".to_owned()))?;
-        Ok(guard.received_frames.pop_front())
+        if guard.closed {
+            return Err(PresentError::RemoteClosed);
+        }
+        send_media_payload_locked(&mut guard, kind, payload)
+    }
+
+    /// Pop the next decrypted raw media frame payload received via SRTP.
+    pub fn pop_media_payload(&self) -> Result<Option<Vec<u8>>, PresentError> {
+        self.pop_typed_media_payload()
+            .map(|opt| opt.map(|(_, payload)| payload))
+    }
+
+    /// Pop the next decrypted SRTP media payload together with its track kind.
+    pub fn pop_typed_media_payload(
+        &self,
+    ) -> Result<Option<(MediaTrackKind, Vec<u8>)>, PresentError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PresentError::Io("webrtc lock poisoned".to_owned()))?;
+        Ok(guard.received_media.pop_front())
     }
 
     /// Pop the next non-input UTF-8 control message received over SCTP.
@@ -354,23 +407,7 @@ impl RemoteStreamTransport for WebRtcStreamTransport {
         }
         let (meta, rgba) = packet.into_parts();
         let payload = encode_frame_payload(&meta, &rgba)?;
-        let media_pkt = EncodedMediaPacket {
-            kind: MediaTrackKind::Video,
-            payload_type: DEFAULT_VIDEO_PAYLOAD_TYPE,
-            sequence_number: guard.next_seq,
-            timestamp: guard.next_timestamp,
-            ssrc: guard.video_ssrc,
-            route: PacketRoute::CopiedBuffer,
-            payload,
-        };
-        guard
-            .session
-            .send_media_packet(&media_pkt)
-            .map_err(|err| PresentError::Ipc(format!("SRTP send failed: {err}")))?;
-        guard.next_seq = guard.next_seq.wrapping_add(1);
-        guard.next_timestamp = guard.next_timestamp.wrapping_add(3_000);
-        drain_session_outputs(&mut guard);
-        Ok(())
+        send_media_payload_locked(&mut guard, MediaTrackKind::Video, payload)
     }
 
     fn recv_input(&self) -> Result<Option<ViewerInputEvent>, PresentError> {
@@ -419,6 +456,57 @@ fn encode_frame_payload(meta: &SidebandFrameMeta, rgba: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
+fn send_media_payload_locked(
+    inner: &mut WebRtcInner,
+    kind: MediaTrackKind,
+    payload: Vec<u8>,
+) -> Result<(), PresentError> {
+    if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(PresentError::Ipc(format!(
+            "media payload exceeds {MAX_FRAME_PAYLOAD_BYTES} bytes"
+        )));
+    }
+    let (payload_type, ssrc, sequence_number, timestamp) = match kind {
+        MediaTrackKind::Video => (
+            DEFAULT_VIDEO_PAYLOAD_TYPE,
+            inner.video_ssrc,
+            inner.next_video_seq,
+            inner.next_video_timestamp,
+        ),
+        MediaTrackKind::Audio => (
+            DEFAULT_AUDIO_PAYLOAD_TYPE,
+            inner.audio_ssrc,
+            inner.next_audio_seq,
+            inner.next_audio_timestamp,
+        ),
+    };
+    let media_pkt = EncodedMediaPacket {
+        kind,
+        payload_type,
+        sequence_number,
+        timestamp,
+        ssrc,
+        route: PacketRoute::CopiedBuffer,
+        payload,
+    };
+    inner
+        .session
+        .send_media_packet(&media_pkt)
+        .map_err(|err| PresentError::Ipc(format!("SRTP send failed: {err}")))?;
+    match kind {
+        MediaTrackKind::Video => {
+            inner.next_video_seq = inner.next_video_seq.wrapping_add(1);
+            inner.next_video_timestamp = inner.next_video_timestamp.wrapping_add(3_000);
+        }
+        MediaTrackKind::Audio => {
+            inner.next_audio_seq = inner.next_audio_seq.wrapping_add(1);
+            inner.next_audio_timestamp = inner.next_audio_timestamp.wrapping_add(960);
+        }
+    }
+    drain_session_outputs(inner);
+    Ok(())
+}
+
 fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
     if queue.len() >= MAX_QUEUE_LEN {
         queue.pop_front();
@@ -444,7 +532,7 @@ fn drain_session_outputs(inner: &mut WebRtcInner) {
                 );
             }
             RtcOutput::MediaPacket(pkt) => {
-                push_bounded(&mut inner.received_frames, pkt.payload);
+                push_bounded(&mut inner.received_media, (pkt.kind, pkt.payload));
             }
             RtcOutput::DataChannelMessage {
                 is_text: true,

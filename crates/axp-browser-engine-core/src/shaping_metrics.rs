@@ -5,7 +5,8 @@ use skrifa::raw::TableProvider;
 use skrifa::raw::tables::kern::SubtableKind;
 use skrifa::{FontRef, MetadataProvider, Tag};
 
-use crate::text_shaping::estimate_char_advance;
+use crate::opentype_shaper::shape_run_opentype;
+use crate::text_shaping::{ScriptKind, TextDirection, estimate_char_advance};
 
 /// Clamped CSS variable font axis settings (`wght`, `wdth`, `ital`, and `opsz`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -192,6 +193,24 @@ pub fn measure_shaped_width(
     font_px: f32,
     axes: VariableAxisConfig,
 ) -> f32 {
+    if let Some(f) = font
+        && (f.gsub().is_ok() || f.gpos().is_ok())
+        && !text.is_empty()
+        && font_px.is_finite()
+        && font_px > 0.0
+    {
+        return shape_run_opentype(
+            f,
+            text,
+            ScriptKind::Latin,
+            TextDirection::Ltr,
+            font_px,
+            axes,
+        )
+        .iter()
+        .map(|g| g.x_advance)
+        .sum();
+    }
     shape_clusters(text, font, font_px, axes)
         .iter()
         .map(|c| c.advance_px)

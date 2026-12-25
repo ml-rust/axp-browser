@@ -95,6 +95,7 @@ pub(crate) fn install_modern_web_apis(vm: &mut Vm, window: Handle, doc: Handle) 
     install_input_files_accessor(vm)?;
     crate::js::web_xr::install_webxr_apis(vm, window)?;
     crate::js::webrtc::install_webrtc_api(vm, window)?;
+    crate::js::webrtc_tracks::install_media_stream_api(vm, window)?;
     define_accessor(
         vm,
         window,

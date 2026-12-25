@@ -3,7 +3,10 @@
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 
+use skrifa::raw::TableProvider;
+
 use crate::line_break::{WhiteSpaceMode, wrap_with_uax14};
+use crate::opentype_shaper::shape_run_opentype;
 use crate::shaping_metrics::{VariableAxisConfig, measure_shaped_width};
 use crate::text_shaping::{
     ScriptKind, ShapedRun, TextDirection, detect_base_direction, estimate_char_advance,
@@ -108,6 +111,19 @@ fn shaped_run_width(font: Option<&FontRef<'_>>, run: &ShapedRun, font_px: f32) -
         if !all_mapped {
             return run.advance_px;
         }
+    }
+    if f.gsub().is_ok() || f.gpos().is_ok() {
+        return shape_run_opentype(
+            f,
+            &run.text,
+            run.script,
+            run.direction,
+            font_px,
+            VariableAxisConfig::default(),
+        )
+        .iter()
+        .map(|g| g.x_advance)
+        .sum();
     }
     run.text
         .chars()

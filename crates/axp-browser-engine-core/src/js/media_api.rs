@@ -235,12 +235,23 @@ fn attach_media_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
         Some(Box::new(media_get_buffered)),
         None,
     )?;
+    attach_media_binding_accessors(vm, obj)
+}
+
+fn attach_media_binding_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     define_accessor(
         vm,
         obj,
         "mediaKeys",
         Some(Box::new(media_get_media_keys)),
         None,
+    )?;
+    define_accessor(
+        vm,
+        obj,
+        "srcObject",
+        Some(Box::new(media_get_src_object)),
+        Some(Box::new(media_set_src_object)),
     )?;
     Ok(())
 }
@@ -690,6 +701,46 @@ fn media_set_media_keys(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     make_resolved_promise(vm, js_undef())
 }
 
+fn media_get_src_object(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let _ = require_live_handle(vm, this)?;
+    let obj = this
+        .as_handle()
+        .ok_or_else(|| type_error("invalid HTMLMediaElement receiver"))?;
+    let val = get_prop(vm, obj, "__axp_src_object")?;
+    if val.is_undefined() {
+        Ok(js_null())
+    } else {
+        Ok(val)
+    }
+}
+
+fn media_set_src_object(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = arg(args, 0);
+    let stored = if val.is_nullish() {
+        js_null()
+    } else if val.as_handle().is_some() {
+        val
+    } else {
+        return Err(type_error("srcObject must be an object or null"));
+    };
+    let obj = this
+        .as_handle()
+        .ok_or_else(|| type_error("invalid HTMLMediaElement receiver"))?;
+    set_prop(vm, obj, "__axp_src_object", stored)?;
+    let is_set = !stored.is_null();
+    ensure_media_state(&handle, vm, |st| {
+        if is_set {
+            st.ready_state = HAVE_CURRENT_DATA;
+            st.network_state = NETWORK_IDLE;
+        } else if st.src.is_empty() {
+            st.ready_state = HAVE_NOTHING;
+            st.network_state = NETWORK_EMPTY;
+        }
+    })?;
+    Ok(js_undef())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1094,5 +1145,23 @@ mod tests {
             events_after.contains("ended"),
             "missing ended in {events_after}"
         );
+    }
+
+    #[test]
+    fn src_object_stores_stream_and_updates_ready_state() {
+        let (_state, mut realm, _video_slot) = make_video_test_realm();
+        let js = r#"
+            var v = document.getElementById('v');
+            if (v.srcObject !== null) throw new Error('expected initial srcObject null');
+            if (v.readyState !== 0) throw new Error('expected initial readyState 0');
+            var stream = { id: 'stream-1', active: true };
+            v.srcObject = stream;
+            if (v.srcObject !== stream) throw new Error('srcObject identity mismatch');
+            if (v.readyState !== 2) throw new Error('expected readyState 2, got ' + v.readyState);
+            v.srcObject = null;
+            if (v.srcObject !== null) throw new Error('expected cleared srcObject null');
+            if (v.readyState !== 0) throw new Error('expected cleared readyState 0');
+        "#;
+        realm.eval(js).unwrap();
     }
 }

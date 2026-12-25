@@ -7,6 +7,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use vello_cpu::kurbo::BezPath;
 
+use crate::opentype_shaper::PositionedGlyph;
 use crate::shaping_metrics::VariableAxisConfig;
 
 /// Maximum number of glyphs processed for a single text run to bound CPU time.
@@ -158,6 +159,58 @@ fn draw_glyph_and_advance(
         fallback_advance
     };
     (emitted, adv)
+}
+
+/// Append vector glyph outlines for pre-shaped OpenType [`PositionedGlyph`]s into `out`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_positioned_glyphs_to_path(
+    font: &FontRef<'_>,
+    glyphs: &[PositionedGlyph],
+    font_px: f32,
+    start_x: f64,
+    baseline_y: f64,
+    max_x: f64,
+    axes: VariableAxisConfig,
+    out: &mut BezPath,
+) -> (bool, f64) {
+    if glyphs.is_empty()
+        || !font_px.is_finite()
+        || font_px <= 0.0
+        || !start_x.is_finite()
+        || !baseline_y.is_finite()
+        || !max_x.is_finite()
+    {
+        return (false, start_x);
+    }
+    let size = Size::new(font_px);
+    let primary_loc = axes.skrifa_location(font);
+    let location = LocationRef::from(&primary_loc);
+    let outlines = font.outline_glyphs();
+    let mut pen_x = start_x;
+    let mut emitted = false;
+    for g in glyphs.iter().take(MAX_GLYPHS_PER_RUN) {
+        if pen_x > max_x {
+            break;
+        }
+        if let Some(outline) = outlines.get(g.glyph_id) {
+            let mut pen = OffsetFlipPen {
+                path: out,
+                ox: pen_x + f64::from(g.x_offset),
+                oy: baseline_y - f64::from(g.y_offset),
+            };
+            if outline
+                .draw(DrawSettings::unhinted(size, location), &mut pen)
+                .is_ok()
+            {
+                emitted = true;
+            }
+        }
+        let adv = f64::from(g.x_advance);
+        if adv.is_finite() && adv >= 0.0 {
+            pen_x += adv;
+        }
+    }
+    (emitted, pen_x)
 }
 
 /// Return the scaled ascender height in pixels for `font_px`, falling back to `0.8 * font_px`.

@@ -2,6 +2,9 @@
 
 use crate::error::MediaError;
 
+/// Maximum output byte size allowed for [`VideoPlaneFrame::to_rgba8`] (16 MiB).
+pub const MAX_RGBA_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Pixel layout for decoded video frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoPixelFormat {
@@ -87,6 +90,88 @@ impl VideoPlaneFrame {
         }
         Ok(())
     }
+
+    /// Convert this validated planar frame into a packed RGBA8 buffer (`A = 255` for YUV).
+    pub fn to_rgba8(&self) -> Result<Vec<u8>, MediaError> {
+        self.validate_planes()?;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let out_len = checked_mul_dims(w, h, self.width, self.height)?
+            .checked_mul(4)
+            .ok_or(MediaError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            })?;
+        if out_len > MAX_RGBA_OUTPUT_BYTES {
+            return Err(MediaError::ResourceLimit(format!(
+                "RGBA output size {out_len} exceeds limit {MAX_RGBA_OUTPUT_BYTES}"
+            )));
+        }
+
+        match self.format {
+            VideoPixelFormat::Rgba8 => Ok(self.y_plane.clone()),
+            VideoPixelFormat::Yuv420p => Ok(self.convert_yuv420p_to_rgba8(w, h, out_len)),
+            VideoPixelFormat::Nv12 => Ok(self.convert_nv12_to_rgba8(w, h, out_len)),
+        }
+    }
+
+    fn convert_yuv420p_to_rgba8(&self, w: usize, h: usize, out_len: usize) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(out_len);
+        let chroma_w = w / 2;
+        for row in 0..h {
+            let y_row = row * w;
+            let uv_row = (row / 2) * chroma_w;
+            for col in 0..w {
+                let y = self.y_plane[y_row + col];
+                let uv_idx = uv_row + (col / 2);
+                let u = self.u_plane[uv_idx];
+                let v = self.v_plane[uv_idx];
+                let [r, g, b] = ycbcr_to_rgb8(y, u, v, self.color_matrix);
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        rgba
+    }
+
+    fn convert_nv12_to_rgba8(&self, w: usize, h: usize, out_len: usize) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(out_len);
+        for row in 0..h {
+            let y_row = row * w;
+            let uv_row = (row / 2) * w;
+            for col in 0..w {
+                let y = self.y_plane[y_row + col];
+                let uv_idx = uv_row + (col / 2) * 2;
+                let u = self.u_plane[uv_idx];
+                let v = self.u_plane[uv_idx + 1];
+                let [r, g, b] = ycbcr_to_rgb8(y, u, v, self.color_matrix);
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        rgba
+    }
+}
+
+fn ycbcr_to_rgb8(y: u8, u: u8, v: u8, matrix: ColorMatrix) -> [u8; 3] {
+    let c = (i32::from(y) - 16).max(0);
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+    let (r, g, b) = match matrix {
+        ColorMatrix::Bt601 => (
+            (298 * c + 409 * e + 128) >> 8,
+            (298 * c - 100 * d - 208 * e + 128) >> 8,
+            (298 * c + 516 * d + 128) >> 8,
+        ),
+        ColorMatrix::Bt709 => (
+            (298 * c + 459 * e + 128) >> 8,
+            (298 * c - 55 * d - 136 * e + 128) >> 8,
+            (298 * c + 541 * d + 128) >> 8,
+        ),
+    };
+    [
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
+    ]
 }
 
 fn check_even_dims(width: u32, height: u32) -> Result<(), MediaError> {
@@ -225,5 +310,115 @@ mod tests {
                 height: u32::MAX,
             })
         );
+    }
+
+    fn assert_pixel_near(actual: &[u8], expected: [u8; 4], tol: u8) {
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert!(
+                a.abs_diff(*e) <= tol,
+                "pixel mismatch: actual={actual:?} expected={expected:?} tol={tol}"
+            );
+        }
+    }
+
+    #[test]
+    fn to_rgba8_copies_rgba8_directly() -> Result<(), MediaError> {
+        let pixels = vec![10, 20, 30, 128, 200, 150, 100, 255];
+        let frame = VideoPlaneFrame {
+            width: 2,
+            height: 1,
+            pts_us: 0,
+            format: VideoPixelFormat::Rgba8,
+            color_matrix: ColorMatrix::Bt709,
+            y_plane: pixels.clone(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+        };
+        assert_eq!(frame.to_rgba8()?, pixels);
+        Ok(())
+    }
+
+    #[test]
+    fn to_rgba8_converts_yuv420p_bt601_and_bt709() -> Result<(), MediaError> {
+        // (label, y, u, v, expected_rgba)
+        let bt601_cases = [
+            (235, 128, 128, [255, 255, 255, 255]), // white
+            (16, 128, 128, [0, 0, 0, 255]),        // black
+            (81, 90, 240, [255, 0, 0, 255]),       // red
+            (145, 54, 34, [0, 255, 0, 255]),       // green
+            (41, 240, 110, [0, 0, 255, 255]),      // blue
+        ];
+        for (y, u, v, expected) in bt601_cases {
+            let frame = VideoPlaneFrame {
+                width: 2,
+                height: 2,
+                pts_us: 0,
+                format: VideoPixelFormat::Yuv420p,
+                color_matrix: ColorMatrix::Bt601,
+                y_plane: vec![y; 4],
+                u_plane: vec![u],
+                v_plane: vec![v],
+            };
+            let rgba = frame.to_rgba8()?;
+            assert_eq!(rgba.len(), 16);
+            for px in rgba.as_chunks::<4>().0 {
+                assert_pixel_near(px, expected, 2);
+            }
+        }
+
+        let bt709_cases = [
+            (235, 128, 128, [255, 255, 255, 255]), // white
+            (16, 128, 128, [0, 0, 0, 255]),        // black
+            (63, 102, 240, [255, 0, 0, 255]),      // red
+            (173, 42, 26, [0, 255, 0, 255]),       // green
+            (32, 240, 118, [0, 0, 255, 255]),      // blue
+        ];
+        for (y, u, v, expected) in bt709_cases {
+            let frame = VideoPlaneFrame {
+                width: 2,
+                height: 2,
+                pts_us: 0,
+                format: VideoPixelFormat::Yuv420p,
+                color_matrix: ColorMatrix::Bt709,
+                y_plane: vec![y; 4],
+                u_plane: vec![u],
+                v_plane: vec![v],
+            };
+            let rgba = frame.to_rgba8()?;
+            assert_eq!(rgba.len(), 16);
+            for px in rgba.as_chunks::<4>().0 {
+                assert_pixel_near(px, expected, 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn to_rgba8_converts_nv12_for_primary_colors() -> Result<(), MediaError> {
+        let cases = [
+            (235, 128, 128, [255, 255, 255, 255]), // white
+            (16, 128, 128, [0, 0, 0, 255]),        // black
+            (81, 90, 240, [255, 0, 0, 255]),       // red
+            (145, 54, 34, [0, 255, 0, 255]),       // green
+            (41, 240, 110, [0, 0, 255, 255]),      // blue
+        ];
+        for (y, u, v, expected) in cases {
+            let frame = VideoPlaneFrame {
+                width: 2,
+                height: 2,
+                pts_us: 0,
+                format: VideoPixelFormat::Nv12,
+                color_matrix: ColorMatrix::Bt601,
+                y_plane: vec![y; 4],
+                u_plane: vec![u, v],
+                v_plane: Vec::new(),
+            };
+            let rgba = frame.to_rgba8()?;
+            assert_eq!(rgba.len(), 16);
+            for px in rgba.as_chunks::<4>().0 {
+                assert_pixel_near(px, expected, 2);
+            }
+        }
+        Ok(())
     }
 }

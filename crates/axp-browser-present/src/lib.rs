@@ -18,6 +18,8 @@ mod svg_surface;
 mod webgl2_surface;
 #[cfg(feature = "webrtc")]
 mod webrtc_stream;
+#[cfg(feature = "webrtc")]
+mod webrtc_udp;
 
 pub use adaptive::{AdaptiveFpsConfig, AdaptiveFpsController, merge_damage_rects};
 pub use axp_browser_ipc::SharedSurfaceTransport;
@@ -68,5 +70,7 @@ pub use webgl2_surface::{
 #[cfg(feature = "webrtc")]
 pub use webrtc_stream::{
     DEFAULT_AUDIO_PAYLOAD_TYPE, DEFAULT_CONTROL_STREAM_ID, DEFAULT_VIDEO_PAYLOAD_TYPE,
-    WebRtcDatagram, WebRtcStreamConfig, WebRtcStreamTransport,
+    MediaTrackKind, WebRtcDatagram, WebRtcStreamConfig, WebRtcStreamTransport,
 };
+#[cfg(feature = "webrtc")]
+pub use webrtc_udp::LiveUdpWebRtcSession;

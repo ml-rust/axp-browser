@@ -28,7 +28,22 @@ pub(crate) const MAX_LABEL_BYTES: usize = 1024;
 /// Default SCTP port emitted in generated WebRTC DataChannel SDP.
 pub(crate) const DEFAULT_SCTP_PORT: u16 = 5000;
 
-/// Parsed RFC 4566 WebRTC DataChannel session description fields.
+/// Parsed or emitted `m=audio` / `m=video` media section descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SdpMediaTrack {
+    /// Media kind: `"audio"` or `"video"`.
+    pub(crate) kind: String,
+    /// Media identification tag from `a=mid:`.
+    pub(crate) mid: String,
+    /// RTP SSRC from `a=ssrc:`.
+    pub(crate) ssrc: u32,
+    /// Optional `a=msid:<stream_id> <track_id>` attribute value.
+    pub(crate) msid: Option<String>,
+    /// Media direction (`"sendrecv"`, `"recvonly"`, `"sendonly"`, or `"inactive"`).
+    pub(crate) direction: String,
+}
+
+/// Parsed RFC 4566 WebRTC session description fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedSdp {
     /// Session identifier extracted from the `o=` origin line.
@@ -39,10 +54,14 @@ pub(crate) struct ParsedSdp {
     pub(crate) ice_pwd: String,
     /// DTLS SHA-256 certificate fingerprint from `a=fingerprint:sha-256`.
     pub(crate) fingerprint: String,
-    /// SCTP port from `a=sctp-port:`.
+    /// SCTP port from `a=sctp-port:` (defaults to [`DEFAULT_SCTP_PORT`] when no `m=application` section is present).
     pub(crate) sctp_port: u16,
     /// Media identification tag from `a=mid:`.
     pub(crate) mid: String,
+    /// Whether an `m=application` DataChannel media section was present.
+    pub(crate) has_application_media: bool,
+    /// Audio and video media track sections parsed from `m=audio` / `m=video` lines.
+    pub(crate) media_tracks: Vec<SdpMediaTrack>,
 }
 
 /// Deterministic SplitMix64 step used for non-cryptographic in-realm ICE/SDP tokens.
@@ -112,6 +131,7 @@ pub(crate) fn generate_host_candidate(ufrag: &str, foundation: u32, port: u16) -
 }
 
 /// Generate an RFC 4566 SDP description for a WebRTC DataChannel peer connection.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn generate_sdp(
     session_id: &str,
@@ -120,12 +140,31 @@ pub(crate) fn generate_sdp(
     fingerprint: &str,
     setup_role: &str,
 ) -> String {
-    format!(
+    generate_sdp_with_tracks(session_id, ufrag, pwd, fingerprint, setup_role, &[])
+}
+
+/// Generate an RFC 4566 SDP description carrying DataChannel and optional audio/video media sections.
+#[must_use]
+pub(crate) fn generate_sdp_with_tracks(
+    session_id: &str,
+    ufrag: &str,
+    pwd: &str,
+    fingerprint: &str,
+    setup_role: &str,
+    tracks: &[SdpMediaTrack],
+) -> String {
+    use std::fmt::Write;
+
+    let mut bundle = String::from("0");
+    for track in tracks {
+        let _ = write!(bundle, " {}", track.mid);
+    }
+    let mut sdp = format!(
         "v=0\r\n\
          o=- {session_id} 2 IN IP4 127.0.0.1\r\n\
          s=-\r\n\
          t=0 0\r\n\
-         a=group:BUNDLE 0\r\n\
+         a=group:BUNDLE {bundle}\r\n\
          a=msid-semantic: WMS\r\n\
          m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
          c=IN IP4 0.0.0.0\r\n\
@@ -137,7 +176,41 @@ pub(crate) fn generate_sdp(
          a=mid:0\r\n\
          a=sctp-port:{DEFAULT_SCTP_PORT}\r\n\
          a=max-message-size:{MAX_DATA_CHANNEL_PAYLOAD_BYTES}\r\n"
-    )
+    );
+    for track in tracks {
+        let (pt, rtpmap) = if track.kind == "audio" {
+            (111u8, "opus/48000/2")
+        } else {
+            (96u8, "VP8/90000")
+        };
+        let direction = if track.direction.is_empty() {
+            "sendrecv"
+        } else {
+            track.direction.as_str()
+        };
+        let _ = write!(
+            sdp,
+            "m={kind} 9 UDP/TLS/RTP/SAVPF {pt}\r\n\
+             c=IN IP4 0.0.0.0\r\n\
+             a=ice-ufrag:{ufrag}\r\n\
+             a=ice-pwd:{pwd}\r\n\
+             a=ice-options:trickle\r\n\
+             a=fingerprint:sha-256 {fingerprint}\r\n\
+             a=setup:{setup_role}\r\n\
+             a=mid:{mid}\r\n\
+             a={direction}\r\n\
+             a=rtpmap:{pt} {rtpmap}\r\n",
+            kind = track.kind,
+            mid = track.mid,
+        );
+        if let Some(msid) = track.msid.as_deref() {
+            let _ = write!(sdp, "a=msid:{msid}\r\n");
+        }
+        if track.ssrc != 0 {
+            let _ = write!(sdp, "a=ssrc:{} cname:axp-stream\r\n", track.ssrc);
+        }
+    }
+    sdp
 }
 
 /// Return whether `sdp_type` is a valid `RTCSdpType` value.
@@ -177,9 +250,20 @@ struct SdpParseState {
     fingerprint: Option<String>,
     sctp_port: Option<u16>,
     mid: Option<String>,
+    current_track: Option<SdpMediaTrack>,
+    media_tracks: Vec<SdpMediaTrack>,
 }
 
 impl SdpParseState {
+    fn flush_current_track(&mut self) {
+        if let Some(mut track) = self.current_track.take() {
+            if track.mid.is_empty() {
+                track.mid = self.media_tracks.len().to_string();
+            }
+            self.media_tracks.push(track);
+        }
+    }
+
     fn consume_line(&mut self, line: &str) -> Result<(), &'static str> {
         if line == "v=0" {
             self.has_version = true;
@@ -207,6 +291,7 @@ impl SdpParseState {
             return Ok(());
         }
         if let Some(rest) = line.strip_prefix("m=") {
+            self.flush_current_track();
             let mut parts = rest.split_whitespace();
             let media = parts.next().unwrap_or("");
             let _port = parts.next();
@@ -214,6 +299,14 @@ impl SdpParseState {
             let fmt = parts.next().unwrap_or("");
             if media == "application" && proto == "UDP/DTLS/SCTP" && fmt == "webrtc-datachannel" {
                 self.has_application_media = true;
+            } else if matches!(media, "audio" | "video") {
+                self.current_track = Some(SdpMediaTrack {
+                    kind: media.to_owned(),
+                    mid: String::new(),
+                    ssrc: 0,
+                    msid: None,
+                    direction: "sendrecv".to_owned(),
+                });
             }
             return Ok(());
         }
@@ -255,13 +348,37 @@ impl SdpParseState {
         } else if let Some(val) = attr.strip_prefix("mid:") {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                self.mid = Some(trimmed.to_owned());
+                if let Some(track) = self.current_track.as_mut() {
+                    track.mid = trimmed.to_owned();
+                }
+                if self.mid.is_none() {
+                    self.mid = Some(trimmed.to_owned());
+                }
             }
+        } else if let Some(val) = attr.strip_prefix("ssrc:") {
+            if let Some(track) = self.current_track.as_mut()
+                && let Some(first) = val.split_whitespace().next()
+                && let Ok(ssrc) = first.parse::<u32>()
+            {
+                track.ssrc = ssrc;
+            }
+        } else if let Some(val) = attr.strip_prefix("msid:") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && let Some(track) = self.current_track.as_mut()
+            {
+                track.msid = Some(trimmed.to_owned());
+            }
+        } else if matches!(attr, "sendrecv" | "recvonly" | "sendonly" | "inactive")
+            && let Some(track) = self.current_track.as_mut()
+        {
+            track.direction = attr.to_owned();
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<ParsedSdp, &'static str> {
+    fn finish(mut self) -> Result<ParsedSdp, &'static str> {
+        self.flush_current_track();
         if !self.has_version {
             return Err("SDP missing v=0 line");
         }
@@ -272,15 +389,19 @@ impl SdpParseState {
         if !self.has_timing {
             return Err("SDP missing t= timing line");
         }
-        if !self.has_application_media {
-            return Err("SDP missing m=application UDP/DTLS/SCTP webrtc-datachannel line");
+        if !self.has_application_media && self.media_tracks.is_empty() {
+            return Err("SDP missing m=application or m=audio/m=video line");
         }
         let ice_ufrag = self.ice_ufrag.ok_or("SDP missing a=ice-ufrag attribute")?;
         let ice_pwd = self.ice_pwd.ok_or("SDP missing a=ice-pwd attribute")?;
         let fingerprint = self
             .fingerprint
             .ok_or("SDP missing a=fingerprint:sha-256 attribute")?;
-        let sctp_port = self.sctp_port.ok_or("SDP missing a=sctp-port attribute")?;
+        let sctp_port = if self.has_application_media {
+            self.sctp_port.ok_or("SDP missing a=sctp-port attribute")?
+        } else {
+            self.sctp_port.unwrap_or(DEFAULT_SCTP_PORT)
+        };
         Ok(ParsedSdp {
             session_id,
             ice_ufrag,
@@ -288,6 +409,8 @@ impl SdpParseState {
             fingerprint,
             sctp_port,
             mid: self.mid.unwrap_or_else(|| "0".to_owned()),
+            has_application_media: self.has_application_media,
+            media_tracks: self.media_tracks,
         })
     }
 }
@@ -581,6 +704,61 @@ mod tests {
         assert_eq!(parsed.fingerprint, fp);
         assert_eq!(parsed.sctp_port, DEFAULT_SCTP_PORT);
         assert_eq!(parsed.mid, "0");
+    }
+
+    #[test]
+    fn roundtrip_sdp_with_audio_and_video_tracks() {
+        let sid = make_session_id(7, 99);
+        let ufrag = generate_ice_ufrag(7);
+        let pwd = generate_ice_pwd(7);
+        let fp = generate_fingerprint(7);
+        let tracks = vec![
+            SdpMediaTrack {
+                kind: "audio".to_owned(),
+                mid: "1".to_owned(),
+                ssrc: 1001,
+                msid: Some("stream-1 audio-1".to_owned()),
+                direction: "sendrecv".to_owned(),
+            },
+            SdpMediaTrack {
+                kind: "video".to_owned(),
+                mid: "2".to_owned(),
+                ssrc: 1002,
+                msid: Some("stream-1 video-1".to_owned()),
+                direction: "recvonly".to_owned(),
+            },
+        ];
+        let sdp = generate_sdp_with_tracks(&sid, &ufrag, &pwd, &fp, "actpass", &tracks);
+        let parsed = parse_sdp(&sdp).unwrap();
+        assert!(parsed.has_application_media);
+        assert_eq!(parsed.media_tracks, tracks);
+    }
+
+    #[test]
+    fn parses_media_only_sdp_without_application() {
+        let fp = generate_fingerprint(3);
+        let sdp = format!(
+            "v=0\r\n\
+             o=- 12345 2 IN IP4 127.0.0.1\r\n\
+             s=-\r\n\
+             t=0 0\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+             a=ice-ufrag:ufragV\r\n\
+             a=ice-pwd:passwordV123456789012345\r\n\
+             a=fingerprint:sha-256 {fp}\r\n\
+             a=mid:1\r\n\
+             a=sendrecv\r\n\
+             a=msid:s1 t1\r\n\
+             a=ssrc:4242 cname:test\r\n"
+        );
+        let parsed = parse_sdp(&sdp).unwrap();
+        assert!(!parsed.has_application_media);
+        assert_eq!(parsed.media_tracks.len(), 1);
+        assert_eq!(parsed.media_tracks[0].kind, "video");
+        assert_eq!(parsed.media_tracks[0].mid, "1");
+        assert_eq!(parsed.media_tracks[0].ssrc, 4242);
+        assert_eq!(parsed.media_tracks[0].msid.as_deref(), Some("s1 t1"));
+        assert_eq!(parsed.media_tracks[0].direction, "sendrecv");
     }
 
     #[test]
