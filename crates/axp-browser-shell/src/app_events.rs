@@ -10,8 +10,6 @@ use axp_browser_proto::{
     CrashKind, CrashReport, HostEvent, ShellControlCommand, sanitize_report_url,
 };
 
-use crate::chrome::{ChromeHitTarget, PixelRect};
-use crate::chrome_permissions::{PendingPermissionPrompt, monotonic_now_ms};
 use crate::daily_data::DownloadEntry;
 use crate::file_dialog::{
     FileDialogMode, FileDialogRequest, OsFileDialogBackend, spawn_file_dialog,
@@ -21,6 +19,8 @@ use crate::internal_pages::{
     hit_test_internal_page,
 };
 use crate::model::ShellState;
+use crate::shell::layout::{PixelRect, ShellHitTarget};
+use crate::shell::permissions::{PendingPermissionPrompt, monotonic_now_ms};
 use crate::sideband_bridge::ShellUserEvent;
 
 const MAX_DOWNLOAD_ENTRIES: usize = 500;
@@ -151,6 +151,13 @@ fn apply_host_event(
             *chrome_dirty = true;
             UserEventOutcome::CompositeAndRedraw
         }
+        HostEvent::StateChanged { uri, revision } => {
+            if uri == "state://browser/sync" {
+                state.sync_ui.status_text = format!("Synced (rev {revision})");
+            }
+            *chrome_dirty = true;
+            UserEventOutcome::CompositeAndRedraw
+        }
     }
 }
 
@@ -230,14 +237,14 @@ pub(crate) fn mouse_button_code(button: MouseButton) -> u8 {
 }
 
 /// Whether a left-click on `hit` should dismiss an open profile switcher popover.
-pub(crate) fn is_profile_dismiss_hit(hit: &ChromeHitTarget) -> bool {
+pub(crate) fn is_profile_dismiss_hit(hit: &ShellHitTarget) -> bool {
     matches!(
         hit,
-        ChromeHitTarget::ContentPane { .. }
-            | ChromeHitTarget::Omnibox
-            | ChromeHitTarget::Tab(_)
-            | ChromeHitTarget::ChromeBackground
-            | ChromeHitTarget::TakeoverBanner
+        ShellHitTarget::ContentPane { .. }
+            | ShellHitTarget::Omnibox
+            | ShellHitTarget::Tab(_)
+            | ShellHitTarget::ChromeBackground
+            | ShellHitTarget::TakeoverBanner
     )
 }
 
@@ -261,17 +268,17 @@ pub(crate) fn take_overlay_bar_click(
         .active_tab()
         .is_some_and(|t| state.permissions.active_for_tab(t.tab_id).is_some());
     if let Some(cmd) =
-        crate::chrome_permissions::take_permission_bar_click(state, width, top_y, cx, cy)
+        crate::shell::permissions::take_permission_bar_click(state, width, top_y, cx, cy)
     {
         return OverlayClickOutcome::Handled(Some(cmd));
     }
-    if has_perm && crate::chrome_permissions::permission_infobar_rect(width, top_y).contains(cx, cy)
+    if has_perm && crate::shell::permissions::permission_infobar_rect(width, top_y).contains(cx, cy)
     {
         return OverlayClickOutcome::Handled(None);
     }
     let banner_y = if has_perm { top_y + 42.0 } else { top_y };
     if let Some(maybe_cmd) =
-        crate::chrome_permissions::take_status_banner_click(state, width, banner_y, cx, cy)
+        crate::shell::permissions::take_status_banner_click(state, width, banner_y, cx, cy)
     {
         return OverlayClickOutcome::Handled(maybe_cmd);
     }
@@ -393,5 +400,40 @@ mod tests {
             state.update_ready,
             Some(("1.2.3".to_owned(), "stable".to_owned()))
         );
+    }
+
+    #[test]
+    fn state_changed_sync_event_updates_sync_status_and_marks_dirty() {
+        let mut state = ShellState::new("default", None);
+        let mut chrome_dirty = false;
+        let outcome = apply_host_event(
+            HostEvent::StateChanged {
+                uri: "state://browser/sync".to_owned(),
+                revision: 42,
+            },
+            &mut state,
+            &mut chrome_dirty,
+        );
+        assert_eq!(outcome, UserEventOutcome::CompositeAndRedraw);
+        assert!(chrome_dirty);
+        assert_eq!(state.sync_ui.status_text, "Synced (rev 42)");
+    }
+
+    #[test]
+    fn state_changed_other_uri_marks_chrome_dirty_without_overwriting_sync_status() {
+        let mut state = ShellState::new("default", None);
+        let initial_status = state.sync_ui.status_text.clone();
+        let mut chrome_dirty = false;
+        let outcome = apply_host_event(
+            HostEvent::StateChanged {
+                uri: "state://browser/settings".to_owned(),
+                revision: 7,
+            },
+            &mut state,
+            &mut chrome_dirty,
+        );
+        assert_eq!(outcome, UserEventOutcome::CompositeAndRedraw);
+        assert!(chrome_dirty);
+        assert_eq!(state.sync_ui.status_text, initial_status);
     }
 }

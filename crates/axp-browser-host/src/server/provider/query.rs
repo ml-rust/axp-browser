@@ -33,18 +33,14 @@ pub(crate) async fn handle_query<A: EngineAdapter + 'static>(
     let tab_id = require_u64(params, "tab")?;
     let query = parse_semantic_query(params)?;
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
+    let session_id = state.active_session_id();
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_QUERY)
+        .check_agent_capability(session_id, &tab.profile_id, BROWSER_QUERY)
         .map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_modality(
-            state.session_id(),
-            tab_id,
-            &tab.profile_id,
-            ModalityKind::Semantic,
-        )
+        .check_agent_modality(session_id, tab_id, &tab.profile_id, ModalityKind::Semantic)
         .map_err(map_host_err)?;
 
     let Some(collected) = run_subtree_query(state, &tab, tab_id, &query).await? else {

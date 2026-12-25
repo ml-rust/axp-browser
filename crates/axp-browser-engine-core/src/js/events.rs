@@ -9,8 +9,8 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 use crate::dom::NO_NODE;
 use crate::js::dom_bridge::{check_string_limit, get_cached_element_wrapper, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_undef, range_error,
-    type_error,
+    arg, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_undef, pin_internal_gc_root,
+    range_error, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_element_handle, require_live_handle,
@@ -33,7 +33,6 @@ const MAX_PARENT_HOPS: usize = 512;
 const EVENT_PHASE_CAPTURING: u8 = 1;
 pub(super) const EVENT_PHASE_AT_TARGET: u8 = 2;
 const EVENT_PHASE_BUBBLING: u8 = 3;
-const LISTENER_ROOTS_GLOBAL: &str = "__axp_event_listener_roots";
 
 type HandleKey = (Option<u32>, u32, u32);
 
@@ -91,7 +90,7 @@ fn ensure_listener_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(ListenerGcRoots::default()))?;
-    vm.set_global(LISTENER_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<ListenerStore>(vm) {
         store.gc_root = Some(holder);
     }
@@ -659,14 +658,17 @@ fn dispatch_three_phase(
     }
     let result = (|| -> EcmaResult<bool> {
         let current_active_doc = with_bridge(vm, |s| s.active_doc)?;
-        let saved = if let Some(doc_id) = handle.doc_id
-            && current_active_doc != Some(doc_id)
-        {
+        let saved = if current_active_doc == handle.doc_id {
+            None
+        } else if let Some(doc_id) = handle.doc_id {
             let frame_gen = with_bridge(vm, |s| s.child_frames.get(&doc_id).map(|c| c.generation))?
                 .unwrap_or(0);
             let child_win = get_or_create_child_window(vm, doc_id, frame_gen)?;
             let child_doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
-            let child_loc = get_prop(vm, child_win, "location")?;
+            let child_loc = vm
+                .host_data::<crate::js::iframe::ChildWindowHandle>(child_win)
+                .and_then(|h| h.location)
+                .map_or_else(JsValue::undefined, JsValue::from_handle);
             let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(doc_id))?;
             Some(swap_window_globals(
                 vm,
@@ -675,6 +677,10 @@ fn dispatch_three_phase(
                 JsValue::from_handle(child_doc),
                 child_loc,
             )?)
+        } else if let Some((p_win, p_doc, p_loc)) =
+            crate::js::iframe_globals::parent_window_handles(vm)
+        {
+            Some(swap_window_globals(vm, None, p_win, p_doc, p_loc)?)
         } else {
             None
         };
@@ -789,7 +795,6 @@ pub(crate) use crate::js::dom_extras::{
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::{SlabDom, parse_html_chunked};
     use crate::js::backend::JsLimits;
@@ -805,7 +810,7 @@ mod tests {
 
     fn run_script(dom: &mut SlabDom, script: &str) {
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(dom, script, JsLimits::default(), None, None, &cache)
             .expect("eval script");

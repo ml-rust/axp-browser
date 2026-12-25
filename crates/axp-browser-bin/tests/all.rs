@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+mod frame_isolation;
 mod real_w01_and_capture;
 
 const DEMO_BUILD_ID: &str = "axp-browser-m4-demo";
@@ -2426,6 +2427,7 @@ fn assert_bundled_orlo_html_renders_glyphs(
             url: url.to_owned(),
             html: Some(html.to_owned()),
             local_storage_seed: Vec::new(),
+            idb_seed: Vec::new(),
         })
     else {
         return Err(format!("expected Navigated reply for {url}").into());
@@ -5062,6 +5064,7 @@ fn attach_cli_validates_session_and_attaches_to_live_sideband() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "media")]
 #[tokio::test(flavor = "multi_thread")]
 async fn media_cli_writes_pdf_y4m_wav_and_stream_summary() -> TestResult {
     use axp_browser_bin::{audio_async, pdf_async, record_async, stream_async};
@@ -5163,6 +5166,7 @@ async fn screenshot_masks_password_input_sensitive_rects() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "sync")]
 #[test]
 fn sync_cli_parses_and_roundtrips_local_dir() -> TestResult {
     use axp_browser_bin::{Cli, Command, SyncAction, SyncBackendKind};
@@ -5251,6 +5255,7 @@ fn sync_cli_parses_and_roundtrips_local_dir() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "sync")]
 fn assert_sync_cli_push_pull(
     data_dir: &std::path::Path,
     data_str: &str,
@@ -5317,6 +5322,7 @@ fn assert_sync_cli_push_pull(
     Ok(())
 }
 
+#[cfg(feature = "ext")]
 #[test]
 fn ext_cli_install_list_check_and_uninstall() -> TestResult {
     use axp_browser_host::{ext_check_url, ext_list, ext_uninstall};
@@ -5428,6 +5434,7 @@ fn ext_cli_install_list_check_and_uninstall() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "ai")]
 #[test]
 fn ai_cli_status_and_frame_commands() -> TestResult {
     use axp_browser_host::{ai_frame_content, ai_status};
@@ -5554,6 +5561,7 @@ async fn bench_mode_defer_script_click_and_tick_loop_updates_score() -> TestResu
         numeric: true,
         timeout_secs: 10,
         allow_loopback: true,
+        allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
     })
@@ -5715,6 +5723,7 @@ impl axp_browser_host::EngineAdapter for RecordingViewerAdapter {
         Ok(axp_browser_host::InputResult {
             applied: true,
             navigate_url: None,
+            navigate_replace: false,
             mutation_seq: 1,
             cursor: 1,
         })
@@ -5926,5 +5935,63 @@ async fn assert_sideband_rejected(sb_sock: &Path, token: &str) -> TestResult<()>
     let mut client =
         axp_browser_present::SidebandClient::connect_authenticated(stream, token).await?;
     assert!(client.recv_frame().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_state_changed_and_desktop_tabs_snapshot_reflect_mutations() -> TestResult<()> {
+    use axp_browser_host::{
+        ActorContext, BrowserServerOptions, BrowserServerState, ExecOptions, InProcessTestAdapter,
+    };
+    use axp_browser_proto::HostEvent;
+
+    let adapter = Arc::new(InProcessTestAdapter::new());
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
+    let mut options = BrowserServerOptions::insecure_for_tests();
+    options.download_event_tx = Some(event_tx);
+    let state = BrowserServerState::with_options(adapter, options)?;
+
+    let created = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            "about:blank",
+            &ExecOptions::default(),
+        )
+        .await?;
+    let (tabs, active_id) = state.desktop_tabs_snapshot();
+    assert_eq!(active_id, Some(created.tab_id));
+    assert!(
+        tabs.iter()
+            .any(|(id, _, url)| *id == created.tab_id && url == "about:blank")
+    );
+
+    let updated = state.commands().set_setting(
+        &ActorContext::Human,
+        "theme_dark",
+        json!(true),
+        &ExecOptions::default(),
+    )?;
+    assert_eq!(updated.key, "theme_dark");
+
+    let mut saw_ui_event = false;
+    let mut saw_settings_event = false;
+    while let Ok(ev) = event_rx.try_recv() {
+        if let HostEvent::StateChanged { uri, revision } = ev {
+            if uri == "state://browser/ui" && revision > 0 {
+                saw_ui_event = true;
+            }
+            if uri == "state://browser/settings" && revision == updated.revision {
+                saw_settings_event = true;
+            }
+        }
+    }
+    assert!(saw_ui_event, "expected StateChanged for state://browser/ui");
+    assert!(
+        saw_settings_event,
+        "expected StateChanged for state://browser/settings"
+    );
     Ok(())
 }

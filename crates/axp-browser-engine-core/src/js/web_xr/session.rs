@@ -2,15 +2,15 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_f64, define_accessor, define_method, define_readonly_prop, get_prop,
     get_this_data, install_host_data_object, js_bool, js_num, js_str, js_undef,
     make_dom_exception_obj, make_rejected_promise, make_resolved_promise, make_type_error_obj,
-    range_error, set_prop, set_vm_data, type_error,
+    pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::events::{is_valid_listener, parse_listener_options};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::web_std::is_callable;
 
 use super::frame::attach_frame_proto;
@@ -23,9 +23,9 @@ use super::objects::{
     webgl_layer_ctor,
 };
 use super::types::{
-    MAX_XR_LISTENERS, MAX_XR_RAF_CALLBACKS, MAX_XR_SESSIONS, XR_RUNTIME_GLOBAL, XrListenerEntry,
-    XrPrototypes, XrRafEntry, XrRenderStateSnapshot, XrRuntimeRoot, XrRuntimeState,
-    XrSessionHandle, XrSessionMode, XrSessionState, XrSystemTag, xr_runtime, xr_runtime_mut,
+    MAX_XR_LISTENERS, MAX_XR_RAF_CALLBACKS, MAX_XR_SESSIONS, XrListenerEntry, XrPrototypes,
+    XrRafEntry, XrRenderStateSnapshot, XrRuntimeRoot, XrRuntimeState, XrSessionHandle,
+    XrSessionMode, XrSessionState, XrSystemTag, xr_runtime, xr_runtime_mut,
 };
 
 fn set_proto_chain(vm: &mut Vm, child: Handle, parent: Option<Handle>) {
@@ -62,7 +62,7 @@ fn register_xr_ctor(
 /// Install `navigator.xr` and all WebXR Device API 1.0 constructors on `window` and `globalThis`.
 pub(crate) fn install_webxr_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let holder = install_host_data_object(vm, None, XrRuntimeState::default())?;
-    vm.set_global(XR_RUNTIME_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, XrRuntimeRoot(holder));
 
     let et_proto = event_target_proto(vm);
@@ -308,7 +308,7 @@ fn system_request_session(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         )?;
         return make_rejected_promise(vm, err);
     }
-    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
+    let doc_id = active_doc_id(vm);
     let proto = xr_runtime(vm)
         .and_then(|s| s.protos.session_proto)
         .or_else(|| vm.object_proto());
@@ -366,6 +366,7 @@ fn push_listener(
 
 fn dispatch_listeners(
     vm: &mut Vm,
+    doc_id: Option<u32>,
     target: JsValue,
     event_obj: JsValue,
     listeners: Vec<XrListenerEntry>,
@@ -379,7 +380,7 @@ fn dispatch_listeners(
     let res = (|| -> EcmaResult<()> {
         for l in listeners {
             if is_callable(vm, l.callback) {
-                let _ = vm.call_value(l.callback, target, &[event_obj])?;
+                let _ = call_in_doc(vm, doc_id, l.callback, target, &[event_obj])?;
             }
         }
         Ok(())
@@ -445,7 +446,7 @@ fn system_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             out
         })
         .unwrap_or_default();
-    dispatch_listeners(vm, this, ev, fired)?;
+    dispatch_listeners(vm, None, this, ev, fired)?;
     Ok(js_bool(true))
 }
 
@@ -541,7 +542,7 @@ fn session_request_raf(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             "XRSession.requestAnimationFrame requires a callable",
         ));
     }
-    let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
+    let doc_id = active_doc_id(vm);
     let state = xr_runtime_mut(vm).ok_or_else(|| type_error("XR runtime not initialized"))?;
     let ended = state
         .sessions
@@ -582,7 +583,7 @@ fn session_cancel_raf(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 
 fn session_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let id = read_session_id(vm, this)?;
-    let (already_ended, session_obj, end_listeners) = {
+    let (already_ended, doc_id, session_obj, end_listeners) = {
         let Some(state) = xr_runtime_mut(vm) else {
             return make_resolved_promise(vm, js_undef());
         };
@@ -591,7 +592,7 @@ fn session_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
             return make_resolved_promise(vm, js_undef());
         };
         if sess.ended {
-            (true, sess.js_object, Vec::new())
+            (true, sess.doc_id, sess.js_object, Vec::new())
         } else {
             sess.ended = true;
             let mut fired = Vec::new();
@@ -603,12 +604,12 @@ fn session_end(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
                     true
                 }
             });
-            (false, sess.js_object, fired)
+            (false, sess.doc_id, sess.js_object, fired)
         }
     };
     if !already_ended && !end_listeners.is_empty() {
         let ev = make_session_event(vm, "end", session_obj)?;
-        dispatch_listeners(vm, session_obj, ev, end_listeners)?;
+        dispatch_listeners(vm, doc_id, session_obj, ev, end_listeners)?;
     }
     make_resolved_promise(vm, js_undef())
 }
@@ -667,7 +668,7 @@ fn session_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         .and_then(|h| get_prop(vm, h, "type").ok())
         .map(|v| vm.format_value(v))
         .unwrap_or_default();
-    let fired = xr_runtime_mut(vm)
+    let (doc_id, fired) = xr_runtime_mut(vm)
         .and_then(|s| s.sessions.iter_mut().find(|sess| sess.id == id))
         .map(|sess| {
             let mut out = Vec::new();
@@ -679,9 +680,9 @@ fn session_dispatch_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                     true
                 }
             });
-            out
+            (sess.doc_id, out)
         })
         .unwrap_or_default();
-    dispatch_listeners(vm, this, ev, fired)?;
+    dispatch_listeners(vm, doc_id, this, ev, fired)?;
     Ok(js_bool(true))
 }

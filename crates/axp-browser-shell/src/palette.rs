@@ -16,6 +16,8 @@ pub struct PaletteEntry {
     pub label: String,
     /// Secondary detail (for example URL or profile ID).
     pub detail: String,
+    /// Authoritative tab identifier for `"tab"` entries.
+    pub tab_id: Option<u64>,
 }
 
 /// Command palette overlay state and case-insensitive fuzzy matcher.
@@ -53,74 +55,14 @@ impl CommandPalette {
     /// Filter commands, tabs, and profiles using the active palette query.
     #[must_use]
     pub fn matching_entries(&self, state: &ShellState) -> Vec<PaletteEntry> {
-        let mut entries = vec![
-            PaletteEntry {
-                kind: "command",
-                label: "New Tab".to_owned(),
-                detail: "Ctrl+T".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Close Tab".to_owned(),
-                detail: "Ctrl+W".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Toggle Sidebar".to_owned(),
-                detail: "Cycle layout mode".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Split Pane".to_owned(),
-                detail: "Ctrl+\\".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Find in Page".to_owned(),
-                detail: "Ctrl+F".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Focus Omnibox".to_owned(),
-                detail: "Ctrl+L".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Report Broken Site".to_owned(),
-                detail: "Open redacted compatibility report".to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Settings".to_owned(),
-                detail: SETTINGS_URL.to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Downloads".to_owned(),
-                detail: DOWNLOADS_URL.to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "History".to_owned(),
-                detail: HISTORY_URL.to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Bookmarks".to_owned(),
-                detail: BOOKMARKS_URL.to_owned(),
-            },
-            PaletteEntry {
-                kind: "command",
-                label: "Crashes".to_owned(),
-                detail: CRASHES_URL.to_owned(),
-            },
-        ];
+        let mut entries = default_command_entries();
 
         for profile in &state.profiles {
             entries.push(PaletteEntry {
                 kind: "profile",
                 label: profile.meta.display_name.clone(),
                 detail: profile.meta.id.clone(),
+                tab_id: None,
             });
             for ws in &profile.workspaces {
                 for tab in &ws.tabs {
@@ -128,19 +70,52 @@ impl CommandPalette {
                         kind: "tab",
                         label: tab.title.clone(),
                         detail: tab.url.clone(),
+                        tab_id: Some(tab.tab_id),
                     });
                 }
             }
         }
 
-        entries
+        let needle = self.query.to_ascii_lowercase();
+        if needle.is_empty() {
+            return entries;
+        }
+        let mut ranked: Vec<(u8, usize, PaletteEntry)> = entries
             .into_iter()
-            .filter(|entry| {
-                Self::fuzzy_matches(&self.query, &entry.label)
-                    || Self::fuzzy_matches(&self.query, &entry.detail)
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let rank = match_rank(&needle, &entry.label, &entry.detail)?;
+                Some((rank, idx, entry))
             })
-            .collect()
+            .collect();
+        ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        ranked.into_iter().map(|(_, _, entry)| entry).collect()
     }
+}
+
+fn default_command_entries() -> Vec<PaletteEntry> {
+    [
+        ("New Tab", "Ctrl+T"),
+        ("Close Tab", "Ctrl+W"),
+        ("Toggle Sidebar", "Ctrl+Shift+S"),
+        ("Split Pane", "Ctrl+\\"),
+        ("Find in Page", "Ctrl+F"),
+        ("Focus Omnibox", "Ctrl+L"),
+        ("Report Broken Site", "Open redacted compatibility report"),
+        ("Settings", SETTINGS_URL),
+        ("Downloads", DOWNLOADS_URL),
+        ("History", HISTORY_URL),
+        ("Bookmarks", BOOKMARKS_URL),
+        ("Crashes", CRASHES_URL),
+    ]
+    .into_iter()
+    .map(|(label, detail)| PaletteEntry {
+        kind: "command",
+        label: label.to_owned(),
+        detail: detail.to_owned(),
+        tab_id: None,
+    })
+    .collect()
 }
 
 /// Execute a single [`PaletteEntry`] against `state` and close the command palette.
@@ -204,7 +179,10 @@ pub fn execute_palette_entry(state: &mut ShellState, entry: &PaletteEntry) -> bo
                 profile.workspaces.iter().find_map(|ws| {
                     ws.tabs
                         .iter()
-                        .find(|tab| tab.title == entry.label && tab.url == entry.detail)
+                        .find(|tab| match entry.tab_id {
+                            Some(tid) => tab.tab_id == tid,
+                            None => tab.title == entry.label && tab.url == entry.detail,
+                        })
                         .map(|tab| (profile.meta.id.clone(), ws.id.clone(), tab.tab_id))
                 })
             });
@@ -242,6 +220,30 @@ pub fn execute_palette_entry(state: &mut ShellState, entry: &PaletteEntry) -> bo
     state.command_palette.open = false;
     state.command_palette.selected_index = 0;
     executed
+}
+
+fn match_rank(needle: &str, label: &str, detail: &str) -> Option<u8> {
+    let label_lower = label.to_ascii_lowercase();
+    let detail_lower = detail.to_ascii_lowercase();
+    if label_lower == needle {
+        Some(0)
+    } else if label_lower.starts_with(needle) {
+        Some(1)
+    } else if label_lower.contains(needle) {
+        Some(2)
+    } else if detail_lower == needle {
+        Some(3)
+    } else if detail_lower.starts_with(needle) {
+        Some(4)
+    } else if detail_lower.contains(needle) {
+        Some(5)
+    } else if CommandPalette::fuzzy_matches(needle, label)
+        || CommandPalette::fuzzy_matches(needle, detail)
+    {
+        Some(6)
+    } else {
+        None
+    }
 }
 
 /// Execute the currently selected entry from [`CommandPalette::matching_entries`].

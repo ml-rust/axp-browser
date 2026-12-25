@@ -84,7 +84,7 @@ pub async fn dispatch_browser_capability<A: EngineAdapter + 'static>(
         BROWSER_UI_SHORTCUT_INVOKE => handle_shortcut_invoke(state, params).await,
         BROWSER_UI_MENU_LIST => handle_menu_list(state, params).await,
         BROWSER_UI_MENU_INVOKE => handle_menu_invoke(state, params).await,
-        other => dispatch_extended_capability(state, other, params)
+        other => dispatch_extended_capability(state, other, params, ctx)
             .await
             .ok_or_else(|| {
                 HostError::InvalidParams(format!("unsupported browser capability `{other}`"))
@@ -100,11 +100,12 @@ async fn dispatch_extended_capability<A: EngineAdapter + 'static>(
     state: &Arc<BrowserServerState<A>>,
     capability: &str,
     params: &Value,
+    ctx: InvocationContext,
 ) -> Option<Result<InProcessOutput, AxpError>> {
     if let Some(res) = dispatch_priority1_capability(state, capability, params).await {
         return Some(res);
     }
-    if let Some(res) = dispatch_advanced_capability(state, capability, params).await {
+    if let Some(res) = dispatch_advanced_capability(state, capability, params, ctx).await {
         return Some(res);
     }
     if let Some(res) = dispatch_wave7_capability(state, capability, params).await {
@@ -134,11 +135,12 @@ async fn dispatch_advanced_capability<A: EngineAdapter + 'static>(
     state: &Arc<BrowserServerState<A>>,
     capability: &str,
     params: &Value,
+    ctx: InvocationContext,
 ) -> Option<Result<InProcessOutput, AxpError>> {
     match capability {
         BROWSER_FRAMES => Some(handle_frames(state, params).await),
         BROWSER_DEVTOOLS => Some(handle_devtools(state, params).await),
-        BROWSER_DIAGNOSTICS => Some(handle_diagnostics(state, params).await),
+        BROWSER_DIAGNOSTICS => Some(handle_diagnostics(state, params, ctx).await),
         BROWSER_EXTENSIONS => Some(handle_extensions(state, params).await),
         _ => None,
     }

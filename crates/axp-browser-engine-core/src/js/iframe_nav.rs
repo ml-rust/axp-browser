@@ -1,202 +1,23 @@
-//! Same-origin `<iframe>` navigation, `location` object construction, frame
-//! `window` proxy wrapping, and top-level declaration scanning.
+//! Same-origin `<iframe>` navigation, frame `window` proxy wrapping, and
+//! `location` / top-level declaration re-exports.
 
 use std::any::Any;
 
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::value::HeapKind;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
-use url::Url;
 
-use crate::dom::{SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
-    arg, arg_str, define_accessor, define_method, get_prop, get_this_data, get_vm_data,
-    install_host_data_object, js_bool, js_str, js_undef, set_prop, set_vm_data, type_error,
+    arg, arg_str, define_stateless_method, get_prop, get_this_data, get_vm_data,
+    install_host_data_object, js_bool, js_str, js_undef, pin_internal_gc_root, set_prop,
+    set_vm_data, type_error,
 };
-use crate::js::iframe::{
-    ChildWindowHandle, child_window_store, child_window_store_mut, ensure_child_frame_doc,
+use crate::js::iframe::{ChildWindowHandle, child_window_store, child_window_store_mut};
+use crate::js::iframe_lifecycle::{is_callable, restore_window_globals, swap_window_globals};
+pub(crate) use crate::js::iframe_src::{
+    build_child_location, child_loc_set_href, extract_top_level_decls, reset_iframe_for_src,
 };
-use crate::js::iframe_lifecycle::{
-    ChildScriptEntry, collect_child_scripts, dispatch_iframe_lifecycle_and_load,
-    eval_child_script_in_context, is_callable, report_child_script_error, resolve_child_script_src,
-    restore_window_globals, swap_window_globals,
-};
-use crate::js::location::{compute_next_hash, compute_next_href, compute_next_search};
-
-/// Build a child iframe's `location` JS object bound to `(doc_id, iframe_slot, generation)`.
-pub(crate) fn build_child_location(
-    vm: &mut Vm,
-    doc_id: u32,
-    iframe_slot: u32,
-    generation: u32,
-    parent_doc_id: Option<u32>,
-) -> EcmaResult<Handle> {
-    let loc = install_host_data_object(
-        vm,
-        vm.object_proto(),
-        ChildWindowHandle {
-            iframe_slot,
-            generation,
-            doc_id,
-            parent_doc_id,
-        },
-    )?;
-    type Getter = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
-    let ro: [(&str, Getter); 6] = [
-        (
-            "protocol",
-            Box::new(|vm, t, _| child_loc_part(vm, t, |p| format!("{}:", p.scheme()))),
-        ),
-        (
-            "host",
-            Box::new(|vm, t, _| {
-                child_loc_part(vm, t, |p| {
-                    p.host_str().map_or_else(String::new, |h| {
-                        p.port()
-                            .map_or_else(|| h.to_owned(), |pt| format!("{h}:{pt}"))
-                    })
-                })
-            }),
-        ),
-        (
-            "hostname",
-            Box::new(|vm, t, _| {
-                child_loc_part(vm, t, |p| p.host_str().unwrap_or_default().to_owned())
-            }),
-        ),
-        (
-            "port",
-            Box::new(|vm, t, _| {
-                child_loc_part(vm, t, |p| {
-                    p.port().map(|v| v.to_string()).unwrap_or_default()
-                })
-            }),
-        ),
-        (
-            "pathname",
-            Box::new(|vm, t, _| child_loc_part(vm, t, |p| p.path().to_owned())),
-        ),
-        (
-            "origin",
-            Box::new(|vm, t, _| child_loc_part(vm, t, |p| p.origin().ascii_serialization())),
-        ),
-    ];
-    for (name, g) in ro {
-        define_accessor(vm, loc, name, Some(g), None)?;
-    }
-    attach_child_location_accessors(vm, loc)?;
-    Ok(loc)
-}
-
-fn attach_child_location_accessors(vm: &mut Vm, loc: Handle) -> EcmaResult<()> {
-    define_accessor(
-        vm,
-        loc,
-        "href",
-        Some(Box::new(child_loc_href)),
-        Some(Box::new(child_loc_set_href)),
-    )?;
-    define_accessor(
-        vm,
-        loc,
-        "search",
-        Some(Box::new(|vm, t, _| {
-            child_loc_part(vm, t, |p| {
-                p.query()
-                    .filter(|q| !q.is_empty())
-                    .map(|q| format!("?{q}"))
-                    .unwrap_or_default()
-            })
-        })),
-        Some(Box::new(|vm, t, a| {
-            write_child_loc_url(
-                vm,
-                t,
-                compute_next_search(&read_child_loc_url(vm, t), &arg_str(vm, a, 0)),
-            );
-            Ok(JsValue::undefined())
-        })),
-    )?;
-    define_accessor(
-        vm,
-        loc,
-        "hash",
-        Some(Box::new(|vm, t, _| {
-            child_loc_part(vm, t, |p| {
-                p.fragment()
-                    .filter(|f| !f.is_empty())
-                    .map(|f| format!("#{f}"))
-                    .unwrap_or_default()
-            })
-        })),
-        Some(Box::new(|vm, t, a| {
-            write_child_loc_url(
-                vm,
-                t,
-                compute_next_hash(&read_child_loc_url(vm, t), &arg_str(vm, a, 0)),
-            );
-            Ok(JsValue::undefined())
-        })),
-    )?;
-    define_method(vm, loc, "toString", Box::new(child_loc_href))?;
-    define_method(vm, loc, "assign", Box::new(child_loc_set_href))?;
-    define_method(vm, loc, "replace", Box::new(child_loc_set_href))?;
-    define_method(
-        vm,
-        loc,
-        "reload",
-        Box::new(|_, _, _| Ok(JsValue::undefined())),
-    )?;
-    Ok(())
-}
-
-fn read_child_loc_url(vm: &Vm, this: JsValue) -> String {
-    get_this_data::<ChildWindowHandle>(vm, this)
-        .and_then(|h| {
-            with_bridge(vm, |st| {
-                st.child_frames.get(&h.doc_id).map(|c| c.url.clone())
-            })
-            .ok()
-            .flatten()
-        })
-        .unwrap_or_else(|| "about:blank".to_owned())
-}
-
-fn write_child_loc_url(vm: &Vm, this: JsValue, next: String) {
-    if let Some(id) = get_this_data::<ChildWindowHandle>(vm, this).map(|h| h.doc_id) {
-        let _ = with_bridge(vm, |st| {
-            if let Some(frame) = st.child_frames.get_mut(&id) {
-                frame.url = next;
-            }
-        });
-    }
-}
-
-fn child_loc_part(
-    vm: &mut Vm,
-    this: JsValue,
-    f: impl FnOnce(Url) -> String,
-) -> EcmaResult<JsValue> {
-    let u = read_child_loc_url(vm, this);
-    let part = Url::parse(&u).map_or_else(|_| String::new(), f);
-    js_str(vm, &part)
-}
-
-fn child_loc_href(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let u = read_child_loc_url(vm, this);
-    let s = Url::parse(&u).map_or(u, |p| p.to_string());
-    js_str(vm, &s)
-}
-
-fn child_loc_set_href(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let raw = arg_str(vm, args, 0);
-    let next = compute_next_href(&read_child_loc_url(vm, this), raw);
-    write_child_loc_url(vm, this, next);
-    Ok(JsValue::undefined())
-}
-
-const FRAME_PROXY_FNS_GLOBAL: &str = "__axp_frame_proxy_fns";
 
 #[derive(Clone, Copy)]
 struct FrameProxyFnCacheRoot(Handle);
@@ -239,7 +60,7 @@ fn ensure_frame_proxy_fns(vm: &mut Vm) -> EcmaResult<FrameProxyFnCache> {
         return Ok(*cache);
     }
     let holder = vm.heap.alloc_object(None)?;
-    vm.set_global(FRAME_PROXY_FNS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     let cache = FrameProxyFnCache {
         win_get: vm.alloc_stateless_method(frame_proxy_get)?,
         win_set: vm.alloc_stateless_method(frame_proxy_set)?,
@@ -273,6 +94,36 @@ impl HostData for FrameProxyTarget {
     }
 }
 
+/// Return `Some(target_doc_id)` when `val` is a `WindowProxy` for a cross-origin frame.
+pub(crate) fn is_cross_origin_frame_proxy(vm: &Vm, val: JsValue) -> Option<Option<u32>> {
+    let h = val.as_handle()?;
+    let handler_h = vm.heap.proxy(h)?.handler.as_handle()?;
+    let data = vm.host_data::<FrameProxyTarget>(handler_h)?;
+    crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id)
+        .then_some(data.target_doc_id)
+}
+
+fn resolve_live_target_win(vm: &Vm, data: FrameProxyTarget, fallback: JsValue) -> JsValue {
+    if let Some(doc_id) = data.target_doc_id
+        && let Some(store) = child_window_store(vm)
+        && let Some(&(_, win_h)) = store.windows.get(&doc_id)
+    {
+        return JsValue::from_handle(win_h);
+    }
+    if data.target_doc_id.is_some() {
+        return JsValue::from_handle(data.target_win);
+    }
+    fallback
+}
+
+fn call_reflect_method(vm: &mut Vm, name: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let reflect = vm
+        .get_global("Reflect")
+        .ok_or_else(|| type_error("Reflect global missing"))?;
+    let f = vm.get_property(reflect, name)?;
+    vm.call_value(f, reflect, args)
+}
+
 /// Wrap a parent/top `window` in a `Proxy` that switches frame context during method calls.
 pub(crate) fn wrap_frame_window_proxy(
     vm: &mut Vm,
@@ -288,6 +139,15 @@ pub(crate) fn wrap_frame_window_proxy(
         && let Some(&(cached_gen, proxy_h)) = store.window_proxies.get(&doc_id)
         && cached_gen == g
     {
+        let handler_h = vm.heap.proxy(proxy_h).and_then(|p| p.handler.as_handle());
+        if let Some(px) = vm.heap.proxy_mut(proxy_h) {
+            px.target = JsValue::from_handle(target_win);
+        }
+        if let Some(hh) = handler_h
+            && let Some(data) = vm.host_data_mut::<FrameProxyTarget>(hh)
+        {
+            data.target_win = target_win;
+        }
         return Ok(JsValue::from_handle(proxy_h));
     }
     let fns = ensure_frame_proxy_fns(vm)?;
@@ -298,6 +158,25 @@ pub(crate) fn wrap_frame_window_proxy(
     let handler = install_host_data_object(vm, vm.object_proto(), data)?;
     set_prop(vm, handler, "get", fns.win_get)?;
     set_prop(vm, handler, "set", fns.win_set)?;
+    define_stateless_method(vm, handler, "has", frame_proxy_has)?;
+    define_stateless_method(
+        vm,
+        handler,
+        "getOwnPropertyDescriptor",
+        frame_proxy_get_own_desc,
+    )?;
+    define_stateless_method(vm, handler, "defineProperty", frame_proxy_define_prop)?;
+    define_stateless_method(vm, handler, "deleteProperty", frame_proxy_delete)?;
+    define_stateless_method(vm, handler, "getPrototypeOf", frame_proxy_get_proto)?;
+    define_stateless_method(vm, handler, "setPrototypeOf", frame_proxy_set_proto)?;
+    define_stateless_method(vm, handler, "isExtensible", frame_proxy_is_extensible)?;
+    define_stateless_method(
+        vm,
+        handler,
+        "preventExtensions",
+        frame_proxy_prevent_extensions,
+    )?;
+    define_stateless_method(vm, handler, "ownKeys", frame_proxy_own_keys)?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target_win),
         handler: JsValue::from_handle(handler),
@@ -314,9 +193,33 @@ pub(crate) fn wrap_frame_window_proxy(
 
 fn frame_proxy_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let data = get_this_data::<FrameProxyTarget>(vm, this).copied();
-    let target = arg(args, 0);
+    let fallback = arg(args, 0);
     let key = arg_str(vm, args, 1);
     let val = arg(args, 2);
+    if let Some(data) = data
+        && crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id)
+    {
+        if key == "location" {
+            let raw = vm.format_value(val);
+            let live_h = resolve_live_target_win(vm, data, fallback)
+                .as_handle()
+                .unwrap_or(data.target_win);
+            crate::js::cross_origin::navigate_target_window_location(
+                vm,
+                data.target_doc_id,
+                live_h,
+                raw,
+                false,
+            )?;
+            return Ok(js_bool(true));
+        }
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            data.target_doc_id,
+            &key,
+        ));
+    }
+    let target = data.map_or(fallback, |d| resolve_live_target_win(vm, d, fallback));
     vm.set_property(target, &key, val)?;
     if let Some(data) = data
         && with_bridge(vm, |s| s.active_doc).ok() == Some(data.target_doc_id)
@@ -324,6 +227,184 @@ fn frame_proxy_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         crate::js::iframe_globals::mirror_child_global_set(vm, data.target_doc_id, key, val);
     }
     Ok(js_bool(true))
+}
+
+fn frame_proxy_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
+        return Ok(js_bool(false));
+    };
+    let key_val = arg(args, 1);
+    let key = arg_str(vm, args, 1);
+    if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
+        if crate::js::cross_origin::is_cross_origin_silent_key(vm, key_val, &key) {
+            return Ok(js_bool(false));
+        }
+        if crate::js::cross_origin::is_allowed_cross_origin_window_key(vm, data.target_doc_id, &key)
+        {
+            return Ok(js_bool(true));
+        }
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            data.target_doc_id,
+            &key,
+        ));
+    }
+    let target = resolve_live_target_win(vm, data, arg(args, 0));
+    let val = vm.get_property(target, &key)?;
+    Ok(js_bool(!val.is_undefined()))
+}
+
+fn frame_proxy_get_own_desc(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
+        return Ok(js_undef());
+    };
+    let key_val = arg(args, 1);
+    let key = arg_str(vm, args, 1);
+    let target = resolve_live_target_win(vm, data, arg(args, 0));
+    if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
+        if crate::js::cross_origin::is_cross_origin_silent_key(vm, key_val, &key) {
+            return Ok(js_undef());
+        }
+        if !crate::js::cross_origin::is_allowed_cross_origin_window_key(
+            vm,
+            data.target_doc_id,
+            &key,
+        ) {
+            return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+                vm,
+                data.target_doc_id,
+                &key,
+            ));
+        }
+        let target_h = target.as_handle().unwrap_or(data.target_win);
+        if key == "location" {
+            return crate::js::cross_origin::make_cross_origin_window_location_desc(
+                vm,
+                data.target_doc_id,
+                target_h,
+            );
+        }
+        let val = crate::js::cross_origin::cross_origin_window_get_value(
+            vm,
+            data.target_doc_id,
+            target_h,
+            JsValue::undefined(),
+            &key,
+        )?;
+        return crate::js::cross_origin::make_data_desc(vm, val, false, false, true);
+    }
+    call_reflect_method(vm, "getOwnPropertyDescriptor", &[target, key_val])
+}
+
+fn frame_proxy_define_prop(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
+        return Ok(js_bool(false));
+    };
+    let key_val = arg(args, 1);
+    let desc = arg(args, 2);
+    if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
+        let key = arg_str(vm, args, 1);
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            data.target_doc_id,
+            &key,
+        ));
+    }
+    let target = resolve_live_target_win(vm, data, arg(args, 0));
+    call_reflect_method(vm, "defineProperty", &[target, key_val, desc])
+}
+
+fn frame_proxy_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
+        return Ok(js_bool(false));
+    };
+    let key_val = arg(args, 1);
+    if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
+        let key = arg_str(vm, args, 1);
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            data.target_doc_id,
+            &key,
+        ));
+    }
+    let target = resolve_live_target_win(vm, data, arg(args, 0));
+    call_reflect_method(vm, "deleteProperty", &[target, key_val])
+}
+
+fn frame_proxy_get_proto(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
+        return Ok(JsValue::null());
+    };
+    if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
+        return Ok(JsValue::null());
+    }
+    let target = resolve_live_target_win(vm, data, arg(args, 0));
+    call_reflect_method(vm, "getPrototypeOf", &[target])
+}
+
+fn frame_proxy_set_proto(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
+        return Ok(js_bool(false));
+    };
+    let proto = arg(args, 1);
+    if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
+        return Ok(js_bool(proto.is_null()));
+    }
+    let target = resolve_live_target_win(vm, data, arg(args, 0));
+    call_reflect_method(vm, "setPrototypeOf", &[target, proto])
+}
+
+fn frame_proxy_is_extensible(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    Ok(js_bool(true))
+}
+
+fn frame_proxy_prevent_extensions(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    Ok(js_bool(false))
+}
+
+fn frame_proxy_own_keys(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
+        return crate::js::cross_origin::cross_origin_window_own_keys(vm, None);
+    };
+    if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
+        return crate::js::cross_origin::cross_origin_window_own_keys(vm, data.target_doc_id);
+    }
+    let target = resolve_live_target_win(vm, data, arg(args, 0));
+    let keys: Vec<String> = target
+        .as_handle()
+        .and_then(|h| vm.heap.obj(h))
+        .map(|o| {
+            if let Some(dict) = o.dict() {
+                dict.entries
+                    .iter()
+                    .filter(|(k, _, _)| !k.is_private())
+                    .map(|(k, _, _)| vm.shapes.key_name(*k).to_string())
+                    .collect()
+            } else {
+                vm.shapes
+                    .keys(o.shape())
+                    .iter()
+                    .filter(|k| !k.is_private())
+                    .map(|k| vm.shapes.key_name(*k).to_string())
+                    .collect()
+            }
+        })
+        .unwrap_or_default();
+    let mut vals = Vec::with_capacity(keys.len());
+    for k in keys {
+        vals.push(js_str(vm, &k)?);
+    }
+    Ok(JsValue::from_handle(crate::js::ecmar_rt::alloc_array(
+        vm, vals,
+    )?))
 }
 
 fn wrap_frame_fn_proxy(
@@ -351,21 +432,85 @@ fn wrap_frame_fn_proxy(
     ))?))
 }
 
+fn frame_proxy_cross_origin_get(
+    vm: &mut Vm,
+    data: FrameProxyTarget,
+    target: JsValue,
+    key_val: JsValue,
+    key: &str,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    if crate::js::cross_origin::is_cross_origin_silent_key(vm, key_val, key) {
+        return Ok(js_undef());
+    }
+    if !crate::js::cross_origin::is_allowed_cross_origin_window_key(vm, data.target_doc_id, key) {
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            data.target_doc_id,
+            key,
+        ));
+    }
+    let target_h = target.as_handle().unwrap_or(data.target_win);
+    crate::js::cross_origin::cross_origin_window_get_value(
+        vm,
+        data.target_doc_id,
+        target_h,
+        receiver,
+        key,
+    )
+}
+
 fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(data) = get_this_data::<FrameProxyTarget>(vm, this).copied() else {
         return Ok(js_undef());
     };
+    let key_val = arg(args, 1);
     let key = arg_str(vm, args, 1);
-    if matches!(key.as_str(), "window" | "self" | "globalThis") {
+    let target = resolve_live_target_win(vm, data, arg(args, 0));
+    if crate::js::cross_origin::is_cross_origin_target(vm, data.target_doc_id) {
+        return frame_proxy_cross_origin_get(vm, data, target, key_val, &key, arg(args, 2));
+    }
+    if matches!(key.as_str(), "window" | "self" | "globalThis" | "frames") {
         let receiver = arg(args, 2);
         return Ok(if receiver.is_undefined() {
-            arg(args, 0)
+            target
         } else {
             receiver
         });
     }
+    if data.target_doc_id.is_none() && matches!(key.as_str(), "parent" | "top") {
+        let is_actual_top = with_bridge(vm, |st| {
+            let root = st.frame_tree.root_frame_id();
+            let self_fid = st.frame_tree.frame_id_for_doc(None).unwrap_or(root);
+            self_fid == root
+        })
+        .unwrap_or(true);
+        if is_actual_top {
+            let receiver = arg(args, 2);
+            return Ok(if receiver.is_undefined() {
+                target
+            } else {
+                receiver
+            });
+        }
+    }
+    if key == "length" {
+        let count = crate::js::cross_origin::connected_iframe_count(vm, data.target_doc_id)?;
+        return Ok(crate::js::ecmar_rt::js_num(count as f64));
+    }
+    if let Some(idx) = crate::js::cross_origin::parse_frame_index(&key) {
+        return crate::js::cross_origin::connected_iframe_window_at(vm, data.target_doc_id, idx);
+    }
+    if key == "opener" {
+        let val = vm.get_property(target, "opener")?;
+        return Ok(if val.is_undefined() {
+            JsValue::null()
+        } else {
+            val
+        });
+    }
     let same_frame = with_bridge(vm, |s| s.active_doc).ok() == Some(data.target_doc_id);
-    let mut val = vm.get_property(arg(args, 0), &key)?;
+    let mut val = vm.get_property(target, &key)?;
     if same_frame
         && val.is_undefined()
         && let Some(g) = vm.get_global(&key)
@@ -373,7 +518,7 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     {
         val = g;
     }
-    if !is_callable(val) {
+    if !is_callable(val) || key == "postMessage" || is_builtin_ctor_key(&key) {
         return Ok(val);
     }
     let is_timer = matches!(
@@ -390,13 +535,9 @@ fn frame_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 | "addEventListener"
                 | "removeEventListener"
                 | "dispatchEvent"
-                | "postMessage"
                 | "matchMedia"
         );
     if same_frame && !is_frame_method {
-        return Ok(val);
-    }
-    if is_builtin_ctor_key(&key) {
         return Ok(val);
     }
     wrap_frame_fn_proxy(vm, val, data, is_timer)
@@ -504,11 +645,19 @@ fn call_in_frame_context(
         *first = wrap_frame_fn_proxy(vm, *first, data, false)?;
     }
     let target_doc = get_prop(vm, data.target_win, "document")?;
-    let target_loc = get_prop(vm, data.target_win, "location")?;
+    let target_loc = if let Some(loc) = vm
+        .host_data::<ChildWindowHandle>(data.target_win)
+        .and_then(|h| h.location)
+    {
+        JsValue::from_handle(loc)
+    } else {
+        get_prop(vm, data.target_win, "location")?
+    };
+    let target_win_val = wrap_frame_window_proxy(vm, data.target_win, data.target_doc_id)?;
     let saved = swap_window_globals(
         vm,
         data.target_doc_id,
-        JsValue::from_handle(data.target_win),
+        target_win_val,
         target_doc,
         target_loc,
     )?;
@@ -545,11 +694,19 @@ fn frame_proxy_fn_construct(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         .ok_or_else(|| type_error("Reflect global missing"))?;
     let construct_fn = vm.get_property(reflect, "construct")?;
     let target_doc = get_prop(vm, data.target_win, "document")?;
-    let target_loc = get_prop(vm, data.target_win, "location")?;
+    let target_loc = if let Some(loc) = vm
+        .host_data::<ChildWindowHandle>(data.target_win)
+        .and_then(|h| h.location)
+    {
+        JsValue::from_handle(loc)
+    } else {
+        get_prop(vm, data.target_win, "location")?
+    };
+    let target_win_val = wrap_frame_window_proxy(vm, data.target_win, data.target_doc_id)?;
     let saved = swap_window_globals(
         vm,
         data.target_doc_id,
-        JsValue::from_handle(data.target_win),
+        target_win_val,
         target_doc,
         target_loc,
     )?;
@@ -606,190 +763,4 @@ fn frame_instance_proxy_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             callable: true,
         },
     ))?))
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
-}
-
-fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-fn skip_ws_and_comments(bytes: &[u8], i: &mut usize) {
-    while let Some(&b) = bytes.get(*i) {
-        if b.is_ascii_whitespace() {
-            *i += 1;
-        } else if b == b'/' && bytes.get(*i + 1) == Some(&b'/') {
-            *i = bytes[*i + 2..]
-                .iter()
-                .position(|&c| c == b'\n')
-                .map_or(bytes.len(), |p| *i + 2 + p);
-        } else if b == b'/' && bytes.get(*i + 1) == Some(&b'*') {
-            let end = bytes[*i + 2..].windows(2).position(|w| w == b"*/");
-            *i = end.map_or(bytes.len(), |p| *i + 4 + p);
-        } else {
-            break;
-        }
-    }
-}
-
-fn read_ident(bytes: &[u8], i: &mut usize) -> Option<String> {
-    if !bytes.get(*i).is_some_and(|&b| is_ident_start(b)) {
-        return None;
-    }
-    let start = *i;
-    *i += 1;
-    while bytes.get(*i).is_some_and(|&b| is_ident_cont(b)) {
-        *i += 1;
-    }
-    std::str::from_utf8(&bytes[start..*i])
-        .ok()
-        .map(str::to_owned)
-}
-
-/// Extract top-level `var`, `function`, and `class` declaration names from JS source.
-pub(crate) fn extract_top_level_decls(source: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
-    let mut out = Vec::new();
-    let (mut i, mut brace, mut paren, mut bracket) = (0usize, 0usize, 0usize, 0usize);
-    while i < bytes.len() {
-        skip_ws_and_comments(bytes, &mut i);
-        let Some(&b) = bytes.get(i) else { break };
-        if matches!(b, b'\'' | b'"' | b'`') {
-            i += 1;
-            while bytes.get(i).is_some_and(|&c| c != b) {
-                i += if bytes[i] == b'\\' { 2 } else { 1 };
-            }
-            i = (i + 1).min(bytes.len());
-            continue;
-        }
-        match b {
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            _ if is_ident_start(b) => {
-                if let Some(word) = read_ident(bytes, &mut i) {
-                    if brace == 0
-                        && paren == 0
-                        && bracket == 0
-                        && matches!(
-                            word.as_str(),
-                            "var" | "let" | "const" | "function" | "class"
-                        )
-                    {
-                        skip_ws_and_comments(bytes, &mut i);
-                        if word == "function" && bytes.get(i) == Some(&b'*') {
-                            i += 1;
-                            skip_ws_and_comments(bytes, &mut i);
-                        }
-                        if let Some(name) = read_ident(bytes, &mut i)
-                            && !out.contains(&name)
-                        {
-                            out.push(name);
-                        }
-                    }
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    out
-}
-
-/// Load and execute a `blob:` HTML document inside child iframe `(doc_id, generation)`.
-pub(crate) fn load_blob_iframe_src(
-    vm: &mut Vm,
-    doc_id: u32,
-    generation: u32,
-    url: &str,
-    max_bytes: usize,
-) -> EcmaResult<()> {
-    let Some((bytes, _mime)) = crate::js::blob::lookup_blob(vm, url) else {
-        return Ok(());
-    };
-    if bytes.len() > max_bytes {
-        return Ok(());
-    }
-    let Ok(html) = std::str::from_utf8(&bytes) else {
-        return Ok(());
-    };
-    let parsed = parse_html_chunked(html);
-    let scripts = collect_child_scripts(&parsed);
-    replace_child_frame_dom(vm, doc_id, Some(generation), url, parsed, true)?;
-    for entry in scripts {
-        let code = match entry {
-            ChildScriptEntry::Inline(src) => Some(src),
-            ChildScriptEntry::External(src) => resolve_child_script_src(vm, &src, max_bytes),
-        };
-        if let Some(src) = code
-            && !src.trim().is_empty()
-            && let Err(err) = eval_child_script_in_context(vm, doc_id, generation, &src)
-        {
-            report_child_script_error(vm, doc_id, generation, &err.to_string());
-        }
-    }
-    with_bridge(vm, |state| {
-        if let Some(child) = state.child_frames.get_mut(&doc_id) {
-            child.loaded = true;
-        }
-    })?;
-    dispatch_iframe_lifecycle_and_load(vm, doc_id, generation)
-}
-
-fn replace_child_frame_dom(
-    vm: &mut Vm,
-    doc_id: u32,
-    ensure_gen: Option<u32>,
-    url: &str,
-    dom: SlabDom,
-    mutated: bool,
-) -> EcmaResult<usize> {
-    crate::js::iframe_globals::cleanup_child_frame_state(vm, doc_id);
-    with_bridge(vm, |st| {
-        st.dom_indices.remove(&Some(doc_id));
-        if let Some(g) = ensure_gen {
-            let _ = ensure_child_frame_doc(st, doc_id, g);
-        }
-        if let Some(child) = st.child_frames.get_mut(&doc_id) {
-            child.loaded = false;
-            child.url = url.to_owned();
-            child.write_buf.clear();
-            if st.active_doc == Some(doc_id) {
-                st.dom = dom;
-            } else {
-                child.dom = dom;
-            }
-            if mutated {
-                st.dom_mutated = true;
-            }
-        }
-        st.limits.max_string_bytes
-    })
-}
-
-/// Reset a child frame's DOM for a new `src` URL (and load `blob:` URLs synchronously).
-pub(crate) fn reset_iframe_for_src(
-    vm: &mut Vm,
-    doc_id: u32,
-    generation: u32,
-    value: &str,
-) -> EcmaResult<()> {
-    let max_bytes = replace_child_frame_dom(vm, doc_id, None, value, SlabDom::new(), false)?;
-    if let Some(store) = child_window_store_mut(vm) {
-        store.executed_script_counts.remove(&(doc_id, generation));
-        store.listeners.remove(&(doc_id, generation));
-    }
-    if value
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
-    {
-        load_blob_iframe_src(vm, doc_id, generation, value, max_bytes)?;
-    }
-    Ok(())
 }

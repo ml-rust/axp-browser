@@ -7,6 +7,7 @@ mod dom_offsets;
 mod dom_ops;
 mod engine;
 mod error;
+mod font_decode;
 mod font_face;
 mod font_fallback;
 mod fonts;
@@ -49,10 +50,11 @@ pub use dom::{
     parse_html_chunked, utf8_to_utf16_offset, utf16_to_utf8_offset,
 };
 pub use engine::{
-    ConsoleEvalResult, CoreRenderer, FindInPageResult, ImeTraceEvent, MAX_REPL_EXPR_BYTES,
-    MAX_REPL_RESULT_BYTES,
+    ConsoleEvalResult, CoreRenderer, EngineFrameTree, FindInPageResult, FrameTreeNode,
+    FrameTreeSnapshot, ImeTraceEvent, MAX_REPL_EXPR_BYTES, MAX_REPL_RESULT_BYTES,
 };
 pub use error::CoreEngineError;
+pub use font_decode::{FontDecodeError, decode_web_font};
 pub use font_face::{
     FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc, UnicodeRange,
     parse_font_face_rule, parse_unicode_range,
@@ -94,6 +96,7 @@ pub use project::{
 pub use project_budget::apply_head_tail_budget;
 pub use raster::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, render_rgba_with_resources,
+    render_rgba_with_resources_scaled,
 };
 pub use shaping_metrics::{
     ShapedCluster, VariableAxisConfig, measure_shaped_width, shape_clusters,

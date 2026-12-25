@@ -93,20 +93,21 @@ fn register_diagnostics<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["processes", "summary"] }
+            "action": { "type": "string", "enum": ["processes", "summary", "monitor"] },
+            "duration_ms": { "type": "integer", "minimum": 50, "maximum": 30000 }
         },
         "additionalProperties": false
     });
     builder.capability_with_meta(
         BROWSER_DIAGNOSTICS,
         "Inspect host runtime diagnostics and live tab process state.",
-        "browser.diagnostics(action?: string): object",
+        "browser.diagnostics(action?: string, duration_ms?: integer): object",
         schema,
         None,
         Some(read_only_ann()),
-        move |params, _ctx| {
+        move |params, ctx| {
             let state = Arc::clone(&state);
-            Box::pin(async move { handle_diagnostics(&state, params).await })
+            Box::pin(async move { handle_diagnostics(&state, params, ctx).await })
         },
     )
 }

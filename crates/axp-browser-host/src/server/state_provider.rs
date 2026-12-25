@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
 use crate::commands::{
-    COOKIES_URI, CREDENTIALS_URI, DiagnosticsSummary, PROMPTS_URI, RECOVERY_URI, SYNC_URI,
+    AI_URI, COOKIES_URI, CREDENTIALS_URI, DiagnosticsSummary, PROMPTS_URI, RECOVERY_URI, SYNC_URI,
     TAB_GROUPS_URI, WORKSPACES_URI, presentation_mode_label,
 };
 use crate::error::HostError;
@@ -125,6 +125,7 @@ impl<A: EngineAdapter + 'static> StateProvider for BrowserStateProvider<A> {
             CREDENTIALS_URI,
             PROMPTS_URI,
             SYNC_URI,
+            AI_URI,
             RECOVERY_URI,
         ] {
             if prefix.is_none_or(|p| uri.starts_with(p)) {
@@ -272,11 +273,17 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                     .unwrap_or_default();
                 self.state
                     .with_ui_state(|ui| {
-                        ui.snapshot_with_tabs(
+                        let artifacts = ui.ensure_ui_capture_artifacts(
+                            &snaps,
+                            active_tab_id,
+                            self.state.artifact_store(),
+                        );
+                        ui.snapshot_with_artifacts(
                             &snaps,
                             active_tab_id,
                             history.can_go_back,
                             history.can_go_forward,
+                            artifacts,
                         )
                     })
                     .unwrap_or_else(|_| json!({ "error": "ui state unavailable" }))
@@ -411,6 +418,7 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                 let (total_count, committed_count, staged_count, cancelled_count) =
                     self.state.domain_revs.transfer_counts();
                 Some(json!({
+                    "transfers": self.state.domain_revs.committed_transfer_ids(),
                     "total_count": total_count,
                     "committed_count": committed_count,
                     "staged_count": staged_count,
@@ -432,13 +440,13 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
                     "resolved_count": self.state.domain_revs.prompts_resolved_count(),
                 }))
             }
+            AI_URI => Some(self.state.persistent_store().snapshot_ai()),
             RECOVERY_URI => {
                 let crashes = self.state.commands().list_crashes().ok()?;
                 let receipts = self.state.commands().inspect_receipts().ok()?;
                 Some(json!({
                     "crashes": crashes,
                     "crash_count": crashes.len(),
-                    "clear_count": self.state.domain_revs.recovery_clear_count(),
                     "receipts": receipts,
                 }))
             }

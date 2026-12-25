@@ -1,16 +1,20 @@
 //! Keyboard shortcut, profile switcher, and internal-page input helpers for [`ShellApp`].
 
 use axp_browser_present::ViewerInputEvent;
+use axp_browser_proto::{LayoutPreference, ShellControlCommand, save_settings};
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::app::ShellLaunchConfig;
-use crate::chrome::{ChromeHitTarget, ChromeLayout};
 use crate::context_menu::ContextMenuAction;
+use crate::devtools::DevToolsTab;
 use crate::file_dialog::{FileDialogFilter, FileDialogMode, FileDialogRequest};
-use crate::internal_pages::{handle_internal_key, open_or_focus_settings, toggle_theme_mode};
-use crate::model::{ShellState, SplitAxis};
+use crate::internal_pages::{
+    handle_internal_key, is_internal_url, open_or_focus_settings, toggle_theme_mode,
+};
+use crate::model::{ShellState, SidebarMode, SplitAxis};
 use crate::palette::execute_selected_palette_entry;
+use crate::shell::layout::{ShellHitTarget, ShellLayout};
 
 impl std::fmt::Debug for ShellLaunchConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -31,6 +35,7 @@ impl std::fmt::Debug for ShellLaunchConfig {
                 "control_token",
                 &self.control_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("data_dir", &self.data_dir)
             .finish()
     }
 }
@@ -48,29 +53,69 @@ impl Default for ShellLaunchConfig {
             control_socket: None,
             control_endpoint: None,
             control_token: None,
+            data_dir: None,
         }
     }
 }
 
-/// Apply a primary-modifier keyboard shortcut (`Ctrl`/`Cmd`), returning `true` when handled.
+/// Apply a global shell keyboard shortcut (`Ctrl`/`Cmd`, `Alt+1..9`, `F12`), returning `true` when handled.
 pub(crate) fn apply_primary_shortcut(
     state: &mut ShellState,
     modifiers: ModifiersState,
     event: &KeyEvent,
 ) -> bool {
-    if event.state != ElementState::Pressed || event.repeat || modifiers.alt_key() {
+    if event.state != ElementState::Pressed || event.repeat {
         return false;
+    }
+    if matches!(event.logical_key, Key::Named(NamedKey::F12)) {
+        state.devtools.open = !state.devtools.open;
+        if state.devtools.open {
+            state.devtools.set_active_tab(DevToolsTab::Network);
+        }
+        state.custom_rule_editor_focused = false;
+        return true;
     }
     let primary = modifiers.control_key() || modifiers.super_key();
-    if !primary {
+    if modifiers.alt_key() && !primary && !modifiers.shift_key() {
+        if let Key::Character(ch) = &event.logical_key {
+            let bytes = ch.as_bytes();
+            if bytes.len() == 1 && (b'1'..=b'9').contains(&bytes[0]) {
+                let idx = usize::from(bytes[0] - b'1');
+                if state.switch_profile_index(idx) {
+                    state.custom_rule_editor_focused = false;
+                    return true;
+                }
+            }
+        }
         return false;
     }
-    let Key::Character(ref ch) = event.logical_key else {
+    if !primary || modifiers.alt_key() {
+        return false;
+    }
+    let Key::Character(ch) = &event.logical_key else {
         return false;
     };
     let handled = match ch.to_ascii_lowercase().as_str() {
         "a" if modifiers.shift_key() => {
             state.ai_drawer.toggle();
+            true
+        }
+        "s" if modifiers.shift_key() => {
+            toggle_sidebar_mode(state);
+            true
+        }
+        "p" if modifiers.shift_key() => {
+            state.toggle_profile_switcher();
+            true
+        }
+        "c" if modifiers.shift_key() => {
+            if let Some(tab) = state.active_tab() {
+                state.last_copied_url = Some(crate::text_input::strip_url_credentials(&tab.url));
+            }
+            true
+        }
+        "d" => {
+            state.toggle_pin_active_tab();
             true
         }
         "k" => {
@@ -79,6 +124,7 @@ pub(crate) fn apply_primary_shortcut(
         }
         "t" => {
             state.open_tab("New Tab", "about:blank");
+            state.omnibox.focused = true;
             true
         }
         "w" => {
@@ -88,7 +134,9 @@ pub(crate) fn apply_primary_shortcut(
             true
         }
         "f" => {
-            state.toggle_find_bar();
+            if !state.find_bar.open {
+                state.toggle_find_bar();
+            }
             true
         }
         "l" => {
@@ -109,6 +157,132 @@ pub(crate) fn apply_primary_shortcut(
         state.custom_rule_editor_focused = false;
     }
     handled
+}
+
+fn toggle_sidebar_mode(state: &mut ShellState) {
+    state.sidebar_mode = match state.sidebar_mode {
+        SidebarMode::VerticalExpanded => SidebarMode::VerticalCompact,
+        SidebarMode::VerticalCompact => SidebarMode::VerticalExpanded,
+        SidebarMode::TopTabStrip | SidebarMode::AutoHide => SidebarMode::VerticalExpanded,
+    };
+    state.settings.layout = match state.sidebar_mode {
+        SidebarMode::VerticalExpanded => LayoutPreference::TabsOnSide,
+        SidebarMode::VerticalCompact => LayoutPreference::UnifiedSidebar,
+        SidebarMode::TopTabStrip | SidebarMode::AutoHide => LayoutPreference::TabsOnTop,
+    };
+    if let Some(dir) = state.data_dir.as_deref()
+        && let Err(err) = save_settings(dir, &state.settings)
+    {
+        eprintln!(
+            "axp-browser-shell: failed to save settings to {}: {err}",
+            dir.display()
+        );
+    }
+}
+
+/// Layered `Escape` dismissal: `context_menu` -> `popovers` -> `profile_switcher` -> `modal_dialog` -> `command_palette` -> `find_bar` -> `glance` -> `omnibox.focused`.
+pub(crate) fn apply_escape_dismiss(state: &mut ShellState) -> bool {
+    if state.context_menu.open {
+        state.context_menu.close();
+        return true;
+    }
+    if state.popovers.is_open() {
+        state.popovers.dismiss_all();
+        return true;
+    }
+    if state.profile_switcher.open {
+        state.toggle_profile_switcher();
+        return true;
+    }
+    if state.modal_dialog.is_open() {
+        let _ = state.modal_dialog.handle_escape();
+        return true;
+    }
+    if state.command_palette.open {
+        state.command_palette.open = false;
+        state.command_palette.selected_index = 0;
+        return true;
+    }
+    if state.find_bar.open {
+        state.close_find_bar();
+        return true;
+    }
+    if state.glance.is_some() {
+        state.close_glance();
+        return true;
+    }
+    if state.omnibox.focused {
+        state.omnibox.input.clear_preedit();
+        state.omnibox.focused = false;
+        return true;
+    }
+    false
+}
+
+/// Handle a key event while a modal dialog is open, swallowing all keys so none leak.
+pub(crate) fn apply_modal_dialog_key(
+    state: &mut ShellState,
+    modifiers: ModifiersState,
+    event: &KeyEvent,
+) -> bool {
+    if !state.modal_dialog.is_open() {
+        return false;
+    }
+    match &event.logical_key {
+        Key::Named(NamedKey::Tab) => {
+            if modifiers.shift_key() {
+                state.modal_dialog.focus_prev();
+            } else {
+                state.modal_dialog.focus_next();
+            }
+            true
+        }
+        Key::Named(NamedKey::Escape) => {
+            let _ = state.modal_dialog.handle_escape();
+            true
+        }
+        Key::Named(NamedKey::Enter) => {
+            let _ = state.modal_dialog.handle_enter();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Handle a key event while a popover menu stack is open.
+pub(crate) fn apply_popover_key(state: &mut ShellState, event: &KeyEvent) -> bool {
+    if !state.popovers.is_open() {
+        return false;
+    }
+    match &event.logical_key {
+        Key::Named(NamedKey::ArrowUp) => {
+            state.popovers.move_selection(-1);
+            true
+        }
+        Key::Named(NamedKey::ArrowDown) => {
+            state.popovers.move_selection(1);
+            true
+        }
+        Key::Named(NamedKey::ArrowLeft) => state.popovers.close_level(),
+        Key::Named(NamedKey::Escape) => {
+            state.popovers.dismiss_all();
+            true
+        }
+        Key::Named(NamedKey::Enter) => {
+            let target = state.popovers.selected_target();
+            if let Some(target_id) = target {
+                if crate::popovers::menu_spec(target_id).is_some() {
+                    state.popovers.open_submenu(target_id);
+                } else {
+                    state.popovers.dismiss_all();
+                }
+            } else {
+                state.popovers.dismiss_all();
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Handle a key event while the command palette overlay is open.
@@ -198,11 +372,12 @@ pub(crate) fn save_page_dialog_request() -> FileDialogRequest {
 }
 
 /// Outcome of handling a pointer event against the right-click context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ContextMenuPointerOutcome {
     Ignored,
     Redraw,
     SavePage,
+    Command(ShellControlCommand),
 }
 
 /// Handle a pointer button press for the right-click context menu.
@@ -222,8 +397,27 @@ pub(crate) fn apply_context_menu_pointer(
     }
     if is_left_press && state.context_menu.open {
         if let Some(action) = state.context_menu.hit_test(x, y) {
+            let active_tab_id = state.active_workspace().and_then(|w| w.active_tab_id);
+            let nav_cmd = match (&action, active_tab_id) {
+                (ContextMenuAction::Back, Some(tab_id)) => {
+                    Some(ShellControlCommand::Back { tab_id })
+                }
+                (ContextMenuAction::Forward, Some(tab_id)) => {
+                    Some(ShellControlCommand::Forward { tab_id })
+                }
+                (ContextMenuAction::Reload, Some(tab_id)) => {
+                    Some(ShellControlCommand::Reload { tab_id })
+                }
+                _ => None,
+            };
             let is_save = matches!(action, ContextMenuAction::SavePage);
-            let _ = crate::context_menu::ContextMenuState::apply_action(state, action);
+            if let Some(copied) = crate::context_menu::ContextMenuState::apply_action(state, action)
+            {
+                state.last_copied_url = Some(crate::text_input::strip_url_credentials(&copied));
+            }
+            if let Some(cmd) = nav_cmd {
+                return ContextMenuPointerOutcome::Command(cmd);
+            }
             return if is_save {
                 ContextMenuPointerOutcome::SavePage
             } else {
@@ -366,50 +560,54 @@ pub(crate) enum ChromeClickOutcome {
     Takeover { tab_id: u64, agent_active: bool },
 }
 
-/// Dispatch a left-click on a chrome [`ChromeHitTarget`].
+/// Dispatch a left-click on a chrome [`ShellHitTarget`].
 pub(crate) fn apply_chrome_left_click(
     state: &mut ShellState,
-    hit: ChromeHitTarget,
+    hit: ShellHitTarget,
 ) -> ChromeClickOutcome {
     match hit {
-        ChromeHitTarget::Tab(tab_id) => {
+        ShellHitTarget::Tab(tab_id) => {
             state.custom_rule_editor_focused = false;
+            state.internal_page_scroll_y = 0;
             let profile_id = state.active_profile_id.clone();
             if let Some(ws_id) = state.active_workspace().map(|ws| ws.id.clone()) {
                 let _ = state.switch_to(&profile_id, &ws_id, Some(tab_id));
             }
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::Omnibox => {
+        ShellHitTarget::Omnibox => {
             state.custom_rule_editor_focused = false;
             state.omnibox.focused = true;
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::ThemeToggle => {
+        ShellHitTarget::ThemeToggle => {
             toggle_theme_mode(state);
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::SettingsButton => {
+        ShellHitTarget::SettingsButton => {
+            state.internal_page_scroll_y = 0;
             open_or_focus_settings(state);
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::Home => {
+        ShellHitTarget::Home => {
+            state.internal_page_scroll_y = 0;
             state.open_home();
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::NewTabButton => {
+        ShellHitTarget::NewTabButton => {
+            state.internal_page_scroll_y = 0;
             state.open_tab("New Tab", "about:blank");
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::LayoutToggle => {
+        ShellHitTarget::LayoutToggle => {
             state.cycle_tab_layout();
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::ProfileButton => {
+        ShellHitTarget::ProfileButton => {
             state.toggle_profile_switcher();
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::ProfileSwitcherItem(profile_id) => {
+        ShellHitTarget::ProfileSwitcherItem(profile_id) => {
             if state.select_profile(&profile_id) {
                 state.custom_rule_editor_focused = false;
                 ChromeClickOutcome::Redraw
@@ -417,7 +615,7 @@ pub(crate) fn apply_chrome_left_click(
                 ChromeClickOutcome::None
             }
         }
-        ChromeHitTarget::TakeoverBanner => {
+        ShellHitTarget::TakeoverBanner => {
             let Some(ws) = state.active_workspace_mut() else {
                 return ChromeClickOutcome::None;
             };
@@ -433,31 +631,55 @@ pub(crate) fn apply_chrome_left_click(
                 agent_active: tab.agent_active,
             }
         }
-        ChromeHitTarget::DevToolsTab(tab) => {
+        ShellHitTarget::DevToolsTab(tab) => {
             state.devtools.set_active_tab(tab);
             ChromeClickOutcome::Redraw
         }
-        ChromeHitTarget::ContentPane { .. }
-        | ChromeHitTarget::ChromeBackground
-        | ChromeHitTarget::DevToolsBody => ChromeClickOutcome::None,
+        ShellHitTarget::ContentPane { .. }
+        | ShellHitTarget::ChromeBackground
+        | ShellHitTarget::DevToolsBody => ChromeClickOutcome::None,
     }
 }
 
-/// Convert a scroll wheel delta into discrete row steps (`1` down, `-1` up, `0` none).
-pub(crate) fn wheel_row_delta(delta: MouseScrollDelta) -> isize {
+const WHEEL_PX_PER_ROW: f64 = 24.0;
+const MAX_INTERNAL_SCROLL_Y: u32 = 10_000;
+
+/// Convert a scroll wheel delta into discrete row steps (`1` down, `-1` up, `0` none),
+/// accumulating fractional trackpad pixel deltas.
+pub(crate) fn wheel_row_delta_accum(delta: MouseScrollDelta, accum: &mut f64) -> isize {
     match delta {
-        MouseScrollDelta::LineDelta(_, ly) if ly < 0.0 => 1,
-        MouseScrollDelta::LineDelta(_, ly) if ly > 0.0 => -1,
-        MouseScrollDelta::PixelDelta(pos) if pos.y < 0.0 => 1,
-        MouseScrollDelta::PixelDelta(pos) if pos.y > 0.0 => -1,
-        _ => 0,
+        MouseScrollDelta::LineDelta(_, ly) => {
+            *accum = 0.0;
+            if ly < 0.0 {
+                1
+            } else if ly > 0.0 {
+                -1
+            } else {
+                0
+            }
+        }
+        MouseScrollDelta::PixelDelta(pos) => {
+            if pos.y.is_finite() {
+                *accum += pos.y;
+            }
+            let mut steps = 0_isize;
+            while *accum <= -WHEEL_PX_PER_ROW {
+                steps += 1;
+                *accum += WHEEL_PX_PER_ROW;
+            }
+            while *accum >= WHEEL_PX_PER_ROW {
+                steps -= 1;
+                *accum -= WHEEL_PX_PER_ROW;
+            }
+            steps
+        }
     }
 }
 
-/// Apply a wheel event to chrome popovers/docks if hit, returning `true` when consumed.
+/// Apply a wheel event to chrome popovers, docks, or internal pages if hit.
 pub(crate) fn apply_chrome_wheel(
     state: &mut ShellState,
-    layout: Option<&ChromeLayout>,
+    layout: Option<&ShellLayout>,
     cx: f32,
     cy: f32,
     delta: MouseScrollDelta,
@@ -466,7 +688,7 @@ pub(crate) fn apply_chrome_wheel(
         && let Some(popover) = layout.and_then(|l| l.profile_switcher_popover)
         && popover.contains(cx, cy)
     {
-        let row_delta = wheel_row_delta(delta);
+        let row_delta = wheel_row_delta_accum(delta, &mut state.wheel_pixel_accum);
         if row_delta != 0 {
             state.scroll_profile_switcher(row_delta);
             return true;
@@ -477,7 +699,7 @@ pub(crate) fn apply_chrome_wheel(
         && let Some(dock) = layout.and_then(|l| l.devtools_dock)
         && dock.contains(cx, cy)
     {
-        let row_delta = wheel_row_delta(delta);
+        let row_delta = wheel_row_delta_accum(delta, &mut state.wheel_pixel_accum);
         if row_delta != 0 {
             let body_h = dock.height.saturating_sub(56);
             let visible = usize::try_from((body_h / 18).max(1)).unwrap_or(1);
@@ -485,6 +707,26 @@ pub(crate) fn apply_chrome_wheel(
             return true;
         }
         return false;
+    }
+    if state.active_tab().is_some_and(|t| is_internal_url(&t.url))
+        && layout.is_none_or(|l| l.content.contains(cx, cy))
+    {
+        let dy_px = match delta {
+            MouseScrollDelta::LineDelta(_, ly) => (-ly * 48.0).round() as i64,
+            MouseScrollDelta::PixelDelta(pos) => {
+                if pos.y.is_finite() {
+                    (-pos.y).round() as i64
+                } else {
+                    0
+                }
+            }
+        };
+        if dy_px != 0 {
+            let next = (i64::from(state.internal_page_scroll_y) + dy_px)
+                .clamp(0, i64::from(MAX_INTERNAL_SCROLL_Y)) as u32;
+            state.internal_page_scroll_y = next;
+        }
+        return true;
     }
     false
 }

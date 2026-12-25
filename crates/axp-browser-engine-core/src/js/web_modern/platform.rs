@@ -10,6 +10,7 @@ use crate::js::ecmar_rt::{
     install_host_data_object, js_null, js_num, js_str, js_undef, make_resolved_promise, set_prop,
     type_error,
 };
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::storage_engine::{OpfsDirectory, OpfsRoot, OpfsSyncAccessHandle};
 
 use super::install::{extract_bytes_from_val, is_callable};
@@ -25,7 +26,7 @@ pub(super) struct CookieStoreState {
 
 #[derive(Default)]
 pub(super) struct BroadcastRegistry {
-    channels: HashMap<String, Vec<Handle>>,
+    channels: HashMap<(String, String), Vec<Handle>>,
 }
 
 pub(super) struct OpfsStateHolder(pub(super) OpfsRoot);
@@ -152,6 +153,8 @@ pub(super) fn reporting_observer_ctor(
 }
 
 struct BcData {
+    doc_id: Option<u32>,
+    origin_key: String,
     name: String,
     closed: Cell<bool>,
     onmessage: RefCell<Option<JsValue>>,
@@ -185,11 +188,22 @@ pub(super) fn broadcast_channel_ctor(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let name = arg_str(vm, args, 0);
+    let origin_key = crate::js::dom_bridge::with_bridge(vm, |state| {
+        if state.active_doc_is_opaque() {
+            format!("opaque:{:?}", state.active_doc)
+        } else {
+            state.active_document_origin()
+        }
+    })
+    .unwrap_or_else(|_| "standalone".to_owned());
     let name_v = js_str(vm, &name)?;
+    let doc_id = active_doc_id(vm);
     let obj = install_host_data_object(
         vm,
         vm.object_proto(),
         BcData {
+            doc_id,
+            origin_key: origin_key.clone(),
             name: name.clone(),
             closed: Cell::new(false),
             onmessage: RefCell::new(None),
@@ -224,12 +238,12 @@ pub(super) fn broadcast_channel_ctor(
         "close",
         Box::new(|vm, this, _| {
             if let Some(h) = this.as_handle()
-                && let Some(name) = vm.host_data::<BcData>(h).map(|d| {
+                && let Some(key) = vm.host_data::<BcData>(h).map(|d| {
                     d.closed.set(true);
-                    d.name.clone()
+                    (d.origin_key.clone(), d.name.clone())
                 })
                 && let Some(reg) = get_vm_data_mut::<BroadcastRegistry>(vm)
-                && let Some(list) = reg.channels.get_mut(&name)
+                && let Some(list) = reg.channels.get_mut(&key)
             {
                 list.retain(|&ch| ch != h);
             }
@@ -267,7 +281,10 @@ pub(super) fn broadcast_channel_ctor(
         }),
     )?;
     if let Some(reg) = get_vm_data_mut::<BroadcastRegistry>(vm) {
-        reg.channels.entry(name).or_default().push(obj);
+        reg.channels
+            .entry((origin_key, name))
+            .or_default()
+            .push(obj);
     }
     Ok(JsValue::from_handle(obj))
 }
@@ -276,7 +293,7 @@ fn bc_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let sender = this
         .as_handle()
         .ok_or_else(|| type_error("invalid BroadcastChannel"))?;
-    let name = {
+    let key = {
         let d = vm
             .host_data::<BcData>(sender)
             .ok_or_else(|| type_error("invalid BroadcastChannel"))?;
@@ -286,16 +303,17 @@ fn bc_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 "BroadcastChannel is closed",
             ));
         }
-        d.name.clone()
+        (d.origin_key.clone(), d.name.clone())
     };
     let peers: Vec<Handle> = get_vm_data::<BroadcastRegistry>(vm)
-        .and_then(|r| r.channels.get(&name))
+        .and_then(|r| r.channels.get(&key))
         .map(|l| l.iter().copied().filter(|&h| h != sender).collect())
         .unwrap_or_default();
     for peer in peers {
-        let Some((false, onmsg, listeners)) = vm.host_data::<BcData>(peer).map(|d| {
+        let Some((false, doc_id, onmsg, listeners)) = vm.host_data::<BcData>(peer).map(|d| {
             (
                 d.closed.get(),
+                d.doc_id,
                 *d.onmessage.borrow(),
                 d.listeners.borrow().clone(),
             )
@@ -309,10 +327,10 @@ fn bc_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         set_prop(vm, ev, "target", JsValue::from_handle(peer))?;
         let ev_v = JsValue::from_handle(ev);
         if let Some(cb) = onmsg {
-            let _ = vm.call_value(cb, JsValue::from_handle(peer), &[ev_v])?;
+            let _ = call_in_doc(vm, doc_id, cb, JsValue::from_handle(peer), &[ev_v])?;
         }
         for cb in listeners {
-            let _ = vm.call_value(cb, JsValue::from_handle(peer), &[ev_v])?;
+            let _ = call_in_doc(vm, doc_id, cb, JsValue::from_handle(peer), &[ev_v])?;
         }
     }
     Ok(js_undef())

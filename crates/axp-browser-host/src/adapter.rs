@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use axp_browser_ipc::{
     NO_PARENT_SLOT, WireActionOp, WireDialogEvent, WireInputEvent, WireNodeEntry, WireNodeRef,
-    WireObservation, WireProjectionPatch, WireRect,
+    WireObservation, WireProjectionPatch, WireRealtimeCommand, WireRealtimeEvent, WireRect,
 };
 use axp_browser_proto::DevToolsSnapshot;
 
@@ -92,12 +92,41 @@ pub struct ActionResult {
 pub struct InputResult {
     /// `true` when the input changed DOM, focus, scroll, or requested navigation.
     pub applied: bool,
-    /// Optional resolved URL when the input activated a link or submitted a GET form.
+    /// Optional resolved URL when the input activated a link, submitted a GET form, or triggered script navigation.
     pub navigate_url: Option<String>,
+    /// `true` when the navigation came from `location.replace(...)` (adds no history entry).
+    pub navigate_replace: bool,
     /// Renderer mutation sequence after handling the event.
     pub mutation_seq: u64,
     /// Renderer projection cursor after handling the event.
     pub cursor: u64,
+}
+
+/// Result returned by `EngineAdapter::tick_frame`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameTickResult {
+    /// Target frame identifier.
+    pub frame_id: u64,
+    /// Newly discovered subresources (dynamic scripts, module imports, fetches).
+    pub pending_subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
+    /// Number of timers still queued after this tick.
+    pub pending_timers: u32,
+    /// Number of `requestAnimationFrame` callbacks still queued after this tick.
+    pub pending_raf: u32,
+    /// Renderer DOM/layout mutation sequence after this tick.
+    pub mutation_seq: u64,
+    /// Milliseconds until the next due timer (`Some(0)` if animation frames are queued, `None` when idle).
+    pub next_due_ms: Option<u64>,
+    /// Most recent JavaScript error recorded on the frame, if any.
+    pub last_script_error: Option<String>,
+    /// Optional script-initiated navigation URL (`http`/`https`).
+    pub navigate_url: Option<String>,
+    /// `true` when the script navigation came from `location.replace(...)`.
+    pub navigate_replace: bool,
+    /// Unique request IDs of in-flight fetches or XHRs aborted during this tick.
+    pub cancelled_fetch_ids: Vec<u64>,
+    /// Outbound realtime/WebSocket commands emitted by the frame during this tick.
+    pub realtime_commands: Vec<WireRealtimeCommand>,
 }
 
 /// Captured RGBA8 frame pixels returned by `EngineAdapter::capture`.
@@ -220,6 +249,86 @@ pub trait EngineAdapter: Send + Sync {
 
     /// Close `tab_id` and drop its associated frames.
     fn close(&self, tab_id: u64) -> impl Future<Output = Result<(), HostError>> + Send;
+
+    /// Navigate `tab_id` to `url` while allowing cancellation ONLY during the network fetch.
+    ///
+    /// Once the fetched document is handed to the renderer IPC, that IPC step runs to completion
+    /// uncancellably. Returns `Ok(None)` when cancelled before IPC submission.
+    fn navigate_cancellable_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        profile_id: &str,
+        url: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> impl Future<Output = Result<Option<NavigatedState>, HostError>> + Send {
+        async move {
+            if *cancel.borrow() {
+                return Ok(None);
+            }
+            self.navigate_in_profile(tab_id, frame_id, profile_id, url)
+                .await
+                .map(Some)
+        }
+    }
+
+    /// Advance `frame_id`'s event loop by `advance_ms`, optionally draining one `rAF` wave when `run_raf` is `true`.
+    fn tick_frame(
+        &self,
+        frame_id: u64,
+        _advance_ms: u64,
+        _run_raf: bool,
+    ) -> impl Future<Output = Result<FrameTickResult, HostError>> + Send {
+        async move {
+            Ok(FrameTickResult {
+                frame_id,
+                ..FrameTickResult::default()
+            })
+        }
+    }
+
+    /// Fetch and push a single batch of subresource hints for `frame_id` without ticking the event loop.
+    fn fetch_and_push_subresources(
+        &self,
+        _frame_id: u64,
+        _hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> impl Future<Output = Result<u64, HostError>> + Send {
+        async move { Ok(0) }
+    }
+
+    /// Fetch and push newly discovered subresources for `frame_id`.
+    ///
+    /// Returns `(pushed_count, optional_script_navigation)`.
+    fn drain_frame_subresources(
+        &self,
+        _frame_id: u64,
+        _initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> impl Future<Output = Result<(u64, Option<(String, bool)>), HostError>> + Send {
+        async move { Ok((0, None)) }
+    }
+
+    /// Abort specific in-flight host network tasks for `frame_id`.
+    fn cancel_fetches(
+        &self,
+        _frame_id: u64,
+        _request_ids: &[u64],
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Abort all in-flight host network tasks for `frame_id` (on navigation or tab close).
+    fn cancel_all_fetches(&self, _frame_id: u64) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Deliver a host-managed realtime/WebSocket event into `frame_id`.
+    fn send_realtime_event(
+        &self,
+        _frame_id: u64,
+        _event: WireRealtimeEvent,
+    ) -> impl Future<Output = Result<(), HostError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -571,6 +680,7 @@ impl EngineAdapter for InProcessTestAdapter {
         Ok(InputResult {
             applied: false,
             navigate_url: None,
+            navigate_replace: false,
             mutation_seq: frame.mutation_seq,
             cursor: frame.cursor,
         })

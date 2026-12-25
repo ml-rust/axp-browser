@@ -543,6 +543,94 @@ impl EngineAdapter for MultiProcessEngine {
         renderer.query_devtools(route.child_frame_id).await
     }
 
+    async fn navigate_cancellable_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        profile_id: &str,
+        url: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<NavigatedState>, HostError> {
+        if *cancel.borrow() {
+            return Ok(None);
+        }
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        let Some(mut nav) = EngineAdapter::navigate_cancellable_in_profile(
+            renderer.as_ref(),
+            tab_id,
+            route.child_frame_id,
+            profile_id,
+            url,
+            cancel,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        nav.frame_id = frame_id;
+        Ok(Some(nav))
+    }
+
+    async fn tick_frame(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<crate::adapter::FrameTickResult, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        let mut out =
+            EngineAdapter::tick_frame(renderer.as_ref(), route.child_frame_id, advance_ms, run_raf)
+                .await?;
+        out.frame_id = frame_id;
+        Ok(out)
+    }
+
+    async fn fetch_and_push_subresources(
+        &self,
+        frame_id: u64,
+        hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<u64, HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        EngineAdapter::fetch_and_push_subresources(renderer.as_ref(), route.child_frame_id, hints)
+            .await
+    }
+
+    async fn drain_frame_subresources(
+        &self,
+        frame_id: u64,
+        initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<(u64, Option<(String, bool)>), HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        EngineAdapter::drain_frame_subresources(
+            renderer.as_ref(),
+            route.child_frame_id,
+            initial_hints,
+        )
+        .await
+    }
+
+    async fn cancel_fetches(&self, frame_id: u64, request_ids: &[u64]) {
+        if let Ok((_, route, renderer)) = self.route_for_frame(frame_id).await {
+            EngineAdapter::cancel_fetches(renderer.as_ref(), route.child_frame_id, request_ids)
+                .await;
+        }
+    }
+
+    async fn cancel_all_fetches(&self, frame_id: u64) {
+        if let Ok((_, route, renderer)) = self.route_for_frame(frame_id).await {
+            EngineAdapter::cancel_all_fetches(renderer.as_ref(), route.child_frame_id).await;
+        }
+    }
+
+    async fn send_realtime_event(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireRealtimeEvent,
+    ) -> Result<(), HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        EngineAdapter::send_realtime_event(renderer.as_ref(), route.child_frame_id, event).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let (targets, idle_renderers) = {
             let mut state = self.state.lock().await;

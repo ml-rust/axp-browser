@@ -8,17 +8,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Native AXP `1.0` Unix-socket server via `axp-browser serve` supporting `browser.open`, `browser.observe`, `browser.find`, `browser.query`, `browser.act`, `browser.batch`, `browser.wait`, `browser.capture`, `browser.transfer`, `browser.control`, and `browser.close`.
+- Native AXP `1.0` Unix-socket server via `axp-browser serve` exposing 40 capabilities across core browsing (`browser.open`, `browser.observe`, `browser.find`, `browser.query`, `browser.act`, `browser.batch`, `browser.wait`, `browser.close`, `browser.control`, `browser.transfer`, `browser.capture`, `browser.navigate`, `browser.tabs`, `browser.cookies`, `browser.undo`), chrome UI (`browser.ui.*`), browser state (`browser.windows`, `browser.bookmarks`, `browser.history`, `browser.downloads`, `browser.permissions`, `browser.profiles`, `browser.settings`), inspection (`browser.frames`, `browser.devtools`, `browser.diagnostics`, `browser.extensions`), workspaces and privacy (`browser.tab_groups`, `browser.workspaces`, `browser.privacy`, `browser.credentials`, `browser.lifecycle`), and prompts, sync, AI, and recovery (`browser.prompts`, `browser.sync`, `browser.ai`, `browser.recovery`).
 - Site-isolated multi-process renderer supervision (`--multiprocess`) with strict Linux sandboxing (`--sandbox`: user namespaces, `pivot_root`, Landlock, capability drops, and seccomp-bpf) and persistent per-profile cookie and `localStorage` storage (`--data-dir`, `--profile`).
 - Standalone Rust client SDK (`axp-browser-client`) for calling AXP `1.0` browser capabilities over a local Unix socket.
 - Live presentation sideband viewer CLI (`axp-browser viewer --sideband <path> --token <token> [--dump-ppm <path>] [--max-frames <n>]`).
 - Embedded pure-Rust web engine supporting HTML parsing, open and closed Shadow DOM, CSS cascade with Block/Flexbox/Grid layout, `Canvas2D`, image decoding, and software vector rendering with bundled **Orlo Sans** and **Orlo Mono** fonts (SIL Open Font License 1.1).
 - Scoped JavaScript runtime supporting `DOMContentLoaded`, `fetch()` (with binary `ArrayBuffer`, `credentials` modes, `AbortSignal.timeout()`, `Response.clone()`, `Response.bytes()`, and `Response.bodyUsed`), `XMLHttpRequest` (`arraybuffer`, `json`, `text`, `timeout`, `withCredentials`, `overrideMimeType`, response headers), `DOMException`, `MutationObserver`, and origin-scoped `localStorage` and `sessionStorage`.
 - Hardened HTTP/1.1 and HTTP/2 client with TLS, pinned SSRF IP filtering, schemeful `SameSite`/`Max-Age`/`Expires` cookies, CORS `Access-Control-Expose-Headers` and `OPTIONS` preflight enforcement, and bounded parallel subresource streaming.
-- Deterministic loopback fixture runner (`axp-browser bench-core --portal <url> --fixture <id>`) covering `B01` through `B12`.
+- Deterministic loopback fixture runner (`axp-browser bench-core --portal <url> --fixture <id>`) covering `B01` through `B15`.
+- ES module support for static and dynamic `import()` resolution and execution.
+- Streaming `Response.body` readable streams and streaming `TextDecoder` decoding.
+- RFC 6455 `WebSocket` transport wired end-to-end across in-process and multi-process sessions.
+- Persistent origin-partitioned `IndexedDB` storage seeded and synced across renderer processes.
+- `@font-face` webfont decoding (SFNT and WOFF1), CSS `direction` and HTML `dir` inheritance, and system font fallback.
+- GPU compositing with automatic software/CPU rasterization fallback.
 
 ### Changed
 
 - `axp-browser serve` now stops cleanly on `SIGTERM`, as it does on Ctrl+C, and removes its temporary directories when it stops.
-- Raised minimum supported Rust version to `1.89`.
+- Raised minimum supported Rust version to `1.95`.
 - Rewrote project documentation for public readability and accurate CLI usage.

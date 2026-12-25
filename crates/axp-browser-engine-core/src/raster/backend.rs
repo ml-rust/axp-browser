@@ -18,13 +18,10 @@ use crate::css::{BorderRadii, BoxShadow, Color, LinearGradient, StyleMap, Transf
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
-use crate::layout::{LayoutBox, LayoutTree, Viewport, line_height_px, wrap_text_lines};
-use crate::text_shaping::{
-    ScriptKind, ShapedRun, TextDirection, detect_base_direction, is_combining_mark,
-    shape_paragraph, unshape_arabic_to_base,
-};
+use crate::layout::{LayoutBox, LayoutTree, Viewport};
 
-use super::glyphs::{append_text_run_advancing, scaled_ascent};
+use super::scaled::{FontResolver, SceneResources, checked_byte_len, checked_target_dims};
+use super::text_paint::paint_text_with_font;
 
 /// Maximum pixel width or height permitted for a software capture buffer.
 pub const MAX_CAPTURE_DIM: u32 = 4_096;
@@ -34,7 +31,7 @@ pub const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
 const REDACT_RGBA: [u8; 4] = [0x18, 0x18, 0x18, 0xFF];
 const VIDEO_POSTER_RGBA: [u8; 4] = [0x18, 0x1A, 0x20, 0xFF];
-const DEFAULT_TEXT_COLOR: Color = Color {
+pub(super) const DEFAULT_TEXT_COLOR: Color = Color {
     r: 0,
     g: 0,
     b: 0,
@@ -99,7 +96,14 @@ where
         video_frames: paint_ctx.video_frames,
         canvas_frames: paint_ctx.canvas_frames,
     };
-    let rgba = render_scene(layout.boxes(), layout.viewport(), &resources, width, height)?;
+    let rgba = render_scene(
+        layout.boxes(),
+        layout.viewport(),
+        &resources,
+        width,
+        height,
+        None,
+    )?;
     Ok(RasterFrame {
         width,
         height,
@@ -155,55 +159,19 @@ pub(crate) fn render_boxes_rgba(
         video_frames: None,
         canvas_frames: None,
     };
-    match render_scene(boxes, viewport, &empty, width, height) {
+    match render_scene(boxes, viewport, &empty, width, height, None) {
         Ok(rgba) => (width, height, rgba),
         Err(_) => (0, 0, Vec::new()),
     }
 }
 
-type FontResolver<'a, 'f> = &'a dyn Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>;
-
-struct SceneResources<'a, 'b, 'f> {
-    dom: Option<&'a SlabDom>,
-    styles: Option<&'a StyleMap>,
-    font: Option<&'a FontRef<'b>>,
-    resolve_font: Option<FontResolver<'a, 'f>>,
-    images: Option<&'a DecodedImageCache>,
-    video_frames: Option<&'a VideoFrameMap>,
-    canvas_frames: Option<&'a VideoFrameMap>,
-}
-
-fn checked_target_dims(max_width: u32, max_height: u32) -> Result<(u32, u32), CoreEngineError> {
-    let width = max_width.min(MAX_CAPTURE_DIM);
-    let height = max_height.min(MAX_CAPTURE_DIM);
-    checked_byte_len(width, height)?;
-    Ok((width, height))
-}
-
-fn checked_byte_len(width: u32, height: u32) -> Result<usize, CoreEngineError> {
-    if width == 0 || height == 0 {
-        return Err(CoreEngineError::Paint(format!(
-            "raster dimension is zero ({width}x{height})"
-        )));
-    }
-    let byte_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| CoreEngineError::Paint("raster buffer byte size overflow".to_owned()))?;
-    if byte_len > MAX_CAPTURE_BYTES {
-        return Err(CoreEngineError::Paint(format!(
-            "raster buffer ({byte_len} bytes) exceeds MAX_CAPTURE_BYTES ({MAX_CAPTURE_BYTES})"
-        )));
-    }
-    Ok(byte_len)
-}
-
-fn render_scene(
+pub(super) fn render_scene(
     boxes: &[LayoutBox],
     viewport: Viewport,
     scene_resources: &SceneResources<'_, '_, '_>,
     width: u32,
     height: u32,
+    dpr: Option<f32>,
 ) -> Result<Vec<u8>, CoreEngineError> {
     let w_u16 = u16::try_from(width)
         .map_err(|_| CoreEngineError::Paint(format!("width {width} exceeds u16::MAX")))?;
@@ -211,8 +179,13 @@ fn render_scene(
         .map_err(|_| CoreEngineError::Paint(format!("height {height} exceeds u16::MAX")))?;
 
     let mut ctx = RenderContext::new(w_u16, h_u16);
-    let sx = width as f32 / viewport.width.max(1.0);
-    let sy = height as f32 / viewport.height.max(1.0);
+    let (sx, sy) = dpr.map_or(
+        (
+            width as f32 / viewport.width.max(1.0),
+            height as f32 / viewport.height.max(1.0),
+        ),
+        |d| (d, d),
+    );
     let scale_min = sx.min(sy).max(0.01);
     let mut redact_rects: Vec<KRect> = Vec::new();
 
@@ -248,6 +221,13 @@ fn render_scene(
         }
     }
 
+    let clear_color = scene_resources
+        .dom
+        .zip(scene_resources.styles)
+        .and_then(|(dom, styles)| document_canvas_background(dom, styles))
+        .map_or(AlphaColor::WHITE, |c| {
+            AlphaColor::<Srgb>::from_rgba8(c.r, c.g, c.b, c.a)
+        });
     ctx.flush();
     let mut target = Pixmap::new(w_u16, h_u16);
     let mut resources = Resources::new();
@@ -255,11 +235,34 @@ fn render_scene(
         &mut target,
         &mut resources,
         RasterizerSettings {
-            target_init: TargetInit::Clear(AlphaColor::WHITE),
+            target_init: TargetInit::Clear(clear_color),
             ..Default::default()
         },
     );
     Ok(target.take_rgba8(ImageAlphaType::Alpha))
+}
+
+fn document_canvas_background(dom: &SlabDom, styles: &StyleMap) -> Option<Color> {
+    let mut body_bg = None;
+    for slot in dom.iter_slots() {
+        let Some(tag) = slot.tag() else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case("html")
+            && let Some(bg) = styles.get(&slot.slot_index).and_then(|s| s.background)
+            && bg.a > 0
+        {
+            return Some(bg);
+        }
+        if tag.eq_ignore_ascii_case("body")
+            && body_bg.is_none()
+            && let Some(bg) = styles.get(&slot.slot_index).and_then(|s| s.background)
+            && bg.a > 0
+        {
+            body_bg = Some(bg);
+        }
+    }
+    body_bg
 }
 
 fn paint_single_box(
@@ -342,12 +345,36 @@ fn paint_single_box(
         && let NodeKind::Text(ref text) = slot.kind
         && !text.trim().is_empty()
     {
+        let text_style = resources.styles.and_then(|s| s.get(&b.slot_index));
+        let explicit_dir = text_style.and_then(|st| st.direction);
+        let weight = text_style.map_or(400, |st| st.font_weight);
+        let italic = text_style.is_some_and(|st| st.font_italic);
         if let Some(ref elem_font) =
             resolve_element_font(b.slot_index, resources.styles, resources.resolve_font)
         {
-            paint_text_with_font(ctx, elem_font, text, b, rect, scale_min);
+            paint_text_with_font(
+                ctx,
+                elem_font,
+                text,
+                b,
+                rect,
+                scale_min,
+                explicit_dir,
+                weight,
+                italic,
+            );
         } else if let Some(default_font) = resources.font {
-            paint_text_with_font(ctx, default_font, text, b, rect, scale_min);
+            paint_text_with_font(
+                ctx,
+                default_font,
+                text,
+                b,
+                rect,
+                scale_min,
+                explicit_dir,
+                weight,
+                italic,
+            );
         }
     }
 
@@ -491,107 +518,6 @@ fn paint_linear_gradient(
     gradient.stops.extend(stops);
     ctx.set_paint(gradient);
     fill_rect_or_rounded(ctx, rect, radii);
-}
-
-fn paint_text_with_font(
-    ctx: &mut RenderContext,
-    font: &FontRef<'_>,
-    text: &str,
-    b: &LayoutBox,
-    rect: KRect,
-    scale_min: f32,
-) {
-    let fg = b.color.unwrap_or(DEFAULT_TEXT_COLOR);
-    let Some(paint) = color_with_opacity(fg, b.opacity) else {
-        return;
-    };
-    let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
-    let ascent = scaled_ascent(font, font_px).min(rect.height());
-    let line_h = f64::from(line_height_px(Some(font), font_px)).max(1.0);
-    let base_dir = detect_base_direction(text);
-    let lines = wrap_text_lines(Some(font), text, font_px, rect.width());
-    let mut path = BezPath::new();
-    let mut emitted = false;
-    for (line_idx, line_text) in lines.iter().enumerate() {
-        let baseline_y = rect.y0 + ascent + (line_idx as f64) * line_h;
-        if baseline_y - ascent > rect.y1 + line_h {
-            break;
-        }
-        let runs = shape_paragraph(line_text, base_dir, font_px);
-        let line_width: f64 = runs.iter().map(|r| f64::from(r.advance_px)).sum();
-        let mut pen_x = if base_dir == TextDirection::Rtl {
-            (rect.x1 - line_width).max(rect.x0)
-        } else {
-            rect.x0
-        };
-        for run in runs {
-            if pen_x > rect.x1 {
-                break;
-            }
-            let (run_emitted, next_x) =
-                paint_shaped_run(font, &run, font_px, pen_x, baseline_y, rect.x1, &mut path);
-            emitted |= run_emitted;
-            pen_x = if run_emitted {
-                next_x
-            } else {
-                pen_x.max(next_x).max(pen_x + f64::from(run.advance_px))
-            };
-        }
-    }
-    if emitted {
-        ctx.set_paint(paint);
-        ctx.fill_path(&path);
-    }
-}
-
-fn reverse_rtl_graphemes(text: &str) -> String {
-    let mut clusters: Vec<(usize, usize)> = Vec::new();
-    for (idx, ch) in text.char_indices() {
-        let end = idx + ch.len_utf8();
-        if is_combining_mark(ch)
-            && let Some(last) = clusters.last_mut()
-        {
-            last.1 = end;
-        } else {
-            clusters.push((idx, end));
-        }
-    }
-    let mut out = String::with_capacity(text.len());
-    for (start, end) in clusters.into_iter().rev() {
-        out.push_str(&text[start..end]);
-    }
-    out
-}
-
-fn paint_shaped_run(
-    font: &FontRef<'_>,
-    run: &ShapedRun,
-    font_px: f32,
-    pen_x: f64,
-    baseline_y: f64,
-    max_x: f64,
-    path: &mut BezPath,
-) -> (bool, f64) {
-    let visual: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
-        std::borrow::Cow::Owned(reverse_rtl_graphemes(&run.text))
-    } else {
-        std::borrow::Cow::Borrowed(&run.text)
-    };
-    let (emitted, next_x) =
-        append_text_run_advancing(font, &visual, font_px, pen_x, baseline_y, max_x, path);
-    if emitted || run.script != ScriptKind::Arabic {
-        return (emitted, next_x);
-    }
-    let base = unshape_arabic_to_base(&run.text);
-    if base == run.text {
-        return (false, next_x);
-    }
-    let fallback: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
-        std::borrow::Cow::Owned(reverse_rtl_graphemes(&base))
-    } else {
-        std::borrow::Cow::Owned(base)
-    };
-    append_text_run_advancing(font, &fallback, font_px, pen_x, baseline_y, max_x, path)
 }
 
 fn resolve_element_font<'f>(
@@ -752,7 +678,7 @@ fn draw_decoded_image(ctx: &mut RenderContext, img: &DecodedImage, dst: KRect, o
     ctx.reset_paint_transform();
 }
 
-fn color_with_opacity(color: Color, opacity: f32) -> Option<AlphaColor<Srgb>> {
+pub(super) fn color_with_opacity(color: Color, opacity: f32) -> Option<AlphaColor<Srgb>> {
     if !opacity.is_finite() {
         return None;
     }

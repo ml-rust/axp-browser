@@ -1,13 +1,75 @@
 //! Server wiring options including fail-closed MCP edge authentication settings.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axp_browser_net::{IpFilterPolicy, NetworkClient, NetworkClientConfig};
+use axp_browser_proto::HostEvent;
 use axp_browser_sandbox::SandboxReport;
 use axp_browser_store::BrowserStore;
 
+use crate::downloads::{DownloadManager, DownloadManagerConfig, DownloadStore};
+use crate::error::HostError;
 use crate::profile_registry::ProfileRegistry;
 use crate::receipts::ReceiptLedger;
+
+pub(super) fn init_download_manager(
+    download_dir: PathBuf,
+    state_dir: Option<&Path>,
+    allow_loopback: bool,
+    download_event_tx: Option<tokio::sync::mpsc::Sender<HostEvent>>,
+) -> Result<DownloadManager, HostError> {
+    let dl_store = match state_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                HostError::Storage(format!(
+                    "create download state dir {}: {err}",
+                    dir.display()
+                ))
+            })?;
+            let db_path = dir.join("downloads.redb");
+            match DownloadStore::open(&db_path) {
+                Ok(store) => store,
+                Err(err) => {
+                    eprintln!(
+                        "axp-browser-host: failed to open persistent download store at {}: {err}; falling back to in-memory",
+                        db_path.display()
+                    );
+                    DownloadStore::in_memory()?
+                }
+            }
+        }
+        None => DownloadStore::in_memory()?,
+    };
+    let ip_policy = if allow_loopback {
+        IpFilterPolicy::AllowLoopback
+    } else {
+        IpFilterPolicy::PublicOnly
+    };
+    let dl_client = Arc::new(
+        NetworkClient::new(NetworkClientConfig {
+            ip_policy,
+            ..NetworkClientConfig::default()
+        })
+        .map_err(|err| HostError::Server(format!("init download client: {err}")))?,
+    );
+    let dl_event_tx = match download_event_tx {
+        Some(tx) => tx,
+        None => {
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            tx
+        }
+    };
+    Ok(DownloadManager::new(
+        DownloadManagerConfig {
+            download_dir,
+            ..DownloadManagerConfig::default()
+        },
+        dl_store,
+        dl_client,
+        dl_event_tx,
+    ))
+}
 
 /// Opaque owned RAII token returned by [`CapturePermitGate::try_acquire_permit`].
 pub type CapturePermitToken = Box<dyn Send + Sync>;
@@ -47,6 +109,8 @@ pub struct BrowserServerOptions {
     pub allow_loopback_downloads: bool,
     /// Optional capture permit gate bounding concurrent `browser.capture` operations.
     pub capture_permit_gate: Option<Arc<dyn CapturePermitGate>>,
+    /// Optional outbound [`HostEvent`] channel receiving download lifecycle updates.
+    pub download_event_tx: Option<tokio::sync::mpsc::Sender<HostEvent>>,
 }
 
 impl Default for BrowserServerOptions {
@@ -73,6 +137,7 @@ impl BrowserServerOptions {
             mcp_bootstrap_token: None,
             allow_loopback_downloads: false,
             capture_permit_gate: None,
+            download_event_tx: None,
         }
     }
 
@@ -110,6 +175,7 @@ impl std::fmt::Debug for BrowserServerOptions {
                 "has_capture_permit_gate",
                 &self.capture_permit_gate.is_some(),
             )
+            .field("has_download_event_tx", &self.download_event_tx.is_some())
             .finish()
     }
 }

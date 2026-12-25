@@ -19,8 +19,10 @@ ecmar-jit = ["ecmar/jit"]
 [dependencies]
 axp-browser-ipc = { workspace = true }
 axp-browser-proto = { workspace = true }
+brotli = { workspace = true }
 cssparser = { workspace = true }
 ecmar = { workspace = true }
+flate2 = { workspace = true }
 getrandom = { workspace = true }
 html5ever = { workspace = true }
 image = { workspace = true }

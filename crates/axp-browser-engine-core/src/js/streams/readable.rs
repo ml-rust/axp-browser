@@ -13,16 +13,20 @@ use crate::js::ecmar_rt::{
     type_error,
 };
 use crate::js::fetch_response::alloc_uint8_array;
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 use super::helpers::{extract_bytes_opt, make_read_result, read_hwm, read_opt_fn};
 use super::writable::{WritableData, close_writable, write_into_writable};
 
+/// Shared internal state backing a `ReadableStream`.
 #[derive(Default)]
-pub(super) struct ReadableInner {
+pub(crate) struct ReadableInner {
+    doc_id: Option<u32>,
     queue: VecDeque<JsValue>,
     closed: bool,
     errored: Option<JsValue>,
     locked: bool,
+    disturbed: bool,
     pending_reads: VecDeque<(JsValue, JsValue)>,
     pull_fn: Option<JsValue>,
     cancel_fn: Option<JsValue>,
@@ -32,6 +36,13 @@ pub(super) struct ReadableInner {
     closed_reject: Option<JsValue>,
     high_water_mark: f64,
     tee_branches: Vec<Rc<RefCell<ReadableInner>>>,
+}
+
+impl ReadableInner {
+    /// Returns `true` once a reader has locked or disturbed this stream.
+    pub(crate) fn is_used(&self) -> bool {
+        self.locked || self.disturbed
+    }
 }
 
 #[derive(Clone)]
@@ -91,7 +102,8 @@ impl HostData for ReadableReaderData {
     }
 }
 
-pub(super) fn enqueue_into_inner(
+/// Push `chunk` into a `ReadableStream` backing state, resolving any pending read immediately.
+pub(crate) fn enqueue_into_inner(
     vm: &mut Vm,
     state: &Rc<RefCell<ReadableInner>>,
     chunk: JsValue,
@@ -119,7 +131,8 @@ pub(super) fn enqueue_into_inner(
     Ok(())
 }
 
-pub(super) fn close_readable_inner(
+/// Close a `ReadableStream` backing state and settle pending reads and the `closed` promise.
+pub(crate) fn close_readable_inner(
     vm: &mut Vm,
     state: &Rc<RefCell<ReadableInner>>,
 ) -> EcmaResult<()> {
@@ -202,7 +215,8 @@ pub(super) fn build_readable_controller(
     Ok(ctrl)
 }
 
-pub(super) fn build_readable_stream_obj(
+/// Construct a JS `ReadableStream` object backed by `state`.
+pub(crate) fn build_readable_stream_obj(
     vm: &mut Vm,
     state: Rc<RefCell<ReadableInner>>,
 ) -> EcmaResult<Handle> {
@@ -235,6 +249,13 @@ pub(super) fn build_readable_stream_obj(
     Ok(obj)
 }
 
+/// Return whether `stream` is currently locked by a reader or has been read/disturbed.
+pub(crate) fn is_readable_stream_used(vm: &Vm, stream: Handle) -> bool {
+    vm.host_data::<ReadableData>(stream)
+        .and_then(|d| d.0.try_borrow().ok())
+        .is_some_and(|s| s.locked || s.disturbed)
+}
+
 /// Construct a `ReadableStream` that yields `bytes` as one `Uint8Array` chunk and closes.
 pub(crate) fn make_byte_readable_stream(vm: &mut Vm, bytes: Vec<u8>) -> EcmaResult<Handle> {
     let state = Rc::new(RefCell::new(ReadableInner {
@@ -253,8 +274,10 @@ pub(super) fn readable_stream_ctor(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    let doc_id = active_doc_id(vm);
     let source = arg(args, 0).as_handle();
     let state = Rc::new(RefCell::new(ReadableInner {
+        doc_id,
         pull_fn: read_opt_fn(vm, source, "pull"),
         cancel_fn: read_opt_fn(vm, source, "cancel"),
         high_water_mark: read_hwm(vm, arg(args, 1)),
@@ -266,7 +289,13 @@ pub(super) fn readable_stream_ctor(
     }
     let obj = build_readable_stream_obj(vm, state)?;
     if let Some(start_fn) = read_opt_fn(vm, source, "start") {
-        let _ = vm.call_value(start_fn, arg(args, 0), &[JsValue::from_handle(ctrl)])?;
+        let _ = call_in_doc(
+            vm,
+            doc_id,
+            start_fn,
+            arg(args, 0),
+            &[JsValue::from_handle(ctrl)],
+        )?;
     }
     Ok(JsValue::from_handle(obj))
 }
@@ -338,6 +367,7 @@ fn readable_get_reader(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             return Err(type_error("ReadableStream is already locked"));
         }
         inner.locked = true;
+        inner.disturbed = true;
         inner.closed_promise
     };
     let reader = install_host_data_object(
@@ -373,11 +403,17 @@ fn reader_read(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     }
     let pull_pair = state.try_borrow().ok().and_then(|s| {
         (s.queue.is_empty() && !s.closed && s.errored.is_none())
-            .then(|| s.pull_fn.zip(s.controller_handle))
+            .then(|| s.pull_fn.zip(s.controller_handle).map(|p| (s.doc_id, p)))
             .flatten()
     });
-    if let Some((pull_fn, ctrl)) = pull_pair {
-        let _ = vm.call_value(pull_fn, js_undef(), &[JsValue::from_handle(ctrl)])?;
+    if let Some((doc_id, (pull_fn, ctrl))) = pull_pair {
+        let _ = call_in_doc(
+            vm,
+            doc_id,
+            pull_fn,
+            js_undef(),
+            &[JsValue::from_handle(ctrl)],
+        )?;
     }
     let (front, closed, errored) = {
         let mut s = state
@@ -473,8 +509,12 @@ fn cancel_readable(
     state: &Rc<RefCell<ReadableInner>>,
     reason: JsValue,
 ) -> EcmaResult<JsValue> {
-    if let Some(f) = state.try_borrow().ok().and_then(|s| s.cancel_fn) {
-        let _ = vm.call_value(f, js_undef(), &[reason])?;
+    if let Some((doc_id, f)) = state
+        .try_borrow()
+        .ok()
+        .and_then(|s| s.cancel_fn.map(|f| (s.doc_id, f)))
+    {
+        let _ = call_in_doc(vm, doc_id, f, js_undef(), &[reason])?;
     }
     close_readable_inner(vm, state)?;
     make_resolved_promise(vm, js_undef())

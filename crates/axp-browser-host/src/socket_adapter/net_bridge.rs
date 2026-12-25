@@ -13,22 +13,22 @@ use http::Method;
 
 use crate::adapter::ActionResult;
 use crate::error::HostError;
-use crate::socket_adapter::url_util::is_data_url;
 pub(crate) use crate::socket_adapter::url_util::{
-    OriginTuple, format_origin, parse_origin, resolve_subresource_url, should_fetch_url,
+    FetchedSubresource, OriginTuple, build_subresource_headers, failed_fetch_subresource,
+    failed_image_subresource, failed_script_subresource, format_origin, host_key_for_url,
+    parse_origin, resolve_subresource_url, should_fetch_url,
+};
+use crate::socket_adapter::url_util::{
+    MAX_FETCH_RESPONSE_HEADERS, extract_raw_cache_headers, fail_subresource_outcome, is_data_url,
+    is_passthrough_challenge_response, prepare_subresource_request_headers, response_content_type,
 };
 
 pub(crate) const MAX_IPC_HTML_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 const MAX_POST_RESPONSE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_SUBRESOURCE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_BENCH_SUBRESOURCE_BYTES: usize = 12 * 1024 * 1024;
-const MAX_CONCURRENT_SUBRESOURCES: usize = 4;
-const MAX_FETCH_RESPONSE_HEADERS: usize = 64;
 const MIN_FETCH_TIMEOUT_MS: u32 = 1;
 const MAX_FETCH_TIMEOUT_MS: u32 = 30_000;
-const IFRAME_SUBRESOURCE_TIMEOUT_MS: u32 = 120;
-const DEFAULT_SUBRESOURCE_TIMEOUT_MS: u32 = 2_500;
-const MAX_PAGE_SUBRESOURCE_BUDGET_MS: u64 = 4_000;
 const CORS_SAFELISTED_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
     "content-language",
@@ -46,31 +46,19 @@ pub(crate) struct FetchedDocument {
     pub(crate) final_url: String,
 }
 
-pub(crate) struct FetchedSubresource {
-    pub(crate) kind: WireSubresourceKind,
-    pub(crate) raw_url: String,
-    pub(crate) status: u16,
-    pub(crate) content_type: Option<String>,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) body: Vec<u8>,
-    pub(crate) method: Option<String>,
-    pub(crate) body_hash: Option<String>,
-    pub(crate) credentials: Option<WireCredentialsMode>,
-    pub(crate) timed_out: bool,
-}
-
-fn active_profile(client: &NetworkClient, fallback: &str) -> String {
+pub(super) fn active_profile(client: &NetworkClient, fallback: &str) -> String {
     client
         .attached_cookie_profile()
         .unwrap_or_else(|| fallback.to_owned())
 }
 
 #[derive(Clone)]
-struct FetchCtx {
-    client: NetworkClient,
-    profile: String,
-    cookie_origin: String,
-    page_origin: Option<String>,
+pub(super) struct FetchCtx {
+    pub(super) client: NetworkClient,
+    pub(super) profile: String,
+    pub(super) cookie_origin: String,
+    pub(super) page_origin: Option<String>,
+    pub(super) committed_origins: std::collections::HashSet<String>,
 }
 
 fn net_err(message: impl Into<String>) -> HostError {
@@ -100,10 +88,7 @@ pub(crate) fn build_network_client_with_options(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn build_default_network_client() -> Result<NetworkClient, String> {
-    build_network_client_with_options(false, None, false, Arc::new(Mutex::new(CookieJar::new())))
-}
-
+#[cfg(test)]
 pub(crate) fn build_loopback_network_client() -> Result<NetworkClient, String> {
     build_network_client_with_options(true, None, false, Arc::new(Mutex::new(CookieJar::new())))
 }
@@ -128,11 +113,13 @@ pub(crate) async fn fetch_document_html(
     fetch_https: bool,
     profile_id: &str,
 ) -> Result<Option<FetchedDocument>, HostError> {
-    if url.eq_ignore_ascii_case("about:blank") {
+    if let Some((html, final_url)) =
+        super::url_util::decode_inline_html_url(url, MAX_IPC_HTML_BYTES).map_err(net_err)?
+    {
         return Ok(Some(FetchedDocument {
-            html: "<!doctype html><html><body></body></html>".to_owned(),
+            html,
             status: 200,
-            final_url: "about:blank".to_owned(),
+            final_url,
         }));
     }
     if !should_fetch_url(url, fetch_https) {
@@ -237,7 +224,7 @@ fn fnv1a_64_hex(bytes: &[u8]) -> Option<String> {
     (!bytes.is_empty()).then(|| axp_browser_ipc::fnv1a_64_hex(bytes))
 }
 
-fn fetch_body_hash(kind: WireSubresourceKind, body: Option<&[u8]>) -> Option<String> {
+pub(super) fn fetch_body_hash(kind: WireSubresourceKind, body: Option<&[u8]>) -> Option<String> {
     (kind == WireSubresourceKind::Fetch)
         .then_some(body)
         .flatten()
@@ -365,54 +352,13 @@ pub(crate) fn sanitize_fetch_response_headers(
     out
 }
 
-fn normalized_fetch_method(raw: Option<&str>) -> String {
+pub(super) fn normalized_fetch_method(raw: Option<&str>) -> String {
     raw.map(str::trim)
         .filter(|m| !m.is_empty())
         .map_or_else(|| "GET".to_owned(), str::to_ascii_uppercase)
 }
 
-fn failed_fetch_subresource(
-    raw_url: String,
-    method: String,
-    body_hash: Option<String>,
-    credentials: WireCredentialsMode,
-    timed_out: bool,
-) -> FetchedSubresource {
-    FetchedSubresource {
-        kind: WireSubresourceKind::Fetch,
-        raw_url,
-        status: 0,
-        content_type: None,
-        headers: Vec::new(),
-        body: Vec::new(),
-        method: Some(method),
-        body_hash,
-        credentials: Some(credentials),
-        timed_out,
-    }
-}
-
-fn record_failed_fetch(
-    ordered: &mut [Option<FetchedSubresource>],
-    idx: usize,
-    hint: &WireSubresourceHint,
-) {
-    if hint.kind == WireSubresourceKind::Fetch
-        && let Some(slot) = ordered.get_mut(idx)
-    {
-        let method = normalized_fetch_method(hint.method.as_deref());
-        let hash = fetch_body_hash(hint.kind, hint.body.as_deref());
-        *slot = Some(failed_fetch_subresource(
-            hint.raw_url.clone(),
-            method,
-            hash,
-            hint.credentials,
-            false,
-        ));
-    }
-}
-
-type RawSubresourceResponse = (u16, Option<String>, Vec<(String, String)>, Vec<u8>);
+type RawSubresourceResponse = (u16, Option<String>, Vec<(String, String)>, Vec<u8>, String);
 
 async fn send_subresource_request(
     ctx: &FetchCtx,
@@ -427,12 +373,18 @@ async fn send_subresource_request(
                 SingleFlightKey::new(ctx.profile.clone(), ctx.cookie_origin.clone(), resolved);
             ctx.client.send_deduped_get(key, request).await.map(|r| {
                 let ct = response_content_type(&r.headers).map(str::to_owned);
-                (r.status, ct, r.headers.clone(), r.body.clone())
+                (
+                    r.status,
+                    ct,
+                    r.headers.clone(),
+                    r.body.clone(),
+                    r.final_url.clone(),
+                )
             })
         } else {
             ctx.client.send(request).await.map(|r| {
                 let ct = response_content_type(&r.headers).map(str::to_owned);
-                (r.status, ct, r.headers, r.body)
+                (r.status, ct, r.headers, r.body, r.final_url)
             })
         }
     };
@@ -453,6 +405,7 @@ async fn send_subresource_request(
 
 async fn run_cors_preflight(
     ctx: &FetchCtx,
+    effective_origin: Option<&str>,
     resolved: &str,
     method_str: &str,
     hint: &WireSubresourceHint,
@@ -462,7 +415,7 @@ async fn run_cors_preflight(
     if matches!(method_str, "GET" | "HEAD" | "POST") && acrh.is_empty() {
         return Ok(());
     }
-    let origin = ctx.page_origin.clone().unwrap_or_else(|| "null".to_owned());
+    let origin = effective_origin.unwrap_or("null").to_owned();
     let mut headers = vec![
         ("origin".to_owned(), origin),
         (
@@ -480,319 +433,317 @@ async fn run_cors_preflight(
         body: None,
         max_body_bytes: Some(max_body_bytes),
         cookie_context: None,
-        cors_request_origin: ctx.page_origin.clone(),
+        cors_request_origin: effective_origin.map(str::to_owned),
     };
-    let (status, _, resp_headers, _) =
+    let (status, _, resp_headers, _, _) =
         send_subresource_request(ctx, request, resolved, false, hint.timeout_ms).await?;
     let include_cred = hint.credentials == WireCredentialsMode::Include;
     let ok = (200..300).contains(&status)
-        && cors_origin_allowed(&resp_headers, ctx.page_origin.as_deref(), include_cred)
+        && cors_origin_allowed(&resp_headers, effective_origin, include_cred)
         && preflight_allowed(&resp_headers, method_str, &acrh, include_cred);
     ok.then_some(()).ok_or(false)
 }
 
-async fn fetch_single_subresource(
+fn resolve_effective_subresource_origin<'a>(
+    ctx: &'a FetchCtx,
+    claimed_origin: Option<&'a str>,
+    is_doc_sandboxed: bool,
+) -> Result<Option<&'a str>, ()> {
+    if is_doc_sandboxed {
+        return Ok(ctx.page_origin.as_deref());
+    }
+    match claimed_origin.filter(|o| !o.is_empty()) {
+        Some(claimed) if ctx.committed_origins.contains(claimed) => Ok(Some(claimed)),
+        Some(_) => Err(()),
+        None => Ok(ctx.page_origin.as_deref()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_subresource_network_request(
+    ctx: &FetchCtx,
+    method: Method,
+    resolved: &str,
+    hint: &mut WireSubresourceHint,
+    max_body_bytes: usize,
+    is_fetch: bool,
+    is_cross_origin: bool,
+    is_doc_sandboxed: bool,
+    effective_origin: Option<&str>,
+) -> NetworkRequest {
+    let include_credentials = hint.credentials == WireCredentialsMode::Include;
+    let send_cookies = !is_doc_sandboxed
+        && (!is_fetch
+            || include_credentials
+            || (hint.credentials == WireCredentialsMode::SameOrigin && !is_cross_origin));
+    NetworkRequest {
+        method,
+        url: resolved.to_owned(),
+        headers: prepare_subresource_request_headers(
+            std::mem::take(&mut hint.headers),
+            hint.revalidation_etag.take(),
+            is_fetch,
+            is_cross_origin,
+            effective_origin,
+        ),
+        body: hint.body.take(),
+        max_body_bytes: Some(max_body_bytes),
+        cookie_context: send_cookies.then(|| (ctx.profile.clone(), ctx.cookie_origin.clone())),
+        cors_request_origin: effective_origin.map(str::to_owned),
+    }
+}
+
+pub(super) async fn fetch_single_subresource(
     ctx: FetchCtx,
-    hint: WireSubresourceHint,
+    mut hint: WireSubresourceHint,
     resolved: String,
     max_body_bytes: usize,
 ) -> Option<FetchedSubresource> {
-    let is_fetch = hint.kind == WireSubresourceKind::Fetch;
+    let (kind, request_id, credentials) = (hint.kind, hint.request_id, hint.credentials);
+    let raw_url = std::mem::take(&mut hint.raw_url);
+    let (is_fetch, is_script, is_image) = (
+        kind == WireSubresourceKind::Fetch,
+        kind == WireSubresourceKind::Script,
+        kind == WireSubresourceKind::Image,
+    );
     let method_str = normalized_fetch_method(hint.method.as_deref());
-    let body_hash = fetch_body_hash(hint.kind, hint.body.as_deref());
-    let credentials = hint.credentials;
-    let fail = |timed_out| {
-        is_fetch.then(|| {
-            failed_fetch_subresource(
-                hint.raw_url.clone(),
-                method_str.clone(),
-                body_hash.clone(),
-                credentials,
-                timed_out,
-            )
-        })
+    let body_hash = fetch_body_hash(kind, hint.body.as_deref());
+    let fail = |to| {
+        fail_subresource_outcome(
+            kind,
+            request_id,
+            &raw_url,
+            &method_str,
+            body_hash.as_ref(),
+            credentials,
+            to,
+        )
     };
     let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
         return fail(false);
     };
-    let is_cross_origin = parse_origin(&resolved).map(|o| format_origin(&o)) != ctx.page_origin;
+    let (req_origin, iframe_slot, iframe_size) = (
+        hint.request_origin.take(),
+        hint.iframe_slot,
+        hint.iframe_size,
+    );
+    let is_doc_sandboxed =
+        kind == WireSubresourceKind::Document && req_origin.as_deref() == Some("null");
+    let Ok(effective_origin) =
+        resolve_effective_subresource_origin(&ctx, req_origin.as_deref(), is_doc_sandboxed)
+    else {
+        return fail(false);
+    };
+    let target_origin = parse_origin(&resolved).map(|o| format_origin(&o));
+    let is_cross_origin =
+        effective_origin == Some("null") || target_origin.as_deref() != effective_origin;
     let include_credentials = credentials == WireCredentialsMode::Include;
-    let timeout_ms = if is_fetch {
-        hint.timeout_ms
-    } else if hint.kind == WireSubresourceKind::Document {
-        Some(hint.timeout_ms.unwrap_or(IFRAME_SUBRESOURCE_TIMEOUT_MS))
-    } else {
-        Some(hint.timeout_ms.unwrap_or(DEFAULT_SUBRESOURCE_TIMEOUT_MS))
-    };
-    if is_fetch
-        && is_cross_origin
-        && let Err(timed_out) =
-            run_cors_preflight(&ctx, &resolved, &method_str, &hint, max_body_bytes).await
+    if let Err(to) = maybe_preflight(
+        is_fetch && is_cross_origin,
+        &ctx,
+        effective_origin,
+        &resolved,
+        &method_str,
+        &hint,
+        max_body_bytes,
+    )
+    .await
     {
-        return fail(timed_out);
+        return fail(to);
     }
-    let send_cookies = !is_fetch
-        || include_credentials
-        || (credentials == WireCredentialsMode::SameOrigin && !is_cross_origin);
-    let cookie_context = send_cookies.then(|| (ctx.profile.clone(), ctx.cookie_origin.clone()));
-    let use_dedup = method == Method::GET
-        && hint.headers.is_empty()
-        && hint.body.is_none()
-        && !(is_fetch && (is_cross_origin || credentials == WireCredentialsMode::Omit));
-    let mut req_headers = hint.headers;
-    if is_fetch
-        && is_cross_origin
-        && let Some(origin) = &ctx.page_origin
-        && !req_headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
-    {
-        req_headers.push(("origin".to_owned(), origin.clone()));
-    }
-    let request = NetworkRequest {
+    let (status, content_type, headers, body, final_url) = match send_fetched_subresource(
+        &ctx,
         method,
-        url: resolved.clone(),
-        headers: req_headers,
-        body: hint.body,
-        max_body_bytes: Some(max_body_bytes),
-        cookie_context,
-        cors_request_origin: ctx.page_origin.clone(),
+        &resolved,
+        &mut hint,
+        max_body_bytes,
+        is_fetch,
+        is_cross_origin,
+        is_doc_sandboxed,
+        effective_origin,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(timed_out) => return fail(timed_out),
     };
-    let (status, content_type, headers, body) =
-        match send_subresource_request(&ctx, request, &resolved, use_dedup, timeout_ms).await {
-            Ok(resp) => resp,
-            Err(timed_out) => return fail(timed_out),
-        };
     if is_fetch
         && is_cross_origin
-        && !cors_origin_allowed(&headers, ctx.page_origin.as_deref(), include_credentials)
+        && !cors_origin_allowed(&headers, effective_origin, include_credentials)
     {
         return fail(false);
     }
     if !is_fetch && !(200..300).contains(&status) {
-        return None;
+        return non_ok_subresource_outcome(is_script, is_image, raw_url, status);
     }
-    Some(FetchedSubresource {
-        kind: hint.kind,
-        raw_url: hint.raw_url,
+    let mut fetched = finish_fetched_subresource(
+        request_id,
+        kind,
+        raw_url,
+        (!final_url.is_empty()).then_some(final_url),
+        is_doc_sandboxed,
         status,
         content_type,
-        headers: if is_fetch {
-            sanitize_fetch_response_headers(&headers, is_cross_origin, include_credentials)
-        } else {
-            Vec::new()
-        },
+        headers,
+        body,
+        method_str,
+        body_hash,
+        credentials,
+        is_cross_origin,
+        include_credentials,
+    );
+    (fetched.iframe_slot, fetched.iframe_size) = (iframe_slot, iframe_size);
+    Some(fetched)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_fetched_subresource(
+    ctx: &FetchCtx,
+    method: Method,
+    resolved: &str,
+    hint: &mut WireSubresourceHint,
+    max_body_bytes: usize,
+    is_fetch: bool,
+    is_cross_origin: bool,
+    is_doc_sandboxed: bool,
+    effective_origin: Option<&str>,
+) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>, String), bool> {
+    let use_dedup =
+        !is_fetch && method == Method::GET && hint.headers.is_empty() && hint.body.is_none();
+    let timeout_ms = hint.timeout_ms;
+    let request = build_subresource_network_request(
+        ctx,
+        method,
+        resolved,
+        hint,
+        max_body_bytes,
+        is_fetch,
+        is_cross_origin,
+        is_doc_sandboxed,
+        effective_origin,
+    );
+    send_subresource_request(ctx, request, resolved, use_dedup, timeout_ms).await
+}
+
+async fn maybe_preflight(
+    needed: bool,
+    ctx: &FetchCtx,
+    effective_origin: Option<&str>,
+    resolved: &str,
+    method_str: &str,
+    hint: &WireSubresourceHint,
+    max_body_bytes: usize,
+) -> Result<(), bool> {
+    if !needed {
+        return Ok(());
+    }
+    run_cors_preflight(
+        ctx,
+        effective_origin,
+        resolved,
+        method_str,
+        hint,
+        max_body_bytes,
+    )
+    .await
+}
+
+fn non_ok_subresource_outcome(
+    is_script: bool,
+    is_image: bool,
+    raw_url: String,
+    status: u16,
+) -> Option<FetchedSubresource> {
+    if is_script {
+        Some(failed_script_subresource(raw_url, status))
+    } else if is_image {
+        Some(failed_image_subresource(raw_url, status))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_fetched_subresource(
+    request_id: Option<u64>,
+    kind: WireSubresourceKind,
+    raw_url: String,
+    final_url: Option<String>,
+    sandboxed: bool,
+    status: u16,
+    content_type: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    method_str: String,
+    body_hash: Option<String>,
+    credentials: WireCredentialsMode,
+    is_cross_origin: bool,
+    include_credentials: bool,
+) -> FetchedSubresource {
+    let is_fetch = kind == WireSubresourceKind::Fetch;
+    let (resp_headers, cache_headers) = if is_fetch {
+        (
+            sanitize_fetch_response_headers(&headers, is_cross_origin, include_credentials),
+            extract_raw_cache_headers(&headers),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    FetchedSubresource {
+        request_id,
+        kind,
+        raw_url,
+        final_url,
+        sandboxed,
+        status,
+        content_type,
+        headers: resp_headers,
+        cache_headers,
         body,
         method: is_fetch.then_some(method_str),
         body_hash,
         credentials: is_fetch.then_some(credentials),
         timed_out: false,
-    })
+        iframe_slot: None,
+        iframe_size: None,
+    }
 }
 
-#[cfg(test)]
-pub(crate) async fn fetch_page_subresources(
+pub(crate) async fn fetch_single_hint(
     client: &NetworkClient,
     base_url: &str,
-    hints: Vec<WireSubresourceHint>,
-    fetch_https: bool,
-    profile_id: &str,
-) -> (Vec<FetchedSubresource>, u64) {
-    fetch_page_subresources_with_limit(
-        client,
-        base_url,
-        hints,
-        fetch_https,
-        profile_id,
-        MAX_SUBRESOURCE_BYTES,
-    )
-    .await
-}
-
-pub(crate) async fn fetch_page_subresources_with_limit(
-    client: &NetworkClient,
-    base_url: &str,
-    hints: Vec<WireSubresourceHint>,
+    committed_origins: &std::collections::HashSet<String>,
+    hint: WireSubresourceHint,
     fetch_https: bool,
     profile_id: &str,
     max_body_bytes: usize,
-) -> (Vec<FetchedSubresource>, u64) {
-    if hints.is_empty() {
-        return (Vec::new(), 0);
+) -> Option<FetchedSubresource> {
+    if is_data_url(&hint.raw_url) {
+        return failed_non_fetchable_hint(&hint);
+    }
+    let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
+        return failed_non_fetchable_hint(&hint);
+    };
+    if !should_fetch_url(&resolved, fetch_https) {
+        return failed_non_fetchable_hint(&hint);
     }
     let page_origin = parse_origin(base_url).as_ref().map(format_origin);
+    let mut allowed_origins = committed_origins.clone();
+    if let Some(ref po) = page_origin {
+        allowed_origins.insert(po.clone());
+    }
     let ctx = FetchCtx {
         client: client.clone(),
         profile: active_profile(client, profile_id),
         cookie_origin: page_origin.clone().unwrap_or_else(|| "default".to_owned()),
         page_origin,
+        committed_origins: allowed_origins,
     };
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBRESOURCES));
-    let mut join_set = tokio::task::JoinSet::new();
-    let mut ordered: Vec<Option<FetchedSubresource>> = (0..hints.len()).map(|_| None).collect();
-    let mut failures = 0u64;
-    let mut max_explicit_fetch_timeout_ms = 0u64;
-
-    for (idx, hint) in hints.into_iter().enumerate() {
-        if is_data_url(&hint.raw_url) {
-            continue;
-        }
-        let Some(resolved) = resolve_subresource_url(base_url, &hint.raw_url) else {
-            failures = failures.saturating_add(1);
-            record_failed_fetch(&mut ordered, idx, &hint);
-            continue;
-        };
-        if !should_fetch_url(&resolved, fetch_https) {
-            if hint.kind == WireSubresourceKind::Fetch {
-                failures = failures.saturating_add(1);
-                record_failed_fetch(&mut ordered, idx, &hint);
-            }
-            continue;
-        }
-        if hint.kind == WireSubresourceKind::Fetch
-            && let Some(ms) = hint.timeout_ms
-        {
-            let clamped = u64::from(ms.clamp(MIN_FETCH_TIMEOUT_MS, MAX_FETCH_TIMEOUT_MS));
-            max_explicit_fetch_timeout_ms = max_explicit_fetch_timeout_ms.max(clamped);
-        }
-        record_failed_fetch(&mut ordered, idx, &hint);
-        let permit_sem = Arc::clone(&semaphore);
-        let ctx_clone = ctx.clone();
-        join_set.spawn(async move {
-            let Ok(_permit) = permit_sem.acquire_owned().await else {
-                return (idx, None);
-            };
-            (
-                idx,
-                fetch_single_subresource(ctx_clone, hint, resolved, max_body_bytes).await,
-            )
-        });
-    }
-
-    let budget_ms = MAX_PAGE_SUBRESOURCE_BUDGET_MS.max(max_explicit_fetch_timeout_ms);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
-    loop {
-        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-            Ok(Some(Ok((idx, Some(item))))) => {
-                if item.status == 0 {
-                    failures = failures.saturating_add(1);
-                }
-                if let Some(slot) = ordered.get_mut(idx) {
-                    *slot = Some(item);
-                }
-            }
-            Ok(Some(Ok((_, None)) | Err(_))) => failures = failures.saturating_add(1),
-            Ok(None) => break,
-            Err(_) => {
-                failures = failures.saturating_add(join_set.len() as u64);
-                join_set.abort_all();
-                break;
-            }
-        }
-    }
-    (ordered.into_iter().flatten().collect(), failures)
+    fetch_single_subresource(ctx, hint, resolved, max_body_bytes).await
 }
 
-pub(crate) fn build_subresource_headers(
-    item: &FetchedSubresource,
-    frame_id: u64,
-) -> Vec<(String, String)> {
-    let kind_str = match item.kind {
-        WireSubresourceKind::Image => "image",
-        WireSubresourceKind::Stylesheet => "stylesheet",
-        WireSubresourceKind::Script => "script",
-        WireSubresourceKind::Fetch => "fetch",
-        WireSubresourceKind::Document => "document",
-    };
-    let mut headers = vec![
-        ("x-axp-url".to_owned(), item.raw_url.clone()),
-        ("x-axp-kind".to_owned(), kind_str.to_owned()),
-        ("x-axp-frame-id".to_owned(), frame_id.to_string()),
-    ];
-    if item.kind == WireSubresourceKind::Fetch {
-        headers.push((
-            "x-axp-method".to_owned(),
-            item.method.clone().unwrap_or_else(|| "GET".to_owned()),
-        ));
-        let mode = item.credentials.unwrap_or(WireCredentialsMode::SameOrigin);
-        headers.push((
-            "x-axp-credentials".to_owned(),
-            mode.as_header_str().to_owned(),
-        ));
-    } else if let Some(method) = &item.method {
-        headers.push(("x-axp-method".to_owned(), method.clone()));
-    }
-    if let Some(hash) = &item.body_hash {
-        headers.push(("x-axp-body-hash".to_owned(), hash.clone()));
-    }
-    if item.timed_out {
-        headers.push(("x-axp-timeout".to_owned(), "1".to_owned()));
-    }
-    if let Some(ct) = &item.content_type {
-        headers.push(("content-type".to_owned(), ct.clone()));
-    } else if item.kind == WireSubresourceKind::Image {
-        headers.push(("content-type".to_owned(), "image/png".to_owned()));
-    }
-    for (name, value) in item.headers.iter().take(MAX_FETCH_RESPONSE_HEADERS) {
-        let lower = name.to_ascii_lowercase();
-        if !is_forbidden_fetch_header(&lower) && lower != "content-type" {
-            headers.push((lower, value.clone()));
-        }
-    }
-    headers
-}
-
-const MAX_CHALLENGE_SNIFF_BYTES: usize = 4096;
-
-fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-fn body_looks_like_challenge_or_html(body: &[u8]) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"<html",
-        b"<!doctype html",
-        b"cf-turnstile",
-        b"just a moment",
-        b"challenges.cloudflare.com",
-        b"g-recaptcha",
-        b"hcaptcha",
-        b"px-captcha",
-        b"datadome",
-    ];
-    let prefix = &body[..body.len().min(MAX_CHALLENGE_SNIFF_BYTES)];
-    MARKERS
-        .iter()
-        .any(|marker| contains_ascii_ignore_case(prefix, marker))
-}
-
-fn is_passthrough_challenge_response(
-    status: u16,
-    headers: &[(String, String)],
-    body: &[u8],
-) -> bool {
-    if !matches!(status, 403 | 429 | 503) || body.is_empty() {
-        return false;
-    }
-    let has_html_ct = response_content_type(headers).is_some_and(|ct| {
-        let bytes = ct.as_bytes();
-        contains_ascii_ignore_case(bytes, b"text/html")
-            || contains_ascii_ignore_case(bytes, b"application/xhtml+xml")
-    });
-    let has_cf_mitigated = headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("cf-mitigated"));
-    (has_html_ct || has_cf_mitigated) && body_looks_like_challenge_or_html(body)
-}
-
-fn response_content_type(headers: &[(String, String)]) -> Option<&str> {
-    headers.iter().find_map(|(name, value)| {
-        let trimmed = value.trim();
-        (name.eq_ignore_ascii_case("content-type") && !trimmed.is_empty()).then_some(trimmed)
-    })
-}
+use super::net_bridge_streaming::failed_non_fetchable_hint;
+pub(crate) use super::net_bridge_streaming::fetch_page_subresources_streaming;
 
 #[cfg(test)]
 mod tests {
@@ -807,12 +758,70 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    async fn fetch_page_subresources(
+        client: &super::NetworkClient,
+        base_url: &str,
+        hints: Vec<WireSubresourceHint>,
+        fetch_https: bool,
+        profile_id: &str,
+    ) -> (Vec<super::FetchedSubresource>, u64) {
+        let mut committed = std::collections::HashSet::new();
+        if let Some(o) = super::parse_origin(base_url)
+            .as_ref()
+            .map(super::format_origin)
+        {
+            committed.insert(o);
+        }
+        fetch_page_subresources_with_limit(
+            client,
+            base_url,
+            &committed,
+            hints,
+            fetch_https,
+            profile_id,
+            super::MAX_SUBRESOURCE_BYTES,
+        )
+        .await
+    }
+
+    pub(super) async fn fetch_page_subresources_with_limit(
+        client: &super::NetworkClient,
+        base_url: &str,
+        committed_origins: &std::collections::HashSet<String>,
+        hints: Vec<WireSubresourceHint>,
+        fetch_https: bool,
+        profile_id: &str,
+        max_body_bytes: usize,
+    ) -> (Vec<super::FetchedSubresource>, u64) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let failures = super::fetch_page_subresources_streaming(
+            client,
+            base_url,
+            committed_origins,
+            hints,
+            fetch_https,
+            profile_id,
+            max_body_bytes,
+            tx,
+        )
+        .await;
+        let mut indexed = Vec::new();
+        while let Ok(pair) = rx.try_recv() {
+            indexed.push(pair);
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        (
+            indexed.into_iter().map(|(_, item)| item).collect(),
+            failures,
+        )
+    }
+
     use super::super::wire_codec::check_subresource_ack;
     use super::{
         FetchedSubresource, OriginTuple, build_loopback_network_client,
         build_loopback_network_client_with_jar, build_subresource_headers, execute_host_post,
-        fetch_document_html, fetch_page_subresources, fnv1a_64_hex, parse_origin,
-        resolve_subresource_url, sanitize_fetch_response_headers,
+        fetch_document_html, fnv1a_64_hex, parse_origin, resolve_subresource_url,
+        sanitize_fetch_response_headers,
     };
 
     #[test]
@@ -820,6 +829,8 @@ mod tests {
         let item = FetchedSubresource {
             kind: WireSubresourceKind::Fetch,
             raw_url: "/api/items.json".to_owned(),
+            final_url: None,
+            sandboxed: false,
             status: 200,
             content_type: Some("application/json".to_owned()),
             headers: vec![("X-Custom".to_owned(), "w15".to_owned())],
@@ -828,6 +839,10 @@ mod tests {
             body_hash: None,
             credentials: Some(WireCredentialsMode::SameOrigin),
             timed_out: false,
+            request_id: None,
+            cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let headers = build_subresource_headers(&item, 42);
         assert!(headers.contains(&("x-axp-kind".to_owned(), "fetch".to_owned())));
@@ -845,6 +860,8 @@ mod tests {
         let post_item = FetchedSubresource {
             kind: WireSubresourceKind::Fetch,
             raw_url: "/api/submit".to_owned(),
+            final_url: None,
+            sandboxed: false,
             status: 201,
             content_type: Some("application/json".to_owned()),
             headers: Vec::new(),
@@ -853,6 +870,10 @@ mod tests {
             body_hash: None,
             credentials: Some(WireCredentialsMode::Include),
             timed_out: false,
+            request_id: None,
+            cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let post_headers = build_subresource_headers(&post_item, 7);
         assert!(post_headers.contains(&("x-axp-method".to_owned(), "POST".to_owned())));
@@ -861,6 +882,8 @@ mod tests {
         let img_item = FetchedSubresource {
             kind: WireSubresourceKind::Image,
             raw_url: "/logo.png".to_owned(),
+            final_url: None,
+            sandboxed: false,
             status: 200,
             content_type: None,
             headers: Vec::new(),
@@ -869,6 +892,10 @@ mod tests {
             body_hash: None,
             credentials: None,
             timed_out: false,
+            request_id: None,
+            cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let img_headers = build_subresource_headers(&img_item, 7);
         assert!(!img_headers.iter().any(|(k, _)| k == "x-axp-method"));
@@ -884,6 +911,8 @@ mod tests {
         let post_item = FetchedSubresource {
             kind: WireSubresourceKind::Fetch,
             raw_url: "/api/submit".to_owned(),
+            final_url: None,
+            sandboxed: false,
             status: 200,
             content_type: Some("application/json".to_owned()),
             headers: Vec::new(),
@@ -892,6 +921,10 @@ mod tests {
             body_hash: expected_hash,
             credentials: Some(WireCredentialsMode::SameOrigin),
             timed_out: false,
+            request_id: None,
+            cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let post_headers = build_subresource_headers(&post_item, 3);
         assert!(
@@ -901,6 +934,8 @@ mod tests {
         let empty_post_item = FetchedSubresource {
             kind: WireSubresourceKind::Fetch,
             raw_url: "/api/submit".to_owned(),
+            final_url: None,
+            sandboxed: false,
             status: 200,
             content_type: None,
             headers: Vec::new(),
@@ -909,6 +944,10 @@ mod tests {
             body_hash: fnv1a_64_hex(b""),
             credentials: Some(WireCredentialsMode::SameOrigin),
             timed_out: false,
+            request_id: None,
+            cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let empty_headers = build_subresource_headers(&empty_post_item, 3);
         assert!(!empty_headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
@@ -916,6 +955,8 @@ mod tests {
         let get_item = FetchedSubresource {
             kind: WireSubresourceKind::Fetch,
             raw_url: "/api/items".to_owned(),
+            final_url: None,
+            sandboxed: false,
             status: 200,
             content_type: None,
             headers: Vec::new(),
@@ -924,6 +965,10 @@ mod tests {
             body_hash: None,
             credentials: Some(WireCredentialsMode::SameOrigin),
             timed_out: false,
+            request_id: None,
+            cache_headers: Vec::new(),
+            iframe_slot: None,
+            iframe_size: None,
         };
         let get_headers = build_subresource_headers(&get_item, 3);
         assert!(!get_headers.iter().any(|(k, _)| k == "x-axp-body-hash"));
@@ -1053,7 +1098,7 @@ mod tests {
 
         let client = build_loopback_network_client().expect("loopback client");
         let base_url = format!("http://{addr}/index.html");
-        let hints: Vec<WireSubresourceHint> = (0..6)
+        let hints: Vec<WireSubresourceHint> = (0..8)
             .map(|i| WireSubresourceHint::get(WireSubresourceKind::Image, format!("/s{i}")))
             .collect();
 
@@ -1062,7 +1107,7 @@ mod tests {
         server.abort();
 
         assert_eq!(failures, 0);
-        assert_eq!(fetched.len(), 6);
+        assert_eq!(fetched.len(), 8);
         for (i, item) in fetched.iter().enumerate() {
             assert_eq!(item.raw_url, format!("/s{i}"));
             assert_eq!(item.body, format!("body-{i}").into_bytes());
@@ -1070,8 +1115,8 @@ mod tests {
         let peak = max_active.load(Ordering::SeqCst);
         assert!(peak >= 2, "expected parallel fetches, observed peak={peak}");
         assert!(
-            peak <= 4,
-            "expected concurrency cap of 4, observed peak={peak}"
+            peak <= 6,
+            "expected per-host concurrency cap of 6, observed peak={peak}"
         );
     }
 
@@ -1123,8 +1168,15 @@ mod tests {
         let (fetched, failures) =
             fetch_page_subresources(&client, &base_url, hints, false, "default").await;
 
-        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched.len(), 4);
         assert_eq!(fetched[0].raw_url, "/ok");
+        assert_eq!(fetched[0].status, 200);
+        assert_eq!(fetched[1].raw_url, "/missing");
+        assert_eq!(fetched[1].status, 404);
+        assert_eq!(fetched[2].raw_url, "/boom");
+        assert_eq!(fetched[2].status, 500);
+        assert_eq!(fetched[3].raw_url, "javascript:void(0)");
+        assert_eq!(fetched[3].status, 0);
         assert_eq!(failures, 3);
 
         let data_only = vec![
@@ -1288,6 +1340,11 @@ mod tests {
             body: Some(payload),
             credentials: WireCredentialsMode::SameOrigin,
             timeout_ms: None,
+            request_id: None,
+            revalidation_etag: None,
+            request_origin: None,
+            iframe_slot: None,
+            iframe_size: None,
         }];
 
         let (fetched, failures) =
@@ -1382,6 +1439,11 @@ mod tests {
                 body: Some(br#"{"a":1}"#.to_vec()),
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
+                request_id: None,
+                revalidation_etag: None,
+                request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint::get(WireSubresourceKind::Image, "/logo.png"),
             WireSubresourceHint::get(WireSubresourceKind::Fetch, "javascript:void(0)"),
@@ -1391,7 +1453,7 @@ mod tests {
             fetch_page_subresources(&client, &base_url, hints, false, "default").await;
 
         assert_eq!(failures, 3);
-        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched.len(), 3);
 
         assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
         assert_eq!(fetched[0].raw_url, "/api/submit");
@@ -1401,13 +1463,17 @@ mod tests {
         assert_eq!(fetched[0].method.as_deref(), Some("POST"));
         assert_eq!(fetched[0].body_hash, fnv1a_64_hex(br#"{"a":1}"#));
 
-        assert_eq!(fetched[1].kind, WireSubresourceKind::Fetch);
-        assert_eq!(fetched[1].raw_url, "javascript:void(0)");
+        assert_eq!(fetched[1].kind, WireSubresourceKind::Image);
+        assert_eq!(fetched[1].raw_url, "/logo.png");
         assert_eq!(fetched[1].status, 0);
-        assert!(fetched[1].content_type.is_none());
-        assert!(fetched[1].body.is_empty());
-        assert_eq!(fetched[1].method.as_deref(), Some("GET"));
-        assert!(fetched[1].body_hash.is_none());
+
+        assert_eq!(fetched[2].kind, WireSubresourceKind::Fetch);
+        assert_eq!(fetched[2].raw_url, "javascript:void(0)");
+        assert_eq!(fetched[2].status, 0);
+        assert!(fetched[2].content_type.is_none());
+        assert!(fetched[2].body.is_empty());
+        assert_eq!(fetched[2].method.as_deref(), Some("GET"));
+        assert!(fetched[2].body_hash.is_none());
     }
 
     #[tokio::test]
@@ -1423,6 +1489,11 @@ mod tests {
                 body: Some(b"a".to_vec()),
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
+                request_id: None,
+                revalidation_etag: None,
+                request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint::get(WireSubresourceKind::Fetch, "https://example.com/get"),
             WireSubresourceHint::get(WireSubresourceKind::Image, "https://example.com/img.png"),
@@ -1431,8 +1502,8 @@ mod tests {
         let (fetched, failures) =
             fetch_page_subresources(&client, base_url, hints, false, "default").await;
 
-        assert_eq!(failures, 2);
-        assert_eq!(fetched.len(), 2);
+        assert_eq!(failures, 3);
+        assert_eq!(fetched.len(), 3);
 
         assert_eq!(fetched[0].kind, WireSubresourceKind::Fetch);
         assert_eq!(fetched[0].raw_url, "https://example.com/api");
@@ -1457,23 +1528,30 @@ mod tests {
             ("k1".to_owned(), Some("v1".to_owned())),
             ("k2".to_owned(), None),
         ];
-        let (credits, ok_writes) = check_subresource_ack(
+        let (credits, ok_writes, ok_child_writes) = check_subresource_ack(
             RendererToHost::SubresourceAck {
                 stream_id: 7,
                 credits: 3,
                 local_storage_writes: writes.clone(),
+                child_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
+                idb_ops: Vec::new(),
             },
             7,
         )
         .expect("matching stream_id ack");
         assert_eq!(credits, 3);
         assert_eq!(ok_writes, writes);
+        assert!(ok_child_writes.is_empty());
 
         let mismatch = check_subresource_ack(
             RendererToHost::SubresourceAck {
                 stream_id: 8,
                 credits: 1,
                 local_storage_writes: Vec::new(),
+                child_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
+                idb_ops: Vec::new(),
             },
             7,
         );
@@ -1611,6 +1689,11 @@ mod tests {
                 body: None,
                 credentials: WireCredentialsMode::Include,
                 timeout_ms: None,
+                request_id: None,
+                revalidation_etag: None,
+                request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
@@ -1620,6 +1703,11 @@ mod tests {
                 body: None,
                 credentials: WireCredentialsMode::Include,
                 timeout_ms: None,
+                request_id: None,
+                revalidation_etag: None,
+                request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
         ];
 
@@ -1667,6 +1755,11 @@ mod tests {
             body: None,
             credentials: WireCredentialsMode::SameOrigin,
             timeout_ms: Some(25),
+            request_id: None,
+            revalidation_etag: None,
+            request_origin: None,
+            iframe_slot: None,
+            iframe_size: None,
         }];
 
         let (fetched, failures) =
@@ -1805,6 +1898,11 @@ mod tests {
                 body: None,
                 credentials: WireCredentialsMode::Omit,
                 timeout_ms: None,
+                request_id: None,
+                revalidation_etag: None,
+                request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
@@ -1814,6 +1912,11 @@ mod tests {
                 body: None,
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
+                request_id: None,
+                revalidation_etag: None,
+                request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
         ];
         let (fetched, failures) = fetch_page_subresources(
@@ -1863,6 +1966,11 @@ mod tests {
             body: None,
             credentials: WireCredentialsMode::Include,
             timeout_ms: None,
+            request_id: None,
+            revalidation_etag: None,
+            request_origin: None,
+            iframe_slot: None,
+            iframe_size: None,
         }];
         let (fetched, failures) = fetch_page_subresources(
             &client,
@@ -2005,6 +2113,11 @@ mod tests {
                 body: None,
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
+                request_id: None,
+                revalidation_etag: None,
+                request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
             WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
@@ -2014,6 +2127,11 @@ mod tests {
                 body: None,
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
+                request_id: None,
+                revalidation_etag: None,
+                request_origin: None,
+                iframe_slot: None,
+                iframe_size: None,
             },
         ];
         let (fetched, failures) = fetch_page_subresources(
@@ -2187,6 +2305,66 @@ mod tests {
         assert_eq!(doc.final_url, expected_final);
         assert!(doc.html.contains("Redirected"));
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn forged_null_origin_fetch_rejected_without_committed_sandbox() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind forged listener");
+        let addr = listener.local_addr().expect("forged addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = build_loopback_network_client().expect("loopback client");
+        let base_url = format!("http://{addr}/page.html");
+        let committed = std::collections::HashSet::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hint = WireSubresourceHint {
+            kind: WireSubresourceKind::Fetch,
+            raw_url: format!("http://{addr}/secret"),
+            method: Some("GET".to_owned()),
+            headers: Vec::new(),
+            body: None,
+            credentials: WireCredentialsMode::SameOrigin,
+            request_id: Some(77),
+            timeout_ms: None,
+            revalidation_etag: None,
+            request_origin: Some("null".to_owned()),
+            iframe_slot: None,
+            iframe_size: None,
+        };
+
+        let _failures = super::fetch_page_subresources_streaming(
+            &client,
+            &base_url,
+            &committed,
+            vec![hint],
+            false,
+            "default",
+            1024 * 1024,
+            tx,
+        )
+        .await;
+
+        let (_, fetched) = rx.recv().await.expect("expected fetched outcome");
+        assert_eq!(fetched.status, 0, "forged null-origin fetch must fail");
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "server must not receive forged null-origin fetch"
+        );
         server.abort();
     }
 }

@@ -16,22 +16,20 @@ pub(crate) use crate::js::dom_ranges::{
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_method, define_readonly_prop, get_prop, get_this_data,
     get_vm_data, get_vm_data_mut, install_host_data_object, js_null, js_num, js_str, js_undef,
-    range_error, set_prop, set_vm_data, type_error,
+    pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{with_doc_dom, with_target_dom};
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 pub(crate) use crate::js::observer_proto::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
     element_get_tag_name, element_set_id, element_submit,
 };
 
 const MAX_PARENT_HOPS: usize = 512;
-const OBSERVER_ROOTS_GLOBAL: &str = "__axp_observer_roots";
-const OBSERVER_PROTO_GLOBAL: &str = "__axp_proto_mutation_observer";
-const RESIZE_QUEUE_GLOBAL: &str = "__axp_resize_observer_queue";
 
 /// Recorded DOM mutation delivered to matching [`ObserverEntry`] instances.
 #[derive(Clone, Debug)]
@@ -108,7 +106,7 @@ fn ensure_observer_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(ObserverGcRoots::default()))?;
-    vm.set_global(OBSERVER_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<ObserverStore>(vm) {
         store.gc_root = Some(holder);
     }
@@ -130,7 +128,7 @@ pub(crate) fn install_mutation_observer(vm: &mut Vm, window: Handle) -> EcmaResu
     define_method(vm, proto, "observe", Box::new(observer_observe))?;
     define_method(vm, proto, "disconnect", Box::new(observer_disconnect))?;
     define_method(vm, proto, "takeRecords", Box::new(observer_take_records))?;
-    vm.set_global(OBSERVER_PROTO_GLOBAL, JsValue::from_handle(proto));
+    pin_internal_gc_root(vm, proto);
     set_vm_data(
         vm,
         ObserverStore {
@@ -221,6 +219,7 @@ pub(crate) fn measure_element_box(vm: &Vm, handle: &ElementHandle) -> (f64, f64)
 }
 
 struct ResizeObsState {
+    doc_id: Option<u32>,
     callback: JsValue,
     targets: std::cell::RefCell<Vec<ElementHandle>>,
 }
@@ -265,7 +264,7 @@ fn ensure_resize_queue(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(ResizeObserverQueue::default()))?;
-    vm.set_global(RESIZE_QUEUE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, ResizeQueueRoot(holder));
     Ok(holder)
 }
@@ -293,19 +292,25 @@ fn deliver_next_resize_observer(
     let mark = save_gc_roots(vm);
     push_gc_root(vm, observer);
     let res = (|| -> EcmaResult<()> {
-        let cb = {
+        let (doc_id, cb) = {
             let Some(st) = get_this_data::<ResizeObsState>(vm, observer) else {
                 return Ok(());
             };
             if !st.targets.borrow().contains(&target) {
                 return Ok(());
             }
-            st.callback
+            (st.doc_id, st.callback)
         };
         push_gc_root(vm, cb);
         let entry = build_resize_entry(vm, target)?;
         let arr = alloc_array(vm, vec![entry])?;
-        let _ = vm.call_value(cb, observer, &[JsValue::from_handle(arr), observer])?;
+        let _ = call_in_doc(
+            vm,
+            doc_id,
+            cb,
+            observer,
+            &[JsValue::from_handle(arr), observer],
+        )?;
         Ok(())
     })();
     restore_gc_roots(vm, mark);
@@ -319,6 +324,7 @@ fn resize_observer_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
         return Err(type_error("ResizeObserver requires a callable callback"));
     }
     let st = ResizeObsState {
+        doc_id: active_doc_id(vm),
         callback: cb,
         targets: std::cell::RefCell::new(Vec::new()),
     };
@@ -691,9 +697,9 @@ pub(crate) fn drain_mutation_observers(
                 return Ok(());
             };
             let records = std::mem::take(&mut entry.records);
-            (entry.id, entry.callback, records)
+            (entry.id, entry.owner_doc_id, entry.callback, records)
         };
-        let (observer_id, callback, records) = pending;
+        let (observer_id, owner_doc_id, callback, records) = pending;
         let mark = save_gc_roots(vm);
         push_gc_root(vm, callback);
         let res = (|| -> Result<(), CoreEngineError> {
@@ -705,8 +711,14 @@ pub(crate) fn drain_mutation_observers(
                     .map_err(|e| CoreEngineError::Script(e.to_string()))?,
             );
             push_gc_root(vm, observer_val);
-            vm.call_value(callback, js_undef(), &[records_val, observer_val])
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            let _ = call_in_doc(
+                vm,
+                owner_doc_id,
+                callback,
+                js_undef(),
+                &[records_val, observer_val],
+            )
+            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             Ok(())
         })();
         restore_gc_roots(vm, mark);
@@ -717,7 +729,6 @@ pub(crate) fn drain_mutation_observers(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -729,7 +740,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="box" width="320" height="180"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -767,7 +778,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="box" width="100" height="50"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,

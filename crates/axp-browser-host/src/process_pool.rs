@@ -124,6 +124,13 @@ impl SiteInstanceKey {
         })
     }
 
+    /// Construct a validated [`SiteInstanceKey`] from a full URL using its
+    /// schemeful site (`<scheme>://<eTLD+1>`).
+    pub fn from_url(profile_id: impl Into<String>, url: &str) -> Result<Self, HostError> {
+        let site = schemeful_site(url);
+        Self::new(profile_id, site, CoopCoepGroup::Default)
+    }
+
     /// Return a copy of this key bound to the specified [`EngineBackendKind`].
     #[must_use]
     pub const fn with_backend(mut self, backend: EngineBackendKind) -> Self {
@@ -475,6 +482,38 @@ impl SiteProcessPool {
         }
         self.maybe_reclaim_slot(slot_id);
     }
+}
+
+/// Derive the schemeful site (`<scheme>://<eTLD+1>`) used to partition
+/// storage and site-isolated renderer processes.
+pub(crate) fn schemeful_site(raw: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return "null".to_owned();
+    };
+    let Some(host_str) = parsed.host_str() else {
+        return "null".to_owned();
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = host_str.trim_end_matches('.').to_ascii_lowercase();
+    let is_ip = matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)));
+    if is_ip || host == "localhost" || !host.contains('.') {
+        return format!("{scheme}://{host}");
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return format!("{scheme}://{host}");
+    }
+    let mut suffix_start = labels.len() - 1;
+    for idx in (1..labels.len()).rev() {
+        let candidate = labels[idx..].join(".");
+        if axp_browser_net::is_public_suffix(&candidate) {
+            suffix_start = idx;
+        } else {
+            break;
+        }
+    }
+    let start = suffix_start.saturating_sub(1);
+    format!("{scheme}://{}", labels[start..].join("."))
 }
 
 /// Extract a canonical serialized origin (`scheme://host[:port]`) from `url`,

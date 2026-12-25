@@ -1,19 +1,18 @@
 module = "prompts"
-expose = [
-  "browser.prompts.permission_prompt_list",
-  "browser.prompts.permission_prompt_inspect",
-  "browser.prompts.permission_prompt_deny",
-  "browser.prompts.permission_prompt_dismiss",
-  "browser.prompts.notification_list",
-  "browser.prompts.notification_click",
-  "browser.prompts.notification_dismiss",
-  "browser.prompts.notification_mute_origin",
-  "browser.prompts.infobar_list",
-  "browser.prompts.infobar_inspect",
-  "browser.prompts.infobar_dismiss",
-]
+expose = []
 
-[restricted]
+[human_only]
+"browser.prompts.permission_prompt_list" = "In-flight human permission prompts are owned by the human-only prompt broker."
+"browser.prompts.permission_prompt_inspect" = "Inspecting active permission prompts is scoped to human prompt review."
+"browser.prompts.permission_prompt_deny" = "Resolving permission prompts requires direct human authorization."
+"browser.prompts.permission_prompt_dismiss" = "Dismissing permission prompts requires direct human authorization."
 "browser.prompts.permission_prompt_allow" = "Persistently granting origin permissions exposes camera, microphone, geolocation, notifications, clipboard, USB, HID, serial, Bluetooth, MIDI, or autoplay access."
 "browser.prompts.permission_prompt_allow_once" = "Granting one-time origin permission exposes sensitive hardware, sensor, or device capabilities for the current session."
+"browser.prompts.notification_list" = "Notification prompts are handled under the human-only prompt boundary."
+"browser.prompts.notification_click" = "Clicking notifications invokes user-facing prompt actions."
+"browser.prompts.notification_dismiss" = "Dismissing notifications alters user-facing prompt state."
+"browser.prompts.notification_mute_origin" = "Muting notification origins alters user-facing permission preferences."
+"browser.prompts.infobar_list" = "Infobar prompts are handled under the human-only prompt boundary."
+"browser.prompts.infobar_inspect" = "Inspecting infobar prompts is scoped to human prompt review."
+"browser.prompts.infobar_dismiss" = "Dismissing infobars alters user-facing prompt state."
 "browser.prompts.infobar_accept" = "Accepting an infobar action can save credentials, alter page state, or confirm dangerous downloads."

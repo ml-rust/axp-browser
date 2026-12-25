@@ -6,15 +6,17 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, find_body_slot_fast, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg_str, define_method, define_readonly_prop, get_prop, js_null, js_num,
-    js_undef, range_error, set_prop,
+    alloc_object, arg_str, define_accessor, define_method, define_readonly_prop, get_prop, js_null,
+    js_num, js_undef, range_error, set_prop,
 };
 use crate::js::element::{ElementHandle, make_element_object, reclaim_unwrapped_subtrees};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 
 use super::computed_style::window_get_computed_style;
 pub(super) use super::media_query::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
-use super::media_query::{ensure_mql_store, window_match_media};
+use super::media_query::{
+    active_viewport_size, ensure_mql_store, sync_active_viewport_globals, window_match_media,
+};
 
 /// Register `matchMedia`, `getComputedStyle`, viewport metrics, and `screen` on `window`.
 pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
@@ -46,16 +48,27 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
     let w = js_num(DEFAULT_VIEWPORT_WIDTH);
     let h = js_num(DEFAULT_VIEWPORT_HEIGHT);
     let dpr = js_num(1.0);
-    for (name, val) in [
-        ("innerWidth", w),
-        ("innerHeight", h),
-        ("outerWidth", w),
-        ("outerHeight", h),
-        ("devicePixelRatio", dpr),
+    for (name, getter) in [
+        (
+            "innerWidth",
+            (|vm, _, _| Ok(js_num(active_viewport_size(vm).0)))
+                as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+        ),
+        ("innerHeight", |vm, _, _| {
+            Ok(js_num(active_viewport_size(vm).1))
+        }),
+        ("outerWidth", |vm, _, _| {
+            Ok(js_num(active_viewport_size(vm).0))
+        }),
+        ("outerHeight", |vm, _, _| {
+            Ok(js_num(active_viewport_size(vm).1))
+        }),
     ] {
-        if get_prop(vm, window, name).is_ok_and(|v| v.is_undefined()) {
-            set_prop(vm, window, name, val)?;
-        }
+        define_accessor(vm, window, name, Some(Box::new(getter)), None)?;
+    }
+    sync_active_viewport_globals(vm);
+    if get_prop(vm, window, "devicePixelRatio").is_ok_and(|v| v.is_undefined()) {
+        set_prop(vm, window, "devicePixelRatio", dpr)?;
     }
 
     if get_prop(vm, window, "screen").is_ok_and(|v| v.is_undefined()) {
@@ -478,7 +491,6 @@ pub(crate) fn document_set_title(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -489,7 +501,7 @@ mod tests {
         let mut dom =
             parse_html_chunked(r#"<!doctype html><html><body><p id="old">old</p></body></html>"#);
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let logs = realm
             .eval_script(
                 &mut dom,

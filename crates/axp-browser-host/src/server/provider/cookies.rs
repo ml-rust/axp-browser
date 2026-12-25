@@ -25,7 +25,7 @@ pub(crate) async fn handle_cookies<A: EngineAdapter + 'static>(
     validate_profile_id_or_ephemeral(&profile_id).map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &profile_id, BROWSER_COOKIES)
+        .check_agent_capability(state.active_session_id(), &profile_id, BROWSER_COOKIES)
         .map_err(map_host_err)?;
     let origin = parse_http_origin(&raw_url)?;
     let jar_arc = state

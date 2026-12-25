@@ -12,14 +12,15 @@ use axp_browser_proto::{
 use crate::{
     ai_drawer::AiDrawerState,
     bookmarks::BookmarkEntry,
-    chrome::PixelRect,
-    chrome_permissions::{PermissionQueue, StoredPermissionRow},
     context_menu::ContextMenuState,
     daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry},
     devtools::DevToolsState,
     error::ShellError,
     internal_pages::SyncSettingsUiState,
     palette::CommandPalette,
+    route_nav::{RouteNavState, Scope},
+    shell::layout::PixelRect,
+    shell::permissions::{PermissionQueue, StoredPermissionRow},
     tokens::{ProfileSwitcherState, derive_initials, derive_tint_rgb},
 };
 
@@ -322,6 +323,8 @@ pub struct OmniboxState {
     pub text: String,
     /// Whether the omnibox currently holds keyboard focus.
     pub focused: bool,
+    /// Caret, selection, undo/redo, and IME preedit buffer backing omnibox editing.
+    pub input: crate::text_input::TextInputState,
 }
 
 /// In-page find bar state.
@@ -401,6 +404,18 @@ pub struct ShellState {
     pub sync_ui: SyncSettingsUiState,
     /// Right-click context menu overlay state.
     pub context_menu: ContextMenuState,
+    /// Active popover menu and nested submenu stack.
+    pub popovers: crate::popovers::PopoverStack,
+    /// Active modal dialog overlay state.
+    pub modal_dialog: crate::dialogs::ModalDialogState,
+    /// Floating toast notification FIFO queue.
+    pub toasts: crate::exceptions::ToastQueue,
+    /// Eight-step first-launch onboarding selections state.
+    pub onboarding: crate::internal_pages::OnboardingState,
+    /// Agent session lifecycle, scoped capability grants, and action receipts.
+    pub agent_sessions: crate::agent_sessions::AgentSessionController,
+    /// Bounded developer tools network, console, and HAR export workspace.
+    pub devtools_workspace: crate::devtools_suite::DevToolsWorkspace,
     /// Pending human permission prompt queue across tabs.
     pub permissions: PermissionQueue,
     /// Most recent blocked autoplay notification `(tab_id, top_site, origin)`.
@@ -415,6 +430,14 @@ pub struct ShellState {
     pub report_site_url: Option<String>,
     /// Available update notification `(version, channel)` received from host.
     pub update_ready: Option<(String, String)>,
+    /// Route navigation history, overlay target, and per-profile space memory.
+    pub route_nav: RouteNavState,
+    /// Most recent credential-stripped URL copied via shortcut (`Ctrl+Shift+C`).
+    pub last_copied_url: Option<String>,
+    /// Vertical scroll offset in CSS pixels for internal pages (`axp://` / `browsr://`).
+    pub internal_page_scroll_y: u32,
+    /// Fractional pixel wheel accumulator for smooth trackpad scrolling.
+    pub wheel_pixel_accum: f64,
     pub(crate) host_backed: bool,
     pub(crate) pending_control_commands: Vec<ShellControlCommand>,
 }
@@ -472,6 +495,7 @@ impl ShellState {
             sidebar_mode: SidebarMode::default(),
             theme_mode: ThemeMode::default(),
             omnibox: OmniboxState {
+                input: crate::text_input::TextInputState::with_text(start_url.clone()),
                 text: start_url,
                 focused: false,
             },
@@ -494,6 +518,12 @@ impl ShellState {
             ai_drawer: AiDrawerState::new(),
             sync_ui: SyncSettingsUiState::default(),
             context_menu: ContextMenuState::default(),
+            popovers: crate::popovers::PopoverStack::new(),
+            modal_dialog: crate::dialogs::ModalDialogState::new(),
+            toasts: crate::exceptions::ToastQueue::new(),
+            onboarding: crate::internal_pages::OnboardingState::default(),
+            agent_sessions: crate::agent_sessions::AgentSessionController::new(),
+            devtools_workspace: crate::devtools_suite::DevToolsWorkspace::new(),
             permissions: PermissionQueue::new(),
             autoplay_blocked: None,
             stored_permissions: Vec::new(),
@@ -501,6 +531,10 @@ impl ShellState {
             report_site_category: BrokenSiteCategory::Layout,
             report_site_url: None,
             update_ready: None,
+            route_nav: RouteNavState::default(),
+            last_copied_url: None,
+            internal_page_scroll_y: 0,
+            wheel_pixel_accum: 0.0,
             host_backed: true,
             pending_control_commands: Vec::new(),
         };
@@ -557,6 +591,63 @@ impl ShellState {
         });
     }
 
+    /// Return the active `(profile_id, space_id, tab_id)` [`Scope`].
+    #[must_use]
+    pub fn active_scope(&self) -> Scope {
+        let ws = self.active_workspace();
+        Scope {
+            profile_id: self.active_profile_id.clone(),
+            space_id: ws.map(|w| w.id.clone()).unwrap_or_default(),
+            tab_id: ws.and_then(|w| w.active_tab_id),
+        }
+    }
+
+    /// Toggle the pinned state of the active tab, returning its new `is_pinned` value.
+    pub fn toggle_pin_active_tab(&mut self) -> bool {
+        let Some(ws) = self.active_workspace_mut() else {
+            return false;
+        };
+        let Some(active_id) = ws.active_tab_id else {
+            return false;
+        };
+        let Some(tab) = ws.tabs.iter_mut().find(|t| t.tab_id == active_id) else {
+            return false;
+        };
+        tab.is_pinned = !tab.is_pinned;
+        tab.is_pinned
+    }
+
+    /// Switch to the profile at zero-based index `idx`, restoring its last visited space.
+    pub fn switch_profile_index(&mut self, idx: usize) -> bool {
+        let Some((profile_id, ws_id)) = self.profiles.get(idx).map(|p| {
+            let remembered = self
+                .route_nav
+                .last_space_for(&p.meta.id)
+                .filter(|sid| p.workspaces.iter().any(|w| w.id == *sid))
+                .map(str::to_owned);
+            (
+                p.meta.id.clone(),
+                remembered.unwrap_or_else(|| p.active_workspace_id.clone()),
+            )
+        }) else {
+            return false;
+        };
+        self.switch_to(&profile_id, &ws_id, None).is_ok()
+    }
+
+    /// Adjust the active split-view root ratio by `delta`, clamped to `0.28..=0.72`.
+    pub fn resize_split_delta(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        let Some(ws) = self.active_workspace_mut() else {
+            return;
+        };
+        if let Some(SplitNode::Split { ratio, .. }) = ws.split_layout.as_mut() {
+            *ratio = (*ratio + delta).clamp(0.28, 0.72);
+        }
+    }
+
     /// Instantly switch active profile, workspace, and optional tab.
     pub fn switch_to(
         &mut self,
@@ -564,36 +655,78 @@ impl ShellState {
         workspace_id: &str,
         tab_id: Option<u64>,
     ) -> Result<(), ShellError> {
-        let profile = self
+        let target_idx = self
             .profiles
-            .iter_mut()
-            .find(|p| p.meta.id == profile_id)
+            .iter()
+            .position(|p| p.meta.id == profile_id)
             .ok_or_else(|| ShellError::InvalidState(format!("unknown profile: {profile_id}")))?;
-        let ws = profile
+        let ws_idx = self.profiles[target_idx]
             .workspaces
-            .iter_mut()
-            .find(|w| w.id == workspace_id)
+            .iter()
+            .position(|w| w.id == workspace_id)
             .ok_or_else(|| {
                 ShellError::InvalidState(format!(
                     "unknown workspace '{workspace_id}' in profile '{profile_id}'"
                 ))
             })?;
-        if let Some(tid) = tab_id {
-            let found = ws.tabs.iter().find(|t| t.tab_id == tid).ok_or_else(|| {
-                ShellError::InvalidState(format!("unknown tab {tid} in workspace '{workspace_id}'"))
-            })?;
-            ws.active_tab_id = Some(found.tab_id);
-            self.omnibox.text = found.url.clone();
-        } else if let Some(active) = ws
-            .active_tab_id
-            .and_then(|id| ws.tabs.iter().find(|t| t.tab_id == id))
-        {
-            self.omnibox.text = active.url.clone();
-        } else {
-            self.omnibox.text.clear();
+        let next_url = {
+            let ws = &mut self.profiles[target_idx].workspaces[ws_idx];
+            if let Some(tid) = tab_id {
+                let found = ws.tabs.iter().find(|t| t.tab_id == tid).ok_or_else(|| {
+                    ShellError::InvalidState(format!(
+                        "unknown tab {tid} in workspace '{workspace_id}'"
+                    ))
+                })?;
+                ws.active_tab_id = Some(found.tab_id);
+                found.url.clone()
+            } else if let Some(active) = ws
+                .active_tab_id
+                .and_then(|id| ws.tabs.iter().find(|t| t.tab_id == id))
+            {
+                active.url.clone()
+            } else {
+                String::new()
+            }
+        };
+        let prev_profile_id = self.active_profile_id.clone();
+        let changing_profile = prev_profile_id != profile_id;
+        if changing_profile {
+            if let Some(prev_profile) = self
+                .profiles
+                .iter_mut()
+                .find(|p| p.meta.id == prev_profile_id)
+            {
+                let prev_ws_id = prev_profile.active_workspace_id.clone();
+                self.route_nav
+                    .record_profile_space(&prev_profile_id, &prev_ws_id);
+                for ws in &mut prev_profile.workspaces {
+                    for tab in &mut ws.tabs {
+                        tab.agent_active = false;
+                    }
+                }
+            }
+            self.context_menu.close();
+            self.popovers.dismiss_all();
+            self.modal_dialog.close();
+            self.toasts.dismiss();
+            self.agent_sessions.disconnect();
+            self.command_palette.open = false;
+            self.command_palette.query.clear();
+            self.command_palette.selected_index = 0;
+            self.profile_switcher.open = false;
+            self.profile_switcher.query.clear();
+            self.profile_switcher.scroll_offset = 0;
+            self.find_bar.open = false;
+            self.glance = None;
+            self.ai_drawer.open = false;
+            self.devtools.open = false;
+            self.permissions.clear();
         }
-        profile.active_workspace_id = workspace_id.to_owned();
+        self.profiles[target_idx].active_workspace_id = workspace_id.to_owned();
         self.active_profile_id = profile_id.to_owned();
+        self.omnibox.text = next_url;
+        self.route_nav
+            .record_profile_space(profile_id, workspace_id);
         Ok(())
     }
 

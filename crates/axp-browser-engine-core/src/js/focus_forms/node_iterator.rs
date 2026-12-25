@@ -361,7 +361,6 @@ pub(super) fn xml_serializer_ctor(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -370,7 +369,7 @@ mod tests {
     fn eval_out(html: &str, script: &str) -> String {
         let mut dom = parse_html_chunked(html);
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,

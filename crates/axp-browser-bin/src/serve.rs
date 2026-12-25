@@ -86,7 +86,7 @@ pub fn run_serve_with_sideband(
         );
         return ExitCode::from(2);
     }
-    if allow_degraded_sandbox && !sandbox {
+    if allow_degraded_sandbox && multiprocess && !sandbox {
         eprintln!("axp-browser serve: --allow-degraded-sandbox requires --sandbox");
         return ExitCode::from(2);
     }
@@ -233,6 +233,7 @@ fn open_profile_storage(
 type ProfileRegistryAndJar = (
     Arc<ProfileRegistry>,
     Option<Arc<std::sync::Mutex<CookieJar>>>,
+    Option<Arc<PartitionedStorage>>,
 );
 
 fn open_profile_registry_and_jar(
@@ -243,7 +244,7 @@ fn open_profile_registry_and_jar(
 ) -> Result<ProfileRegistryAndJar, String> {
     let (Some(dir), Some(profile_layout)) = (data_dir, layout) else {
         let registry = ProfileRegistry::in_memory(profile).map_err(|err| err.to_string())?;
-        return Ok((Arc::new(registry), None));
+        return Ok((Arc::new(registry), None, None));
     };
     let jar = CookieJar::open_persistent(&profile_layout.cookies_path, profile).map_err(|err| {
         format!(
@@ -266,12 +267,13 @@ fn open_profile_registry_and_jar(
     )
     .map_err(|err| format!("failed to open transfer broker: {err}"))?;
     let jar = Arc::new(std::sync::Mutex::new(jar));
+    let web_storage = Arc::new(web_storage);
     let upload_root = profile_layout.transfers_dir.join("uploads");
     let ctx = Arc::new(ProfileContext::from_parts(
         profile.to_owned(),
         ProfileKind::Persistent,
         Arc::clone(&jar),
-        Some(Arc::new(web_storage)),
+        Some(Arc::clone(&web_storage)),
         receipts,
         Arc::new(tokio::sync::Mutex::new(transfer_broker)),
         upload_root,
@@ -281,7 +283,7 @@ fn open_profile_registry_and_jar(
         Some(dir.to_path_buf()),
         ctx,
     ));
-    Ok((registry, Some(jar)))
+    Ok((registry, Some(jar), Some(web_storage)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,6 +324,7 @@ async fn serve_until_ctrl_c(
         serve_in_process(
             socket_path,
             sideband_socket,
+            allow_degraded_sandbox,
             allow_loopback,
             proxy,
             browser_headers,
@@ -335,48 +338,54 @@ async fn serve_until_ctrl_c(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_in_process_adapter(
     host_tx: FramedTransport,
+    profile_id: &str,
     cookie_jar: Option<Arc<std::sync::Mutex<CookieJar>>>,
+    web_storage: Option<Arc<PartitionedStorage>>,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     proxy: Option<&str>,
     browser_headers: bool,
 ) -> Result<SocketPairAdapter, String> {
-    let res = match cookie_jar {
-        Some(jar) => {
-            SocketPairAdapter::connect_with_cookie_jar_and_options(
-                host_tx,
-                SERVE_BUILD_ID,
-                allow_loopback,
-                jar,
-                proxy,
-                browser_headers,
-            )
-            .await
-        }
-        None if proxy.is_some() || browser_headers => {
-            SocketPairAdapter::connect_with_cookie_jar_and_options(
-                host_tx,
-                SERVE_BUILD_ID,
-                allow_loopback,
-                Arc::new(std::sync::Mutex::new(CookieJar::new())),
-                proxy,
-                browser_headers,
-            )
-            .await
-        }
-        None if allow_loopback => {
-            SocketPairAdapter::connect_loopback(host_tx, SERVE_BUILD_ID).await
-        }
-        None => SocketPairAdapter::connect(host_tx, SERVE_BUILD_ID).await,
-    };
-    res.map_err(|err| err.to_string())
+    let shared_jar =
+        cookie_jar.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(CookieJar::new())));
+    let mut adapter = SocketPairAdapter::connect_with_cookie_jar_and_options(
+        host_tx,
+        SERVE_BUILD_ID,
+        allow_loopback,
+        Arc::clone(&shared_jar),
+        proxy,
+        browser_headers,
+    )
+    .await
+    .map_err(|err| err.to_string())?
+    .with_profile_id(profile_id);
+    if let Some(storage) = web_storage.clone() {
+        adapter = adapter.with_web_storage(storage);
+    }
+    #[cfg(unix)]
+    {
+        let bridge = crate::oopif_setup::default_oopif_bridge(
+            profile_id,
+            shared_jar,
+            web_storage,
+            allow_loopback,
+            allow_degraded_sandbox,
+            proxy.map(str::to_owned),
+            browser_headers,
+        );
+        adapter = adapter.with_oopif_bridge(bridge);
+    }
+    Ok(adapter)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_in_process(
     socket_path: PathBuf,
     sideband_socket: Option<PathBuf>,
+    allow_degraded_sandbox: bool,
     allow_loopback: bool,
     proxy: Option<String>,
     browser_headers: bool,
@@ -393,7 +402,7 @@ async fn serve_in_process(
         mcp_edge,
         mcp_bootstrap_token,
     )?;
-    let (registry, cookie_jar) = open_profile_registry_and_jar(
+    let (registry, cookie_jar, web_storage) = open_profile_registry_and_jar(
         data_dir.as_deref(),
         layout.as_ref(),
         &profile,
@@ -410,8 +419,11 @@ async fn serve_in_process(
 
     let adapter = match connect_in_process_adapter(
         host_tx,
+        &profile,
         cookie_jar,
+        web_storage,
         allow_loopback,
+        allow_degraded_sandbox,
         proxy.as_deref(),
         browser_headers,
     )
@@ -433,7 +445,6 @@ async fn serve_in_process(
                 return Err(err.to_string());
             }
         };
-    seed_default_agent_grants(&server_state, &profile, mcp_edge);
     if let Err(err) = attach_credential_vault(&server_state, layout.as_ref(), &profile)
         .and_then(|()| attach_sync_engine(&server_state, layout.as_ref(), &profile))
     {
@@ -443,6 +454,8 @@ async fn serve_in_process(
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let live_loop =
+        axp_browser_host::spawn_headless_live_loop(Arc::clone(&server_state), shutdown_rx.clone());
     let sideband = match start_sideband_server(
         sideband_socket.as_deref(),
         server_state,
@@ -450,6 +463,8 @@ async fn serve_in_process(
     ) {
         Ok(handle) => handle,
         Err(err) => {
+            let _ = shutdown_tx.send(true);
+            let _ = live_loop.await;
             renderer_task.abort();
             let _ = renderer_task.await;
             return Err(err);
@@ -459,6 +474,7 @@ async fn serve_in_process(
     eprintln!("axp-browser serving AXP 1.0 on {}", socket_path.display());
     let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
     let _ = shutdown_tx.send(true);
+    let _ = live_loop.await;
     stop_sideband_server(sideband).await;
 
     if tokio::time::timeout(RENDERER_SHUTDOWN_TIMEOUT, &mut renderer_task)
@@ -527,7 +543,7 @@ async fn serve_multiprocess(
         mcp_edge,
         mcp_bootstrap_token,
     )?;
-    let (registry, _jar) = open_profile_registry_and_jar(
+    let (registry, _jar, _storage) = open_profile_registry_and_jar(
         data_dir.as_deref(),
         layout.as_ref(),
         &profile,
@@ -541,11 +557,12 @@ async fn serve_multiprocess(
     let (app_state, server_state) =
         build_browser_app_state_and_state_with_options(Arc::clone(&engine), server_options)
             .map_err(|err| err.to_string())?;
-    seed_default_agent_grants(&server_state, &profile, mcp_edge);
     attach_credential_vault(&server_state, layout.as_ref(), &profile)?;
     attach_sync_engine(&server_state, layout.as_ref(), &profile)?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let live_loop =
+        axp_browser_host::spawn_headless_live_loop(Arc::clone(&server_state), shutdown_rx.clone());
     let sideband = start_sideband_server(
         sideband_socket.as_deref(),
         server_state,
@@ -558,6 +575,7 @@ async fn serve_multiprocess(
     );
     let serve_result = serve_browser_unix_with_shutdown(&socket_path, app_state, shutdown).await;
     let _ = shutdown_tx.send(true);
+    let _ = live_loop.await;
     stop_sideband_server(sideband).await;
     drop(engine);
     serve_result.map_err(|err| err.to_string())
@@ -581,35 +599,6 @@ async fn serve_multiprocess(
     _mcp_bootstrap_token: Option<String>,
 ) -> Result<(), String> {
     Err("--multiprocess is only supported on Unix platforms".to_owned())
-}
-
-fn seed_default_agent_grants<A: axp_browser_host::EngineAdapter + 'static>(
-    server_state: &axp_browser_host::BrowserServerState<A>,
-    profile: &str,
-    mcp_edge: bool,
-) {
-    use axp_browser_proto::{ALL_BROWSER_CAPABILITIES, AgentGrantScope, ModalityKind};
-
-    if mcp_edge || !server_state.subsystems().enforce_agent_grants() {
-        return;
-    }
-    let mut scope = AgentGrantScope::default();
-    scope.allowed_profiles.insert(profile.to_owned());
-    for &capability in ALL_BROWSER_CAPABILITIES {
-        scope.capabilities.insert(capability.to_owned());
-    }
-    for modality in [
-        ModalityKind::Semantic,
-        ModalityKind::Image,
-        ModalityKind::Video,
-        ModalityKind::Audio,
-        ModalityKind::Events,
-    ] {
-        scope.modalities.insert(modality);
-    }
-    if let Ok(grants) = server_state.subsystems().agent_grants().lock() {
-        grants.grant_session(server_state.session_id(), scope);
-    }
 }
 
 fn attach_credential_vault<A: axp_browser_host::EngineAdapter + 'static>(

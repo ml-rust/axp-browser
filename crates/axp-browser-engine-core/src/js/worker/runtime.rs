@@ -6,16 +6,25 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
+use axp_browser_ipc::WireCredentialsMode;
 use ecmar::value::HeapKind;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Realm, Vm};
 use url::Url;
 
-use crate::js::backend::JsLimits;
+use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_vm_data, js_bool, js_null,
-    js_num, js_str, js_undef, make_vm_config, range_error, set_prop, set_vm_data, type_error,
+    alloc_object, arg, arg_str, define_method, define_readonly_prop, get_vm_data, js_null, js_num,
+    js_str, js_undef, make_dom_exception_obj, make_pending_promise, make_rejected_promise,
+    make_resolved_promise, make_type_error_obj, make_vm_config, pin_internal_gc_root, range_error,
+    set_prop, set_vm_data, type_error,
 };
-use crate::js::fetch_api::decode_data_url;
+use crate::js::fetch_api::{
+    ParsedFetchInit, decode_data_url, extract_fetch_input, parse_fetch_init,
+};
+use crate::js::fetch_response::{build_fetch_response_object, reject_type_error};
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
+use crate::js::http_cache::{FetchCacheMode, next_fetch_request_id};
+use crate::js::web_std::{SerializedValue, deserialize_value, serialize_for_transfer};
 
 pub(super) const MAX_WORKER_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_WORKER_LISTENERS: usize = 32;
@@ -25,41 +34,67 @@ const MAX_WORKER_IMPORTS: usize = 16;
 const MAX_WORKER_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
-pub(super) enum SerializedMsg {
-    Undefined,
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Json(String),
-}
-
-#[derive(Clone, Debug)]
 pub(super) enum WorkerEventPayload {
-    Message(SerializedMsg),
+    Message(SerializedValue),
     Error(String),
 }
 
 impl WorkerEventPayload {
     fn byte_len(&self) -> usize {
         match self {
-            Self::Message(SerializedMsg::String(s) | SerializedMsg::Json(s)) => s.len(),
-            Self::Message(
-                SerializedMsg::Undefined
-                | SerializedMsg::Null
-                | SerializedMsg::Bool(_)
-                | SerializedMsg::Number(_),
-            ) => 0,
+            Self::Message(msg) => msg.byte_len(),
             Self::Error(msg) => msg.len(),
         }
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct WorkerPendingFetchRequest {
+    pub(super) request_id: u64,
+    pub(super) raw_url: String,
+    pub(super) method: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Option<Vec<u8>>,
+    pub(super) credentials: WireCredentialsMode,
+    pub(super) timeout_ms: Option<u32>,
+    pub(super) cache_mode: FetchCacheMode,
+}
+
 #[derive(Default)]
 pub(super) struct WorkerOutbox {
     pub(super) events: Vec<WorkerEventPayload>,
+    pub(super) pending_fetches: Vec<WorkerPendingFetchRequest>,
     pub(super) bytes: usize,
     pub(super) closed: bool,
+}
+
+struct WorkerPendingPromiseEntry {
+    request_id: u64,
+    method: String,
+    resolve: JsValue,
+    reject: JsValue,
+}
+
+#[derive(Default)]
+struct WorkerPendingPromises {
+    entries: Vec<WorkerPendingPromiseEntry>,
+}
+
+impl HostData for WorkerPendingPromises {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for entry in &self.entries {
+            visitor(entry.resolve);
+            visitor(entry.reject);
+        }
+    }
 }
 
 /// GC-traced listener list attached to a rooted holder object on the worker realm.
@@ -88,10 +123,12 @@ struct WorkerEnv {
     outbox: Rc<RefCell<WorkerOutbox>>,
     base_url: Option<String>,
     origin: Instant,
+    max_string_bytes: usize,
     imports_used: Cell<usize>,
     import_bytes_used: Cell<usize>,
     scripts: Rc<HashMap<String, String>>,
     listeners_holder: Handle,
+    fetches_holder: Handle,
 }
 
 pub(super) fn is_callable(val: JsValue) -> bool {
@@ -117,10 +154,11 @@ pub(super) fn build_worker_realm(
 
     let listeners_holder = alloc_object(vm)?;
     vm.set_host_data(listeners_holder, Box::new(WorkerListenerList::default()))?;
-    vm.set_global(
-        "__axp_worker_listeners",
-        JsValue::from_handle(listeners_holder),
-    );
+    pin_internal_gc_root(vm, listeners_holder);
+
+    let fetches_holder = alloc_object(vm)?;
+    vm.set_host_data(fetches_holder, Box::new(WorkerPendingPromises::default()))?;
+    pin_internal_gc_root(vm, fetches_holder);
 
     set_vm_data(
         vm,
@@ -128,10 +166,12 @@ pub(super) fn build_worker_realm(
             outbox,
             base_url,
             origin: Instant::now(),
+            max_string_bytes: limits.max_string_bytes,
             imports_used: Cell::new(0),
             import_bytes_used: Cell::new(0),
             scripts,
             listeners_holder,
+            fetches_holder,
         },
     );
 
@@ -150,6 +190,7 @@ pub(super) fn build_worker_realm(
     vm.register_host_fn("postMessage", Box::new(worker_self_post_message))?;
     vm.register_host_fn("importScripts", Box::new(worker_self_import_scripts))?;
     vm.register_host_fn("close", Box::new(worker_self_close))?;
+    vm.register_host_fn("fetch", Box::new(worker_self_fetch))?;
     vm.register_host_fn("addEventListener", Box::new(worker_self_add_event_listener))?;
     vm.register_host_fn(
         "removeEventListener",
@@ -169,55 +210,13 @@ pub(super) fn build_worker_realm(
     Ok(realm)
 }
 
-pub(super) fn serialize_js_value(vm: &mut Vm, val: JsValue) -> SerializedMsg {
-    if val.is_undefined() {
-        return SerializedMsg::Undefined;
-    }
-    if val.is_null() {
-        return SerializedMsg::Null;
-    }
-    if let Some(b) = val.as_bool() {
-        return SerializedMsg::Bool(b);
-    }
-    if let Some(n) = val.as_number() {
-        return SerializedMsg::Number(n);
-    }
-    if val.is_string() {
-        return SerializedMsg::String(vm.format_value(val));
-    }
-    if let Some(json) = vm.get_global("JSON")
-        && let Ok(stringify) = vm.get_property(json, "stringify")
-        && is_callable(stringify)
-        && let Ok(enc) = vm.call_value(stringify, json, &[val])
-        && enc.is_string()
+pub(super) fn extract_transfer_arg(vm: &mut Vm, raw: JsValue) -> EcmaResult<JsValue> {
+    if let Some(h) = raw.as_handle()
+        && vm.heap.obj(h).is_some()
     {
-        return SerializedMsg::Json(vm.format_value(enc));
+        return vm.get_property(raw, "transfer");
     }
-    SerializedMsg::Undefined
-}
-
-pub(super) fn deserialize_js_value(vm: &mut Vm, msg: &SerializedMsg) -> JsValue {
-    match msg {
-        SerializedMsg::Undefined => js_undef(),
-        SerializedMsg::Null => js_null(),
-        SerializedMsg::Bool(b) => js_bool(*b),
-        SerializedMsg::Number(n) => js_num(*n),
-        SerializedMsg::String(s) => js_str(vm, s).unwrap_or_else(|_| js_undef()),
-        SerializedMsg::Json(raw) => {
-            let Ok(raw_val) = js_str(vm, raw) else {
-                return js_undef();
-            };
-            if let Some(json) = vm.get_global("JSON")
-                && let Ok(parse) = vm.get_property(json, "parse")
-                && is_callable(parse)
-                && let Ok(parsed) = vm.call_value(parse, json, &[raw_val])
-            {
-                parsed
-            } else {
-                js_undef()
-            }
-        }
-    }
+    Ok(raw)
 }
 
 pub(super) fn push_outbox_event(outbox: &Rc<RefCell<WorkerOutbox>>, event: WorkerEventPayload) {
@@ -273,11 +272,17 @@ pub(super) fn update_listener_vec(list: &mut Vec<JsValue>, cb: JsValue, add: boo
 
 pub(super) fn dispatch_to_worker_realm(
     realm: &mut Realm,
-    msg: &SerializedMsg,
+    msg: &SerializedValue,
     outbox: &Rc<RefCell<WorkerOutbox>>,
 ) {
     let vm = realm.vm_mut();
-    let payload = deserialize_js_value(vm, msg);
+    let payload = match deserialize_value(vm, msg) {
+        Ok(val) => val,
+        Err(err) => {
+            push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+            return;
+        }
+    };
     let Ok(ev) = make_message_event(vm, payload) else {
         return;
     };
@@ -304,7 +309,8 @@ pub(super) fn dispatch_to_worker_realm(
 }
 
 fn worker_self_post_message(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let msg = serialize_js_value(vm, arg(args, 0));
+    let transfer = extract_transfer_arg(vm, arg(args, 1))?;
+    let msg = serialize_for_transfer(vm, arg(args, 0), transfer)?;
     if let Some(env) = get_vm_data::<WorkerEnv>(vm) {
         push_outbox_event(&env.outbox, WorkerEventPayload::Message(msg));
     }
@@ -409,4 +415,148 @@ fn worker_perf_now(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult
 
 fn worker_console_noop(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     Ok(js_undef())
+}
+
+fn worker_self_fetch(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (raw_url, req_obj) = extract_fetch_input(vm, arg(args, 0))?;
+    let (max_bytes, outbox, fetches_holder, base_url) = {
+        let Some(env) = get_vm_data::<WorkerEnv>(vm) else {
+            return reject_type_error("worker environment unavailable", vm);
+        };
+        (
+            env.max_string_bytes,
+            Rc::clone(&env.outbox),
+            env.fetches_holder,
+            env.base_url.clone(),
+        )
+    };
+    let ParsedFetchInit {
+        method,
+        headers,
+        body,
+        aborted,
+        signal_id: _,
+        credentials,
+        timeout_ms,
+        cache_mode,
+    } = match parse_fetch_init(vm, req_obj, arg(args, 1), max_bytes)? {
+        Ok(parsed) => parsed,
+        Err(msg) => return reject_type_error(msg, vm),
+    };
+    if aborted {
+        let reason = make_dom_exception_obj(vm, "AbortError", "The operation was aborted.")?;
+        return make_rejected_promise(vm, reason);
+    }
+    if raw_url
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        return match decode_data_url(&raw_url, max_bytes) {
+            Some(mut resp) => {
+                if method == "HEAD" {
+                    resp.clear_body();
+                }
+                let obj = build_fetch_response_object(resp, vm)?;
+                make_resolved_promise(vm, JsValue::from_handle(obj))
+            }
+            None => reject_type_error("invalid data URL in fetch", vm),
+        };
+    }
+    let resolved_url = base_url
+        .as_deref()
+        .and_then(|b| Url::parse(b).ok())
+        .and_then(|b| b.join(&raw_url).ok())
+        .map_or_else(|| raw_url.clone(), |u| u.to_string());
+    let request_id = next_fetch_request_id();
+    let (promise, resolve, reject) = make_pending_promise(vm)?;
+    if let Some(store) = vm.host_data_mut::<WorkerPendingPromises>(fetches_holder) {
+        store.entries.push(WorkerPendingPromiseEntry {
+            request_id,
+            method: method.clone(),
+            resolve,
+            reject,
+        });
+    }
+    if let Ok(mut guard) = outbox.try_borrow_mut() {
+        guard.pending_fetches.push(WorkerPendingFetchRequest {
+            request_id,
+            raw_url: resolved_url,
+            method,
+            headers,
+            body,
+            credentials,
+            timeout_ms,
+            cache_mode,
+        });
+    }
+    Ok(JsValue::from_handle(promise))
+}
+
+pub(super) fn drain_worker_pending_fetches(
+    outbox: &Rc<RefCell<WorkerOutbox>>,
+) -> Vec<WorkerPendingFetchRequest> {
+    outbox
+        .try_borrow_mut()
+        .map(|mut g| std::mem::take(&mut g.pending_fetches))
+        .unwrap_or_default()
+}
+
+pub(super) fn worker_pending_fetch_ids(realm: &Realm) -> Vec<u64> {
+    let vm = realm.vm();
+    let Some(holder) = get_vm_data::<WorkerEnv>(vm).map(|env| env.fetches_holder) else {
+        return Vec::new();
+    };
+    vm.host_data::<WorkerPendingPromises>(holder)
+        .map(|s| s.entries.iter().map(|e| e.request_id).collect())
+        .unwrap_or_default()
+}
+
+pub(super) fn settle_worker_fetch(
+    realm: &mut Realm,
+    request_id: u64,
+    mut resp: JsFetchResponse,
+    outbox: &Rc<RefCell<WorkerOutbox>>,
+) {
+    let vm = realm.vm_mut();
+    let Some(holder) = get_vm_data::<WorkerEnv>(vm).map(|env| env.fetches_holder) else {
+        return;
+    };
+    let entry = vm
+        .host_data_mut::<WorkerPendingPromises>(holder)
+        .and_then(|s| {
+            s.entries
+                .iter()
+                .position(|e| e.request_id == request_id)
+                .map(|idx| s.entries.remove(idx))
+        });
+    let Some(entry) = entry else {
+        return;
+    };
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, entry.resolve);
+    push_gc_root(vm, entry.reject);
+    let res = (|| -> EcmaResult<()> {
+        if resp.timed_out {
+            let reason = make_dom_exception_obj(vm, "TimeoutError", "The operation timed out.")?;
+            let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
+        } else if resp.status == 0 {
+            let reason = make_type_error_obj(vm, "fetch network error")?;
+            let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
+        } else {
+            if entry.method == "HEAD" {
+                resp.clear_body();
+            }
+            let obj = build_fetch_response_object(resp, vm)?;
+            let _ = vm.call_value(
+                entry.resolve,
+                JsValue::undefined(),
+                &[JsValue::from_handle(obj)],
+            );
+        }
+        vm.drain_microtasks()
+    })();
+    restore_gc_roots(vm, mark);
+    if let Err(err) = res {
+        push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+    }
 }

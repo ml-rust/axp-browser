@@ -1,6 +1,6 @@
 //! IPC wire codec and command dispatch helpers for `SocketPairAdapter`.
 
-use axp_browser_ipc::{HostToRenderer, IpcError, RendererToHost, WireSubresourceHint};
+use axp_browser_ipc::{HostToRenderer, IpcError, RendererToHost, WireIdbOp, WireSubresourceHint};
 
 use crate::adapter::{ActRequest, EngineAdapter, NavigatedState};
 use crate::error::HostError;
@@ -11,6 +11,7 @@ pub(crate) struct NavigatedReply {
     pub(crate) state: NavigatedState,
     pub(crate) subresources: Vec<WireSubresourceHint>,
     pub(crate) local_storage_writes: Vec<(String, Option<String>)>,
+    pub(crate) idb_ops: Vec<WireIdbOp>,
 }
 
 pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
@@ -22,6 +23,8 @@ pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
         url: nav.url,
         subresources: Vec::new(),
         local_storage_writes: Vec::new(),
+        outbound_cross_process_messages: Vec::new(),
+        idb_ops: Vec::new(),
     }
 }
 
@@ -35,6 +38,8 @@ pub(crate) fn expect_navigated(reply: RendererToHost) -> Result<NavigatedReply, 
             url,
             subresources,
             local_storage_writes,
+            idb_ops,
+            ..
         } => Ok(NavigatedReply {
             state: NavigatedState {
                 tab_id,
@@ -45,6 +50,7 @@ pub(crate) fn expect_navigated(reply: RendererToHost) -> Result<NavigatedReply, 
             },
             subresources,
             local_storage_writes,
+            idb_ops,
         }),
         other => Err(unexpected_or_error(other, "Navigated")),
     }
@@ -70,18 +76,50 @@ pub(crate) fn host_error_to_wire(err: HostError) -> RendererToHost {
     }
 }
 
-pub(crate) type SubresourceAckData = (u32, Vec<(String, Option<String>)>);
+pub(crate) type SubresourceWrites = (
+    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+    Vec<WireIdbOp>,
+);
 
+#[cfg(test)]
+pub(crate) type SubresourceAckData = (
+    u32,
+    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+);
+
+pub(crate) type SubresourceAckDataWithIdb = (
+    u32,
+    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+    Vec<WireIdbOp>,
+);
+
+#[cfg(test)]
 pub(crate) fn check_subresource_ack(
     reply: RendererToHost,
     stream_id: u64,
 ) -> Result<SubresourceAckData, HostError> {
+    let (credits, writes, child_writes, _) = check_subresource_ack_with_idb(reply, stream_id)?;
+    Ok((credits, writes, child_writes))
+}
+
+pub(crate) fn check_subresource_ack_with_idb(
+    reply: RendererToHost,
+    stream_id: u64,
+) -> Result<SubresourceAckDataWithIdb, HostError> {
     match reply {
         RendererToHost::SubresourceAck {
             stream_id: ack_id,
             credits,
             local_storage_writes,
-        } if ack_id == stream_id => Ok((credits, local_storage_writes)),
+            child_storage_writes,
+            idb_ops,
+            ..
+        } if ack_id == stream_id => {
+            Ok((credits, local_storage_writes, child_storage_writes, idb_ops))
+        }
         RendererToHost::SubresourceAck {
             stream_id: ack_id, ..
         } => Err(HostError::RendererError {
@@ -250,11 +288,23 @@ fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, H
             pending_subresources: Vec::new(),
             pending_timers: 0,
             pending_raf: 0,
+            mutation_seq: 0,
+            next_due_ms: None,
             last_script_error: None,
+            navigate_url: None,
+            navigate_replace: false,
+            cancelled_fetch_ids: Vec::new(),
+            cookie_writes: Vec::new(),
+            child_storage_writes: Vec::new(),
+            outbound_cross_process_messages: Vec::new(),
+            realtime_commands: Vec::new(),
+            idb_ops: Vec::new(),
         }),
         HostToRenderer::ClickSelector { .. } => Ok(RendererToHost::ClickSelectorResult {
             clicked: false,
             last_script_error: None,
+            navigate_url: None,
+            navigate_replace: false,
         }),
         HostToRenderer::QuerySelectorText { .. } => Ok(RendererToHost::QuerySelectorTextResult {
             found: false,
@@ -288,6 +338,7 @@ async fn dispatch_input<A: EngineAdapter>(
         RendererToHost::InputOutcome(axp_browser_ipc::WireInputOutcome {
             applied: o.applied,
             navigate_url: o.navigate_url,
+            navigate_replace: o.navigate_replace,
             mutation_seq: o.mutation_seq,
             cursor: o.cursor,
         })
@@ -308,6 +359,7 @@ async fn dispatch_capture<A: EngineAdapter>(
             height: frame.height,
             rgba: frame.rgba,
             sensitive_rects: frame.sensitive_rects,
+            oopif_rects: Vec::new(),
         })
 }
 
@@ -315,5 +367,56 @@ pub(crate) fn map_ipc(err: IpcError) -> HostError {
     match err {
         IpcError::TransportClosed => HostError::TransportClosed,
         other => HostError::Ipc(other.to_string()),
+    }
+}
+
+/// Child-side IPC loop serving `WireRequest` messages via `adapter`.
+pub async fn serve_renderer_loop<A: EngineAdapter>(
+    mut transport: axp_browser_ipc::FramedTransport,
+    adapter: A,
+) -> Result<(), HostError> {
+    loop {
+        let request = match transport.recv_request().await {
+            Ok(req) => req,
+            Err(IpcError::TransportClosed) => return Ok(()),
+            Err(err) => return Err(map_ipc(err)),
+        };
+        let response = axp_browser_ipc::WireResponse {
+            request_id: request.request_id,
+            reply: dispatch_command(&adapter, request.command).await,
+        };
+        if let Err(err) = transport.send_response(&response).await {
+            if matches!(err, IpcError::TransportClosed) {
+                return Ok(());
+            }
+            return Err(map_ipc(err));
+        }
+    }
+}
+
+pub(super) async fn run_mux_reader(
+    mut reader: axp_browser_ipc::FramedReader,
+    pending: std::sync::Arc<tokio::sync::Mutex<super::adapter::PendingState>>,
+) {
+    let err = loop {
+        match reader.recv_response().await {
+            Ok(resp) => {
+                if let Some(tx) = pending.lock().await.waiters.remove(&resp.request_id) {
+                    let _ = tx.send(Ok(resp.reply));
+                }
+            }
+            Err(err) => break err,
+        }
+    };
+    let is_closed = matches!(err, IpcError::TransportClosed);
+    let msg = err.to_string();
+    let mut guard = pending.lock().await;
+    guard.closed = Some(msg.clone());
+    for (_, tx) in guard.waiters.drain() {
+        let _ = tx.send(Err(if is_closed {
+            HostError::TransportClosed
+        } else {
+            HostError::Ipc(msg.clone())
+        }));
     }
 }

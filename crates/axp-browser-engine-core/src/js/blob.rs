@@ -61,6 +61,7 @@ pub(crate) fn lookup_blob(vm: &Vm, url: &str) -> Option<(Vec<u8>, String)> {
 }
 
 /// Return a cloned snapshot of all live `blob:` URLs registered in `vm`.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn snapshot_blobs(vm: &Vm) -> HashMap<String, (Vec<u8>, String)> {
     get_vm_data::<BlobStore>(vm)

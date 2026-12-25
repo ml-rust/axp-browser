@@ -97,6 +97,77 @@ impl LocalDirBackend {
         &self.root
     }
 
+    /// Returns the deterministically sorted filenames of persisted `.seg` files for `profile_id`.
+    ///
+    /// Returns an empty list if the profile directory does not exist, skips non-`.seg` files,
+    /// and rejects symlinked directories or segment entries.
+    pub fn list_persisted_segments(&self, profile_id: &str) -> Result<Vec<String>, SyncError> {
+        let profile_dir = self.profile_dir(profile_id)?;
+        if !exists_no_follow(&profile_dir)? {
+            return Ok(Vec::new());
+        }
+        let meta = fs::symlink_metadata(&profile_dir)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(SyncError::CorruptSegment {
+                reason: "profile sync directory is a symlink or not a directory".to_owned(),
+            });
+        }
+
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&profile_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_seg = path.extension().and_then(|ext| ext.to_str()) == Some("seg");
+            if !is_seg {
+                continue;
+            }
+            reject_if_symlink(&path)?;
+            if !entry.file_type()?.is_file() {
+                return Err(SyncError::CorruptSegment {
+                    reason: format!("non-regular segment entry: {}", path.display()),
+                });
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| SyncError::CorruptSegment {
+                    reason: format!("non-UTF-8 segment filename: {}", path.display()),
+                })?;
+            names.push(name);
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Computes a `sha256:<64-lowercase-hex>` digest over all sorted persisted `(filename, file_bytes)`
+    /// pairs for `profile_id`.
+    ///
+    /// Returns `Ok(None)` when no `.seg` files are persisted.
+    pub fn manifest_sha256(&self, profile_id: &str) -> Result<Option<String>, SyncError> {
+        let segments = self.list_persisted_segments(profile_id)?;
+        if segments.is_empty() {
+            return Ok(None);
+        }
+        let profile_dir = self.profile_dir(profile_id)?;
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        for name in &segments {
+            let path = profile_dir.join(name);
+            reject_if_symlink(&path)?;
+            let bytes = fs::read(&path)?;
+            ctx.update(name.as_bytes());
+            ctx.update(&[0]);
+            ctx.update(&bytes);
+        }
+        let digest = ctx.finish();
+        let mut hex = String::with_capacity("sha256:".len() + digest.as_ref().len() * 2);
+        hex.push_str("sha256:");
+        for byte in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        Ok(Some(hex))
+    }
+
     fn profile_dir(&self, profile_id: &str) -> Result<PathBuf, SyncError> {
         validate_profile_id(profile_id)?;
         Ok(self.root.join(profile_id))

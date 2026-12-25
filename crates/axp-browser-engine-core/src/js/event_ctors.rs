@@ -8,7 +8,7 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 use crate::js::ecmar_rt::{
     arg, arg_bool, arg_str, define_readonly_prop, define_stateless_accessor,
     define_stateless_method, get_prop, get_this_data, get_vm_data, install_host_data_object,
-    js_bool, js_null, js_num, js_str, js_undef, set_prop, set_vm_data,
+    js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
 
 pub(crate) const EVENT_PHASE_NONE: u8 = 0;
@@ -81,8 +81,6 @@ const EVENT_CTORS: &[&str] = &[
     "HashChangeEvent",
     "PopStateEvent",
 ];
-
-const EVENT_PROTOS_GLOBAL: &str = "__axp_event_protos";
 
 struct EventProtosRoot(Handle);
 
@@ -190,7 +188,7 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
         vm.set_global(name, ctor_val);
     }
     let holder = install_host_data_object(vm, None, EventProtos { protos })?;
-    vm.set_global(EVENT_PROTOS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, EventProtosRoot(holder));
     Ok(())
 }

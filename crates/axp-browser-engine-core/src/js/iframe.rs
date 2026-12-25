@@ -1,24 +1,22 @@
 //! Same-origin `<iframe>` child browsing contexts for `ecmar`.
 //!
-//! Each child iframe owns an isolated [`SlabDom`] tree and URL inside [`DomBridgeState`],
-//! a dedicated child `window`/`document` JS object pair inside the parent VM (preserving
+//! Each child iframe owns an isolated [`SlabDom`] tree and URL inside [`DomBridgeState`]
+//! and a dedicated child `window`/`document` JS object pair inside the parent VM (preserving
 //! cross-frame identity for `window.parent`, `window.top`, `contentWindow`, and
-//! `contentDocument`), and an optional isolated [`ecmar::Realm`] stored inside
-//! [`ChildRealmStore`] for sandboxed or realm-isolated evaluation.
+//! `contentDocument`). Cross-origin and opaque-origin frames run in separate VM agents.
 
-use std::any::Any;
-use std::collections::HashMap;
-
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm, VmConfig};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{SlabDom, parse_html_chunked};
 use crate::js::backend::JsLimits;
 use crate::js::dom_bridge::{DomBridgeState, build_document_object_for, with_bridge};
 use crate::js::ecmar_rt::{
-    arg_str, define_accessor, define_method, define_stateless_method, get_prop, get_this_data,
-    get_vm_data, install_host_data_object, js_str, set_prop, set_vm_data, type_error,
+    arg_str, define_accessor, define_method, define_stateless_accessor, define_stateless_method,
+    get_prop, get_this_data, install_host_data_object, js_null, js_str, js_undef, set_prop,
+    type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::{
     child_doc_close, child_doc_open, child_doc_write, child_doc_writeln,
     child_window_add_event_listener, child_window_dispatch_event, child_window_eval,
@@ -28,52 +26,32 @@ pub(crate) use crate::js::iframe_lifecycle::{
     dispatch_iframe_lifecycle_and_load, eval_child_script_in_context, record_child_listener,
 };
 use crate::js::iframe_nav::{build_child_location, reset_iframe_for_src, wrap_frame_window_proxy};
+pub(crate) use crate::js::iframe_store::{
+    ABOUT_BLANK_HTML, ChildFrameDoc, ChildListener, ChildWindowHandle, DocumentHandle,
+    NESTED_DOC_ID_BASE, child_window_store, child_window_store_mut, ensure_child_frame_doc,
+    ensure_child_window_store_root, lookup_frame_origin, resolve_child_doc_id, swap_active_doc,
+};
 
-/// Minimal HTML document created synchronously for `about:blank` / src-less `<iframe>`s.
-pub(crate) const ABOUT_BLANK_HTML: &str = "<!doctype html><html><head></head><body></body></html>";
-
-/// Base offset for synthetic `doc_id`s assigned to nested `<iframe>` documents
-/// so they never collide with top-level `SlabDom` slot indices.
-pub(crate) const NESTED_DOC_ID_BASE: u32 = 0x8000_0000;
-
-/// Isolated DOM tree and metadata for one same-origin child `<iframe>`.
-#[derive(Debug, Clone)]
-pub(crate) struct ChildFrameDoc {
-    pub(crate) dom: SlabDom,
-    pub(crate) url: String,
-    pub(crate) generation: u32,
-    pub(crate) loaded: bool,
-    pub(crate) write_buf: String,
-}
-
-impl ChildFrameDoc {
-    /// Construct an empty `about:blank` child document bound to `generation`.
-    pub(crate) fn about_blank(generation: u32) -> Self {
-        Self {
-            dom: parse_html_chunked(ABOUT_BLANK_HTML),
-            url: "about:blank".to_owned(),
-            generation,
-            loaded: false,
-            write_buf: String::new(),
+/// Parse `<iframe sandbox="...">` attribute into `(opaque_origin, allow_scripts)`.
+///
+/// When `sandbox` is absent, returns `(false, true)`.
+/// When `sandbox` is present, `opaque_origin` is `true` unless `allow-same-origin` is listed,
+/// and `allow_scripts` is `false` unless `allow-scripts` is listed.
+#[must_use]
+pub(crate) fn parse_iframe_sandbox_flags(sandbox_attr: Option<&str>) -> (bool, bool) {
+    let Some(val) = sandbox_attr else {
+        return (false, true);
+    };
+    let mut allow_same_origin = false;
+    let mut allow_scripts = false;
+    for tok in val.split_ascii_whitespace() {
+        if tok.eq_ignore_ascii_case("allow-same-origin") {
+            allow_same_origin = true;
+        } else if tok.eq_ignore_ascii_case("allow-scripts") {
+            allow_scripts = true;
         }
     }
-}
-
-/// Native object data attached to every JS `document` object identifying which
-/// document tree (`None` = main document, `Some(slot)` = child iframe slot) it owns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DocumentHandle {
-    pub(crate) doc_id: Option<u32>,
-}
-
-impl HostData for DocumentHandle {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    (!allow_same_origin, allow_scripts)
 }
 
 /// Resolve a JS `Document` (`DocumentHandle`) to the live document-root [`ElementHandle`].
@@ -92,241 +70,10 @@ pub(crate) fn document_element_handle(vm: &Vm, this: JsValue) -> Option<ElementH
     .flatten()
 }
 
-/// Native object data attached to every child `window` and `location` object.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ChildWindowHandle {
-    pub(crate) iframe_slot: u32,
-    pub(crate) generation: u32,
-    pub(crate) doc_id: u32,
-    pub(crate) parent_doc_id: Option<u32>,
-}
-
-impl HostData for ChildWindowHandle {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-/// Per-child-iframe lifecycle listener entry stored inside [`ChildWindowStore`].
-#[derive(Clone)]
-pub(crate) struct ChildListener {
-    pub(crate) is_document: bool,
-    pub(crate) event_type: String,
-    pub(crate) callback: JsValue,
-}
-
-/// Global property name keeping [`ChildWindowStore`] rooted in mark-sweep GC.
-const CHILD_WINDOW_STORE_GLOBAL: &str = "__axp_child_window_store";
-
-/// Cached heap handle pointing to the VM's GC-rooted [`ChildWindowStore`].
-struct ChildWindowStoreRoot(Handle);
-
-impl HostData for ChildWindowStore {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &(_, h) in self.windows.values() {
-            visitor(JsValue::from_handle(h));
-        }
-        for &(_, h) in self.window_proxies.values() {
-            visitor(JsValue::from_handle(h));
-        }
-        for &(_, h) in self.documents.values() {
-            visitor(JsValue::from_handle(h));
-        }
-        for &(_, val) in self.onload_handlers.values() {
-            visitor(val);
-        }
-        for &(_, val) in self.onerror_handlers.values() {
-            visitor(val);
-        }
-        for entries in self.listeners.values() {
-            for entry in entries {
-                visitor(entry.callback);
-            }
-        }
-        for globals in self.owned_globals.values() {
-            for val in globals.values().flatten() {
-                visitor(*val);
-            }
-        }
-    }
-}
-
-/// Ensure the VM owns a GC-rooted [`ChildWindowStore`] handle and return it.
-pub(crate) fn ensure_child_window_store_root(vm: &mut Vm) -> Option<Handle> {
-    if let Some(root) = get_vm_data::<ChildWindowStoreRoot>(vm) {
-        return Some(root.0);
-    }
-    let holder = vm.heap.alloc_object(None).ok()?;
-    vm.set_host_data(holder, Box::new(ChildWindowStore::default()))
-        .ok()?;
-    vm.set_global(CHILD_WINDOW_STORE_GLOBAL, JsValue::from_handle(holder));
-    set_vm_data(vm, ChildWindowStoreRoot(holder));
-    Some(holder)
-}
-
-/// Borrow the GC-rooted [`ChildWindowStore`] from `vm`.
-#[must_use]
-pub(crate) fn child_window_store(vm: &Vm) -> Option<&ChildWindowStore> {
-    let root = get_vm_data::<ChildWindowStoreRoot>(vm)?;
-    vm.host_data::<ChildWindowStore>(root.0)
-}
-
-/// Mutably borrow the GC-rooted [`ChildWindowStore`] from `vm`, initializing it if absent.
-#[must_use]
-pub(crate) fn child_window_store_mut(vm: &mut Vm) -> Option<&mut ChildWindowStore> {
-    let root = ensure_child_window_store_root(vm)?;
-    vm.host_data_mut::<ChildWindowStore>(root)
-}
-
-/// Registry of child `window`, `document`, `onload` handlers, and listeners.
-///
-/// Stored on a GC-rooted global handle (`__axp_child_window_store`) so mark-sweep GC
-/// traces all live child frame objects and listener callbacks.
-#[derive(Default)]
-pub(crate) struct ChildWindowStore {
-    pub(crate) windows: HashMap<u32, (u32, Handle)>,
-    pub(crate) window_proxies: HashMap<u32, (u32, Handle)>,
-    pub(crate) documents: HashMap<u32, (u32, Handle)>,
-    pub(crate) onload_handlers: HashMap<u32, (u32, JsValue)>,
-    pub(crate) onerror_handlers: HashMap<u32, (u32, JsValue)>,
-    pub(crate) listeners: HashMap<(u32, u32), Vec<ChildListener>>,
-    /// Maps `(parent_doc_id, iframe_slot)` to a collision-free synthetic `doc_id`.
-    pub(crate) nested_ids: HashMap<(u32, u32), u32>,
-    /// Monotonic counter for allocating collision-free nested iframe `doc_id`s.
-    pub(crate) next_nested_id: u32,
-    /// Maps synthetic `createHTMLDocument()` `doc_id`s to their creator's `active_doc`.
-    pub(crate) synthetic_doc_owners: HashMap<u32, Option<u32>>,
-    /// Reverse map from `doc_id` to `(parent_doc_id, iframe_slot)`.
-    pub(crate) frame_origins: HashMap<u32, (Option<u32>, u32)>,
-    /// Count of `<script>` elements already executed per `(doc_id, generation)` via `document.write`.
-    pub(crate) executed_script_counts: HashMap<(u32, u32), usize>,
-    /// Parent-VM globals written by each live child iframe (`doc_id -> { key -> original parent value }`),
-    /// restored or cleared when the child iframe navigates or is torn down.
-    pub(crate) owned_globals: HashMap<u32, HashMap<String, Option<JsValue>>>,
-}
-
-/// Store of isolated per-iframe [`ecmar::Realm`] instances kept on the actor thread.
-///
-/// Lives outside `TurnState` so `TurnState` remains strictly `Send`.
-#[derive(Default)]
-pub(crate) struct ChildRealmStore {
-    realms: HashMap<u32, (u32, Realm)>,
-}
-
-impl ChildRealmStore {
-    /// Get or lazily allocate an isolated [`Realm`] for `(doc_id, generation)`.
-    #[allow(dead_code)]
-    pub(crate) fn get_or_create(
-        &mut self,
-        doc_id: u32,
-        generation: u32,
-        config: VmConfig,
-    ) -> EcmaResult<&mut Realm> {
-        let needs_new = self
-            .realms
-            .get(&doc_id)
-            .is_none_or(|(g, _)| *g != generation);
-        if needs_new {
-            let realm = Realm::with_config(config)?;
-            self.realms.insert(doc_id, (generation, realm));
-        }
-        self.realms
-            .get_mut(&doc_id)
-            .map(|(_, r)| r)
-            .ok_or_else(|| type_error("child iframe realm missing"))
-    }
-}
-
-/// Resolve the collision-free `doc_id` for an `<iframe>` at `(parent_doc_id, iframe_slot)`.
-pub(crate) fn resolve_child_doc_id(
-    vm: &mut Vm,
-    parent_doc_id: Option<u32>,
-    iframe_slot: u32,
-) -> u32 {
-    let Some(parent_id) = parent_doc_id else {
-        return iframe_slot;
-    };
-    let Some(store) = child_window_store_mut(vm) else {
-        return NESTED_DOC_ID_BASE | iframe_slot;
-    };
-    let doc_id = if let Some(&existing) = store.nested_ids.get(&(parent_id, iframe_slot)) {
-        existing
-    } else {
-        let next = NESTED_DOC_ID_BASE.wrapping_add(store.next_nested_id);
-        store.next_nested_id = store.next_nested_id.wrapping_add(1);
-        store.nested_ids.insert((parent_id, iframe_slot), next);
-        next
-    };
-    store
-        .frame_origins
-        .insert(doc_id, (Some(parent_id), iframe_slot));
-    doc_id
-}
-
-/// Look up `(parent_doc_id, iframe_slot)` for a previously resolved child `doc_id`.
-#[must_use]
-pub(crate) fn lookup_frame_origin(vm: &Vm, doc_id: u32) -> (Option<u32>, u32) {
-    child_window_store(vm)
-        .and_then(|store| store.frame_origins.get(&doc_id).copied())
-        .unwrap_or((None, doc_id))
-}
-
 /// Read the `doc_id` from a JS `document` receiver (`None` for the main document).
 #[must_use]
 pub(crate) fn read_doc_id(vm: &Vm, this: JsValue) -> Option<u32> {
     get_this_data::<DocumentHandle>(vm, this).and_then(|h| h.doc_id)
-}
-
-/// Ensure `state.child_frames` has a live [`ChildFrameDoc`] for `(iframe_slot, generation)`.
-///
-/// Returns `true` when an existing entry with a different generation was replaced.
-pub(crate) fn ensure_child_frame_doc(
-    state: &mut DomBridgeState,
-    iframe_slot: u32,
-    generation: u32,
-) -> bool {
-    let replaced = state
-        .child_frames
-        .get(&iframe_slot)
-        .is_some_and(|c| c.generation != generation);
-    if replaced || !state.child_frames.contains_key(&iframe_slot) {
-        state
-            .child_frames
-            .insert(iframe_slot, ChildFrameDoc::about_blank(generation));
-    }
-    replaced
-}
-
-/// Swap `state.active_doc` to `target`, exchanging `state.dom` with the child document slab.
-pub(crate) fn swap_active_doc(state: &mut DomBridgeState, target: Option<u32>) -> Option<u32> {
-    let prev = state.active_doc;
-    if prev == target {
-        return prev;
-    }
-    if let Some(prev_id) = prev
-        && let Some(child) = state.child_frames.get_mut(&prev_id)
-    {
-        std::mem::swap(&mut state.dom, &mut child.dom);
-    }
-    if let Some(next_id) = target
-        && let Some(child) = state.child_frames.get_mut(&next_id)
-    {
-        std::mem::swap(&mut state.dom, &mut child.dom);
-    }
-    state.active_doc = target;
-    prev
 }
 
 /// Execute `f` against `doc_id`'s [`SlabDom`] without swapping `state.active_doc`.
@@ -502,26 +249,52 @@ pub(crate) fn get_or_create_child_window(
     } else {
         root_window
     };
-    let frame_el = make_element_object(
-        ElementHandle {
-            slot: iframe_slot,
-            generation,
-            doc_id: parent_doc_id,
-        },
-        vm,
-    )?;
-    let location_obj = build_child_location(vm, doc_id, iframe_slot, generation, parent_doc_id)?;
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, JsValue::from_handle(doc_obj));
+    push_gc_root(vm, JsValue::from_handle(parent_window));
+    let build_res = (|| -> EcmaResult<Handle> {
+        let location_obj =
+            build_child_location(vm, doc_id, iframe_slot, generation, parent_doc_id)?;
+        push_gc_root(vm, JsValue::from_handle(location_obj));
 
-    let win_obj = install_host_data_object(
-        vm,
-        vm.object_proto(),
-        ChildWindowHandle {
-            iframe_slot,
-            generation,
-            doc_id,
+        let win_obj = install_host_data_object(
+            vm,
+            vm.object_proto(),
+            ChildWindowHandle {
+                iframe_slot,
+                generation,
+                doc_id,
+                parent_doc_id,
+                location: Some(location_obj),
+            },
+        )?;
+        push_gc_root(vm, JsValue::from_handle(win_obj));
+        install_child_window_members(
+            vm,
+            win_obj,
+            root_window,
+            parent_window,
             parent_doc_id,
-        },
-    )?;
+            doc_obj,
+        )?;
+
+        if let Some(store) = child_window_store_mut(vm) {
+            store.windows.insert(doc_id, (generation, win_obj));
+        }
+        Ok(win_obj)
+    })();
+    restore_gc_roots(vm, mark);
+    build_res
+}
+
+fn install_child_window_members(
+    vm: &mut Vm,
+    win_obj: Handle,
+    root_window: Handle,
+    parent_window: Handle,
+    parent_doc_id: Option<u32>,
+    doc_obj: Handle,
+) -> EcmaResult<()> {
     define_method(vm, win_obj, "eval", Box::new(child_window_eval))?;
     define_method(
         vm,
@@ -541,7 +314,6 @@ pub(crate) fn get_or_create_child_window(
         "dispatchEvent",
         Box::new(child_window_dispatch_event),
     )?;
-
     for name in SHARED_WINDOW_PROPS.split_ascii_whitespace() {
         if let Ok(val) = get_prop(vm, root_window, name)
             && !val.is_undefined()
@@ -549,23 +321,121 @@ pub(crate) fn get_or_create_child_window(
             let _ = set_prop(vm, win_obj, name, val);
         }
     }
-
     let win_val = JsValue::from_handle(win_obj);
-    let parent_proxy = wrap_frame_window_proxy(vm, parent_window, parent_doc_id)?;
-    let top_proxy = wrap_frame_window_proxy(vm, root_window, None)?;
+    let self_doc_id = vm.host_data::<ChildWindowHandle>(win_obj).map(|h| h.doc_id);
+    let (self_parent_fid, parent_is_local, top_is_local, root_fid) = with_bridge(vm, |st| {
+        let self_fid = st.frame_tree.frame_id_for_doc(self_doc_id);
+        let p_fid = self_fid.and_then(|id| st.frame_tree.parent_of(id));
+        let p_local = p_fid.is_some_and(|id| st.frame_tree.is_local_frame(id));
+        let r_fid = st.frame_tree.root_frame_id();
+        let t_local = st.frame_tree.is_local_frame(r_fid);
+        (p_fid, p_local, t_local, r_fid)
+    })?;
+    let parent_proxy = match (self_parent_fid, parent_is_local, parent_doc_id) {
+        (Some(pfid), false, _) => crate::js::remote_window::get_or_create_remote_window(vm, pfid)?,
+        (_, true, Some(pid)) => wrap_frame_window_proxy(vm, parent_window, Some(pid))?,
+        (_, true, None) => wrap_frame_window_proxy(vm, parent_window, None)?,
+        (None, _, _) => {
+            if top_is_local {
+                wrap_frame_window_proxy(vm, parent_window, parent_doc_id)?
+            } else {
+                crate::js::remote_window::get_or_create_remote_window(vm, root_fid)?
+            }
+        }
+    };
+    push_gc_root(vm, parent_proxy);
+    let top_proxy = if top_is_local {
+        wrap_frame_window_proxy(vm, root_window, None)?
+    } else {
+        crate::js::remote_window::get_or_create_remote_window(vm, root_fid)?
+    };
+    push_gc_root(vm, top_proxy);
     set_prop(vm, win_obj, "window", win_val)?;
     set_prop(vm, win_obj, "self", win_val)?;
     set_prop(vm, win_obj, "globalThis", win_val)?;
     set_prop(vm, win_obj, "parent", parent_proxy)?;
     set_prop(vm, win_obj, "top", top_proxy)?;
     set_prop(vm, win_obj, "document", JsValue::from_handle(doc_obj))?;
-    set_prop(vm, win_obj, "location", JsValue::from_handle(location_obj))?;
-    set_prop(vm, win_obj, "frameElement", JsValue::from_handle(frame_el))?;
+    define_stateless_accessor(
+        vm,
+        win_obj,
+        "location",
+        Some(child_window_get_location),
+        Some(child_window_set_location),
+    )?;
+    define_stateless_accessor(
+        vm,
+        win_obj,
+        "frameElement",
+        Some(child_window_get_frame_element),
+        None,
+    )
+}
 
-    if let Some(store) = child_window_store_mut(vm) {
-        store.windows.insert(doc_id, (generation, win_obj));
+fn require_same_origin_child_win(
+    vm: &mut Vm,
+    this: JsValue,
+    prop: &str,
+) -> EcmaResult<ChildWindowHandle> {
+    if let Some(target_doc_id) = crate::js::iframe_nav::is_cross_origin_frame_proxy(vm, this) {
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            target_doc_id,
+            prop,
+        ));
     }
-    Ok(win_obj)
+    let Some(h) = get_this_data::<ChildWindowHandle>(vm, this).copied() else {
+        return Err(type_error("Illegal invocation"));
+    };
+    if crate::js::cross_origin::is_cross_origin_target(vm, Some(h.doc_id)) {
+        return Err(crate::js::cross_origin::throw_cross_origin_security_error(
+            vm,
+            Some(h.doc_id),
+            prop,
+        ));
+    }
+    Ok(h)
+}
+
+fn child_window_get_location(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = require_same_origin_child_win(vm, this, "location")?;
+    Ok(h.location.map_or_else(js_undef, JsValue::from_handle))
+}
+
+fn child_window_set_location(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = require_same_origin_child_win(vm, this, "location")?;
+    if let Some(loc) = h.location {
+        return crate::js::iframe_nav::child_loc_set_href(vm, JsValue::from_handle(loc), args);
+    }
+    Ok(js_undef())
+}
+
+fn child_window_get_frame_element(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let h = require_same_origin_child_win(vm, this, "frameElement")?;
+    let same_origin = with_bridge(vm, |st| {
+        let parent_is_local = st
+            .frame_tree
+            .frame_id_for_doc(Some(h.doc_id))
+            .and_then(|fid| st.frame_tree.parent_of(fid))
+            .is_some_and(|pfid| st.frame_tree.is_local_frame(pfid));
+        parent_is_local && st.is_same_origin_docs(Some(h.doc_id), h.parent_doc_id)
+    })?;
+    if !same_origin {
+        return Ok(js_null());
+    }
+    let el = make_element_object(
+        ElementHandle {
+            slot: h.iframe_slot,
+            generation: h.generation,
+            doc_id: h.parent_doc_id,
+        },
+        vm,
+    )?;
+    Ok(JsValue::from_handle(el))
 }
 
 /// Property getter for `iframe.contentWindow`.
@@ -575,9 +445,15 @@ pub(crate) fn element_get_content_window(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
-    let doc_id = resolve_child_doc_id(vm, h.doc_id, h.slot);
-    let win = get_or_create_child_window(vm, doc_id, h.generation)?;
-    wrap_frame_window_proxy(vm, win, Some(doc_id))
+    let (frame_id, doc_id, is_local) = with_bridge(vm, |st| {
+        let (fid, did) = st.frame_tree.resolve_or_attach_child(h.doc_id, h.slot, "");
+        let local = st.frame_tree.is_local_frame(fid);
+        (fid, did, local)
+    })?;
+    if is_local {
+        let _ = get_or_create_child_window(vm, doc_id, h.generation)?;
+    }
+    crate::js::remote_window::get_or_create_remote_window(vm, frame_id)
 }
 
 /// Property getter for `iframe.contentDocument`.
@@ -587,7 +463,25 @@ pub(crate) fn element_get_content_document(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
+    let is_remote = with_bridge(vm, |st| {
+        st.frame_tree
+            .frame_id_for_parent_slot(h.doc_id, h.slot)
+            .and_then(|fid| st.frame_tree.node(fid))
+            .is_some_and(|n| n.remote_process || !st.frame_tree.is_local_frame(n.frame_id))
+    })?;
+    if is_remote {
+        return Ok(js_null());
+    }
     let doc_id = resolve_child_doc_id(vm, h.doc_id, h.slot);
+    let same_origin = with_bridge(vm, |st| {
+        st.frame_tree
+            .frame_id_for_doc(Some(doc_id))
+            .is_some_and(|fid| st.frame_tree.is_local_frame(fid))
+            && st.is_same_origin_docs(st.active_doc, Some(doc_id))
+    })?;
+    if !same_origin {
+        return Ok(js_null());
+    }
     let doc = get_or_create_child_document(vm, doc_id, h.generation)?;
     Ok(JsValue::from_handle(doc))
 }
@@ -690,11 +584,22 @@ pub(crate) fn element_set_iframe_srcdoc(
     let doc_id = resolve_child_doc_id(vm, h.doc_id, h.slot);
     set_iframe_attr(vm, &h, "srcdoc", &value)?;
     let parsed = parse_html_chunked(&value);
-    crate::js::iframe_globals::cleanup_child_frame_state(vm, doc_id);
+    let (opaque_origin, allow_scripts) = with_target_dom(vm, h.doc_id, |dom, _, _| {
+        parse_iframe_sandbox_flags(
+            dom.get_checked(h.slot, h.generation)
+                .and_then(|n| n.attr("sandbox")),
+        )
+    })?;
+    crate::js::iframe_globals::cleanup_child_frame_state_for_nav(vm, doc_id);
     with_bridge(vm, |st| {
+        let parent_url = st.document_base_url_for(h.doc_id).map(str::to_owned);
         let _ = ensure_child_frame_doc(st, doc_id, h.generation);
         if let Some(child) = st.child_frames.get_mut(&doc_id) {
             child.loaded = false;
+            child.url = "about:srcdoc".to_owned();
+            child.opaque_origin = opaque_origin;
+            child.allow_scripts = allow_scripts;
+            child.inherited_origin_url = parent_url;
             child.write_buf.clear();
             if st.active_doc == Some(doc_id) {
                 st.dom = parsed;
@@ -708,4 +613,21 @@ pub(crate) fn element_set_iframe_srcdoc(
         store.executed_script_counts.remove(&(doc_id, h.generation));
     }
     Ok(JsValue::undefined())
+}
+
+/// Update a child `<iframe>`'s `src` attribute and reset its document for navigation.
+pub(crate) fn navigate_child_iframe(vm: &mut Vm, this: JsValue, valid_url: &str) -> EcmaResult<()> {
+    let Some(h) = get_this_data::<ChildWindowHandle>(vm, this).copied() else {
+        return Ok(());
+    };
+    let _ = with_target_dom_mut(vm, h.parent_doc_id, |dom, mutated, _, _| {
+        if let Some(n) = dom.get_mut(h.iframe_slot)
+            && n.generation == h.generation
+        {
+            n.set_attr("src", valid_url.to_owned());
+            *mutated = true;
+        }
+    });
+    reset_iframe_for_src(vm, h.doc_id, h.generation, valid_url)?;
+    Ok(())
 }

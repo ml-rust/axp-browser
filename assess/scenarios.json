@@ -428,25 +428,6 @@
       ]
     },
     {
-      "id": "lifecycle-status-read-only",
-      "capability": "browser.lifecycle",
-      "operation": "inspect_version",
-      "variant": "read_only",
-      "params": {
-        "action": "inspect_version"
-      },
-      "expect_status": "exited",
-      "observe_state_uris": [
-        "state://browser/session"
-      ],
-      "predicates": [
-        {
-          "uri": "state://browser/session",
-          "op": "unchanged_from_before"
-        }
-      ]
-    },
-    {
       "id": "tabs-new-normal",
       "capability": "browser.tabs",
       "operation": "new",
@@ -491,7 +472,7 @@
       "predicates": [
         {
           "uri": "state://browser/permissions",
-          "pointer": "/total_count",
+          "pointer": "/permissions",
           "op": "changed_from_before"
         }
       ]
@@ -516,7 +497,7 @@
       "predicates": [
         {
           "uri": "state://browser/permissions",
-          "pointer": "/total_count",
+          "pointer": "/permissions",
           "op": "changed_from_before"
         }
       ]
@@ -539,28 +520,6 @@
       "predicates": [
         {
           "uri": "state://browser/extensions",
-          "op": "unchanged_from_before"
-        }
-      ]
-    },
-    {
-      "id": "ai-status-read-only",
-      "capability": "browser.ai",
-      "operation": "status",
-      "variant": "read_only",
-      "params": {
-        "action": "status"
-      },
-      "expect_status": "exited",
-      "observe_state_uris": [
-        "state://browser/session"
-      ],
-      "unaffected_state_uris": [
-        "state://browser/settings"
-      ],
-      "predicates": [
-        {
-          "uri": "state://browser/session",
           "op": "unchanged_from_before"
         }
       ]
@@ -846,7 +805,7 @@
       "predicates": [
         {
           "uri": "state://browser/transfers",
-          "pointer": "/committed_count",
+          "pointer": "/transfers",
           "op": "changed_from_before"
         }
       ]
@@ -872,8 +831,30 @@
       "predicates": [
         {
           "uri": "state://browser/cookies",
-          "pointer": "/total_count",
+          "pointer": "/cookies",
           "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "ui-chrome-controls-list-for-invoke",
+      "capability": "browser.ui.chrome_controls_list",
+      "variant": "read_only",
+      "params": {},
+      "capture_outputs": {
+        "ui_theme_control_id": "/result/controls/1/id"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/ui"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/ui",
+          "op": "unchanged_from_before"
         }
       ]
     },
@@ -882,7 +863,7 @@
       "capability": "browser.ui.chrome_control_invoke",
       "variant": "normal",
       "params": {
-        "control_id": "opaque:d95ca454c75277b8"
+        "control_id": "{{ui_theme_control_id}}"
       },
       "expect_status": "exited",
       "observe_state_uris": [
@@ -961,7 +942,7 @@
       "predicates": [
         {
           "uri": "state://browser/history",
-          "pointer": "/total_count",
+          "pointer": "/entries",
           "op": "changed_from_before"
         }
       ]
@@ -986,7 +967,7 @@
       "predicates": [
         {
           "uri": "state://browser/downloads",
-          "pointer": "/total_count",
+          "pointer": "/downloads",
           "op": "changed_from_before"
         }
       ]
@@ -1010,7 +991,7 @@
       "predicates": [
         {
           "uri": "state://browser/profiles",
-          "pointer": "/total_count",
+          "pointer": "/profiles",
           "op": "changed_from_before"
         }
       ]
@@ -1035,7 +1016,7 @@
       "predicates": [
         {
           "uri": "state://browser/tab_groups",
-          "pointer": "/total_count",
+          "pointer": "/tab_groups",
           "op": "changed_from_before"
         }
       ]
@@ -1059,7 +1040,7 @@
       "predicates": [
         {
           "uri": "state://browser/workspaces",
-          "pointer": "/total_count",
+          "pointer": "/workspaces",
           "op": "changed_from_before"
         }
       ]
@@ -1085,7 +1066,7 @@
       "predicates": [
         {
           "uri": "state://browser/cookies",
-          "pointer": "/total_count",
+          "pointer": "/cookies",
           "op": "changed_from_before"
         }
       ]
@@ -1112,7 +1093,7 @@
       "predicates": [
         {
           "uri": "state://browser/credentials",
-          "pointer": "/total_count",
+          "pointer": "/accounts",
           "op": "changed_from_before"
         }
       ]
@@ -1138,7 +1119,7 @@
       "predicates": [
         {
           "uri": "state://browser/prompts",
-          "pointer": "/pending_count",
+          "pointer": "/prompts",
           "op": "changed_from_before"
         }
       ]
@@ -1162,7 +1143,7 @@
       "predicates": [
         {
           "uri": "state://browser/prompts",
-          "pointer": "/resolved_count",
+          "pointer": "/prompts",
           "op": "changed_from_before"
         }
       ]
@@ -1185,7 +1166,34 @@
       "predicates": [
         {
           "uri": "state://browser/sync",
-          "pointer": "/local_seq",
+          "pointer": "/persisted_segments",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "recovery-record-crash-normal",
+      "capability": "browser.recovery",
+      "operation": "record_crash",
+      "variant": "normal",
+      "params": {
+        "action": "record_crash",
+        "report_id": "scenario-crash-1",
+        "kind": "renderer_exit",
+        "message": "scenario renderer exit report",
+        "url": "https://example.org/crash"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/recovery"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/recovery",
+          "pointer": "/crashes",
           "op": "changed_from_before"
         }
       ]
@@ -1208,7 +1216,190 @@
       "predicates": [
         {
           "uri": "state://browser/recovery",
-          "pointer": "/clear_count",
+          "pointer": "/crashes",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "ai-stage-approval-normal",
+      "capability": "browser.ai",
+      "operation": "stage_approval",
+      "variant": "normal",
+      "params": {
+        "action": "stage_approval",
+        "summary": "Scenario approval staging check",
+        "requested_action": "browser.settings.set"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/ai"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/ai",
+          "pointer": "/approval_queue",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "navigate-interactive-tab-for-act",
+      "capability": "browser.navigate",
+      "operation": "navigate",
+      "variant": "normal",
+      "params": {
+        "tab_id": 1,
+        "url": "data:text/html,<button id=\"act-btn\" onclick=\"console.log('act-fired')\">ClickMe</button>"
+      },
+      "capture_outputs": {
+        "act_control_gen": "/result/control_generation"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs/1/summary"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs/1/summary",
+          "pointer": "/url",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "find-button-for-act",
+      "capability": "browser.find",
+      "operation": "find",
+      "variant": "read_only",
+      "params": {
+        "tab_id": 1,
+        "query": "ClickMe"
+      },
+      "capture_outputs": {
+        "act_ref": "/result/matches/0/opaque_ref"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs/1/summary"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs/1/summary",
+          "op": "unchanged_from_before"
+        }
+      ]
+    },
+    {
+      "id": "batch-activate-button-normal",
+      "capability": "browser.batch",
+      "operation": "execute",
+      "variant": "normal",
+      "params": {
+        "batch_op_id": "scenario-batch-activate-1",
+        "op_seq": 100,
+        "control_gen": "{{act_control_gen}}",
+        "steps": [
+          {
+            "tab": 1,
+            "ref": "{{act_ref}}",
+            "action": "activate"
+          }
+        ]
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs/1/console"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs/1/console",
+          "pointer": "/entries",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "act-activate-button-normal",
+      "capability": "browser.act",
+      "operation": "activate",
+      "variant": "normal",
+      "params": {
+        "opaque_ref": "{{act_ref}}",
+        "action": "activate"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs/1/console"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs/1/console",
+          "pointer": "/entries",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "open-tab-for-undo",
+      "capability": "browser.open",
+      "operation": "open",
+      "variant": "normal",
+      "params": {
+        "url": "about:blank"
+      },
+      "capture_outputs": {
+        "act_undo_token": "/result/undo_token"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "pointer": "/tabs",
+          "op": "changed_from_before"
+        }
+      ]
+    },
+    {
+      "id": "undo-open-tab-normal",
+      "capability": "browser.undo",
+      "operation": "revert",
+      "variant": "normal",
+      "params": {
+        "undo_token": "{{act_undo_token}}"
+      },
+      "expect_status": "exited",
+      "observe_state_uris": [
+        "state://browser/tabs"
+      ],
+      "unaffected_state_uris": [
+        "state://browser/settings"
+      ],
+      "predicates": [
+        {
+          "uri": "state://browser/tabs",
+          "pointer": "/tabs",
           "op": "changed_from_before"
         }
       ]

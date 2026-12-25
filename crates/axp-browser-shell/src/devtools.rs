@@ -5,7 +5,7 @@ use axp_browser_proto::DevToolsSnapshot;
 pub use axp_browser_ui::DevToolsTab;
 
 /// Developer tools drawer state holding the latest live [`DevToolsSnapshot`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevToolsState {
     /// Whether the DevTools drawer is visible.
     pub open: bool,
@@ -15,6 +15,65 @@ pub struct DevToolsState {
     pub snapshot: DevToolsSnapshot,
     /// Zero-based vertical row scroll offset for the active tab body.
     pub scroll_offset: usize,
+    /// Dock placement (`Bottom`, `Right`, or `Detached`).
+    pub dock: crate::devtools_suite::DevToolsDock,
+    /// Whether the bottom console drawer split is open inside another tab.
+    pub console_drawer_open: bool,
+    /// Whether the mobile device emulation frame is active over the page viewport.
+    pub device_emulation: bool,
+    /// Whether device emulation displays side-by-side desktop and mobile comparison mode.
+    pub compare_split: bool,
+    /// Active network throttling preset label in the device emulation toolbar.
+    pub throttling: String,
+    /// Device emulation viewport zoom percentage.
+    pub zoom_percent: u16,
+    /// Selected network request index opening the detail inspector drawer.
+    pub selected_network_idx: Option<usize>,
+    /// Active detail sub-tab inside the Network inspector (`0=Headers`, `1=Response`, `2=Timing`, `3=Initiator`).
+    pub network_detail_tab: u8,
+    /// Active network filter chip (`All`, `Doc`, `Fetch`, `JS`, `CSS`, `Img`, `Font`, `Errors`).
+    pub network_filter: String,
+    /// Whether network capture recording is active.
+    pub network_recording: bool,
+    /// Active Styles sub-tab (`0=Styles`, `1=Computed`, `2=Layout`).
+    pub styles_subtab: u8,
+    /// Active Storage sub-tab (`0=Cookies`, `1=Local storage`, `2=Session storage`).
+    pub storage_subtab: u8,
+    /// Selected AXP operation event index in the AXP inspector.
+    pub selected_axp_idx: usize,
+    /// Whether the sample debugger breakpoint is active in Sources.
+    pub breakpoint_active: bool,
+    /// Selected Performance flamegraph lane index (`0=Parse`, `1=Layout`, `2=Script`, `3=Paint`).
+    pub selected_perf_lane: usize,
+    /// Active Console filter (`All`, `Info`, `Warnings`, `Errors`).
+    pub console_filter: String,
+}
+
+impl Default for DevToolsState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            active_tab: DevToolsTab::default(),
+            snapshot: DevToolsSnapshot::default(),
+            scroll_offset: 0,
+            dock: crate::devtools_suite::DevToolsDock::Bottom,
+            console_drawer_open: false,
+            device_emulation: false,
+            compare_split: false,
+            throttling: "No throttling".to_owned(),
+            zoom_percent: 100,
+            selected_network_idx: None,
+            network_detail_tab: 0,
+            network_filter: "All".to_owned(),
+            network_recording: true,
+            styles_subtab: 0,
+            storage_subtab: 0,
+            selected_axp_idx: 0,
+            breakpoint_active: true,
+            selected_perf_lane: 0,
+            console_filter: "All".to_owned(),
+        }
+    }
 }
 
 impl DevToolsState {

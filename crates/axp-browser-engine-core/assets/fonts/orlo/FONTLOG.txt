@@ -1,0 +1,96 @@
+FONTLOG for Orlo Sans, Orlo Mono and Orlo Arabic
+================================================
+
+This file explains where the Orlo fonts come from and what changed in each version.
+The licence is in OFL.txt.
+
+
+About the fonts
+---------------
+
+Orlo Sans is a sans-serif font for tables, dashboards and app interfaces.
+Orlo Mono is a monospace font for code, terminals and technical tables.
+Orlo Arabic is a preview of an Arabic font that matches Orlo Sans. Nobody who reads the script
+has reviewed it.
+
+All come in nine weights, from Thin to Black. Orlo Sans and Orlo Mono have an italic for each,
+and Orlo Arabic has none. They are available as standard TTF files, variable TTF files and
+WOFF2 web fonts.
+
+Download: https://github.com/farhan-syah/orlo-fonts/releases
+
+
+What came from each font
+------------------------
+
+Orlo Sans
+- Zeitgeist, a version of Geist: the upright Latin letters, numbers, punctuation and accents,
+  with their spacing.
+- Geist Italic 1.9.2: the italic Latin letters, numbers, punctuation and accents, with their
+  spacing.
+- Geist 1.9.2: the Vietnamese horn, hook above and stacked tone marks, and where each
+  Vietnamese mark sits on its letter.
+- Inter and Inter Italic 4.1: the Cyrillic and Greek letters, most math signs, and the
+  currency signs, arrows and legal signs missing from the fonts above.
+- Drawn for Orlo: dashes, minus and equals signs, box-drawing lines, check boxes, interface
+  symbols, and some math and engineering drawing symbols.
+
+Orlo Mono
+- Geist Mono 1.9.2: the Latin letters, numbers, punctuation and accents.
+- Inter 4.1: the Greek letters missing from Geist Mono.
+- Orlo Sans: the signs, currencies and letters missing from both.
+- Drawn for Orlo: math signs, technical symbols, the lowercase l, the vertical bar,
+  box-drawing lines, blocks, Braille, terminal prompt (Powerline) symbols, interface icons and
+  coding ligatures.
+
+Orlo Arabic (preview)
+- Vazirmatn 33.003, the version with round dots: the Arabic letters, figures, vowel marks and
+  punctuation, with their joining rules and spacing.
+- Noto Sans Arabic 2.013: number, year, page and verse signs, two Urdu honorifics, two
+  honorific ligatures, the Jawi comma and semicolon, the Arabic decimal comma and the dotted
+  circle.
+- Orlo Sans: the Latin letters, numbers, punctuation and signs.
+- Changed for Orlo: size and weight match Orlo Sans, dots stand further apart, small loops and
+  small marks are more open, and there is a design for small text.
+
+All of these fonts use the SIL Open Font License 1.1. None reserves its font name.
+
+
+Changes
+-------
+
+Orlo Sans 1.400, Orlo Mono 1.300 and Orlo Arabic 0.100
+- Orlo Arabic: new, as a preview.
+- Orlo Sans: even steps between the weights. Medium, SemiBold, Bold and ExtraBold are lighter.
+- Orlo Mono: 222 more characters, with all of modern Greek, more accented Latin letters,
+  currencies and math signs. The heavy weights are heavier. The Cyrillic letters Љ, љ, Њ and њ
+  are wider inside their cell.
+
+Orlo Sans 1.300 and Orlo Mono 1.200
+- Both: the italics keep the shapes of the upright letters.
+- Orlo Mono Italic: a, f, g, i, l with accents, z, the Greek π and λ, and Cyrillic а, і and ї
+  are the upright letters, slanted.
+- Orlo Sans Italic: Cyrillic а, е, ѐ, ё and ә, the long s and the peseta sign are the upright
+  letters, slanted. They take the upright's widths, so text with them can set differently.
+
+Orlo Sans 1.200 and Orlo Mono 1.100
+- Orlo Sans: Tajik, Uzbek and Turkmen.
+- Orlo Mono: capitals for the Greek letters. Accents attach to Cyrillic and Greek letters
+  and others that had no anchor.
+- Both: soft-dotted letters such as Ukrainian і and Lithuanian į drop their dot under an
+  accent. Glyphs whose contours overlap carry the TrueType overlap flag, so FreeType draws
+  them without dark spots where the contours cross.
+
+Orlo Sans 1.100
+- Vietnamese, in every weight and the italics.
+- Orlo Mono stays at 1.000.
+
+1.000
+- First release of Orlo Sans and Orlo Mono.
+
+
+Thanks
+------
+
+Vercel and basement.studio, who made Geist. The Zeitgeist contributors. Rasmus Andersson and
+the Inter contributors. Saber Rastikerdar and the Vazirmatn contributors. The Noto contributors.

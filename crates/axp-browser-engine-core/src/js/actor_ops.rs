@@ -4,12 +4,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::CoreEngineError;
-use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
-use crate::js::dom_bridge::FetchCacheKey;
+use crate::js::backend::{FarblingSeed, JsLimits, JsRunOutcome, RafMode};
+use crate::js::dom_bridge::FetchCacheMap;
 use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
 
-use super::actor::{RealmCommand, TurnReply, TurnState, empty_turn_state, panic_payload_message};
+use super::actor::{
+    JsRealmActor, RealmCommand, TurnReply, TurnState, WorkerMessage, empty_turn_state,
+};
 
 pub(super) fn run_guarded_turn(
     realm: &mut FrameJsRealm,
@@ -24,9 +26,13 @@ pub(super) fn run_guarded_turn(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(state) = state_slot.as_mut() {
             realm.pending_child_frames = Some(std::mem::take(&mut state.child_frames));
+            realm.pending_frame_tree = Some(std::mem::take(&mut state.frame_tree));
             let res = f(realm, state);
             if let Some(cf) = realm.pending_child_frames.take() {
                 state.child_frames = cf;
+            }
+            if let Some(ft) = realm.pending_frame_tree.take() {
+                state.frame_tree = ft;
             }
             res
         } else {
@@ -58,6 +64,7 @@ pub(super) fn run_guarded_turn(
         eval_value,
         pending_timers: 0,
         pending_raf: 0,
+        next_due_ms: None,
         clicked: false,
         error,
     }
@@ -87,7 +94,7 @@ fn run_eval_document_scripts(
     base_url: Option<String>,
     max_timer_delay_ms: Option<u64>,
     skip_modules: bool,
-    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Arc<FetchCacheMap>,
     module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
@@ -115,24 +122,26 @@ fn run_eval_script(
     script: String,
     limits: JsLimits,
     base_url: Option<String>,
-    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Arc<FetchCacheMap>,
     module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     import_map: Arc<ImportMap>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
+    drain_timers: bool,
 ) -> TurnReply {
     run_guarded_turn(realm, epoch, state, |realm, state| {
         apply_turn_config(realm, raf_mode, module_sources, farbling_seed);
         if !import_map.is_empty() {
             realm.set_import_map(import_map);
         }
-        let (outcome, result) = realm.eval_script_with_value(
+        let (outcome, result) = realm.eval_script_with_value_opts(
             &mut state.dom,
             &script,
             limits,
             base_url.as_deref(),
             Some((&mut state.local_storage, &mut state.session_storage)),
             &fetch_cache,
+            drain_timers,
         );
         match result {
             Ok(value) => (outcome, Some(value), None),
@@ -154,7 +163,7 @@ fn run_dispatch_dom_event(
     key: Option<String>,
     limits: JsLimits,
     base_url: Option<String>,
-    fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Arc<FetchCacheMap>,
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
 ) -> TurnReply {
@@ -196,6 +205,7 @@ fn run_reset_epoch(realm: &mut FrameJsRealm, epoch: &mut u64, new_epoch: u64) ->
         eval_value: None,
         pending_timers: 0,
         pending_raf: 0,
+        next_due_ms: None,
         clicked: false,
         error: None,
     }
@@ -240,6 +250,7 @@ pub(super) fn execute_command_on_realm(
             import_map,
             raf_mode,
             farbling_seed,
+            drain_timers,
         } => run_eval_script(
             realm,
             *epoch,
@@ -252,6 +263,7 @@ pub(super) fn execute_command_on_realm(
             import_map,
             raf_mode,
             farbling_seed,
+            drain_timers,
         ),
         RealmCommand::DispatchDomEvent {
             state,
@@ -367,6 +379,102 @@ fn execute_bench_command(
             );
             (out, None, err)
         }),
+        other => execute_messaging_command(realm, epoch, other),
+    }
+}
+
+fn execute_messaging_command(
+    realm: &mut FrameJsRealm,
+    epoch: &mut u64,
+    cmd: RealmCommand,
+) -> TurnReply {
+    match cmd {
+        RealmCommand::DeliverRemoteMessage {
+            state,
+            target_frame_id,
+            source_frame_id,
+            source_origin,
+            target_origin,
+            payload,
+            port_ids,
+            port_peers,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.deliver_remote_message(
+                &mut s.dom,
+                target_frame_id,
+                source_frame_id,
+                &source_origin,
+                &target_origin,
+                &payload,
+                &port_ids,
+                &port_peers,
+                limits,
+                base_url.as_deref(),
+                st,
+                &fetch_cache,
+            );
+            (out, None, err)
+        }),
+        RealmCommand::DeliverPortMessage {
+            state,
+            port_id,
+            payload,
+            transferred_port_ids,
+            transferred_port_peers,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.deliver_port_message(
+                &mut s.dom,
+                port_id,
+                &payload,
+                &transferred_port_ids,
+                &transferred_port_peers,
+                limits,
+                base_url.as_deref(),
+                st,
+                &fetch_cache,
+            );
+            (out, None, err)
+        }),
+        RealmCommand::FireIframeOnload {
+            state,
+            iframe_slot,
+            generation,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.fire_iframe_onload(
+                &mut s.dom,
+                iframe_slot,
+                generation,
+                limits,
+                base_url.as_deref(),
+                st,
+                &fetch_cache,
+            );
+            (out, None, err)
+        }),
         other => execute_tick_or_click_command(realm, epoch, other),
     }
 }
@@ -380,6 +488,7 @@ fn execute_tick_or_click_command(
         RealmCommand::TickFrame {
             state,
             advance_ms,
+            run_raf,
             limits,
             base_url,
             fetch_cache,
@@ -387,13 +496,14 @@ fn execute_tick_or_click_command(
             raf_mode,
             farbling_seed,
         } => {
-            let (mut timers, mut raf) = (0u32, 0u32);
+            let (mut timers, mut raf, mut next_due_ms) = (0u32, 0u32, None);
             let mut reply = run_guarded_turn(realm, *epoch, state, |r, s| {
                 apply_turn_config(r, raf_mode, module_sources, farbling_seed);
                 let st = Some((&mut s.local_storage, &mut s.session_storage));
-                let (tick, err) = r.tick_frame(
+                let (tick, err) = r.tick_frame_with_raf(
                     &mut s.dom,
                     advance_ms,
+                    run_raf,
                     limits,
                     base_url.as_deref(),
                     st,
@@ -401,10 +511,12 @@ fn execute_tick_or_click_command(
                 );
                 timers = tick.pending_timers;
                 raf = tick.pending_raf;
+                next_due_ms = tick.next_due_ms;
                 (tick.outcome, None, err)
             });
             reply.pending_timers = timers;
             reply.pending_raf = raf;
+            reply.next_due_ms = next_due_ms;
             reply
         }
         RealmCommand::ClickSelector {
@@ -467,6 +579,46 @@ fn execute_control_command(
                 ap.site_overrides.insert(origin, decision);
             }
         }
+        RealmCommand::SetIdbSeed { seeds } => {
+            realm.pending_idb_seed = Some(seeds);
+        }
+        RealmCommand::QueueRealtimeEvents { events } => {
+            for ev in events {
+                realm
+                    .pending_realtime_events
+                    .push(crate::js::realtime::wire_to_realtime_event(ev));
+            }
+        }
+        RealmCommand::BeginStreamingFetch {
+            request_id,
+            status,
+            url,
+            headers,
+        } => {
+            if let Some(r) = realm.realm.as_mut() {
+                let _ = crate::js::fetch_api::stream::begin_streaming_fetch(
+                    r.vm_mut(),
+                    request_id,
+                    status,
+                    url,
+                    headers,
+                );
+            }
+        }
+        RealmCommand::PushStreamingFetchChunk {
+            request_id,
+            bytes,
+            eof,
+        } => {
+            if let Some(r) = realm.realm.as_mut() {
+                let _ = crate::js::fetch_api::stream::push_streaming_fetch_chunk(
+                    r.vm_mut(),
+                    request_id,
+                    bytes,
+                    eof,
+                );
+            }
+        }
         _ => {}
     }
     TurnReply {
@@ -475,6 +627,7 @@ fn execute_control_command(
         eval_value: None,
         pending_timers: 0,
         pending_raf: 0,
+        next_due_ms: None,
         clicked: false,
         error: None,
     }
@@ -492,4 +645,123 @@ fn run_resolve_geolocation(
         }
         (JsRunOutcome::default(), None, None)
     })
+}
+
+pub(super) fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
+pub(super) fn run_actor_loop(initial_epoch: u64, rx: std::sync::mpsc::Receiver<WorkerMessage>) {
+    let mut epoch = initial_epoch;
+    let mut realm = FrameJsRealm::new(epoch);
+    while let Ok(msg) = rx.recv() {
+        let reply = execute_command_on_realm(&mut realm, &mut epoch, msg.cmd);
+        let _ = msg.reply.send(reply);
+    }
+}
+
+impl JsRealmActor {
+    /// Deliver a cross-agent `MessageEvent` into `target_frame_id` inside this realm.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_remote_message(
+        &mut self,
+        state: TurnState,
+        target_frame_id: u64,
+        source_frame_id: u64,
+        source_origin: String,
+        target_origin: String,
+        payload: crate::js::web_std::SerializedValue,
+        port_ids: Vec<u64>,
+        port_peers: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::DeliverRemoteMessage {
+            state,
+            target_frame_id,
+            source_frame_id,
+            source_origin,
+            target_origin,
+            payload,
+            port_ids,
+            port_peers,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
+    }
+
+    /// Deliver a cross-agent `MessagePort` message into the local port matching `port_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_port_message(
+        &mut self,
+        state: TurnState,
+        port_id: u64,
+        payload: crate::js::web_std::SerializedValue,
+        transferred_port_ids: Vec<u64>,
+        transferred_port_peers: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::DeliverPortMessage {
+            state,
+            port_id,
+            payload,
+            transferred_port_ids,
+            transferred_port_peers,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
+    }
+
+    /// Fire the `load` event on the parent's `<iframe>` element at `(iframe_slot, generation)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fire_iframe_onload(
+        &mut self,
+        state: TurnState,
+        iframe_slot: u32,
+        generation: u32,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::FireIframeOnload {
+            state,
+            iframe_slot,
+            generation,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
+    }
 }

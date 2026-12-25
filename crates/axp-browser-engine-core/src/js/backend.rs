@@ -2,11 +2,13 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axp_browser_ipc::WireDialogEvent;
+use axp_browser_ipc::{WireDialogEvent, WireIdbOp, WireRealtimeCommand};
 use ecmar::Vm;
 
+use crate::engine::CrossAgentMessage;
 use crate::error::CoreEngineError;
 use crate::js::dom_bridge::JsPendingFetch;
 use crate::js::ecmar_rt::configure_vm_limits;
@@ -135,8 +137,8 @@ pub struct JsFetchResponse {
     pub url: String,
     /// Response headers as `(name, value)` pairs.
     pub headers: Vec<(String, String)>,
-    /// Exact raw response body bytes without UTF-8 loss.
-    pub body_bytes: Vec<u8>,
+    /// Exact raw response body bytes shared across cache clones without UTF-8 loss.
+    pub body_bytes: Arc<Vec<u8>>,
     /// Whether the underlying request timed out before completing.
     pub timed_out: bool,
 }
@@ -146,6 +148,11 @@ impl JsFetchResponse {
     #[must_use]
     pub fn body_text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.body_bytes)
+    }
+
+    /// Replace `body_bytes` with an empty shared buffer (e.g. for `HEAD` responses).
+    pub fn clear_body(&mut self) {
+        self.body_bytes = Arc::new(Vec::new());
     }
 }
 
@@ -160,14 +167,22 @@ pub struct JsRunOutcome {
     pub console_logs: Vec<String>,
     /// Target scroll position recorded via `window.scrollTo(x, y)`.
     pub scroll_to: Option<(f32, f32)>,
-    /// Most recent URL recorded via `history.pushState` or `history.replaceState`.
+    /// Most recent same-document URL update via `history.pushState`, `replaceState`, `back`/`forward`, or hash change.
     pub last_url: Option<String>,
+    /// Navigation URL requested by script via `location.href`, `assign()`, `replace()`, or `location.search`.
+    pub pending_navigation_url: Option<String>,
+    /// `true` when `pending_navigation_url` came from `location.replace(...)` (adds no history entry).
+    pub pending_navigation_replace: bool,
     /// Ordered history URLs recorded via `history.pushState` / `history.replaceState`.
     pub history_entries: Vec<String>,
     /// Form ids (or `slot:<n>`) submitted via `form.submit()`.
     pub submitted_forms: Vec<String>,
-    /// Requests emitted via `fetch(...)` that were not present in the prefetched response cache.
+    /// Requests emitted via `fetch(...)` or `XMLHttpRequest` awaiting host fulfillment.
     pub pending_fetches: Vec<JsPendingFetch>,
+    /// Unique `request_id`s settled during this turn whose cached responses should be dropped.
+    pub settled_fetch_ids: Vec<u64>,
+    /// Unique `request_id`s aborted during this turn whose host network tasks must be cancelled.
+    pub cancelled_fetch_ids: Vec<u64>,
     /// Resolved ES module URLs requested at runtime (e.g. dynamic `import()`) absent from cache.
     pub missing_module_urls: Vec<String>,
     /// Whether a dispatched DOM event called `preventDefault()`.
@@ -176,6 +191,16 @@ pub struct JsRunOutcome {
     pub canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     /// Recorded untrusted-web JS dialogs triggered during script or event execution.
     pub dialogs: Vec<WireDialogEvent>,
+    /// Pending `document.cookie` writes `(document_url, raw_assignment)` recorded during this turn.
+    pub cookie_writes: Vec<(String, String)>,
+    /// Outbound cross-agent messages emitted by remote `WindowProxy` calls during this turn.
+    pub(crate) outbound_agent_messages: Vec<CrossAgentMessage>,
+    /// Child `frame_id`s removed from the frame tree during this turn.
+    pub(crate) removed_frame_ids: Vec<u64>,
+    /// Outbound IndexedDB persistence ops emitted during this turn.
+    pub(crate) idb_ops: Vec<WireIdbOp>,
+    /// Outbound WebSocket/realtime commands emitted during this turn.
+    pub(crate) realtime_commands: Vec<WireRealtimeCommand>,
 }
 
 /// Scheduling mode for draining `requestAnimationFrame` callbacks.

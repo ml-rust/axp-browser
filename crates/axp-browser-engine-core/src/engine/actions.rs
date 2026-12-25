@@ -121,8 +121,11 @@ impl CoreRenderer {
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         let slot_gen = frame.dom.get(slot_index).map_or(0, |slot| slot.generation);
         frame.focused_slot = Some((slot_index, slot_gen));
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let _ = dispatch_dom_event_to_frame(
             frame,
             slot_index,
@@ -162,8 +165,11 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         if event_kind == "hover" {
             frame.hovered_slot = Some((slot_index, slot_gen));
             let _ = dispatch_dom_event_to_frame(
@@ -233,8 +239,11 @@ impl CoreRenderer {
         }
         let slot_gen = slot.generation;
         frame.dom.set_value(slot_index, value);
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let _ = dispatch_dom_event_to_frame(
             frame,
             slot_index,
@@ -303,8 +312,11 @@ impl CoreRenderer {
         frame
             .dom
             .set_value(slot_index, format!("C:\\fakepath\\{sanitized}"));
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let _ = dispatch_dom_event_to_frame(
             frame,
             slot_index,
@@ -353,8 +365,11 @@ impl CoreRenderer {
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         let slot_gen = frame.dom.get(slot_index).map_or(0, |slot| slot.generation);
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let _ = dispatch_dom_event_to_frame(
             frame,
             slot_index,
@@ -417,8 +432,11 @@ impl CoreRenderer {
         let (slot_gen, _) = super::actions_form::validate_text_target(&frame.dom, slot_index)?;
         frame.dom.set_value(slot_index, text.clone());
         record_ime_sequence(frame, &text);
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let _ = dispatch_dom_event_to_frame(
             frame,
             slot_index,
@@ -475,8 +493,11 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let onclick_src = frame
             .dom
             .get_checked(slot_index, slot_gen)
@@ -550,8 +571,11 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         for (slot, slot_gen, event_name) in [
             (source_slot_index, source_slot_generation, "dragstart"),
             (target_slot_index, target_slot_generation, "dragover"),

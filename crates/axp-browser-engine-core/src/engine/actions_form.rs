@@ -83,8 +83,11 @@ impl CoreRenderer {
         };
         frame.dom.set_value(slot_index, next_value);
         record_ime_sequence(frame, &text);
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         let _ = dispatch_dom_event_to_frame(
             frame,
             slot_index,
@@ -184,8 +187,11 @@ impl CoreRenderer {
 
         let slot_gen = slot.generation;
         frame.dom.set_value(slot_index, value);
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         let _ = dispatch_dom_event_to_frame(
             frame,
             slot_index,

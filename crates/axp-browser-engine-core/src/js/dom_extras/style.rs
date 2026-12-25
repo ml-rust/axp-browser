@@ -9,13 +9,10 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use crate::js::ecmar_rt::{
     EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_str,
     define_method, define_readonly_prop, get_prop, get_vm_data, install_host_data_object, js_bool,
-    js_num, js_str, js_undef, set_vm_data,
+    js_num, js_str, js_undef, pin_internal_gc_root, set_vm_data,
 };
 use crate::js::element::{ElementHandle, read_handle_from_value, require_live_handle};
 use crate::js::iframe::with_doc_dom;
-
-const STYLE_SHARED_GLOBAL: &str = "__axp_style_shared";
-const STYLE_PROXY_CACHE_GLOBAL: &str = "__axp_style_proxy_cache";
 
 #[derive(Clone, Copy)]
 struct StyleSharedRoot(Handle);
@@ -29,7 +26,7 @@ fn ensure_style_proxy_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(EcmarWrapperCache::new()))?;
-    vm.set_global(STYLE_PROXY_CACHE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, StyleProxyCacheRoot(holder));
     Ok(holder)
 }
@@ -86,7 +83,7 @@ fn ensure_style_shared(vm: &mut Vm) -> EcmaResult<StyleShared> {
 
     let shared = StyleShared { proto, handler };
     let holder = install_host_data_object(vm, None, shared)?;
-    vm.set_global(STYLE_SHARED_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, StyleSharedRoot(holder));
     Ok(shared)
 }

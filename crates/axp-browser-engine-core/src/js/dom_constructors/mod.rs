@@ -5,8 +5,8 @@ mod types;
 
 pub(crate) use registry::{
     clear_doc_custom_elements, html_element_ctor, install_custom_elements_api,
-    notify_custom_elements_connected, try_upgrade_custom_element,
-    upgrade_custom_elements_in_subtree,
+    notify_custom_element_attribute_changed, notify_custom_elements_connected,
+    try_upgrade_custom_element, upgrade_custom_elements_in_subtree,
 };
 pub(crate) use types::{
     LifecycleListenerStore, NODE_TYPE_CONSTANTS, dispatch_lifecycle_event,

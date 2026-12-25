@@ -1,9 +1,9 @@
 //! Right-click context menu state, hit-testing, action dispatch, and vector rendering.
 
-use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba};
-use crate::chrome_vector::VectorPainter;
 use crate::model::{ShellState, ThemeMode};
+use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::layout::PixelRect;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::tokens::{POPOVER_RADIUS_PX, tokens_for_theme};
 
 const MENU_WIDTH_PX: u32 = 220;
@@ -209,7 +209,7 @@ impl ContextMenuState {
     }
 }
 
-/// Render the open context menu using Browsr Light/Dark design tokens and soft shadow stack.
+/// Render the open context menu at `1.0x` scale using Browsr Light/Dark design tokens.
 pub fn draw_context_menu(
     buf: &mut [u8],
     cw: u32,
@@ -218,17 +218,34 @@ pub fn draw_context_menu(
     theme: ThemeMode,
     accent: [u8; 4],
 ) {
+    draw_context_menu_scaled(buf, cw, ch, menu, theme, accent, 1.0);
+}
+
+/// Render the open context menu scaled for HiDPI displays using Browsr Light/Dark design tokens.
+pub fn draw_context_menu_scaled(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    menu: &ContextMenuState,
+    theme: ThemeMode,
+    accent: [u8; 4],
+    scale: f32,
+) {
     let Some(raw_rect) = menu.menu_rect() else {
         return;
     };
     if cw == 0 || ch == 0 {
         return;
     }
-    let rect = clamp_menu_rect(raw_rect, cw, ch);
+    let s = clamp_scale_factor(scale);
+    let logical_w = (cw as f32 / s).round().max(1.0) as u32;
+    let logical_h = (ch as f32 / s).round().max(1.0) as u32;
+    let rect = clamp_menu_rect(raw_rect, logical_w, logical_h);
     let tokens = tokens_for_theme(theme);
     let panel_bg = [tokens.panel[0], tokens.panel[1], tokens.panel[2], 248];
 
     let mut painter = VectorPainter::new(cw, ch);
+    painter.set_scale(s);
     painter.draw_shadow_stack(rect, MENU_RADIUS_PX, 1.0);
     painter.fill_rounded_rect(rect, MENU_RADIUS_PX, panel_bg);
     painter.stroke_rounded_rect(rect, MENU_RADIUS_PX, 1.0, tokens.separator);
@@ -259,14 +276,14 @@ pub fn draw_context_menu(
             .saturating_add(row.saturating_mul(MENU_ITEM_H_PX));
         let ty = ry.saturating_add(MENU_ITEM_H_PX.saturating_sub(GLYPH_H) / 2);
         let max_w = rect.width.saturating_sub(24);
-        draw_text_rgba(
+        draw_text_rgba_scaled(
             buf,
             cw,
             ch,
-            rect.x.saturating_add(12),
-            ty,
-            max_w,
-            1,
+            scale_u32(rect.x.saturating_add(12), s),
+            scale_u32(ty, s),
+            scale_u32(max_w, s),
+            s,
             tokens.ink,
             item.label(),
         );

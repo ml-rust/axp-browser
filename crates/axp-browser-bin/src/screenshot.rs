@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axp_browser_compositor::{CompositorFrameInput, WebPaneSurface, composite_frame};
 use axp_browser_engine_core::CoreRenderer;
 use axp_browser_host::{EngineAdapter, SocketPairAdapter};
 use axp_browser_ipc::FramedTransport;
@@ -13,8 +14,12 @@ use axp_browser_present::{
     DamageRect, SensitiveReason, SensitiveRect, encode_rgba_png, mask_rgba_for_agent,
     validate_canvas_budget,
 };
+use axp_browser_ui::{
+    LayoutInput, TabLayoutItem, build_chrome_control_tree, compute_chrome_layout,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::cli::ScreenshotTarget;
 use crate::viewer::encode_rgba_to_ppm;
 
 const SCREENSHOT_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
@@ -50,12 +55,14 @@ pub struct ScreenshotSummary {
 #[allow(clippy::too_many_arguments)]
 pub fn run_screenshot(
     url: String,
+    target: ScreenshotTarget,
     full_page: bool,
     selector: Option<String>,
     width: u32,
     height: u32,
     output: PathBuf,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     proxy: Option<String>,
     browser_headers: bool,
 ) -> ExitCode {
@@ -100,11 +107,13 @@ pub fn run_screenshot(
 
     match runtime.block_on(screenshot_async_with_options(
         &url,
+        target,
         width,
         height,
         &output,
         format,
         allow_loopback,
+        allow_degraded_sandbox,
         proxy.as_deref(),
         browser_headers,
     )) {
@@ -152,32 +161,104 @@ pub async fn screenshot_async(
 ) -> Result<ScreenshotSummary, String> {
     screenshot_async_with_options(
         url,
+        ScreenshotTarget::Viewport,
         width,
         height,
         output,
         format,
         allow_loopback,
+        false,
         None,
         false,
     )
     .await
 }
 
-/// Open `url` with explicit proxy and browser-header options, capture RGBA8 pixels,
+/// Open `url` with explicit target, proxy, and browser-header options, capture RGBA8 pixels,
 /// run mandatory pre-encode redaction, and write PNG or PPM.
 #[allow(clippy::too_many_arguments)]
 pub async fn screenshot_async_with_options(
     url: &str,
+    target: ScreenshotTarget,
     width: u32,
     height: u32,
     output: &Path,
     format: ScreenshotFormat,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
     proxy: Option<&str>,
     browser_headers: bool,
 ) -> Result<ScreenshotSummary, String> {
     validate_canvas_budget(width, height).map_err(|err| err.to_string())?;
 
+    let (cap_w, cap_h, rgba) = match target {
+        ScreenshotTarget::Viewport => {
+            capture_viewport_rgba(
+                url,
+                width,
+                height,
+                allow_loopback,
+                allow_degraded_sandbox,
+                proxy,
+                browser_headers,
+            )
+            .await?
+        }
+        ScreenshotTarget::Chrome => composite_and_mask_chrome(url, width, height, &[])?,
+        ScreenshotTarget::Window => {
+            let (pw, ph, pane_rgba) = capture_viewport_rgba(
+                url,
+                width,
+                height,
+                allow_loopback,
+                allow_degraded_sandbox,
+                proxy,
+                browser_headers,
+            )
+            .await?;
+            let pane = WebPaneSurface {
+                tab_id: SCREENSHOT_TAB_ID,
+                width: pw,
+                height: ph,
+                rgba: pane_rgba,
+            };
+            composite_and_mask_chrome(url, width, height, &[pane])?
+        }
+    };
+
+    let (encoded, format_label) = match format {
+        ScreenshotFormat::Png => {
+            let png_bytes = encode_rgba_png(cap_w, cap_h, &rgba, MAX_CLI_SCREENSHOT_BYTES)
+                .map_err(|err| format!("failed to encode PNG: {err}"))?;
+            (png_bytes, "png")
+        }
+        ScreenshotFormat::Ppm => {
+            let ppm_bytes = encode_rgba_to_ppm(cap_w, cap_h, &rgba)?;
+            (ppm_bytes, "ppm")
+        }
+    };
+
+    std::fs::write(output, &encoded)
+        .map_err(|err| format!("failed to write screenshot {}: {err}", output.display()))?;
+
+    Ok(ScreenshotSummary {
+        width: cap_w,
+        height: cap_h,
+        format: format_label.to_owned(),
+        bytes: encoded.len(),
+        output: output.display().to_string(),
+    })
+}
+
+async fn capture_viewport_rgba(
+    url: &str,
+    width: u32,
+    height: u32,
+    allow_loopback: bool,
+    allow_degraded_sandbox: bool,
+    proxy: Option<&str>,
+    browser_headers: bool,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
     let mut renderer = CoreRenderer::new();
     let mut renderer_task = tokio::spawn(async move {
@@ -189,13 +270,28 @@ pub async fn screenshot_async_with_options(
         host_tx,
         SCREENSHOT_BUILD_ID,
         allow_loopback,
-        cookie_jar,
+        Arc::clone(&cookie_jar),
         proxy,
         browser_headers,
     )
     .await;
     let adapter = match adapter_res {
-        Ok(adapter) => adapter,
+        Ok(adapter) => {
+            #[cfg(unix)]
+            let adapter = {
+                let bridge = crate::oopif_setup::default_oopif_bridge(
+                    "default",
+                    cookie_jar,
+                    None,
+                    allow_loopback,
+                    allow_degraded_sandbox,
+                    proxy.map(str::to_owned),
+                    browser_headers,
+                );
+                adapter.with_oopif_bridge(bridge)
+            };
+            adapter
+        }
         Err(err) => {
             shutdown_renderer(&mut renderer_task).await;
             return Err(err.to_string());
@@ -233,40 +329,54 @@ pub async fn screenshot_async_with_options(
             &sensitive_rects,
         )
         .map_err(|err| err.to_string())?;
-        Ok::<_, String>(capture)
+        Ok::<_, String>((capture.width, capture.height, capture.rgba))
     }
     .await;
 
     shutdown_renderer(&mut renderer_task).await;
-    let capture = capture_res?;
+    capture_res
+}
 
-    let (encoded, format_label) = match format {
-        ScreenshotFormat::Png => {
-            let png_bytes = encode_rgba_png(
-                capture.width,
-                capture.height,
-                &capture.rgba,
-                MAX_CLI_SCREENSHOT_BYTES,
-            )
-            .map_err(|err| format!("failed to encode PNG: {err}"))?;
-            (png_bytes, "png")
-        }
-        ScreenshotFormat::Ppm => {
-            let ppm_bytes = encode_rgba_to_ppm(capture.width, capture.height, &capture.rgba)?;
-            (ppm_bytes, "ppm")
-        }
+fn composite_and_mask_chrome(
+    url: &str,
+    width: u32,
+    height: u32,
+    web_panes: &[WebPaneSurface],
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let layout_input = LayoutInput {
+        window_id: 1,
+        tabs: vec![TabLayoutItem {
+            tab_id: SCREENSHOT_TAB_ID,
+            title: url.to_owned(),
+            url: url.to_owned(),
+            active: true,
+            agent_active: false,
+        }],
+        omnibox_text: url.to_owned(),
+        ..LayoutInput::default()
     };
+    let layout = compute_chrome_layout(&layout_input, width, height);
+    let controls = build_chrome_control_tree(&layout, &layout_input);
 
-    std::fs::write(output, &encoded)
-        .map_err(|err| format!("failed to write screenshot {}: {err}", output.display()))?;
-
-    Ok(ScreenshotSummary {
-        width: capture.width,
-        height: capture.height,
-        format: format_label.to_owned(),
-        bytes: encoded.len(),
-        output: output.display().to_string(),
+    let mut composited = composite_frame(&CompositorFrameInput {
+        width,
+        height,
+        layout_input: &layout_input,
+        web_panes,
+        overlays: &[],
+        frame_rev: 1,
     })
+    .map_err(|err| err.to_string())?;
+
+    let sensitive_rects = axp_browser_host::ui_sensitive_rects_to_present(&controls, 1.0);
+    mask_rgba_for_agent(
+        composited.width,
+        composited.height,
+        &mut composited.rgba,
+        &sensitive_rects,
+    )
+    .map_err(|err| err.to_string())?;
+    Ok((composited.width, composited.height, composited.rgba))
 }
 
 async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {

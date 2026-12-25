@@ -419,7 +419,7 @@ pub(crate) async fn handle_act<A: EngineAdapter + 'static>(
     }
     state
         .subsystems()
-        .consume_agent_action(state.session_id())
+        .consume_agent_action(state.active_session_id())
         .map_err(map_host_err)?;
 
     let outcome = state.adapter().act(request).await.map_err(map_host_err)?;
@@ -497,7 +497,10 @@ async fn execute_act_with_receipt<A: EngineAdapter + 'static>(
         reason,
         document_epoch: tab.document_epoch,
     };
-    if let Err(err) = state.subsystems().consume_agent_action(state.session_id()) {
+    if let Err(err) = state
+        .subsystems()
+        .consume_agent_action(state.active_session_id())
+    {
         let _ = receipts.record_outcome(make_receipt(ActionStatus::Failed, Some(err.to_string())));
         guard.complete();
         return Err(map_host_err(err));
@@ -675,7 +678,7 @@ pub(super) fn check_cap<A: EngineAdapter + 'static>(
 ) -> Result<(), AxpError> {
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), profile_id, cap)
+        .check_agent_capability(state.active_session_id(), profile_id, cap)
         .map_err(map_host_err)
 }
 
@@ -688,7 +691,7 @@ fn check_semantic_access<A: EngineAdapter + 'static>(
     state
         .subsystems()
         .check_agent_modality(
-            state.session_id(),
+            state.active_session_id(),
             tab.tab_id,
             &tab.profile_id,
             ModalityKind::Semantic,

@@ -11,12 +11,29 @@ use crate::storage::{
     map_txn_err, project_bytes,
 };
 
+type IdbStoreKey<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 type IdbRecordKey<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, &'a str);
 
 const IDB_META_TABLE: TableDefinition<(&str, &str, &str, &str), u64> =
     TableDefinition::new("idb_meta");
+const IDB_STORES_TABLE: TableDefinition<IdbStoreKey<'_>, &[u8]> =
+    TableDefinition::new("idb_stores");
 const IDB_RECORDS_TABLE: TableDefinition<IdbRecordKey<'_>, &[u8]> =
     TableDefinition::new("idb_records");
+const MAX_IDB_SCHEMA_JSON_BYTES: usize = 64 * 1024;
+
+/// Snapshot of a single `IndexedDB` database for IPC seeding on navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdbExportedDb {
+    /// Database name.
+    pub name: String,
+    /// Active database version (`>= 1`).
+    pub version: u64,
+    /// Object store schemas as `(store_name, schema_json_bytes)`.
+    pub stores: Vec<(String, Vec<u8>)>,
+    /// Stored records as `(store_name, key, value_bytes)`.
+    pub records: Vec<(String, String, Vec<u8>)>,
+}
 
 /// Partitioned `IndexedDB` key-value backing store sharing a profile's [`PartitionedStorage`].
 pub struct IndexedDbStore<'a> {
@@ -32,11 +49,59 @@ impl<'a> IndexedDbStore<'a> {
                 .open_table(IDB_META_TABLE)
                 .map_err(map_table_err)?;
             let _ = write_txn
+                .open_table(IDB_STORES_TABLE)
+                .map_err(map_table_err)?;
+            let _ = write_txn
                 .open_table(IDB_RECORDS_TABLE)
                 .map_err(map_table_err)?;
         }
         write_txn.commit().map_err(map_commit_err)?;
         Ok(Self { storage })
+    }
+
+    /// Insert or update an object store's JSON-serialized schema (`key_path`, `auto_increment`, `indices`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_store_meta(
+        &self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+        schema_json: &[u8],
+    ) -> Result<(), NetError> {
+        if schema_json.len() > MAX_IDB_SCHEMA_JSON_BYTES {
+            return Err(NetError::Storage {
+                message: format!(
+                    "IndexedDB store schema exceeds {MAX_IDB_SCHEMA_JSON_BYTES} bytes limit"
+                ),
+            });
+        }
+        let write_txn = self.storage.database().begin_write().map_err(map_txn_err)?;
+        {
+            let mut stores = write_txn
+                .open_table(IDB_STORES_TABLE)
+                .map_err(map_table_err)?;
+            let key = (profile_id, top_site, origin, db_name, store_name);
+            let old_bytes = stores
+                .get(key)
+                .map_err(map_storage_err)?
+                .map(|v| entry_size_bytes(store_name, v.value().len()))
+                .transpose()?
+                .unwrap_or(0);
+            let new_bytes = entry_size_bytes(store_name, schema_json.len())?;
+            apply_quota_delta(
+                &write_txn,
+                self.storage,
+                top_site,
+                origin,
+                old_bytes,
+                new_bytes,
+            )?;
+            stores.insert(key, schema_json).map_err(map_storage_err)?;
+        }
+        write_txn.commit().map_err(map_commit_err)?;
+        Ok(())
     }
 
     /// Open or upgrade a database version. Rejects version `0` and downgrades with [`NetError::Storage`].
@@ -255,6 +320,144 @@ impl<'a> IndexedDbStore<'a> {
         Ok(count)
     }
 
+    /// Delete a single database's metadata, store schemas, and records, reclaiming quota bytes.
+    pub fn delete_db(
+        &self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+        db_name: &str,
+    ) -> Result<(), NetError> {
+        let write_txn = self.storage.database().begin_write().map_err(map_txn_err)?;
+        {
+            let mut records = write_txn
+                .open_table(IDB_RECORDS_TABLE)
+                .map_err(map_table_err)?;
+            let mut record_keys = Vec::new();
+            let mut freed = 0u64;
+            for item in records.iter().map_err(map_storage_err)? {
+                let (k, v) = item.map_err(map_storage_err)?;
+                let (p, t, o, d, s, key) = k.value();
+                if p == profile_id && t == top_site && o == origin && d == db_name {
+                    freed = freed.saturating_add(entry_size_bytes(key, v.value().len())?);
+                    record_keys.push((s.to_owned(), key.to_owned()));
+                }
+            }
+            for (s, key) in &record_keys {
+                let _ = records
+                    .remove((
+                        profile_id,
+                        top_site,
+                        origin,
+                        db_name,
+                        s.as_str(),
+                        key.as_str(),
+                    ))
+                    .map_err(map_storage_err)?;
+            }
+            drop(records);
+
+            let mut stores = write_txn
+                .open_table(IDB_STORES_TABLE)
+                .map_err(map_table_err)?;
+            let mut store_keys = Vec::new();
+            for item in stores.iter().map_err(map_storage_err)? {
+                let (k, v) = item.map_err(map_storage_err)?;
+                let (p, t, o, d, s) = k.value();
+                if p == profile_id && t == top_site && o == origin && d == db_name {
+                    freed = freed.saturating_add(entry_size_bytes(s, v.value().len())?);
+                    store_keys.push(s.to_owned());
+                }
+            }
+            for s in &store_keys {
+                let _ = stores
+                    .remove((profile_id, top_site, origin, db_name, s.as_str()))
+                    .map_err(map_storage_err)?;
+            }
+            drop(stores);
+
+            let mut meta = write_txn
+                .open_table(IDB_META_TABLE)
+                .map_err(map_table_err)?;
+            let _ = meta
+                .remove((profile_id, top_site, origin, db_name))
+                .map_err(map_storage_err)?;
+            drop(meta);
+
+            if freed > 0 {
+                release_quota(&write_txn, top_site, origin, freed)?;
+            }
+        }
+        write_txn.commit().map_err(map_commit_err)?;
+        Ok(())
+    }
+
+    /// Export all databases, store schemas, and records for `(profile_id, top_site, origin)`.
+    pub fn export_origin(
+        &self,
+        profile_id: &str,
+        top_site: &str,
+        origin: &str,
+    ) -> Result<Vec<IdbExportedDb>, NetError> {
+        let read_txn = self.storage.database().begin_read().map_err(map_txn_err)?;
+        let mut by_db: BTreeMap<String, IdbExportedDb> = BTreeMap::new();
+
+        let meta = read_txn.open_table(IDB_META_TABLE).map_err(map_table_err)?;
+        for item in meta.iter().map_err(map_storage_err)? {
+            let (k, v) = item.map_err(map_storage_err)?;
+            let (p, t, o, d) = k.value();
+            if p == profile_id && t == top_site && o == origin {
+                by_db.insert(
+                    d.to_owned(),
+                    IdbExportedDb {
+                        name: d.to_owned(),
+                        version: v.value(),
+                        stores: Vec::new(),
+                        records: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        let stores = read_txn
+            .open_table(IDB_STORES_TABLE)
+            .map_err(map_table_err)?;
+        for item in stores.iter().map_err(map_storage_err)? {
+            let (k, v) = item.map_err(map_storage_err)?;
+            let (p, t, o, d, s) = k.value();
+            if p == profile_id && t == top_site && o == origin {
+                let entry = by_db.entry(d.to_owned()).or_insert_with(|| IdbExportedDb {
+                    name: d.to_owned(),
+                    version: 1,
+                    stores: Vec::new(),
+                    records: Vec::new(),
+                });
+                entry.stores.push((s.to_owned(), v.value().to_vec()));
+            }
+        }
+
+        let records = read_txn
+            .open_table(IDB_RECORDS_TABLE)
+            .map_err(map_table_err)?;
+        for item in records.iter().map_err(map_storage_err)? {
+            let (k, v) = item.map_err(map_storage_err)?;
+            let (p, t, o, d, s, key) = k.value();
+            if p == profile_id && t == top_site && o == origin {
+                let entry = by_db.entry(d.to_owned()).or_insert_with(|| IdbExportedDb {
+                    name: d.to_owned(),
+                    version: 1,
+                    stores: Vec::new(),
+                    records: Vec::new(),
+                });
+                entry
+                    .records
+                    .push((s.to_owned(), key.to_owned(), v.value().to_vec()));
+            }
+        }
+
+        Ok(by_db.into_values().collect())
+    }
+
     /// Remove all `IndexedDB` databases and records for `(profile_id, origin)` and reclaim quotas.
     pub fn clear_origin(&self, profile_id: &str, origin: &str) -> Result<usize, NetError> {
         let write_txn = self.storage.database().begin_write().map_err(map_txn_err)?;
@@ -287,6 +490,26 @@ impl<'a> IndexedDbStore<'a> {
                     .map_err(map_storage_err)?;
             }
             drop(records);
+
+            let mut store_keys = Vec::new();
+            let mut stores = write_txn
+                .open_table(IDB_STORES_TABLE)
+                .map_err(map_table_err)?;
+            for item in stores.iter().map_err(map_storage_err)? {
+                let (k, v) = item.map_err(map_storage_err)?;
+                let (p, t, o, d, s) = k.value();
+                if p == profile_id && o == origin {
+                    let size = entry_size_bytes(s, v.value().len())?;
+                    *freed_by_site.entry(t.to_owned()).or_insert(0) += size;
+                    store_keys.push((t.to_owned(), d.to_owned(), s.to_owned()));
+                }
+            }
+            for (t, d, s) in &store_keys {
+                let _ = stores
+                    .remove((profile_id, t.as_str(), origin, d.as_str(), s.as_str()))
+                    .map_err(map_storage_err)?;
+            }
+            drop(stores);
 
             let mut meta_keys = Vec::new();
             let mut meta = write_txn
@@ -553,6 +776,107 @@ mod tests {
             b"123456",
         );
         assert!(matches!(err, Err(NetError::QuotaExceeded { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn schema_export_and_delete_db_persist_across_reopen() -> Result<(), NetError> {
+        let dir = std::env::temp_dir().join(format!(
+            "axp_idb_persist_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).map_err(|err| NetError::Io {
+            message: err.to_string(),
+        })?;
+        let db_path = dir.join("storage.redb");
+
+        let schema_v1 = br#"{"key_path":"id","auto_increment":true,"indices":[]}"#;
+        let schema_v2 =
+            br#"{"key_path":"id","auto_increment":true,"indices":[{"name":"by_email"}]}"#;
+        {
+            let storage = PartitionedStorage::open(&db_path)?;
+            let idb = IndexedDbStore::open(&storage)?;
+            let _ = idb.open_db("p1", "https://a.test", "https://a.test", "app", 2)?;
+            idb.upsert_store_meta(
+                "p1",
+                "https://a.test",
+                "https://a.test",
+                "app",
+                "users",
+                schema_v1,
+            )?;
+            idb.upsert_store_meta(
+                "p1",
+                "https://a.test",
+                "https://a.test",
+                "app",
+                "users",
+                schema_v2,
+            )?;
+            idb.put(
+                "p1",
+                "https://a.test",
+                "https://a.test",
+                "app",
+                "users",
+                "1",
+                b"alice",
+            )?;
+            let _ = idb.open_db("p1", "https://a.test", "https://a.test", "keep", 1)?;
+            idb.put(
+                "p1",
+                "https://a.test",
+                "https://a.test",
+                "keep",
+                "notes",
+                "n1",
+                b"hi",
+            )?;
+        }
+
+        let bytes_after_app_delete = {
+            let storage = PartitionedStorage::open(&db_path)?;
+            let idb = IndexedDbStore::open(&storage)?;
+            let exported = idb.export_origin("p1", "https://a.test", "https://a.test")?;
+            assert_eq!(exported.len(), 2);
+            assert_eq!(
+                exported[0],
+                IdbExportedDb {
+                    name: "app".to_owned(),
+                    version: 2,
+                    stores: vec![("users".to_owned(), schema_v2.to_vec())],
+                    records: vec![("users".to_owned(), "1".to_owned(), b"alice".to_vec())],
+                }
+            );
+            assert_eq!(
+                exported[1],
+                IdbExportedDb {
+                    name: "keep".to_owned(),
+                    version: 1,
+                    stores: Vec::new(),
+                    records: vec![("notes".to_owned(), "n1".to_owned(), b"hi".to_vec())],
+                }
+            );
+            let before = storage.profile_bytes()?;
+            idb.delete_db("p1", "https://a.test", "https://a.test", "app")?;
+            let after = storage.profile_bytes()?;
+            assert!(after < before);
+            after
+        };
+
+        {
+            let storage = PartitionedStorage::open(&db_path)?;
+            let idb = IndexedDbStore::open(&storage)?;
+            assert_eq!(storage.profile_bytes()?, bytes_after_app_delete);
+            let exported = idb.export_origin("p1", "https://a.test", "https://a.test")?;
+            assert_eq!(exported.len(), 1);
+            assert_eq!(exported[0].name, "keep");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

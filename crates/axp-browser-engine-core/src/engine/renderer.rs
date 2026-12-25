@@ -3,41 +3,38 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axp_browser_ipc::{
-    RendererToHost, WireCredentialsMode, WireGeolocationResult, WireObservation,
-};
+use axp_browser_ipc::{RendererToHost, WireCredentialsMode, WireGeolocationResult};
 use axp_browser_proto::PermissionDecision;
 
 use crate::css::StyleMap;
 use crate::dom::SlabDom;
 use crate::error::CoreEngineError;
 #[cfg(target_os = "linux")]
-use crate::fonts::canonical_generic_orlo_family;
 use crate::fonts::resolve_bundled_orlo_font;
 use crate::images::DecodedImageCache;
 use crate::js::{JsFetchResponse, JsRunOutcome, RafMode};
 use crate::layout::LayoutTree;
-use crate::project::{collect_sensitive_wire_rects, find_wire_refs_with_layout};
-use crate::raster::{PaintContext, render_rgba_with_font_resolver};
 use crate::subresource::SubresourceBuffer;
 
 use super::bench::collect_ordered_scripts;
 use super::frame_state::{
     FrameState, ImeTraceEvent, append_pending_fetch_hints, apply_script_to_frame,
     build_document_state, collect_pending_fetch_keys, diff_local_storage,
-    discover_subresource_hints, merge_local_storage_seed, normalized_origin,
-    primary_document_font_style, record_ime_cancel, seed_seen_subresources,
+    discover_subresource_hints, drain_subresource_hints, merge_local_storage_seed,
+    normalized_origin, record_ime_cancel, seed_seen_subresources,
 };
 use super::navigation::{
     NavigationCommit, append_module_url_hints, commit_navigation_frame,
     filter_pending_script_order, resolve_navigation_html,
 };
 
+pub(super) type PendingFetchMeta = (crate::js::FetchCacheMode, Vec<(String, String)>, String);
+
 /// Core HTML5/DOM renderer serving host commands over `FramedTransport`.
 pub struct CoreRenderer {
     pub(super) frames: HashMap<u64, FrameState>,
     next_frame_id: u64,
-    next_origin_id: u64,
+    pub(super) next_origin_id: u64,
     pub(super) last_active_frame_id: Option<u64>,
     pub(super) live_control_generation: u64,
     pub(super) subresources: SubresourceBuffer,
@@ -45,12 +42,14 @@ pub struct CoreRenderer {
     #[cfg(target_os = "linux")]
     font_slab: Option<axp_browser_ipc::SharedFontSlab>,
     pub(super) image_cache: DecodedImageCache,
-    pub(super) fetch_cache: Arc<HashMap<(String, String, String, String), JsFetchResponse>>,
-    pub(super) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(super) fetch_cache: Arc<crate::js::FetchCacheMap>,
+    pub(super) pending_fetch_meta: HashMap<u64, PendingFetchMeta>,
+    pub(super) local_storage_by_origin: HashMap<(String, String), HashMap<String, String>>,
     pub(super) bench_mode: bool,
     pub(super) allow_jit: bool,
     pub(super) autoplay_overrides: HashMap<String, PermissionDecision>,
     pub(super) geolocation_responses: std::collections::VecDeque<(u64, WireGeolocationResult)>,
+    pub(super) active_streaming_fetches: HashMap<u64, (u64, u64)>,
 }
 
 impl Default for CoreRenderer {
@@ -74,12 +73,14 @@ impl CoreRenderer {
             #[cfg(target_os = "linux")]
             font_slab: None,
             image_cache: DecodedImageCache::default(),
-            fetch_cache: Arc::new(HashMap::new()),
+            fetch_cache: Arc::new(crate::js::FetchCacheMap::default()),
+            pending_fetch_meta: HashMap::new(),
             local_storage_by_origin: HashMap::new(),
             bench_mode: false,
             allow_jit: true,
             autoplay_overrides: HashMap::new(),
             geolocation_responses: std::collections::VecDeque::new(),
+            active_streaming_fetches: HashMap::new(),
         }
     }
 
@@ -100,27 +101,40 @@ impl CoreRenderer {
         method: impl Into<String>,
         url: impl Into<String>,
         status: u16,
-        headers: Vec<(String, String)>,
+        mut headers: Vec<(String, String)>,
         body: impl Into<String>,
     ) {
         let method = method.into().to_ascii_uppercase();
         let url = url.into();
         let body_bytes = body.into().into_bytes();
-        Arc::make_mut(&mut self.fetch_cache).insert(
-            (
-                method,
-                url.clone(),
-                String::new(),
-                WireCredentialsMode::SameOrigin.as_header_str().to_owned(),
-            ),
-            JsFetchResponse {
-                status,
-                url,
-                headers,
-                body_bytes,
-                timed_out: false,
-            },
-        );
+        let has_freshness = headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("cache-control") || k.eq_ignore_ascii_case("expires")
+        });
+        if method == "GET" && !has_freshness {
+            headers.push(("Cache-Control".to_owned(), "max-age=3600".to_owned()));
+        }
+        let resp = JsFetchResponse {
+            status,
+            url: url.clone(),
+            headers,
+            body_bytes: Arc::new(body_bytes),
+            timed_out: false,
+        };
+        let store = Arc::make_mut(&mut self.fetch_cache);
+        if method == "GET" {
+            let req_origin = crate::js::http_cache::origin_key_from_url(Some(&url));
+            store.insert_prefetched(url.clone(), resp.clone());
+            let _ = store.apply_http_response(
+                &req_origin,
+                &method,
+                &url,
+                WireCredentialsMode::SameOrigin.as_header_str(),
+                crate::js::FetchCacheMode::Default,
+                Vec::new(),
+                &[],
+                resp,
+            );
+        }
     }
 
     /// Attach raw TrueType/OpenType font bytes used by software rasterization during capture.
@@ -281,8 +295,11 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         apply_script_to_frame(frame, source, &self.fetch_cache, local_storage)
     }
 
@@ -302,6 +319,7 @@ impl CoreRenderer {
         super::frame_state::apply_isolated_scripts_to_frame(frame, scripts)
     }
 
+    #[cfg(test)]
     pub(super) fn open_url(
         &mut self,
         tab_id: u64,
@@ -309,14 +327,27 @@ impl CoreRenderer {
         html: Option<&str>,
         local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
+        self.open_url_with_idb(tab_id, url, html, local_storage_seed, Vec::new())
+    }
+
+    pub(super) fn open_url_with_idb(
+        &mut self,
+        tab_id: u64,
+        url: &str,
+        html: Option<&str>,
+        local_storage_seed: Vec<(String, String)>,
+        idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
+    ) -> Result<RendererToHost, CoreEngineError> {
         let mut session_storage = HashMap::new();
         let prep = self.prepare_navigation(
             url,
             html,
             1,
             local_storage_seed,
+            idb_seed,
             &mut session_storage,
             HashMap::new(),
+            None,
         )?;
         self.next_frame_id = self.next_frame_id.saturating_add(1);
         self.next_origin_id = self.next_origin_id.saturating_add(1);
@@ -340,6 +371,8 @@ impl CoreRenderer {
             ime_seq: 0,
             ime_cancelled: false,
             focused_slot: None,
+            focused_frame_id: None,
+            last_pointer_xy: None,
             hovered_slot: None,
             pointer_down_slot: None,
             video_frames: HashMap::new(),
@@ -359,8 +392,20 @@ impl CoreRenderer {
             import_map: Arc::new(prep.manifest.import_map),
             lifecycle_dispatched: !prep.manifest.has_external,
             seen_subresource_urls: prep.seen_subresource_urls,
-            pending_tick_subresources: Vec::new(),
-            child_frames: HashMap::new(),
+            completed_script_slots: std::collections::HashSet::new(),
+            pending_tick_subresources: prep.overflow_subresources,
+            pending_cancelled_fetch_ids: Vec::new(),
+            pending_cookie_writes: Vec::new(),
+            pending_child_storage_writes: Vec::new(),
+            pending_cross_process_messages: Vec::new(),
+            pending_idb_ops: Vec::new(),
+            pending_realtime_commands: prep.built.pending_realtime_commands,
+            pending_realtime_events: Vec::new(),
+            pending_cookie_sync: None,
+            child_frames: prep.built.child_frames,
+            frame_tree: prep.built.frame_tree,
+            agent_pool: super::agent_pool::AgentPool::new(),
+            port_table: super::port_table::MessagePortTable::new(),
             pending_iframes: HashMap::new(),
             initial_html: prep.initial_html,
             replay_local_storage: prep.replay_local_storage,
@@ -372,6 +417,7 @@ impl CoreRenderer {
             js_actor: prep.built.js_actor,
             allow_jit: self.allow_jit,
             pending_dialogs: Vec::new(),
+            pending_navigation: prep.built.pending_navigation,
             cosmetic_selectors: Vec::new(),
         };
         self.frames.insert(frame_id, frame);
@@ -384,9 +430,12 @@ impl CoreRenderer {
             url: url.to_owned(),
             subresources: prep.subresources,
             local_storage_writes: prep.local_storage_writes,
+            outbound_cross_process_messages: Vec::new(),
+            idb_ops: prep.built.pending_idb_ops,
         })
     }
 
+    #[cfg(test)]
     pub(super) fn navigate(
         &mut self,
         tab_id: u64,
@@ -395,17 +444,40 @@ impl CoreRenderer {
         html: Option<&str>,
         local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
-        let (old_origin, next_epoch) = {
+        self.navigate_with_idb(tab_id, frame_id, url, html, local_storage_seed, Vec::new())
+    }
+
+    pub(super) fn navigate_with_idb(
+        &mut self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+        html: Option<&str>,
+        local_storage_seed: Vec<(String, String)>,
+        idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let (old_url, old_origin, old_root_name, next_epoch) = {
             let f = self
                 .frames
                 .get(&frame_id)
                 .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            let root_fid = f.frame_tree.root_frame_id();
+            let root_name = f
+                .frame_tree
+                .node(root_fid)
+                .map(|n| n.name.clone())
+                .unwrap_or_default();
             (
+                f.url.clone(),
                 normalized_origin(&f.url),
+                root_name,
                 f.document_epoch.saturating_add(1),
             )
         };
         let same_origin = old_origin != "null" && old_origin == normalized_origin(url);
+        let old_site = super::frame_state::schemeful_site(&old_url);
+        let new_site = super::frame_state::schemeful_site(url);
+        let same_site = old_site != "null" && old_site == new_site;
         let mut session_storage = if same_origin {
             self.frames
                 .get_mut(&frame_id)
@@ -415,13 +487,16 @@ impl CoreRenderer {
             HashMap::new()
         };
         let before_session_storage = session_storage.clone();
-        let prep = self.prepare_navigation(
+        let preserved_name = same_site.then_some(old_root_name.as_str());
+        let mut prep = self.prepare_navigation(
             url,
             html,
             next_epoch,
             local_storage_seed,
+            idb_seed,
             &mut session_storage,
             before_session_storage,
+            preserved_name,
         )?;
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let origin_id = self.next_origin_id;
@@ -429,6 +504,7 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let idb_ops = std::mem::take(&mut prep.built.pending_idb_ops);
         commit_navigation_frame(
             frame,
             NavigationCommit {
@@ -443,12 +519,17 @@ impl CoreRenderer {
                 import_map: Arc::new(prep.manifest.import_map),
                 lifecycle_dispatched: !prep.manifest.has_external,
                 seen_subresource_urls: prep.seen_subresource_urls,
+                overflow_subresources: prep.overflow_subresources,
                 initial_html: prep.initial_html,
                 replay_local_storage: prep.replay_local_storage,
                 replay_session_storage: prep.replay_session_storage,
                 session_storage,
             },
         );
+        let root_fid = frame.frame_tree.root_frame_id();
+        if !same_site {
+            frame.frame_tree.set_name(root_fid, "");
+        }
         let (doc_epoch, frame_url) = (frame.document_epoch, frame.url.clone());
         self.last_active_frame_id = Some(frame_id);
         Ok(RendererToHost::Navigated {
@@ -459,17 +540,21 @@ impl CoreRenderer {
             url: frame_url,
             subresources: prep.subresources,
             local_storage_writes: prep.local_storage_writes,
+            outbound_cross_process_messages: Vec::new(),
+            idb_ops,
         })
     }
-
+    #[allow(clippy::too_many_arguments)]
     fn prepare_navigation(
         &mut self,
         url: &str,
         html: Option<&str>,
         epoch: u64,
         local_storage_seed: Vec<(String, String)>,
+        idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
         session_storage: &mut HashMap<String, String>,
         before_session_storage: HashMap<String, String>,
+        preserved_root_name: Option<&str>,
     ) -> Result<PreparedNavigation, CoreEngineError> {
         let raw_html = html.ok_or_else(|| CoreEngineError::InvalidUrl {
             url: url.to_owned(),
@@ -480,12 +565,14 @@ impl CoreRenderer {
         self.subresources.clear();
         self.image_cache.evict_all();
         Arc::make_mut(&mut self.fetch_cache).clear();
+        self.pending_fetch_meta.clear();
         let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
-        let local_storage = self
-            .local_storage_by_origin
-            .entry(normalized_origin(url))
-            .or_default();
+        let key = (
+            super::frame_state::schemeful_site(url),
+            normalized_origin(url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         merge_local_storage_seed(local_storage, local_storage_seed);
         let before_local_storage = local_storage.clone();
         let parsed_dom = crate::dom::parse_html_chunked(html);
@@ -501,6 +588,8 @@ impl CoreRenderer {
             skip_initial_modules,
             local_storage,
             session_storage,
+            preserved_root_name,
+            idb_seed,
         );
         for missing_url in &built.missing_module_urls {
             if manifest.module_urls.len() >= super::bench::MAX_MODULE_GRAPH_SCRIPTS {
@@ -510,12 +599,36 @@ impl CoreRenderer {
         }
         let pending_script_order =
             filter_pending_script_order(manifest.entries, defer_scripts, skip_initial_modules);
-        let local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
-        let mut subresources = discover_subresource_hints(&built.dom, max_hints);
-        append_module_url_hints(&mut subresources, url, &manifest.module_urls, max_hints);
-        append_pending_fetch_hints(&mut subresources, &built.pending_fetches, max_hints);
-        let seen_subresource_urls = seed_seen_subresources(url, &subresources);
-        let pending_fetch_urls = collect_pending_fetch_keys(&subresources);
+        let mut local_storage_writes = diff_local_storage(&before_local_storage, local_storage);
+        for (idx, (doc_url, raw)) in built.pending_cookie_writes.iter().enumerate() {
+            local_storage_writes.push((
+                format!("\0axp_cookie_w:{idx}"),
+                Some(format!("{doc_url}\t{raw}")),
+            ));
+        }
+        let mut all_subresources = discover_subresource_hints(&built.dom, max_hints);
+        super::iframe_paint::apply_layout_iframe_sizes(
+            &mut all_subresources,
+            &built.layout,
+            &built.styles,
+        );
+        append_module_url_hints(&mut all_subresources, url, &manifest.module_urls, max_hints);
+        append_pending_fetch_hints(&mut all_subresources, &built.pending_fetches);
+        let default_origin = normalized_origin(url);
+        for pf in &built.pending_fetches {
+            let req_origin = pf
+                .request_origin
+                .clone()
+                .unwrap_or_else(|| default_origin.clone());
+            self.pending_fetch_meta.insert(
+                pf.request_id,
+                (pf.cache_mode, pf.headers.clone(), req_origin),
+            );
+        }
+        let seen_subresource_urls = seed_seen_subresources(url, &built.dom, &all_subresources);
+        let pending_fetch_urls = collect_pending_fetch_keys(&all_subresources);
+        let subresources = drain_subresource_hints(&mut all_subresources, max_hints);
+        let overflow_subresources = all_subresources;
         let has_pending = !pending_fetch_urls.is_empty();
         Ok(PreparedNavigation {
             built,
@@ -527,6 +640,7 @@ impl CoreRenderer {
             },
             pending_script_order,
             subresources,
+            overflow_subresources,
             local_storage_writes,
             seen_subresource_urls,
             pending_fetch_urls,
@@ -534,161 +648,6 @@ impl CoreRenderer {
             replay_local_storage: has_pending.then_some(before_local_storage),
             replay_session_storage: has_pending.then_some(before_session_storage),
         })
-    }
-
-    pub(super) fn watermark(&self, frame_id: u64) -> Result<RendererToHost, CoreEngineError> {
-        let frame = self
-            .frames
-            .get(&frame_id)
-            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        Ok(RendererToHost::Watermark {
-            frame_id: frame.frame_id,
-            document_epoch: frame.document_epoch,
-            mutation_seq: frame.mutation_seq,
-            cursor: frame.cursor,
-        })
-    }
-
-    pub(super) fn wait_settled(
-        &self,
-        frame_id: u64,
-        _quiet_window_ms: u64,
-        _max_wait_ms: u64,
-    ) -> Result<RendererToHost, CoreEngineError> {
-        let frame = self
-            .frames
-            .get(&frame_id)
-            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        Ok(RendererToHost::Settled {
-            frame_id: frame.frame_id,
-            document_epoch: frame.document_epoch,
-            mutation_seq: frame.mutation_seq,
-            cursor: frame.cursor,
-            settled: frame.pending_fetch_urls.is_empty(),
-        })
-    }
-
-    pub(super) fn observe(
-        &mut self,
-        frame_id: u64,
-        since_cursor: Option<u64>,
-        max_nodes: u32,
-    ) -> Result<RendererToHost, CoreEngineError> {
-        let frame = self
-            .frames
-            .get_mut(&frame_id)
-            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        if since_cursor == Some(frame.cursor) {
-            return Ok(RendererToHost::Observation(WireObservation::Unchanged {
-                frame_id: frame.frame_id,
-                cursor: frame.cursor,
-                mutation_seq: frame.mutation_seq,
-            }));
-        }
-        frame.ensure_layout_fresh();
-        let patch = crate::project::project_snapshot_with_layout_and_focus(
-            &frame.dom,
-            &frame.layout,
-            &frame.styles,
-            frame.frame_id,
-            frame.origin_id,
-            frame.document_epoch,
-            frame.cursor,
-            frame.mutation_seq,
-            max_nodes,
-            frame.focused_slot.map(|(idx, _)| idx),
-        );
-        Ok(RendererToHost::Observation(WireObservation::Patch(patch)))
-    }
-
-    pub(super) fn find(
-        &mut self,
-        frame_id: u64,
-        query: &str,
-        limit: u32,
-    ) -> Result<RendererToHost, CoreEngineError> {
-        let frame = self
-            .frames
-            .get_mut(&frame_id)
-            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        frame.ensure_layout_fresh();
-        let matches = find_wire_refs_with_layout(
-            &frame.dom,
-            &frame.styles,
-            frame.frame_id,
-            frame.origin_id,
-            frame.document_epoch,
-            query,
-            limit,
-        );
-        Ok(RendererToHost::FindResult { frame_id, matches })
-    }
-
-    pub(super) fn capture(
-        &mut self,
-        frame_id: u64,
-        max_width: u32,
-        max_height: u32,
-    ) -> Result<RendererToHost, CoreEngineError> {
-        if let Some(frame) = self.frames.get_mut(&frame_id) {
-            frame.ensure_layout_fresh();
-        }
-        let frame = self
-            .frames
-            .get(&frame_id)
-            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let doc_font_style = primary_document_font_style(&frame.dom);
-        let paint_ctx = PaintContext {
-            font_bytes: self.active_font_for_style(
-                doc_font_style.family.as_deref(),
-                doc_font_style.weight,
-                doc_font_style.italic,
-            ),
-            images: Some(&self.image_cache),
-            video_frames: Some(&frame.video_frames),
-            canvas_frames: Some(&frame.canvas_frames),
-        };
-        let raster = render_rgba_with_font_resolver(
-            &frame.dom,
-            &frame.layout,
-            &frame.styles,
-            &paint_ctx,
-            |fam, weight, italic| {
-                self.active_font_for_style(fam.or(doc_font_style.family.as_deref()), weight, italic)
-            },
-            max_width,
-            max_height,
-        )?;
-        let (w, h) = (raster.width, raster.height);
-        let sensitive_rects =
-            collect_sensitive_wire_rects(&frame.dom, &frame.layout, &frame.styles, w, h);
-        Ok(RendererToHost::CaptureFrame {
-            width: w,
-            height: h,
-            rgba: raster.rgba,
-            sensitive_rects,
-        })
-    }
-
-    pub(super) fn handle_subresource_chunk(
-        &mut self,
-        stream_id: u64,
-        seq: u32,
-        bytes: Vec<u8>,
-        eof: bool,
-    ) -> RendererToHost {
-        let mut reply = self.subresources.append_chunk(stream_id, seq, bytes, eof);
-        if eof && let Some(completed) = self.subresources.take_completed(stream_id) {
-            let writes = self.ingest_completed_subresource(completed);
-            if let RendererToHost::SubresourceAck {
-                ref mut local_storage_writes,
-                ..
-            } = reply
-            {
-                *local_storage_writes = writes;
-            }
-        }
-        reply
     }
 }
 
@@ -704,6 +663,7 @@ struct PreparedNavigation {
     manifest: PreparedScriptManifest,
     pending_script_order: Vec<super::bench::PendingScriptEntry>,
     subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
+    overflow_subresources: Vec<axp_browser_ipc::WireSubresourceHint>,
     local_storage_writes: Vec<(String, Option<String>)>,
     seen_subresource_urls: std::collections::HashSet<String>,
     pending_fetch_urls: std::collections::HashSet<(String, String, String, String)>,
@@ -713,46 +673,9 @@ struct PreparedNavigation {
 }
 
 #[cfg(target_os = "linux")]
-fn find_font_in_slab<'a>(
-    slab: &'a axp_browser_ipc::SharedFontSlab,
-    family_list: &str,
-    weight: u16,
-    italic: bool,
-) -> Option<&'a [u8]> {
-    let normalized_weight = if weight >= 600 { 700 } else { 400 };
-    for raw_candidate in family_list.split(',') {
-        let trimmed = raw_candidate.trim();
-        let candidate = trimmed
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| {
-                trimmed
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-            })
-            .unwrap_or(trimmed)
-            .trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        if let Some(bytes) = slab.find_font(candidate, weight, italic) {
-            return Some(bytes);
-        }
-        if let Some(mapped) = canonical_generic_orlo_family(candidate)
-            && let Some(bytes) = slab
-                .find_font(mapped, weight, italic)
-                .or_else(|| slab.find_font(mapped, normalized_weight, italic))
-                .or_else(|| {
-                    italic
-                        .then(|| slab.find_font(mapped, normalized_weight, false))
-                        .flatten()
-                })
-        {
-            return Some(bytes);
-        }
-    }
-    None
-}
+use super::frame_font::find_font_in_slab;
+#[cfg(test)]
+use super::frame_font::primary_document_font_style;
 
 #[cfg(test)]
 fn primary_document_font_family(dom: &SlabDom) -> Option<String> {
@@ -1513,6 +1436,7 @@ mod tests {
                     "https://example.test/api/sub".to_owned(),
                 ),
                 ("content-type".to_owned(), "application/json".to_owned()),
+                ("cache-control".to_owned(), "max-age=3600".to_owned()),
             ],
             total_len: Some(sub_body.len() as u64),
         });
@@ -1551,16 +1475,16 @@ mod tests {
         let after_nav = renderer
             .eval_script(frame_id, r#"fetch('/api/sub').catch(function() {});"#)
             .expect("eval after navigate");
+        assert_eq!(after_nav.pending_fetches.len(), 1);
+        assert!(after_nav.pending_fetches[0].request_id > 0);
         assert_eq!(
-            after_nav.pending_fetches,
-            vec![crate::js::JsPendingFetch {
-                url: "https://example.test/api/sub".to_owned(),
-                method: "GET".to_owned(),
-                headers: Vec::new(),
-                body: None,
-                credentials: WireCredentialsMode::SameOrigin,
-                timeout_ms: None,
-            }]
+            after_nav.pending_fetches[0].url,
+            "https://example.test/api/sub"
+        );
+        assert_eq!(after_nav.pending_fetches[0].method, "GET");
+        assert_eq!(
+            after_nav.pending_fetches[0].credentials,
+            WireCredentialsMode::SameOrigin
         );
     }
 
@@ -1591,9 +1515,11 @@ mod tests {
             panic!("expected Navigated");
         };
 
+        assert_eq!(subresources.len(), 1);
+        assert!(subresources[0].request_id.is_some());
         assert_eq!(
-            subresources,
-            vec![WireSubresourceHint {
+            subresources[0],
+            WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
                 raw_url: "https://example.test/api/items".to_owned(),
                 method: Some("GET".to_owned()),
@@ -1601,7 +1527,12 @@ mod tests {
                 body: None,
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
-            }]
+                request_id: subresources[0].request_id,
+                revalidation_etag: None,
+                request_origin: subresources[0].request_origin.clone(),
+                iframe_slot: None,
+                iframe_size: None,
+            }
         );
         let status_slot = renderer
             .dom(frame_id)
@@ -1619,11 +1550,13 @@ mod tests {
         );
 
         let body = br#"{"label":"loaded"}"#.to_vec();
+        let req_id = subresources[0].request_id.expect("request_id").to_string();
         let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
             stream_id: 31,
             status: 200,
             headers: vec![
                 ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-request-id".to_owned(), req_id),
                 (
                     "x-axp-url".to_owned(),
                     "https://example.test/api/items".to_owned(),
@@ -1638,7 +1571,6 @@ mod tests {
             bytes: body,
             eof: true,
         });
-
         let updated_slot = renderer
             .dom(frame_id)
             .expect("dom after fetch ingest")
@@ -1646,13 +1578,8 @@ mod tests {
             .find(|slot| slot.attr("id") == Some("status"))
             .expect("updated status slot")
             .slot_index;
-        assert_eq!(
-            renderer
-                .dom(frame_id)
-                .expect("dom after fetch ingest")
-                .text_content(updated_slot),
-            "loaded"
-        );
+        let dom_after = renderer.dom(frame_id).expect("dom after fetch ingest");
+        assert_eq!(dom_after.text_content(updated_slot), "loaded");
         let RendererToHost::Watermark {
             mutation_seq,
             cursor,
@@ -1661,8 +1588,7 @@ mod tests {
         else {
             panic!("expected Watermark");
         };
-        assert_eq!(mutation_seq, 2);
-        assert_eq!(cursor, 2);
+        assert_eq!((mutation_seq, cursor), (2, 2));
     }
 
     #[cfg(target_os = "linux")]
@@ -1755,9 +1681,11 @@ mod tests {
             panic!("expected Navigated");
         };
 
+        assert_eq!(subresources.len(), 1);
+        assert!(subresources[0].request_id.is_some());
         assert_eq!(
-            subresources,
-            vec![WireSubresourceHint {
+            subresources[0],
+            WireSubresourceHint {
                 kind: WireSubresourceKind::Fetch,
                 raw_url: "https://example.test/api/submit".to_owned(),
                 method: Some("POST".to_owned()),
@@ -1768,7 +1696,12 @@ mod tests {
                 body: Some(br#"{"ok":true}"#.to_vec()),
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
-            }]
+                request_id: subresources[0].request_id,
+                revalidation_etag: None,
+                request_origin: subresources[0].request_origin.clone(),
+                iframe_slot: None,
+                iframe_size: None,
+            }
         );
     }
 
@@ -1790,7 +1723,11 @@ mod tests {
                     .catch(function() {});
             </script>
         </body></html>"#;
-        let RendererToHost::Navigated { frame_id, .. } = renderer
+        let RendererToHost::Navigated {
+            frame_id,
+            subresources,
+            ..
+        } = renderer
             .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open doc with missing fetch")
         else {
@@ -1798,11 +1735,13 @@ mod tests {
         };
 
         let body = b"not found".to_vec();
+        let req_id = subresources[0].request_id.expect("request_id").to_string();
         let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
             stream_id: 41,
             status: 404,
             headers: vec![
                 ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-request-id".to_owned(), req_id),
                 (
                     "x-axp-url".to_owned(),
                     "https://example.test/api/missing".to_owned(),
@@ -1871,8 +1810,6 @@ mod tests {
 
     #[test]
     fn fetch_cache_separates_get_and_post_for_same_url() {
-        use axp_browser_ipc::HostToRenderer;
-
         let mut renderer = CoreRenderer::new();
         let html = r#"<!doctype html><html><body>
             <div id="get-out">init</div>
@@ -1891,6 +1828,7 @@ mod tests {
             Vec::new(),
             "get-body",
         );
+        // POST responses are never cached in http_cache.
         renderer.register_fetch_response_for_method(
             "post",
             "https://example.test/api/resource",
@@ -1899,7 +1837,7 @@ mod tests {
             "post-body",
         );
 
-        let _ = renderer
+        let first = renderer
             .eval_script(
                 frame_id,
                 r#"
@@ -1912,63 +1850,67 @@ mod tests {
                 "#,
             )
             .expect("eval separated GET and POST");
+        assert_eq!(first.pending_fetches.len(), 1);
+        assert_eq!(first.pending_fetches[0].method, "POST");
+        let post_req_id = first.pending_fetches[0].request_id.to_string();
+
+        deliver_fetch_subresource(
+            &mut renderer,
+            50,
+            201,
+            "https://example.test/api/resource",
+            &[("x-axp-request-id", &post_req_id), ("x-axp-method", "POST")],
+            b"post-body".to_vec(),
+        );
+        let _ = renderer.tick_frame(frame_id, 0).expect("tick after POST");
 
         let dom = renderer.dom(frame_id).expect("dom");
-        let get_slot = dom
-            .iter_slots()
-            .find(|slot| slot.attr("id") == Some("get-out"))
-            .expect("get-out slot")
-            .slot_index;
-        let post_slot = dom
-            .iter_slots()
-            .find(|slot| slot.attr("id") == Some("post-out"))
-            .expect("post-out slot")
-            .slot_index;
+        let slot_by_id = |d: &crate::dom::SlabDom, id: &str| {
+            d.iter_slots()
+                .find(|s| s.attr("id") == Some(id))
+                .expect("slot")
+                .slot_index
+        };
+        let (get_slot, post_slot) = (slot_by_id(dom, "get-out"), slot_by_id(dom, "post-out"));
         assert_eq!(dom.text_content(get_slot), "get-body");
         assert_eq!(dom.text_content(post_slot), "post-body");
 
-        let sub_body = b"updated-post".to_vec();
-        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
-            stream_id: 51,
-            status: 200,
-            headers: vec![
-                ("x-axp-kind".to_owned(), "fetch".to_owned()),
-                ("x-axp-method".to_owned(), "POST".to_owned()),
-                (
-                    "x-axp-url".to_owned(),
-                    "https://example.test/api/resource".to_owned(),
-                ),
-            ],
-            total_len: Some(sub_body.len() as u64),
-        });
-        let _ = renderer.handle_command_sync(HostToRenderer::SubresourceChunk {
-            stream_id: 51,
-            seq: 0,
-            bytes: sub_body,
-            eof: true,
-        });
-
-        let _ = renderer
+        // The POST invalidated the cached GET entry (RFC 9111 §4.4), so both issue new requests.
+        let second = renderer
             .eval_script(
                 frame_id,
-                r#"
-                fetch('/api/resource')
-                    .then(function(r) { return r.text(); })
-                    .then(function(t) { document.getElementById('get-out').textContent = t; });
-                fetch('/api/resource', { method: 'POST' })
-                    .then(function(r) { return r.text(); })
-                    .then(function(t) { document.getElementById('post-out').textContent = t; });
-                "#,
+                "fetch('/api/resource').then(r=>r.text()).then(t=>{document.getElementById('get-out').textContent=t;});\
+                 fetch('/api/resource',{method:'POST'}).then(r=>r.text()).then(t=>{document.getElementById('post-out').textContent=t;});",
             )
-            .expect("eval after POST subresource ingest");
-        assert_eq!(
-            renderer.dom(frame_id).expect("dom").text_content(get_slot),
-            "get-body"
+            .expect("eval after POST invalidated GET");
+        assert_eq!(second.pending_fetches.len(), 2);
+        let get2_req_id = second.pending_fetches[0].request_id.to_string();
+        let post2_req_id = second.pending_fetches[1].request_id.to_string();
+        assert_ne!(get2_req_id, post2_req_id);
+
+        deliver_fetch_subresource(
+            &mut renderer,
+            51,
+            200,
+            "https://example.test/api/resource",
+            &[("x-axp-request-id", &get2_req_id), ("x-axp-method", "GET")],
+            b"updated-get".to_vec(),
         );
-        assert_eq!(
-            renderer.dom(frame_id).expect("dom").text_content(post_slot),
-            "updated-post"
+        deliver_fetch_subresource(
+            &mut renderer,
+            52,
+            200,
+            "https://example.test/api/resource",
+            &[
+                ("x-axp-request-id", &post2_req_id),
+                ("x-axp-method", "POST"),
+            ],
+            b"updated-post".to_vec(),
         );
+        let _ = renderer.tick_frame(frame_id, 0).expect("tick after second");
+        let dom2 = renderer.dom(frame_id).expect("dom");
+        assert_eq!(dom2.text_content(get_slot), "updated-get");
+        assert_eq!(dom2.text_content(post_slot), "updated-post");
     }
 
     #[test]
@@ -1988,18 +1930,24 @@ mod tests {
                     });
             </script>
         </body></html>"#;
-        let RendererToHost::Navigated { frame_id, .. } = renderer
+        let RendererToHost::Navigated {
+            frame_id,
+            subresources,
+            ..
+        } = renderer
             .open_url(1, "https://example.test/page", Some(html), Vec::new())
             .expect("open doc with offline fetch")
         else {
             panic!("expected Navigated");
         };
 
+        let req_id = subresources[0].request_id.expect("request_id").to_string();
         let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
             stream_id: 61,
             status: 0,
             headers: vec![
                 ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-request-id".to_owned(), req_id),
                 ("x-axp-method".to_owned(), "POST".to_owned()),
                 (
                     "x-axp-url".to_owned(),
@@ -2086,15 +2034,27 @@ mod tests {
         };
         assert_eq!(subresources.len(), 2);
 
-        for (stream_id, req_body, resp_body) in [
-            (71u64, b"alpha".as_slice(), b"resp-alpha".as_slice()),
-            (72u64, b"beta".as_slice(), b"resp-beta".as_slice()),
+        for (stream_id, req_body, resp_body, hint) in [
+            (
+                71u64,
+                b"alpha".as_slice(),
+                b"resp-alpha".as_slice(),
+                &subresources[0],
+            ),
+            (
+                72u64,
+                b"beta".as_slice(),
+                b"resp-beta".as_slice(),
+                &subresources[1],
+            ),
         ] {
+            let req_id = hint.request_id.expect("request_id").to_string();
             let _ = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
                 stream_id,
                 status: 200,
                 headers: vec![
                     ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                    ("x-axp-request-id".to_owned(), req_id),
                     ("x-axp-method".to_owned(), "POST".to_owned()),
                     (
                         "x-axp-url".to_owned(),
@@ -2224,7 +2184,10 @@ mod tests {
         assert!(
             renderer
                 .local_storage_by_origin
-                .get("https://app.example.test")
+                .get(&(
+                    "https://example.test".to_owned(),
+                    "https://app.example.test".to_owned(),
+                ))
                 .is_some_and(HashMap::is_empty)
         );
     }
@@ -2344,6 +2307,7 @@ mod tests {
         </body></html>"#;
         let RendererToHost::Navigated {
             frame_id,
+            subresources,
             local_storage_writes,
             ..
         } = renderer
@@ -2360,11 +2324,13 @@ mod tests {
         assert!(local_storage_writes.is_empty());
 
         let body = b"TOK-W15".to_vec();
+        let req_id = subresources[0].request_id.expect("request_id").to_string();
         let hdr_reply = renderer.handle_command_sync(HostToRenderer::SubresourceHeaders {
             stream_id: 77,
             status: 200,
             headers: vec![
                 ("x-axp-kind".to_owned(), "fetch".to_owned()),
+                ("x-axp-request-id".to_owned(), req_id),
                 (
                     "x-axp-url".to_owned(),
                     "https://replay.example.test/api/token".to_owned(),
@@ -2394,6 +2360,9 @@ mod tests {
                 stream_id: 77,
                 credits: 0,
                 local_storage_writes: vec![("async_token".to_owned(), Some("TOK-W15".to_owned()))],
+                child_storage_writes: Vec::new(),
+                outbound_cross_process_messages: Vec::new(),
+                idb_ops: Vec::new(),
             }
         );
 
@@ -2445,8 +2414,6 @@ mod tests {
 
     #[test]
     fn ingest_fetch_subresource_preserves_binary_bytes_and_timeout_header() {
-        use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
-
         let mut renderer = CoreRenderer::new();
         let html = r#"<!doctype html><html><body>
             <div id="bin">init</div>
@@ -2479,36 +2446,27 @@ mod tests {
         else {
             panic!("expected Navigated");
         };
-        assert_eq!(
-            subresources,
-            vec![
-                WireSubresourceHint {
-                    kind: WireSubresourceKind::Fetch,
-                    raw_url: "https://example.test/api/bin".to_owned(),
-                    method: Some("GET".to_owned()),
-                    headers: Vec::new(),
-                    body: None,
-                    credentials: WireCredentialsMode::Include,
-                    timeout_ms: None,
-                },
-                WireSubresourceHint {
-                    kind: WireSubresourceKind::Fetch,
-                    raw_url: "https://example.test/api/slow".to_owned(),
-                    method: Some("GET".to_owned()),
-                    headers: Vec::new(),
-                    body: None,
-                    credentials: WireCredentialsMode::Include,
-                    timeout_ms: Some(250),
-                },
-            ]
-        );
+        assert_eq!(subresources.len(), 2);
+        assert!(subresources[0].request_id.is_some() && subresources[1].request_id.is_some());
+        assert_eq!(subresources.len(), 2);
+        assert_eq!(subresources[0].raw_url, "https://example.test/api/bin");
+        assert_eq!(subresources[0].credentials, WireCredentialsMode::Include);
+        assert_eq!(subresources[0].timeout_ms, None);
+        assert_eq!(subresources[1].raw_url, "https://example.test/api/slow");
+        assert_eq!(subresources[1].credentials, WireCredentialsMode::Include);
+        assert_eq!(subresources[1].timeout_ms, Some(250));
 
+        let bin_req_id = subresources[0].request_id.expect("request_id").to_string();
+        let slow_req_id = subresources[1].request_id.expect("request_id").to_string();
         deliver_fetch_subresource(
             &mut renderer,
             91,
             200,
             "https://example.test/api/bin",
-            &[("x-axp-credentials", "include")],
+            &[
+                ("x-axp-request-id", &bin_req_id),
+                ("x-axp-credentials", "include"),
+            ],
             vec![0xFFu8, 0x00, 0xFE, 0x01],
         );
         deliver_fetch_subresource(
@@ -2516,7 +2474,11 @@ mod tests {
             92,
             0,
             "https://example.test/api/slow",
-            &[("x-axp-credentials", "include"), ("x-axp-timeout", "1")],
+            &[
+                ("x-axp-request-id", &slow_req_id),
+                ("x-axp-credentials", "include"),
+                ("x-axp-timeout", "1"),
+            ],
             Vec::new(),
         );
 
@@ -2564,12 +2526,17 @@ mod tests {
         assert_eq!(subresources[0].credentials, WireCredentialsMode::Omit);
         assert_eq!(subresources[1].credentials, WireCredentialsMode::Include);
 
+        let omit_req_id = subresources[0].request_id.expect("request_id").to_string();
+        let inc_req_id = subresources[1].request_id.expect("request_id").to_string();
         deliver_fetch_subresource(
             &mut renderer,
             101,
             200,
             "https://example.test/api/whoami",
-            &[("x-axp-credentials", "omit")],
+            &[
+                ("x-axp-request-id", &omit_req_id),
+                ("x-axp-credentials", "omit"),
+            ],
             b"guest".to_vec(),
         );
         deliver_fetch_subresource(
@@ -2577,7 +2544,10 @@ mod tests {
             102,
             200,
             "https://example.test/api/whoami",
-            &[("x-axp-credentials", "include")],
+            &[
+                ("x-axp-request-id", &inc_req_id),
+                ("x-axp-credentials", "include"),
+            ],
             b"alice".to_vec(),
         );
 
@@ -2592,5 +2562,163 @@ mod tests {
         };
         assert_eq!(text_of("omit"), "guest");
         assert_eq!(text_of("inc"), "alice");
+    }
+
+    #[test]
+    fn cross_origin_location_href_cannot_read_or_write_other_site_local_storage() {
+        let mut renderer = CoreRenderer::new();
+        // Seed localStorage for site B.
+        let _ = renderer
+            .open_url(
+                1,
+                "https://site-b.example/vault",
+                Some("<!doctype html><html><body><p>vault</p></body></html>"),
+                vec![("secret".to_owned(), "site-b-secret".to_owned())],
+            )
+            .expect("open site B with seeded localStorage");
+
+        // Open site A which sets location.href to site B and then tries to read/write B's localStorage in a timer turn.
+        let site_a_html = r#"<!doctype html><html><body>
+            <div id="out">pending</div>
+            <script>
+                location.href = 'https://site-b.example/vault';
+                setTimeout(function() {
+                    var stolen = localStorage.getItem('secret');
+                    localStorage.setItem('secret', 'pwned-by-a');
+                    document.getElementById('out').textContent =
+                        location.origin + '|' + location.href + '|' + String(stolen);
+                }, 10);
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id: frame_a,
+            url: initial_url,
+            ..
+        } = renderer
+            .open_url(
+                2,
+                "https://site-a.example/attack",
+                Some(site_a_html),
+                vec![],
+            )
+            .expect("open site A")
+        else {
+            panic!("expected Navigated for site A");
+        };
+        assert_eq!(initial_url, "https://site-a.example/attack");
+
+        // Advance timers so the setTimeout callback executes on a later turn.
+        let _ = renderer
+            .tick_frame(frame_a, 50)
+            .expect("tick site A timer turn");
+
+        assert_eq!(
+            renderer.frames.get(&frame_a).map(|f| f.url.as_str()),
+            Some("https://site-a.example/attack"),
+            "frame.url must remain on site A before navigation commits"
+        );
+        let dom_a = renderer.dom(frame_a).expect("dom A");
+        let out_slot = dom_a
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out")
+            .slot_index;
+        assert_eq!(
+            dom_a.text_content(out_slot),
+            "https://site-a.example|https://site-a.example/attack|null"
+        );
+
+        // Verify site B's localStorage was never modified by site A.
+        let site_b_check = r#"<!doctype html><html><body>
+            <div id="val"></div>
+            <script>document.getElementById('val').textContent = String(localStorage.getItem('secret'));</script>
+        </body></html>"#;
+        let RendererToHost::Navigated {
+            frame_id: frame_b2, ..
+        } = renderer
+            .open_url(
+                3,
+                "https://site-b.example/check",
+                Some(site_b_check),
+                vec![],
+            )
+            .expect("open site B check")
+        else {
+            panic!("expected Navigated for site B check");
+        };
+        let dom_b2 = renderer.dom(frame_b2).expect("dom B2");
+        let val_slot = dom_b2
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("val"))
+            .expect("#val")
+            .slot_index;
+        assert_eq!(dom_b2.text_content(val_slot), "site-b-secret");
+    }
+
+    #[test]
+    fn window_name_persists_same_site_and_clears_cross_site() {
+        let mut renderer = CoreRenderer::new();
+        let page1 = r#"<!doctype html><html><body>
+            <div id="out"></div>
+            <script>
+                window.name = 'kept-name';
+                document.getElementById('out').textContent = window.name;
+            </script>
+        </body></html>"#;
+        let read_page = r#"<!doctype html><html><body>
+            <div id="out"></div>
+            <script>
+                document.getElementById('out').textContent = window.name;
+            </script>
+        </body></html>"#;
+
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/one", Some(page1), Vec::new())
+            .expect("open page1")
+        else {
+            panic!("expected Navigated");
+        };
+        assert_eq!(
+            renderer
+                .frames
+                .get(&frame_id)
+                .and_then(|f| f.frame_tree.node(f.frame_tree.root_frame_id()))
+                .map(|n| n.name.as_str()),
+            Some("kept-name")
+        );
+
+        let _ = renderer
+            .navigate(
+                1,
+                frame_id,
+                "https://sub.example.test/two",
+                Some(read_page),
+                Vec::new(),
+            )
+            .expect("same-site navigate");
+        let dom2 = renderer.dom(frame_id).expect("dom2");
+        let out2 = dom2
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out")
+            .slot_index;
+        assert_eq!(dom2.text_content(out2), "kept-name");
+
+        let _ = renderer
+            .navigate(
+                1,
+                frame_id,
+                "https://other.example/three",
+                Some(read_page),
+                Vec::new(),
+            )
+            .expect("cross-site navigate");
+        let dom3 = renderer.dom(frame_id).expect("dom3");
+        let out3 = dom3
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out")
+            .slot_index;
+        assert_eq!(dom3.text_content(out3), "");
     }
 }

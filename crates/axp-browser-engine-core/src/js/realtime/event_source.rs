@@ -10,10 +10,13 @@ use crate::js::ecmar_rt::{
     set_prop, throw_dom_exception,
 };
 
+use crate::js::iframe_lifecycle::active_doc_id;
+use crate::js::web_apis::{TimerEntry, push_host_timer};
+
 use super::queue::{
     MAX_REALTIME_SESSIONS, RealtimeCommand, SimpleListener, attach_event_target_methods,
-    fire_event, lookup_handle, make_basic_event, make_message_event, origin_of, queue_mut,
-    remove_handle, validate_url,
+    deliver_error, fire_event, lookup_handle, make_basic_event, make_message_event, origin_of,
+    queue_mut, remove_handle, validate_url,
 };
 
 pub(super) const ES_CONNECTING: i32 = 0;
@@ -22,6 +25,7 @@ pub(super) const ES_CLOSED: i32 = 2;
 
 pub(super) struct EventSourceData {
     id: u64,
+    pub(super) doc_id: Option<u32>,
     url: String,
     with_credentials: bool,
     ready_state: i32,
@@ -115,8 +119,10 @@ pub(super) fn event_source_ctor(
         }
         q.alloc_id()
     };
+    let doc_id = active_doc_id(vm);
     let data = EventSourceData {
         id,
+        doc_id,
         url: url.clone(),
         with_credentials,
         ready_state: ES_CONNECTING,
@@ -174,7 +180,39 @@ pub(super) fn event_source_ctor(
         url,
         with_credentials,
     })?;
+    schedule_es_connect_fallback(vm, id, doc_id)?;
     Ok(JsValue::from_handle(obj))
+}
+
+fn schedule_es_connect_fallback(vm: &mut Vm, id: u64, doc_id: Option<u32>) -> EcmaResult<()> {
+    if let Ok((timer_id, max_timers)) = crate::js::dom_bridge::with_bridge(vm, |state| {
+        let next = state.next_timer_id;
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (next, state.limits.max_timers)
+    }) {
+        let cb = vm.alloc_host_fn(Box::new(move |vm, _args| {
+            let still_connecting = lookup_handle(vm, id, false)
+                .and_then(|h| vm.host_data::<EventSourceData>(h))
+                .is_some_and(|d| d.ready_state == ES_CONNECTING);
+            if still_connecting {
+                let _ = deliver_error(vm, id, false, "EventSource connection failed".to_owned());
+            }
+            Ok(js_undef())
+        }))?;
+        let _ = push_host_timer(
+            vm,
+            TimerEntry {
+                id: timer_id,
+                delay_ms: 50,
+                interval_ms: None,
+                nesting_level: 0,
+                doc_id,
+                callback: cb,
+            },
+            max_timers,
+        );
+    }
+    Ok(())
 }
 
 fn es_close(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

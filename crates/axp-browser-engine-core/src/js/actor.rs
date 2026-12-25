@@ -14,11 +14,12 @@ thread_local! {
     static LOCAL_REALMS: RefCell<HashMap<u64, FrameJsRealm>> = RefCell::new(HashMap::new());
 }
 
-use super::actor_ops::execute_command_on_realm;
+use super::actor_ops::{execute_command_on_realm, run_actor_loop};
 use crate::dom::SlabDom;
+use crate::engine::EngineFrameTree;
 use crate::error::CoreEngineError;
-use crate::js::backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode};
-use crate::js::dom_bridge::FetchCacheKey;
+use crate::js::backend::{FarblingSeed, JsLimits, JsRunOutcome, RafMode};
+use crate::js::dom_bridge::FetchCacheMap;
 use crate::js::iframe::ChildFrameDoc;
 use crate::js::modules::{ImportMap, ModuleFetchResponse};
 use crate::js::realm::FrameJsRealm;
@@ -31,6 +32,7 @@ pub(crate) struct TurnState {
     pub(crate) local_storage: HashMap<String, String>,
     pub(crate) session_storage: HashMap<String, String>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(crate) frame_tree: EngineFrameTree,
 }
 
 pub(super) struct TurnReply {
@@ -39,6 +41,7 @@ pub(super) struct TurnReply {
     pub(super) eval_value: Option<String>,
     pub(super) pending_timers: u32,
     pub(super) pending_raf: u32,
+    pub(super) next_due_ms: Option<u64>,
     pub(super) clicked: bool,
     pub(super) error: Option<CoreEngineError>,
 }
@@ -50,7 +53,7 @@ pub(super) enum RealmCommand {
         base_url: Option<String>,
         max_timer_delay_ms: Option<u64>,
         skip_modules: bool,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
@@ -60,11 +63,12 @@ pub(super) enum RealmCommand {
         script: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         import_map: Arc<ImportMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
+        drain_timers: bool,
     },
     EvalModuleGraph {
         state: TurnState,
@@ -72,7 +76,7 @@ pub(super) enum RealmCommand {
         source: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         import_map: Arc<ImportMap>,
         raf_mode: RafMode,
@@ -82,7 +86,7 @@ pub(super) enum RealmCommand {
         state: TurnState,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
@@ -95,18 +99,59 @@ pub(super) enum RealmCommand {
         module_entries: Vec<(String, String)>,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         import_map: Arc<ImportMap>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    },
+    DeliverRemoteMessage {
+        state: TurnState,
+        target_frame_id: u64,
+        source_frame_id: u64,
+        source_origin: String,
+        target_origin: String,
+        payload: crate::js::web_std::SerializedValue,
+        port_ids: Vec<u64>,
+        port_peers: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    },
+    DeliverPortMessage {
+        state: TurnState,
+        port_id: u64,
+        payload: crate::js::web_std::SerializedValue,
+        transferred_port_ids: Vec<u64>,
+        transferred_port_peers: Vec<u64>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    },
+    FireIframeOnload {
+        state: TurnState,
+        iframe_slot: u32,
+        generation: u32,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
     TickFrame {
         state: TurnState,
         advance_ms: u64,
+        run_raf: bool,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
@@ -116,7 +161,7 @@ pub(super) enum RealmCommand {
         selector: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
@@ -131,7 +176,7 @@ pub(super) enum RealmCommand {
         key: Option<String>,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
@@ -146,14 +191,31 @@ pub(super) enum RealmCommand {
         request_id: u64,
         result: axp_browser_ipc::WireGeolocationResult,
     },
+    SetIdbSeed {
+        seeds: Vec<axp_browser_ipc::WireIdbDbSeed>,
+    },
+    QueueRealtimeEvents {
+        events: Vec<axp_browser_ipc::WireRealtimeEvent>,
+    },
+    BeginStreamingFetch {
+        request_id: u64,
+        status: u16,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    PushStreamingFetchChunk {
+        request_id: u64,
+        bytes: Vec<u8>,
+        eof: bool,
+    },
     ResetEpoch {
         new_epoch: u64,
     },
 }
 
-struct WorkerMessage {
-    cmd: RealmCommand,
-    reply: mpsc::SyncSender<TurnReply>,
+pub(super) struct WorkerMessage {
+    pub(super) cmd: RealmCommand,
+    pub(super) reply: mpsc::SyncSender<TurnReply>,
 }
 
 impl RealmCommand {
@@ -164,12 +226,19 @@ impl RealmCommand {
             | Self::EvalModuleGraph { state, .. }
             | Self::DispatchLifecycle { state, .. }
             | Self::RunChildIframe { state, .. }
+            | Self::DeliverRemoteMessage { state, .. }
+            | Self::DeliverPortMessage { state, .. }
+            | Self::FireIframeOnload { state, .. }
             | Self::TickFrame { state, .. }
             | Self::ClickSelector { state, .. }
             | Self::DispatchDomEvent { state, .. } => Some(state),
             Self::RecordUserActivation { .. }
             | Self::SetAutoplayOverride { .. }
             | Self::ResolveGeolocation { .. }
+            | Self::SetIdbSeed { .. }
+            | Self::QueueRealtimeEvents { .. }
+            | Self::BeginStreamingFetch { .. }
+            | Self::PushStreamingFetchChunk { .. }
             | Self::ResetEpoch { .. } => None,
         }
     }
@@ -181,6 +250,7 @@ pub(super) fn empty_turn_state() -> TurnState {
         local_storage: HashMap::new(),
         session_storage: HashMap::new(),
         child_frames: HashMap::new(),
+        frame_tree: EngineFrameTree::default(),
     }
 }
 
@@ -280,6 +350,7 @@ impl JsRealmActor {
                     eval_value: None,
                     pending_timers: 0,
                     pending_raf: 0,
+                    next_due_ms: None,
                     clicked: false,
                     error: Some(CoreEngineError::Script(
                         "thread-local JS realm already borrowed".to_owned(),
@@ -295,7 +366,7 @@ impl JsRealmActor {
         reply
     }
 
-    fn send_or_run(&mut self, cmd: RealmCommand) -> TurnReply {
+    pub(super) fn send_or_run(&mut self, cmd: RealmCommand) -> TurnReply {
         if self.ensure_spawned().is_none() {
             return self.execute_local(cmd);
         }
@@ -316,6 +387,7 @@ impl JsRealmActor {
                 eval_value: None,
                 pending_timers: 0,
                 pending_raf: 0,
+                next_due_ms: None,
                 clicked: false,
                 error: Some(CoreEngineError::Script(
                     "JS realm actor thread stopped unexpectedly".to_owned(),
@@ -332,6 +404,7 @@ impl JsRealmActor {
                     eval_value: None,
                     pending_timers: 0,
                     pending_raf: 0,
+                    next_due_ms: None,
                     clicked: false,
                     error: Some(CoreEngineError::Script(
                         "JS realm actor disconnected before replying".to_owned(),
@@ -350,7 +423,7 @@ impl JsRealmActor {
         base_url: Option<String>,
         max_timer_delay_ms: Option<u64>,
         skip_modules: bool,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
@@ -377,7 +450,7 @@ impl JsRealmActor {
         script: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         import_map: Arc<ImportMap>,
         raf_mode: RafMode,
@@ -393,6 +466,7 @@ impl JsRealmActor {
             import_map,
             raf_mode,
             farbling_seed,
+            drain_timers: false,
         });
         let result = match reply.error {
             Some(err) => Err(err),
@@ -409,7 +483,7 @@ impl JsRealmActor {
         script: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         import_map: Arc<ImportMap>,
         raf_mode: RafMode,
@@ -425,6 +499,7 @@ impl JsRealmActor {
             import_map,
             raf_mode,
             farbling_seed,
+            drain_timers: true,
         });
         let result = match reply.error {
             Some(err) => Err(err),
@@ -446,7 +521,7 @@ impl JsRealmActor {
         key: Option<String>,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, Result<JsRunOutcome, CoreEngineError>) {
@@ -483,7 +558,7 @@ impl JsRealmActor {
         source: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         import_map: Arc<ImportMap>,
         raf_mode: RafMode,
@@ -511,7 +586,7 @@ impl JsRealmActor {
         state: TurnState,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
@@ -540,7 +615,7 @@ impl JsRealmActor {
         module_entries: Vec<(String, String)>,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         import_map: Arc<ImportMap>,
         raf_mode: RafMode,
@@ -563,15 +638,16 @@ impl JsRealmActor {
         (reply.state, reply.outcome, reply.error)
     }
 
-    /// Advance due timers by `advance_ms` and fire one `requestAnimationFrame` wave.
+    /// Advance due timers by `advance_ms` and optionally fire one `requestAnimationFrame` wave.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick_frame(
         &mut self,
         state: TurnState,
         advance_ms: u64,
+        run_raf: bool,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
@@ -579,6 +655,7 @@ impl JsRealmActor {
         let reply = self.send_or_run(RealmCommand::TickFrame {
             state,
             advance_ms,
+            run_raf,
             limits,
             base_url,
             fetch_cache,
@@ -592,6 +669,7 @@ impl JsRealmActor {
                 outcome: reply.outcome,
                 pending_timers: reply.pending_timers,
                 pending_raf: reply.pending_raf,
+                next_due_ms: reply.next_due_ms,
             },
             reply.error,
         )
@@ -605,7 +683,7 @@ impl JsRealmActor {
         selector: String,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: Arc<HashMap<FetchCacheKey, JsFetchResponse>>,
+        fetch_cache: Arc<FetchCacheMap>,
         module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
@@ -643,13 +721,17 @@ impl JsRealmActor {
         let _ = self.send_or_run(RealmCommand::SetAutoplayOverride { origin, decision });
     }
 
+    pub(super) fn has_realm(&self) -> bool {
+        self.use_thread_local || self.tx.is_some()
+    }
+
     /// Resolve a pending geolocation callback in the realm with a host IPC result.
     pub(crate) fn resolve_geolocation(
         &mut self,
         request_id: u64,
         result: axp_browser_ipc::WireGeolocationResult,
     ) {
-        if !self.use_thread_local && self.tx.is_none() {
+        if !self.has_realm() {
             return;
         }
         let _ = self.send_or_run(RealmCommand::ResolveGeolocation { request_id, result });
@@ -679,24 +761,5 @@ impl JsRealmActor {
                 let _ = reply_rx.recv();
             }
         }
-    }
-}
-
-pub(super) fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".to_owned()
-    }
-}
-
-fn run_actor_loop(initial_epoch: u64, rx: mpsc::Receiver<WorkerMessage>) {
-    let mut epoch = initial_epoch;
-    let mut realm = FrameJsRealm::new(epoch);
-    while let Ok(msg) = rx.recv() {
-        let reply = execute_command_on_realm(&mut realm, &mut epoch, msg.cmd);
-        let _ = msg.reply.send(reply);
     }
 }

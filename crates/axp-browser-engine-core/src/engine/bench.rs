@@ -2,7 +2,7 @@
 //! event-loop ticking, CSS-selector clicking, and text querying for [`CoreRenderer`].
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axp_browser_ipc::{
@@ -10,219 +10,25 @@ use axp_browser_ipc::{
     WireSubresourceKind,
 };
 
-use crate::css::selector_list_matches;
-use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::js::parse_selector_cached;
 use crate::js::{
-    ImportMap, JsLimits, JsRealmActor, TurnState, parse_dynamic_module_imports,
-    parse_static_module_imports,
+    JsLimits, JsRealmActor, parse_dynamic_module_imports, parse_static_module_imports,
 };
-
-/// Maximum total external module scripts queued while expanding an ES module graph.
-pub(super) const MAX_MODULE_GRAPH_SCRIPTS: usize = 256;
 
 use super::bench_subresources::{
-    append_missing_module_hints, discover_dynamic_dom_subresources, is_modulepreload_rel,
-    push_inline_data_script,
+    discover_dynamic_dom_subresources, find_selector_text, record_turn_subresource_hints,
+    restore_turn_state, take_turn_state,
 };
 use super::frame_state::{
-    FetchCacheMap, FrameState, append_pending_fetch_hints, apply_turn_side_effects,
-    diff_local_storage, normalized_origin,
+    FetchCacheMap, FrameState, apply_turn_side_effects, diff_local_storage, normalized_origin,
 };
 use super::renderer::CoreRenderer;
+pub(super) use super::script_manifest::{
+    MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, collect_inline_module_deps,
+    collect_ordered_scripts,
+};
 use super::subresource_ingest::resolve_url_against_base;
-
-/// Classification of a `<script>` element for spec-ordered execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PendingScriptEntry {
-    /// Inline `<script type="importmap">` JSON payload.
-    ImportMap(String),
-    /// Inline classic JavaScript `<script>`.
-    InlineClassic(String),
-    /// External classic `<script src="...">` without `defer`.
-    ExternalClassic {
-        raw_url: String,
-        resolved_url: String,
-    },
-    /// External classic `<script src="..." defer>`.
-    ExternalDefer {
-        raw_url: String,
-        resolved_url: String,
-    },
-    /// Inline `<script type="module">`.
-    InlineModule(String),
-    /// External `<script type="module" src="...">`.
-    ExternalModule {
-        raw_url: String,
-        resolved_url: String,
-    },
-}
-
-/// Ordered script manifest discovered while parsing a document.
-#[derive(Debug, Default)]
-pub(super) struct ScriptManifest {
-    pub(super) entries: Vec<PendingScriptEntry>,
-    pub(super) external_urls: HashSet<String>,
-    pub(super) module_urls: HashSet<String>,
-    pub(super) import_map: ImportMap,
-    pub(super) has_external: bool,
-    pub(super) has_module_deps: bool,
-}
-
-fn collect_modulepreload_link(
-    manifest: &mut ScriptManifest,
-    slot: &crate::dom::NodeSlot,
-    base_url: &str,
-) {
-    if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty())
-        && !href
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-        && manifest.module_urls.len() < MAX_MODULE_GRAPH_SCRIPTS
-    {
-        manifest
-            .module_urls
-            .insert(resolve_url_against_base(base_url, href));
-    }
-}
-
-/// Collect all `<script>` elements in document tree order, separating inline,
-/// external classic, `defer`, `module`, and `importmap` scripts.
-pub(super) fn collect_ordered_scripts(dom: &SlabDom, base_url: &str) -> ScriptManifest {
-    let mut manifest = ScriptManifest::default();
-    let mut stack = vec![dom.document_slot()];
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= 65_536 {
-            break;
-        }
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("link"))
-            && is_modulepreload_rel(slot.attr("rel"))
-        {
-            collect_modulepreload_link(&mut manifest, slot, base_url);
-            continue;
-        }
-        if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
-            let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
-            let is_module = raw_type.eq_ignore_ascii_case("module");
-            let is_importmap = raw_type.eq_ignore_ascii_case("importmap");
-            let is_classic = is_classic_script_type(raw_type);
-            let is_defer = slot.attr("defer").is_some();
-            if is_classic && slot.attr("nomodule").is_some() {
-                continue;
-            }
-
-            if let Some(src) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
-                if src
-                    .get(..5)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-                {
-                    push_inline_data_script(&mut manifest, base_url, src, is_module, is_classic);
-                    continue;
-                }
-                let resolved_url = resolve_url_against_base(base_url, src);
-                if is_module {
-                    manifest.has_external = true;
-                    manifest.has_module_deps = true;
-                    manifest.external_urls.insert(resolved_url.clone());
-                    manifest.module_urls.insert(resolved_url.clone());
-                    let raw_url = src.to_owned();
-                    manifest.entries.push(PendingScriptEntry::ExternalModule {
-                        raw_url,
-                        resolved_url,
-                    });
-                } else if is_classic {
-                    manifest.has_external = true;
-                    manifest.external_urls.insert(resolved_url.clone());
-                    let raw_url = src.to_owned();
-                    let entry = if is_defer {
-                        PendingScriptEntry::ExternalDefer {
-                            raw_url,
-                            resolved_url,
-                        }
-                    } else {
-                        PendingScriptEntry::ExternalClassic {
-                            raw_url,
-                            resolved_url,
-                        }
-                    };
-                    manifest.entries.push(entry);
-                }
-                continue;
-            }
-
-            let text = dom.text_content(idx);
-            if text.trim().is_empty() {
-                continue;
-            }
-            if is_importmap {
-                let _ = manifest
-                    .import_map
-                    .merge_json_with_base(&text, Some(base_url));
-                manifest.entries.push(PendingScriptEntry::ImportMap(text));
-            } else if is_module {
-                collect_inline_module_deps(&mut manifest, base_url, &text);
-                manifest
-                    .entries
-                    .push(PendingScriptEntry::InlineModule(text));
-            } else if is_classic {
-                manifest
-                    .entries
-                    .push(PendingScriptEntry::InlineClassic(text));
-            }
-            continue;
-        }
-        if matches!(slot.kind, NodeKind::Element { .. } | NodeKind::Document)
-            && !slot
-                .tag()
-                .is_some_and(|t| t.eq_ignore_ascii_case("template"))
-        {
-            for &child in slot.children.iter().rev() {
-                stack.push(child);
-            }
-        }
-    }
-    manifest
-}
-
-pub(super) fn collect_inline_module_deps(
-    manifest: &mut ScriptManifest,
-    base_url: &str,
-    source: &str,
-) {
-    for spec in parse_static_module_imports(source) {
-        if manifest.module_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
-            return;
-        }
-        if let Some(resolved) = manifest.import_map.resolve(&spec, Some(base_url)) {
-            manifest.external_urls.insert(resolved.clone());
-            manifest.module_urls.insert(resolved);
-            manifest.has_external = true;
-            manifest.has_module_deps = true;
-        }
-    }
-    for spec in parse_dynamic_module_imports(source) {
-        if manifest.module_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
-            return;
-        }
-        if let Some(resolved) = manifest.import_map.resolve(&spec, Some(base_url)) {
-            manifest.module_urls.insert(resolved);
-        }
-    }
-}
-
-fn is_classic_script_type(raw_type: &str) -> bool {
-    raw_type.is_empty()
-        || raw_type.eq_ignore_ascii_case("text/javascript")
-        || raw_type.eq_ignore_ascii_case("application/javascript")
-        || raw_type.eq_ignore_ascii_case("text/ecmascript")
-        || raw_type.eq_ignore_ascii_case("application/ecmascript")
-}
 
 /// Check whether `url` (raw or resolved) is part of `frame.pending_script_order`.
 pub(super) fn is_tracked_script_url(frame: &FrameState, raw_or_resolved: &str) -> bool {
@@ -318,10 +124,21 @@ impl CoreRenderer {
     }
 
     /// Advance a frame's event loop, draining due timers and one `rAF` wave.
+    #[cfg(test)]
     pub(super) fn tick_frame(
         &mut self,
         frame_id: u64,
         advance_ms: u64,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        self.tick_frame_with_raf(frame_id, advance_ms, true)
+    }
+
+    /// Advance a frame's event loop, draining due timers and optionally one `rAF` wave.
+    pub(super) fn tick_frame_with_raf(
+        &mut self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
     ) -> Result<RendererToHost, CoreEngineError> {
         let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
@@ -330,57 +147,168 @@ impl CoreRenderer {
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
 
-        let (pending_timers, pending_raf, pending_fetches, missing_modules) =
-            if frame.js_actor.is_some() {
-                let origin = normalized_origin(&frame.url);
-                let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-                let turn_state = take_turn_state(frame, local_storage);
-                let url = frame.url.clone();
-                let raf_mode = frame.js_raf_mode;
-                let farbling_seed = frame.js_farbling_seed;
-                let module_sources = Arc::clone(&frame.module_sources);
-                let fetch_cache = Arc::clone(&self.fetch_cache);
-                let (returned, tick, err) = match frame.js_actor.as_mut() {
-                    Some(actor) => actor.tick_frame(
-                        turn_state,
-                        advance_ms,
-                        limits,
-                        Some(url),
-                        fetch_cache,
-                        module_sources,
-                        raf_mode,
-                        farbling_seed,
-                    ),
-                    None => (turn_state, Default::default(), None),
-                };
-                restore_turn_state(frame, local_storage, returned);
-                if let Some(error) = err {
-                    frame.last_script_error = Some(error.to_string());
-                }
-                apply_turn_side_effects(frame, &tick.outcome);
-                (
-                    tick.pending_timers,
-                    tick.pending_raf,
-                    tick.outcome.pending_fetches,
-                    tick.outcome.missing_module_urls,
-                )
-            } else {
-                (0, 0, Vec::new(), Vec::new())
-            };
+        let (
+            mut pending_timers,
+            mut pending_raf,
+            mut next_due_ms,
+            pending_fetches,
+            settled_fetch_ids,
+            missing_modules,
+            mut outbound_agent_messages,
+        ) = run_top_agent_tick(
+            frame,
+            advance_ms,
+            run_raf,
+            limits,
+            &self.fetch_cache,
+            &mut self.local_storage_by_origin,
+        );
 
-        append_missing_module_hints(frame, &missing_modules, max_hints);
-        discover_dynamic_dom_subresources(frame, max_hints);
-        let mut pending_subresources = std::mem::take(&mut frame.pending_tick_subresources);
-        pending_subresources.truncate(max_hints);
-        append_pending_fetch_hints(&mut pending_subresources, &pending_fetches, max_hints);
+        if !outbound_agent_messages.is_empty() {
+            super::agent_routing::drain_agent_messages(
+                frame,
+                &mut outbound_agent_messages,
+                limits,
+                &self.fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            );
+        }
+        let (agent_timers, agent_raf, agent_due) = super::agent_routing::tick_agent_pool(
+            frame,
+            advance_ms,
+            run_raf,
+            limits,
+            &self.fetch_cache,
+            &mut self.local_storage_by_origin,
+            &mut self.pending_fetch_meta,
+        );
+        pending_timers = pending_timers.saturating_add(agent_timers);
+        pending_raf = pending_raf.saturating_add(agent_raf);
+        if let Some(due) = agent_due {
+            next_due_ms = Some(next_due_ms.map_or(due, |cur| cur.min(due)));
+        }
 
+        super::bench_subresources::append_missing_module_hints(frame, &missing_modules, max_hints);
+        let agent_srcdocs = discover_dynamic_dom_subresources(frame, max_hints);
+        if !agent_srcdocs.is_empty() {
+            super::agent_routing::finalize_agent_srcdoc_iframes(
+                frame,
+                agent_srcdocs,
+                limits,
+                &self.fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            );
+        }
+        let has_ready_iframes = frame
+            .pending_iframes
+            .values()
+            .any(|p| p.pending_script_urls.is_empty());
+        super::frame_state::append_pending_fetch_hints(
+            &mut frame.pending_tick_subresources,
+            &pending_fetches,
+        );
+        if has_ready_iframes {
+            let _ = self.try_finalize_pending_iframes(frame_id);
+        }
+        self.build_tick_frame_result(
+            frame_id,
+            max_hints,
+            pending_timers,
+            pending_raf,
+            next_due_ms,
+            &pending_fetches,
+            &settled_fetch_ids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tick_frame_result(
+        &mut self,
+        frame_id: u64,
+        max_hints: usize,
+        pending_timers: u32,
+        pending_raf: u32,
+        next_due_ms: Option<u64>,
+        pending_fetches: &[crate::js::JsPendingFetch],
+        settled_fetch_ids: &[u64],
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let pending_subresources = super::frame_state::drain_subresource_hints(
+            &mut frame.pending_tick_subresources,
+            max_hints,
+        );
+        let next_due_ms = if !frame.pending_tick_subresources.is_empty() {
+            Some(0)
+        } else {
+            next_due_ms
+        };
+        let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
+        let cancelled_fetch_ids = std::mem::take(&mut frame.pending_cancelled_fetch_ids);
+        let cookie_writes = std::mem::take(&mut frame.pending_cookie_writes);
+        let child_storage_writes = std::mem::take(&mut frame.pending_child_storage_writes);
+        let outbound_cross_process_messages =
+            std::mem::take(&mut frame.pending_cross_process_messages);
+        let idb_ops = {
+            let n = frame
+                .pending_idb_ops
+                .len()
+                .min(axp_browser_ipc::MAX_IDB_OPS_PER_REPLY);
+            frame.pending_idb_ops.drain(..n).collect()
+        };
+        let realtime_commands = {
+            let n = frame
+                .pending_realtime_commands
+                .len()
+                .min(axp_browser_ipc::MAX_REALTIME_COMMANDS_PER_TICK);
+            frame.pending_realtime_commands.drain(..n).collect()
+        };
+        let mutation_seq = frame.mutation_seq;
+        let last_script_error = frame.last_script_error.clone();
+        let default_origin = normalized_origin(&frame.url);
+        self.record_tick_fetch_meta(&default_origin, pending_fetches, settled_fetch_ids);
         Ok(RendererToHost::TickFrameResult {
             frame_id,
             pending_subresources,
             pending_timers,
             pending_raf,
-            last_script_error: frame.last_script_error.clone(),
+            mutation_seq,
+            next_due_ms,
+            last_script_error,
+            navigate_url,
+            navigate_replace,
+            cancelled_fetch_ids,
+            cookie_writes,
+            child_storage_writes,
+            outbound_cross_process_messages,
+            realtime_commands,
+            idb_ops,
         })
+    }
+
+    fn record_tick_fetch_meta(
+        &mut self,
+        default_origin: &str,
+        pending_fetches: &[crate::js::JsPendingFetch],
+        settled_fetch_ids: &[u64],
+    ) {
+        if !settled_fetch_ids.is_empty() {
+            Arc::make_mut(&mut self.fetch_cache).drop_settled_ids(settled_fetch_ids);
+        }
+        for pf in pending_fetches {
+            let req_origin = pf
+                .request_origin
+                .clone()
+                .unwrap_or_else(|| default_origin.to_owned());
+            self.pending_fetch_meta.insert(
+                pf.request_id,
+                (pf.cache_mode, pf.headers.clone(), req_origin),
+            );
+        }
     }
 
     /// Click the first element matching CSS `selector`, running inline `onclick` and `"click"`.
@@ -395,8 +323,12 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        frame.pending_navigation = None;
+        let key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         let turn_state = take_turn_state(frame, local_storage);
         let url = frame.url.clone();
         let epoch = frame.document_epoch;
@@ -421,17 +353,14 @@ impl CoreRenderer {
         if let Some(error) = err {
             frame.last_script_error = Some(error.to_string());
         }
-        apply_turn_side_effects(frame, &outcome);
-        append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
+        finish_turn_outcome(frame, &outcome, max_hints);
         discover_dynamic_dom_subresources(frame, max_hints);
-        append_pending_fetch_hints(
-            &mut frame.pending_tick_subresources,
-            &outcome.pending_fetches,
-            max_hints,
-        );
+        let (navigate_url, navigate_replace) = take_pending_nav(frame, true);
         Ok(RendererToHost::ClickSelectorResult {
             clicked,
             last_script_error: frame.last_script_error.clone(),
+            navigate_url,
+            navigate_replace,
         })
     }
 
@@ -456,6 +385,7 @@ impl CoreRenderer {
                     entry.frame_addr == frame_addr
                         && entry.document_epoch == doc_epoch
                         && entry.root_epoch == root_epoch
+                        && entry.url == frame.url
                 })
                 .map(|entry| (entry.found, entry.text.clone()))
         }) {
@@ -483,6 +413,7 @@ impl CoreRenderer {
                     frame_addr,
                     document_epoch: doc_epoch,
                     root_epoch,
+                    url: frame.url.clone(),
                     found,
                     text: text.clone(),
                 },
@@ -510,8 +441,11 @@ impl CoreRenderer {
         if entries.is_empty() {
             return Vec::new();
         }
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
+        let key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(key).or_default();
         let before_storage = local_storage.clone();
         let fetch_cache = Arc::clone(&self.fetch_cache);
 
@@ -721,66 +655,90 @@ fn dispatch_lifecycle_step(
     finish_turn_outcome(frame, &outcome, max_hints);
 }
 
-fn take_turn_state(
-    frame: &mut FrameState,
-    local_storage: &mut HashMap<String, String>,
-) -> TurnState {
-    TurnState {
-        dom: std::mem::take(&mut frame.dom),
-        local_storage: std::mem::take(local_storage),
-        session_storage: std::mem::take(&mut frame.session_storage),
-        child_frames: std::mem::take(&mut frame.child_frames),
-    }
-}
-
-fn restore_turn_state(
-    frame: &mut FrameState,
-    local_storage: &mut HashMap<String, String>,
-    returned: TurnState,
-) {
-    frame.dom = returned.dom;
-    *local_storage = returned.local_storage;
-    frame.session_storage = returned.session_storage;
-    frame.child_frames = returned.child_frames;
+fn take_pending_nav(frame: &mut FrameState, consume: bool) -> (Option<String>, bool) {
+    let nav = if consume {
+        frame.pending_navigation.take()
+    } else {
+        frame.pending_navigation.clone()
+    };
+    nav.map_or((None, false), |(u, r)| (Some(u), r))
 }
 
 const MAX_QUERY_TEXT_CACHE_ENTRIES: usize = 64;
-
 struct QueryTextCacheEntry {
     frame_addr: usize,
     document_epoch: u64,
     root_epoch: u64,
+    url: String,
     found: bool,
     text: Option<String>,
 }
+thread_local! { static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> = RefCell::new(HashMap::new()); }
+type TopAgentTickResult = (
+    u32,
+    u32,
+    Option<u64>,
+    Vec<crate::js::JsPendingFetch>,
+    Vec<u64>,
+    Vec<String>,
+    Vec<super::agent_pool::CrossAgentMessage>,
+);
 
-thread_local! {
-    static QUERY_TEXT_CACHE: RefCell<HashMap<(u64, String), QueryTextCacheEntry>> =
-        RefCell::new(HashMap::new());
-}
-
-fn find_selector_text(dom: &SlabDom, list: &crate::css::SelectorList) -> (bool, Option<String>) {
-    let mut stack = vec![dom.document_slot()];
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= 65_536 {
-            break;
-        }
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if matches!(slot.kind, NodeKind::Element { .. })
-            && selector_list_matches(dom, slot.slot_index, list)
-        {
-            let text = dom.text_content(slot.slot_index).trim().to_owned();
-            return (true, Some(text));
-        }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
-        }
+fn run_top_agent_tick(
+    frame: &mut FrameState,
+    advance_ms: u64,
+    run_raf: bool,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage_by_origin: &mut HashMap<(String, String), HashMap<String, String>>,
+) -> TopAgentTickResult {
+    if frame.js_actor.is_none() {
+        return (0, 0, None, Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
-    (false, None)
+    let key = (
+        super::frame_state::schemeful_site(&frame.url),
+        normalized_origin(&frame.url),
+    );
+    let local_storage = local_storage_by_origin.entry(key).or_default();
+    let turn_state = take_turn_state(frame, local_storage);
+    let url = frame.url.clone();
+    let raf_mode = frame.js_raf_mode;
+    let farbling_seed = frame.js_farbling_seed;
+    let module_sources = Arc::clone(&frame.module_sources);
+    let rt_events = std::mem::take(&mut frame.pending_realtime_events);
+    if !rt_events.is_empty()
+        && let Some(actor) = frame.js_actor.as_mut()
+    {
+        actor.queue_realtime_events(rt_events);
+    }
+    let (returned, tick, err) = match frame.js_actor.as_mut() {
+        Some(actor) => actor.tick_frame(
+            turn_state,
+            advance_ms,
+            run_raf,
+            limits,
+            Some(url),
+            Arc::clone(fetch_cache),
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        ),
+        None => (turn_state, Default::default(), None),
+    };
+    restore_turn_state(frame, local_storage, returned);
+    if let Some(error) = err {
+        frame.last_script_error = Some(error.to_string());
+    }
+    apply_turn_side_effects(frame, &tick.outcome);
+    (
+        tick.pending_timers,
+        tick.pending_raf,
+        tick.next_due_ms,
+        tick.outcome.pending_fetches,
+        tick.outcome.settled_fetch_ids,
+        tick.outcome.missing_module_urls,
+        tick.outcome.outbound_agent_messages,
+    )
 }
 
 fn finish_turn_outcome(
@@ -789,10 +747,5 @@ fn finish_turn_outcome(
     max_hints: usize,
 ) {
     apply_turn_side_effects(frame, outcome);
-    append_missing_module_hints(frame, &outcome.missing_module_urls, max_hints);
-    append_pending_fetch_hints(
-        &mut frame.pending_tick_subresources,
-        &outcome.pending_fetches,
-        max_hints,
-    );
+    record_turn_subresource_hints(frame, outcome, max_hints);
 }

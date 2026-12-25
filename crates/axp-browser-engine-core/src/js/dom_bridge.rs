@@ -5,60 +5,47 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axp_browser_ipc::{WireCredentialsMode, fnv1a_64_hex};
+use axp_browser_ipc::WireCredentialsMode;
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
-use url::Url;
 
 use crate::css::selector_list_matches;
 use crate::dom::{NodeKind, SlabDom};
+use crate::engine::{CrossAgentMessage, EngineFrameTree};
 use crate::js::backend::{JsFetchResponse, JsLimits};
 use crate::js::crypto::install_crypto_api;
+pub(crate) use crate::js::dom_bridge_doc::{
+    build_document_object_for, find_body_slot_fast, find_title_slot_fast,
+};
 use crate::js::dom_constructors::{
-    LifecycleListenerStore, document_add_event_listener, document_remove_event_listener,
-    install_dom_constructors, window_add_event_listener, window_dispatch_event,
-    window_remove_event_listener,
+    LifecycleListenerStore, install_dom_constructors, window_add_event_listener,
+    window_dispatch_event, window_remove_event_listener,
 };
 pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event_obj};
-use crate::js::dom_extras::{
-    document_close, document_create_element_ns, document_create_html_document,
-    document_element_from_point, document_get_document_element,
-    document_get_elements_by_class_name, document_get_elements_by_tag_name, document_get_head,
-    document_get_title, document_open, document_set_title, document_write, document_writeln,
-    install_console_extras, install_window_extras,
-};
+use crate::js::dom_extras::{install_console_extras, install_window_extras};
 use crate::js::ecmar_rt::{
-    alloc_object, arg_str, cache_wrapper, define_accessor, define_method, define_readonly_prop,
-    define_stateless_method, dom_exception, evict_wrappers, get_cached_wrapper, get_vm_data,
-    install_host_data_object, js_bool, js_num, js_str, js_undef, range_error, set_prop,
-    set_vm_data,
+    alloc_object, arg_str, cache_wrapper, define_method, define_stateless_method, evict_wrappers,
+    get_cached_wrapper, get_vm_data, js_bool, js_num, js_undef, range_error, set_prop, set_vm_data,
+    throw_dom_exception,
 };
 use crate::js::element::{ElementHandle, install_dom_prototypes, make_element_object};
-use crate::js::events::{ListenerStore, document_create_event, install_event_constructors};
-use crate::js::iframe::{
-    ChildFrameDoc, ChildRealmStore, DocumentHandle, read_doc_id, with_doc_dom, with_target_dom,
-};
+use crate::js::events::{ListenerStore, install_event_constructors};
+use crate::js::iframe::{ChildFrameDoc, read_doc_id, with_doc_dom};
 use crate::js::location::{
-    document_get_base_uri, document_get_default_view, document_get_location,
-    document_get_ready_state, install_dom_parser_api, install_post_message_queue,
-    window_post_message,
+    install_dom_parser_api, install_post_message_queue, window_post_message,
 };
 use crate::js::media_mse::install_blob_api;
-use crate::js::observer::{
-    document_create_document_fragment, document_create_range, document_create_tree_walker,
-    install_mutation_observer, install_resize_observer,
-};
+use crate::js::observer::{install_mutation_observer, install_resize_observer};
 use crate::js::shadow::install_custom_elements_api;
 use crate::js::web_apis::{
-    DomLookupIndex, SimpleSelector, arg_str_cow, classify_simple_selector,
-    document_query_selector_all, find_all_matching, find_first_matching, find_first_simple,
-    install_window_web_apis, parse_selector_cached, query_list_indexed, slot_to_handle,
+    DomLookupIndex, SimpleSelector, arg_str_cow, classify_simple_selector, find_all_matching,
+    find_first_simple, install_window_web_apis, parse_selector_cached, query_list_indexed,
+    slot_to_handle,
 };
 use crate::js::web_std::install_web_std_apis;
 use crate::js::web_storage::install_web_storage;
 
 const MAX_SCROLL_COORD: f32 = 1_000_000.0;
-const MAX_PENDING_FETCHES: usize = 16;
 
 /// Look up a cached JS element wrapper by `(doc_id, slot, generation)`.
 #[must_use]
@@ -87,25 +74,11 @@ pub(crate) fn evict_element_wrappers(vm: &mut Vm, doc_id: Option<u32>, nodes: &[
     evict_wrappers(vm, doc_id, nodes);
 }
 
-/// Cache key `(method, url, body_hash, credentials)` for `fetch()` / `XMLHttpRequest`.
-pub(crate) type FetchCacheKey = (String, String, String, String);
+pub use crate::js::http_cache::JsPendingFetch;
+use crate::js::http_cache::{FetchCacheMode, FetchCacheStore};
 
-/// Pending in-page `fetch(url, init)` request awaiting host subresource fulfillment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsPendingFetch {
-    /// Resolved request URL.
-    pub url: String,
-    /// Normalized uppercase HTTP method (e.g. `GET`, `POST`).
-    pub method: String,
-    /// Request headers as `(name, value)` pairs.
-    pub headers: Vec<(String, String)>,
-    /// Optional raw request body bytes.
-    pub body: Option<Vec<u8>>,
-    /// Fetch credentials mode (`omit`, `same-origin`, or `include`).
-    pub credentials: WireCredentialsMode,
-    /// Optional request timeout in milliseconds.
-    pub timeout_ms: Option<u32>,
-}
+/// Per-renderer fetch response delivery and HTTP cache store.
+pub(crate) type FetchCacheMap = FetchCacheStore;
 
 /// Mutable DOM and side-effect state shared across JS host callbacks.
 #[derive(Debug)]
@@ -123,11 +96,18 @@ pub(crate) struct DomBridgeState {
     pub(crate) created_elements: usize,
     pub(crate) event_dispatch_depth: usize,
     pub(crate) submitted_forms: Vec<String>,
-    pub(crate) fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
+    pub(crate) fetch_cache: FetchCacheMap,
     pub(crate) pending_fetches: Vec<JsPendingFetch>,
-    pub(crate) local_storage: HashMap<String, String>,
-    pub(crate) session_storage: HashMap<String, String>,
+    pub(crate) settled_fetch_ids: Vec<u64>,
+    pub(crate) cancelled_fetch_ids: Vec<u64>,
+    pub(crate) local_storage_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(crate) session_storage_by_origin: HashMap<String, HashMap<String, String>>,
+    pub(crate) cookies_by_host: HashMap<(String, String), Vec<super::dom_bridge_doc::DocCookie>>,
+    pub(crate) pending_cookie_writes: Vec<(String, String)>,
+    pub(crate) outbound_agent_messages: Vec<CrossAgentMessage>,
+    pub(crate) removed_frame_ids: Vec<u64>,
     pub(crate) child_frames: HashMap<u32, ChildFrameDoc>,
+    pub(crate) frame_tree: EngineFrameTree,
     pub(crate) dom_indices: HashMap<Option<u32>, DomLookupIndex>,
     pub(crate) element_namespaces: HashMap<(Option<u32>, u32, u32), Option<String>>,
     pub(crate) active_doc: Option<u32>,
@@ -140,13 +120,25 @@ impl DomBridgeState {
         dom: SlabDom,
         limits: JsLimits,
         base_url: Option<String>,
-        fetch_cache: HashMap<FetchCacheKey, JsFetchResponse>,
-        local_storage: HashMap<String, String>,
+        fetch_cache: FetchCacheMap,
+        mut local_storage: HashMap<String, String>,
         session_storage: HashMap<String, String>,
     ) -> Self {
         let time_origin_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let mut local_storage_by_origin = HashMap::new();
+        let mut session_storage_by_origin = HashMap::new();
+        let top_origin = super::dom_bridge_doc::origin_from_url_str(base_url.as_deref());
+        let frame_tree = EngineFrameTree::new(0, base_url.as_deref().unwrap_or(""));
+        let mut cookies_by_host = HashMap::new();
+        super::dom_bridge_doc::sync_cookies_from_local_storage_map(
+            base_url.as_deref(),
+            &mut cookies_by_host,
+            &mut local_storage,
+        );
+        local_storage_by_origin.insert(top_origin.clone(), local_storage);
+        session_storage_by_origin.insert(top_origin, session_storage);
         Self {
             dom,
             limits,
@@ -163,15 +155,56 @@ impl DomBridgeState {
             submitted_forms: Vec::new(),
             fetch_cache,
             pending_fetches: Vec::new(),
-            local_storage,
-            session_storage,
+            settled_fetch_ids: Vec::new(),
+            cancelled_fetch_ids: Vec::new(),
+            local_storage_by_origin,
+            session_storage_by_origin,
+            cookies_by_host,
+            pending_cookie_writes: Vec::new(),
+            outbound_agent_messages: Vec::new(),
+            removed_frame_ids: Vec::new(),
             child_frames: HashMap::new(),
+            frame_tree,
             dom_indices: HashMap::new(),
             element_namespaces: HashMap::new(),
             active_doc: None,
             origin: Instant::now(),
             time_origin_ms,
         }
+    }
+
+    pub(crate) fn top_document_origin(&self) -> String {
+        super::dom_bridge_doc::origin_from_url_str(self.base_url.as_deref())
+    }
+
+    pub(crate) fn sync_top_storage_in(
+        &mut self,
+        mut local: HashMap<String, String>,
+        session: HashMap<String, String>,
+    ) {
+        super::dom_bridge_doc::sync_cookies_from_local_storage_map(
+            self.base_url.as_deref(),
+            &mut self.cookies_by_host,
+            &mut local,
+        );
+        let origin = self.top_document_origin();
+        self.local_storage_by_origin.insert(origin.clone(), local);
+        self.session_storage_by_origin.insert(origin, session);
+    }
+
+    pub(crate) fn sync_top_storage_out(
+        &mut self,
+    ) -> (HashMap<String, String>, HashMap<String, String>) {
+        let origin = self.top_document_origin();
+        let l = self
+            .local_storage_by_origin
+            .remove(&origin)
+            .unwrap_or_default();
+        let s = self
+            .session_storage_by_origin
+            .remove(&origin)
+            .unwrap_or_default();
+        (l, s)
     }
 
     pub(crate) fn elapsed_ms(&self) -> f64 {
@@ -218,6 +251,108 @@ impl DomBridgeState {
             .then(|| f(&self.dom, index))
     }
 
+    /// Return the active document's URL (child iframe URL when executing in a child frame, else `base_url`).
+    /// Return the active document's own URL (`about:srcdoc`, `about:blank`, child URL, or root URL).
+    pub(crate) fn active_document_url(&self) -> Option<&str> {
+        if let Some(doc_id) = self.active_doc
+            && let Some(child) = self.child_frames.get(&doc_id)
+            && !child.url.is_empty()
+        {
+            return Some(child.url.as_str());
+        }
+        self.base_url.as_deref()
+    }
+
+    /// Return the base URL used for relative URL resolution and origin inheritance for `doc_id`.
+    pub(crate) fn document_base_url_for(&self, doc_id: Option<u32>) -> Option<&str> {
+        if let Some(id) = doc_id
+            && let Some(child) = self.child_frames.get(&id)
+        {
+            if !child.url.is_empty() && child.url != "about:blank" && child.url != "about:srcdoc" {
+                return Some(child.url.as_str());
+            }
+            if let Some(ref inherited) = child.inherited_origin_url
+                && !inherited.is_empty()
+            {
+                return Some(inherited.as_str());
+            }
+        }
+        self.base_url.as_deref()
+    }
+
+    /// Return the serialized origin (`"scheme://host[:port]"` or `"null"`) for `doc_id`.
+    pub(crate) fn document_origin_for(&self, doc_id: Option<u32>) -> String {
+        if let Some(id) = doc_id
+            && let Some(child) = self.child_frames.get(&id)
+            && child.opaque_origin
+        {
+            return "null".to_owned();
+        }
+        let Some(url) = self.document_base_url_for(doc_id) else {
+            return "null".to_owned();
+        };
+        url::Url::parse(url).map_or_else(
+            |_| "null".to_owned(),
+            |u| {
+                let o = u.origin();
+                if o.is_tuple() {
+                    o.ascii_serialization()
+                } else {
+                    "null".to_owned()
+                }
+            },
+        )
+    }
+
+    /// Return the serialized origin of the currently executing document.
+    pub(crate) fn active_document_origin(&self) -> String {
+        self.document_origin_for(self.active_doc)
+    }
+
+    /// Return `true` when `doc_a` and `doc_b` are same-origin per the HTML standard.
+    ///
+    /// Sandboxed documents have unique opaque origins and are never same-origin with another
+    /// document. Unsandboxed `about:blank` / `about:srcdoc` documents inherit their creator's
+    /// origin by identity even when the creator itself has an opaque origin.
+    pub(crate) fn is_same_origin_docs(&self, doc_a: Option<u32>, doc_b: Option<u32>) -> bool {
+        if doc_a == doc_b {
+            return true;
+        }
+        let is_sandboxed = |doc: Option<u32>| {
+            doc.and_then(|id| self.child_frames.get(&id))
+                .is_some_and(|c| c.opaque_origin)
+        };
+        if is_sandboxed(doc_a) || is_sandboxed(doc_b) {
+            return false;
+        }
+        let oa = self.document_origin_for(doc_a);
+        let ob = self.document_origin_for(doc_b);
+        if oa != "null" && ob != "null" {
+            return oa == ob;
+        }
+        let is_inherited = |doc: Option<u32>| {
+            doc.is_none()
+                || doc
+                    .and_then(|id| self.child_frames.get(&id))
+                    .is_none_or(|c| {
+                        c.url.is_empty()
+                            || c.url.eq_ignore_ascii_case("about:blank")
+                            || c.url.eq_ignore_ascii_case("about:srcdoc")
+                    })
+        };
+        oa == "null" && ob == "null" && is_inherited(doc_a) && is_inherited(doc_b)
+    }
+
+    /// Return `true` when the currently active document has a sandboxed opaque origin.
+    pub(crate) fn active_doc_is_opaque(&self) -> bool {
+        self.active_doc
+            .and_then(|id| self.child_frames.get(&id))
+            .is_some_and(|c| c.opaque_origin)
+    }
+
+    /// Check the RFC 9111 GET HTTP cache for this request; on miss, allocate a unique
+    /// `request_id` and push an un-deduplicated [`JsPendingFetch`] for host fulfillment.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lookup_or_record_fetch(
         &mut self,
         raw_url: &str,
@@ -226,45 +361,35 @@ impl DomBridgeState {
         body: Option<Vec<u8>>,
         credentials: WireCredentialsMode,
         timeout_ms: Option<u32>,
-    ) -> Option<JsFetchResponse> {
-        let normalized_method = method.to_ascii_uppercase();
-        let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
-        let credentials_str = credentials.as_header_str().to_owned();
-        let resolved = self
-            .base_url
-            .as_deref()
-            .and_then(|base| Url::parse(base).ok())
-            .and_then(|base| base.join(raw_url).ok())
-            .map(|u| u.to_string());
-        for candidate in std::iter::once(raw_url).chain(resolved.as_deref()) {
-            if let Some(resp) = self.fetch_cache.get(&(
-                normalized_method.clone(),
-                candidate.to_owned(),
-                body_hash.clone(),
-                credentials_str.clone(),
-            )) {
-                return Some(resp.clone());
+        cache_mode: FetchCacheMode,
+    ) -> Result<JsFetchResponse, u64> {
+        let base_url = self.document_base_url_for(self.active_doc);
+        let req_origin = self.active_document_origin();
+        match self.fetch_cache.resolve_or_build_pending(
+            base_url,
+            &req_origin,
+            raw_url,
+            method,
+            headers,
+            body,
+            credentials,
+            timeout_ms,
+            cache_mode,
+        ) {
+            Ok(resp) => Ok(resp),
+            Err(pending) => {
+                let id = pending.request_id;
+                self.pending_fetches.push(*pending);
+                Err(id)
             }
         }
-        let recorded = resolved.unwrap_or_else(|| raw_url.to_owned());
-        if self.pending_fetches.len() < MAX_PENDING_FETCHES
-            && !self.pending_fetches.iter().any(|pf| {
-                pf.url == recorded
-                    && pf.method == normalized_method
-                    && pf.body == body
-                    && pf.credentials == credentials
-            })
-        {
-            self.pending_fetches.push(JsPendingFetch {
-                url: recorded,
-                method: normalized_method,
-                headers,
-                body,
-                credentials,
-                timeout_ms,
-            });
-        }
-        None
+    }
+
+    /// Consume a delivered response by its unique `request_id` and mark it for eviction.
+    pub(crate) fn take_fetch_response_by_id(&mut self, request_id: u64) -> Option<JsFetchResponse> {
+        let resp = self.fetch_cache.take_by_id(request_id)?;
+        self.settled_fetch_ids.push(request_id);
+        Some(resp)
     }
 }
 
@@ -316,14 +441,25 @@ pub(crate) fn install_dom_globals(
     set_vm_data(vm, ListenerStore::default());
     set_vm_data(vm, LifecycleListenerStore::default());
     let _ = crate::js::iframe::ensure_child_window_store_root(vm);
-    set_vm_data(vm, ChildRealmStore::default());
     let _ = install_dom_prototypes(vm)?;
+    if let Some(node_proto) = crate::js::element::dom_prototypes(vm).map(|p| p.node_proto) {
+        define_stateless_method(
+            vm,
+            node_proto,
+            "getRootNode",
+            crate::js::dom_bridge_doc::node_get_root_node,
+        )?;
+    }
 
     let console_obj = alloc_object(vm)?;
     define_method(vm, console_obj, "log", Box::new(console_log))?;
     install_console_extras(vm, console_obj)?;
     vm.set_global("console", JsValue::from_handle(console_obj));
     let document_obj = build_document_object_for(vm, None)?;
+    set_vm_data(
+        vm,
+        crate::js::dom_bridge_doc::MainDocumentHandle(document_obj),
+    );
     let window_obj = vm
         .get_global("globalThis")
         .and_then(|v| v.as_handle())
@@ -363,14 +499,73 @@ pub(crate) fn install_dom_globals(
     install_custom_elements_api(vm, window_obj)?;
     install_window_extras(vm, window_obj)?;
     install_extended_web_apis(vm, window_obj, document_obj)?;
-
+    vm.set_global("globalThis", JsValue::from_handle(window_obj));
+    crate::js::iframe_globals::record_builtin_global_names(vm, window_obj)?;
     let win_proxy = wrap_global_window_proxy(vm, window_obj)?;
     let win_val = JsValue::from_handle(win_proxy);
-    for name in ["window", "parent", "top", "self", "globalThis"] {
+    let doc_val = JsValue::from_handle(document_obj);
+    let loc_val = vm.get_global("location").unwrap_or_else(js_undef);
+    crate::js::iframe_globals::record_parent_window_handles(vm, win_val, doc_val, loc_val);
+    install_window_global_bindings(vm, window_obj, win_val, doc_val)?;
+    crate::js::frame_promise::install_frame_promise_then_wrapper(vm)?;
+    Ok(win_proxy)
+}
+
+/// Pinned handle to the agent's true root `window` object (unaffected by `with_child_frame_globals` swaps).
+#[derive(Clone, Copy)]
+pub(crate) struct RootWindowRef(pub(crate) Handle);
+
+fn install_window_global_bindings(
+    vm: &mut Vm,
+    window_obj: Handle,
+    win_val: JsValue,
+    doc_val: JsValue,
+) -> EcmaResult<()> {
+    set_vm_data(vm, RootWindowRef(window_obj));
+    for name in ["window", "parent", "top", "self", "globalThis", "frames"] {
         set_prop(vm, window_obj, name, win_val)?;
         vm.set_global(name, win_val);
     }
-    vm.set_global("document", JsValue::from_handle(document_obj));
+    set_prop(vm, window_obj, "opener", JsValue::null())?;
+    vm.set_global("opener", JsValue::null());
+    set_prop(vm, window_obj, "closed", js_bool(false))?;
+    vm.set_global("closed", js_bool(false));
+    crate::js::ecmar_rt::define_accessor(
+        vm,
+        window_obj,
+        "name",
+        Some(Box::new(|vm, _this, _args| {
+            let name = with_bridge(vm, |state| {
+                let fid = state
+                    .frame_tree
+                    .frame_id_for_doc(state.active_doc)
+                    .unwrap_or_else(|| state.frame_tree.root_frame_id());
+                state
+                    .frame_tree
+                    .node(fid)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_default()
+            })?;
+            crate::js::ecmar_rt::js_str(vm, &name)
+        })),
+        Some(Box::new(|vm, _this, args| {
+            let name = arg_str(vm, args, 0);
+            with_bridge(vm, |state| {
+                let fid = state
+                    .frame_tree
+                    .frame_id_for_doc(state.active_doc)
+                    .unwrap_or_else(|| state.frame_tree.root_frame_id());
+                state.frame_tree.set_name(fid, &name);
+            })?;
+            Ok(js_undef())
+        })),
+    )?;
+    for name in ["close", "focus", "blur"] {
+        let f = vm.alloc_stateless_method(crate::js::cross_origin::cross_origin_noop_fn)?;
+        set_prop(vm, window_obj, name, f)?;
+        vm.set_global(name, f);
+    }
+    vm.set_global("document", doc_val);
     vm.register_host_fn(
         "scrollTo",
         Box::new(|vm, args| window_scroll_to(vm, js_undef(), args)),
@@ -394,10 +589,7 @@ pub(crate) fn install_dom_globals(
     vm.register_host_fn(
         "postMessage",
         Box::new(|vm, args| window_post_message(vm, js_undef(), args)),
-    )?;
-    crate::js::frame_promise::install_frame_promise_then_wrapper(vm)?;
-    crate::js::iframe_globals::snapshot_pristine_prototypes(vm)?;
-    Ok(win_proxy)
+    )
 }
 
 fn install_extended_web_apis(vm: &mut Vm, win: Handle, doc: Handle) -> EcmaResult<()> {
@@ -419,6 +611,16 @@ pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaR
         Box::new(|vm, _this, args| {
             let target = args.first().copied().unwrap_or_else(js_undef);
             let key = arg_str(vm, args, 1);
+            if key == "length" {
+                let count = crate::js::cross_origin::connected_iframe_count(vm, None)?;
+                return Ok(crate::js::ecmar_rt::js_num(count as f64));
+            }
+            if !key.is_empty()
+                && key.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(idx) = key.parse::<usize>()
+            {
+                return crate::js::cross_origin::connected_iframe_window_at(vm, None, idx);
+            }
             let val = vm.get_property(target, &key)?;
             if !val.is_undefined() {
                 return Ok(val);
@@ -435,7 +637,7 @@ pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaR
             let key = arg_str(vm, args, 1);
             let val = args.get(2).copied().unwrap_or_else(js_undef);
             vm.set_property(target, &key, val)?;
-            if !key.starts_with("__axp_") {
+            if key != "location" && !key.starts_with("__axp_") {
                 vm.set_global(key, val);
             }
             Ok(js_bool(true))
@@ -460,129 +662,6 @@ pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaR
         revoked: false,
         callable: false,
     }))
-}
-
-/// Construct a JS `document` object bound to `doc_id` (`None` = main document, `Some(slot)` = iframe).
-pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<Handle> {
-    let impl_obj = alloc_object(vm)?;
-    define_method(
-        vm,
-        impl_obj,
-        "createHTMLDocument",
-        Box::new(document_create_html_document),
-    )?;
-    define_method(
-        vm,
-        impl_obj,
-        "createDocument",
-        Box::new(crate::js::dom_extras::document_create_document),
-    )?;
-    define_method(
-        vm,
-        impl_obj,
-        "createDocumentType",
-        Box::new(crate::js::dom_extras::document_create_document_type),
-    )?;
-    let doc_obj = install_host_data_object(vm, vm.object_proto(), DocumentHandle { doc_id })?;
-    attach_document_methods(vm, doc_obj)?;
-    let doc_name = js_str(vm, "#document")?;
-    let compat = js_str(vm, "CSS1Compat")?;
-    define_readonly_prop(vm, doc_obj, "nodeType", js_num(9.0))?;
-    define_readonly_prop(vm, doc_obj, "nodeName", doc_name)?;
-    define_readonly_prop(vm, doc_obj, "compatMode", compat)?;
-    define_readonly_prop(
-        vm,
-        doc_obj,
-        "implementation",
-        JsValue::from_handle(impl_obj),
-    )?;
-    for &(k, v) in crate::js::dom_constructors::NODE_TYPE_CONSTANTS {
-        define_readonly_prop(vm, doc_obj, k, js_num(v))?;
-    }
-    for name in crate::js::element::STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
-        set_prop(vm, doc_obj, name, JsValue::null())?;
-    }
-
-    type DocGetter = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let getters: [(&str, DocGetter); 8] = [
-        ("head", document_get_head),
-        ("body", document_get_body),
-        ("activeElement", document_get_body),
-        ("documentElement", document_get_document_element),
-        ("readyState", document_get_ready_state),
-        ("baseURI", document_get_base_uri),
-        ("defaultView", document_get_default_view),
-        ("location", document_get_location),
-    ];
-    for (name, getter) in getters {
-        define_accessor(vm, doc_obj, name, Some(Box::new(getter)), None)?;
-    }
-    define_accessor(
-        vm,
-        doc_obj,
-        "title",
-        Some(Box::new(document_get_title)),
-        Some(Box::new(document_set_title)),
-    )?;
-    Ok(doc_obj)
-}
-
-fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
-    type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 29] = [
-        ("appendChild", crate::js::element::element_append_child),
-        (
-            "insertBefore",
-            crate::js::dom_ranges::element_insert_before_impl,
-        ),
-        ("removeChild", crate::js::dom_extras::element_remove_child),
-        ("replaceChild", crate::js::dom_extras::el_replace_child),
-        ("hasChildNodes", crate::js::dom_extras::node_has_child_nodes),
-        ("getElementById", document_get_element_by_id),
-        ("getElementsByTagName", document_get_elements_by_tag_name),
-        (
-            "getElementsByClassName",
-            document_get_elements_by_class_name,
-        ),
-        ("querySelector", document_query_selector),
-        ("querySelectorAll", document_query_selector_all),
-        ("createElement", document_create_element),
-        ("createElementNS", document_create_element_ns),
-        ("createTextNode", |vm, t, a| {
-            create_data_node(vm, t, a, false)
-        }),
-        ("createComment", |vm, t, a| create_data_node(vm, t, a, true)),
-        ("createEvent", document_create_event),
-        ("createDocumentFragment", document_create_document_fragment),
-        ("importNode", crate::js::dom_ranges::document_import_node),
-        ("createRange", document_create_range),
-        ("createTreeWalker", document_create_tree_walker),
-        (
-            "createNodeIterator",
-            crate::js::focus_forms::document_create_node_iterator,
-        ),
-        ("getSelection", document_get_selection),
-        ("hasFocus", |_, _, _| Ok(JsValue::from_bool(true))),
-        ("elementFromPoint", document_element_from_point),
-        ("addEventListener", document_add_event_listener),
-        ("removeEventListener", document_remove_event_listener),
-        ("write", document_write),
-        ("writeln", document_writeln),
-        ("open", document_open),
-        ("close", document_close),
-    ];
-    for (name, f) in methods {
-        define_stateless_method(vm, doc_obj, name, f)?;
-    }
-    Ok(())
-}
-
-fn document_get_selection(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(win) = vm.get_global("window").and_then(|v| v.as_handle()) else {
-        return Ok(JsValue::null());
-    };
-    let sel_fn = crate::js::ecmar_rt::get_prop(vm, win, "getSelection")?;
-    vm.call_value(sel_fn, JsValue::from_handle(win), args)
 }
 
 fn console_log(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -621,7 +700,7 @@ fn window_scroll_to(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     Ok(JsValue::undefined())
 }
 
-fn alloc_dom_node(
+pub(super) fn alloc_dom_node(
     vm: &mut Vm,
     doc_id: Option<u32>,
     kind: NodeKind,
@@ -648,7 +727,7 @@ fn alloc_dom_node(
     Ok(JsValue::from_handle(make_element_object(handle, vm)?))
 }
 
-fn wrap_opt_element(vm: &mut Vm, found: Option<ElementHandle>) -> EcmaResult<JsValue> {
+pub(super) fn wrap_opt_element(vm: &mut Vm, found: Option<ElementHandle>) -> EcmaResult<JsValue> {
     match found {
         Some(handle) => Ok(JsValue::from_handle(make_element_object(handle, vm)?)),
         None => Ok(JsValue::null()),
@@ -671,14 +750,22 @@ fn find_simple_in_doc(
     })
 }
 
-fn document_get_element_by_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn document_get_element_by_id(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let id = arg_str_cow(vm, args, 0);
     let found = find_simple_in_doc(vm, doc_id, SimpleSelector::Id(id.as_ref()))?;
     wrap_opt_element(vm, found)
 }
 
-fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn document_query_selector(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let selector = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
@@ -687,7 +774,7 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         find_simple_in_doc(vm, doc_id, simple)?
     } else {
         let list = parse_selector_cached(&selector)
-            .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+            .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))?;
         with_doc_dom(vm, doc_id, |state| {
             if let Some(Some(indexed)) = state.with_dom_index_if_ready(doc_id, |dom, index| {
                 query_list_indexed(dom, index, &list, None, doc_id, 1)
@@ -707,90 +794,5 @@ fn document_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
             })
         })?
     };
-    wrap_opt_element(vm, found)
-}
-
-fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let raw_tag = read_str_arg(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&raw_tag, max_bytes, "tag name")?;
-    if !crate::js::dom_extras::is_valid_xml_name(&raw_tag) {
-        return Err(crate::js::ecmar_rt::throw_dom_exception(
-            vm,
-            "InvalidCharacterError",
-            "invalid tag name",
-        ));
-    }
-    let tag = raw_tag.to_ascii_lowercase();
-    let is_custom = tag.contains('-');
-    let el = alloc_dom_node(
-        vm,
-        doc_id,
-        NodeKind::Element { tag },
-        "createElement limit exceeded",
-    )?;
-    if is_custom && let Some(h) = crate::js::element::read_handle_from_value(vm, el) {
-        crate::js::dom_constructors::try_upgrade_custom_element(vm, h)?;
-    }
-    Ok(el)
-}
-
-fn create_data_node(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-    comment: bool,
-) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let text = read_str_arg(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let label = if comment { "comment node" } else { "text node" };
-    check_string_limit(&text, max_bytes, label)?;
-    let (kind, msg) = if comment {
-        (NodeKind::Comment(text), "createComment limit exceeded")
-    } else {
-        (NodeKind::Text(text), "createTextNode limit exceeded")
-    };
-    alloc_dom_node(vm, doc_id, kind, msg)
-}
-
-fn find_child_tag(dom: &SlabDom, parent: u32, tag: &str) -> Option<u32> {
-    dom.get(parent)?.children.iter().copied().find(|&c| {
-        dom.get(c)
-            .and_then(|n| n.tag())
-            .is_some_and(|t| t.eq_ignore_ascii_case(tag))
-    })
-}
-
-fn find_html_child(dom: &SlabDom, tag: &str) -> Option<u32> {
-    let html = find_child_tag(dom, dom.document_slot(), "html")?;
-    find_child_tag(dom, html, tag)
-}
-
-pub(crate) fn find_head_slot_fast(dom: &SlabDom) -> Option<u32> {
-    find_html_child(dom, "head")
-}
-
-pub(crate) fn find_body_slot_fast(dom: &SlabDom) -> Option<u32> {
-    find_html_child(dom, "body")
-}
-
-pub(crate) fn find_title_slot_fast(dom: &SlabDom) -> Option<u32> {
-    find_head_slot_fast(dom)
-        .and_then(|head| find_child_tag(dom, head, "title"))
-        .or_else(|| {
-            find_first_matching(dom, |s| {
-                s.tag().is_some_and(|t| t.eq_ignore_ascii_case("title"))
-            })
-            .map(|h| h.slot)
-        })
-}
-
-fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let found = with_target_dom(vm, doc_id, |dom, _, _| {
-        find_body_slot_fast(dom).and_then(|slot| slot_to_handle(dom, slot, doc_id))
-    })?;
     wrap_opt_element(vm, found)
 }

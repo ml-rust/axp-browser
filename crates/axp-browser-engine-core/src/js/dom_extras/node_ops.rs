@@ -186,6 +186,9 @@ pub(crate) fn document_create_html_document(
                 generation: 0,
                 loaded: true,
                 write_buf: String::new(),
+                opaque_origin: false,
+                allow_scripts: true,
+                inherited_origin_url: None,
             },
         );
         (id, state.active_doc)
@@ -275,6 +278,9 @@ pub(crate) fn document_create_document(
                 generation: 0,
                 loaded: true,
                 write_buf: String::new(),
+                opaque_origin: false,
+                allow_scripts: true,
+                inherited_origin_url: None,
             },
         );
         (id, state.active_doc)
@@ -415,6 +421,81 @@ fn root_to_node_chain(dom: &SlabDom, slot: u32) -> Vec<u32> {
     }
     chain.reverse();
     chain
+}
+
+/// Implementation of `node.isSameNode(other)`.
+pub(super) fn el_is_same_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let Some(other) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
+    };
+    Ok(js_bool(
+        handle.doc_id == other.doc_id
+            && handle.slot == other.slot
+            && handle.generation == other.generation,
+    ))
+}
+
+fn nodes_equal_same_dom(dom: &SlabDom, a_slot: u32, b_slot: u32, depth: usize) -> bool {
+    if depth > 256 {
+        return false;
+    }
+    if a_slot == b_slot {
+        return true;
+    }
+    let (Some(a), Some(b)) = (dom.get(a_slot), dom.get(b_slot)) else {
+        return false;
+    };
+    if a.kind != b.kind || a.attrs.len() != b.attrs.len() || a.children.len() != b.children.len() {
+        return false;
+    }
+    for (k, v) in &a.attrs {
+        if !b.attrs.iter().any(|(bk, bv)| bk == k && bv == v) {
+            return false;
+        }
+    }
+    for (&ac, &bc) in a.children.iter().zip(b.children.iter()) {
+        if !nodes_equal_same_dom(dom, ac, bc, depth + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Implementation of `node.isEqualNode(other)`.
+pub(super) fn el_is_equal_node(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let Some(other) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
+    };
+    if handle.doc_id == other.doc_id
+        && handle.slot == other.slot
+        && handle.generation == other.generation
+    {
+        return Ok(js_bool(true));
+    }
+    if handle.doc_id != other.doc_id {
+        return Ok(js_bool(false));
+    }
+    let eq = with_doc_dom(vm, handle.doc_id, |state| {
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_none()
+            || state
+                .dom
+                .get_checked(other.slot, other.generation)
+                .is_none()
+        {
+            return false;
+        }
+        nodes_equal_same_dom(&state.dom, handle.slot, other.slot, 0)
+    })?;
+    Ok(js_bool(eq))
 }
 
 /// Implementation of `node.compareDocumentPosition(other)`.
@@ -583,180 +664,13 @@ pub(super) fn el_insert_adjacent_html(
     Ok(js_undef())
 }
 
-/// Native getter for `element.contentEditable`.
-pub(crate) fn element_get_content_editable(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        let raw = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr("contenteditable"));
-        match raw.map(str::to_ascii_lowercase).as_deref() {
-            Some("") | Some("true") => "true",
-            Some("plaintext-only") => "plaintext-only",
-            Some("false") => "false",
-            _ => "inherit",
-        }
-    })?;
-    js_str(vm, val)
-}
-
-/// Native setter for `element.contentEditable`.
-pub(crate) fn element_set_content_editable(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let raw = arg_str(vm, args, 0).to_ascii_lowercase();
-    let normalized = match raw.as_str() {
-        "true" | "false" | "plaintext-only" | "inherit" => raw,
-        _ => {
-            return Err(dom_exception(
-                "SyntaxError",
-                &format!("invalid contentEditable value `{raw}`"),
-            ));
-        }
-    };
-    let changed = with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            if normalized == "inherit" {
-                node.remove_attr("contenteditable");
-            } else {
-                node.set_attr("contenteditable", normalized);
-            }
-            state.dom_mutated = true;
-            return true;
-        }
-        false
-    })?;
-    if changed {
-        crate::js::observer::record_attribute_mutation(vm, handle, "contenteditable");
-    }
-    Ok(js_undef())
-}
-
-/// Native getter for `element.isContentEditable` with ancestor inheritance.
-pub(crate) fn element_is_content_editable(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let editable = with_doc_dom(vm, handle.doc_id, |state| {
-        let mut cur = handle.slot;
-        let mut hops = 0usize;
-        while cur != NO_NODE && hops < 256 {
-            let Some(node) = state.dom.get(cur) else {
-                break;
-            };
-            if let Some(raw) = node.attr("contenteditable") {
-                let lower = raw.to_ascii_lowercase();
-                if lower.is_empty() || lower == "true" || lower == "plaintext-only" {
-                    return true;
-                }
-                if lower == "false" {
-                    return false;
-                }
-            }
-            cur = node.parent;
-            hops = hops.saturating_add(1);
-        }
-        false
-    })?;
-    Ok(js_bool(editable))
-}
-
-/// Implementation of `Node.prototype.normalize()` per the WHATWG DOM spec.
-///
-/// Removes empty `Text` nodes and merges adjacent `Text` sibling nodes into the
-/// first `Text` node throughout the subtree rooted at `this`.
-pub(crate) fn node_normalize(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    const MAX_NORMALIZE_NODES: usize = 65_536;
-    const MAX_NORMALIZE_DEPTH: usize = 64;
-    let handle = require_live_handle(vm, this)?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .is_none()
-        {
-            return;
-        }
-        let mut stack = vec![(handle.slot, 0usize)];
-        let mut visited = 0usize;
-        let mut mutated = false;
-        while let Some((parent_idx, depth)) = stack.pop() {
-            if visited >= MAX_NORMALIZE_NODES || depth > MAX_NORMALIZE_DEPTH {
-                break;
-            }
-            visited = visited.saturating_add(1);
-            let Some(children) = state.dom.get(parent_idx).map(|n| n.children.clone()) else {
-                continue;
-            };
-            let mut prev_text_slot: Option<u32> = None;
-            let mut child_parents = Vec::new();
-            for child_idx in children {
-                let is_text = state
-                    .dom
-                    .get(child_idx)
-                    .map(|n| match &n.kind {
-                        NodeKind::Text(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or(None);
-                if let Some(text) = is_text {
-                    if text.is_empty() {
-                        state.dom.detach(child_idx);
-                        mutated = true;
-                    } else if let Some(first_idx) = prev_text_slot {
-                        if let Some(NodeKind::Text(dst)) =
-                            state.dom.get_mut(first_idx).map(|n| &mut n.kind)
-                        {
-                            dst.push_str(&text);
-                        }
-                        state.dom.detach(child_idx);
-                        mutated = true;
-                    } else {
-                        prev_text_slot = Some(child_idx);
-                    }
-                } else {
-                    prev_text_slot = None;
-                    if depth < MAX_NORMALIZE_DEPTH
-                        && state.dom.get(child_idx).is_some_and(|n| {
-                            !n.children.is_empty()
-                                && matches!(
-                                    n.kind,
-                                    NodeKind::Element { .. }
-                                        | NodeKind::Document
-                                        | NodeKind::ShadowRoot(_)
-                                )
-                        })
-                    {
-                        child_parents.push((child_idx, depth.saturating_add(1)));
-                    }
-                }
-            }
-            for item in child_parents.into_iter().rev() {
-                stack.push(item);
-            }
-        }
-        if mutated {
-            state.dom_mutated = true;
-        }
-    })?;
-    Ok(js_undef())
-}
+pub(crate) use super::node_editable::{
+    element_get_content_editable, element_is_content_editable, element_set_content_editable,
+    node_normalize,
+};
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -768,7 +682,7 @@ mod tests {
             r#"<!doctype html><html><head><title>T</title></head><body><div id="a" class="x y"><span id="b" class="x">hi</span></div><p id="c"></p><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,
@@ -820,7 +734,7 @@ mod tests {
             r#"<!doctype html><html><body><div id="root"><span id="nested"></span></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,

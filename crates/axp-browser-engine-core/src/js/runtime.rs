@@ -8,11 +8,11 @@ use ecmar::{Realm, Vm};
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
-pub use crate::js::backend::{JsFetchResponse, JsLimits, JsRunOutcome, StoragePair};
+pub use crate::js::backend::{JsLimits, JsRunOutcome, StoragePair};
 use crate::js::backend::{WatchdogTimer, configure_realm_limits};
 use crate::js::data_url::decode_data_url_script;
 use crate::js::dom_bridge::{
-    DomBridgeState, FetchCacheKey, dispatch_lifecycle_event, install_dom_globals,
+    DomBridgeState, FetchCacheMap, dispatch_lifecycle_event, install_dom_globals,
 };
 use crate::js::ecmar_rt::make_vm_config;
 use crate::js::modules::{
@@ -72,7 +72,7 @@ pub fn execute_document_scripts_with_modules(
 pub(crate) fn execute_document_scripts_with_partial(
     dom: &mut SlabDom,
     base_url: Option<&str>,
-    fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Option<&FetchCacheMap>,
     limits: JsLimits,
     max_timer_delay_ms: Option<u64>,
     storage: Option<StoragePair<'_>>,
@@ -92,7 +92,7 @@ pub(crate) fn execute_document_scripts_with_partial(
 pub(crate) fn execute_document_scripts_with_modules_partial(
     dom: &mut SlabDom,
     base_url: Option<&str>,
-    fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Option<&FetchCacheMap>,
     module_sources: Option<&HashMap<String, ModuleFetchResponse>>,
     limits: JsLimits,
     max_timer_delay_ms: Option<u64>,
@@ -121,7 +121,7 @@ pub(crate) fn eval_script_on_dom_with_fetch(
     source: &str,
     base_url: Option<&str>,
     limits: JsLimits,
-    fetch_cache: &HashMap<FetchCacheKey, JsFetchResponse>,
+    fetch_cache: &FetchCacheMap,
     storage: Option<StoragePair<'_>>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
     let item = ScriptItem::Classic(source.to_owned());
@@ -156,6 +156,7 @@ pub(crate) fn drain_all_microtasks_watched(
     }
     vm.drain_microtasks()
         .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+    crate::js::iframe_lifecycle::drain_unhandled_rejections(vm, None);
     Ok(())
 }
 
@@ -254,7 +255,7 @@ fn run_script_items_with_partial(
     scripts: &[ScriptItem],
     (base_url, dispatch_dom_content_loaded, max_timer_delay_ms): (Option<&str>, bool, Option<u64>),
     limits: JsLimits,
-    fetch_cache: Option<&HashMap<FetchCacheKey, JsFetchResponse>>,
+    fetch_cache: Option<&FetchCacheMap>,
     mut storage: Option<StoragePair<'_>>,
     module_sources: Option<&HashMap<String, ModuleFetchResponse>>,
     fetcher: Option<Rc<dyn ModuleFetcher>>,
@@ -330,6 +331,7 @@ fn run_script_items_with_partial(
 
     let canvas_frames = crate::js::web_std::snapshot_canvas_frames(realm.vm_mut());
     let dialogs = crate::js::focus_forms::drain_vm_dialogs(realm.vm_mut());
+    let pending_navigation = crate::js::location::take_pending_navigation(realm.vm_mut());
     let missing_module_urls = loader.take_missing_module_urls();
 
     // Drop the realm before extracting the DOM so no Rc clones remain in host state.
@@ -344,6 +346,7 @@ fn run_script_items_with_partial(
         &watchdog,
         canvas_frames,
         dialogs,
+        pending_navigation,
         missing_module_urls,
     )
 }
@@ -358,14 +361,20 @@ fn extract_script_outcome(
     watchdog: &WatchdogTimer,
     canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     dialogs: Vec<axp_browser_ipc::WireDialogEvent>,
+    pending_navigation: Option<(String, bool)>,
     missing_module_urls: Vec<String>,
 ) -> (JsRunOutcome, Option<CoreEngineError>) {
+    let (pending_navigation_url, pending_navigation_replace) = match pending_navigation {
+        Some((url, replace)) => (Some(url), replace),
+        None => (None, false),
+    };
     match shared.try_borrow_mut() {
         Ok(mut guard) => {
             *dom = std::mem::take(&mut guard.dom);
             if let Some((local, session)) = storage {
-                *local = std::mem::take(&mut guard.local_storage);
-                *session = std::mem::take(&mut guard.session_storage);
+                let (l, s) = guard.sync_top_storage_out();
+                *local = l;
+                *session = s;
             }
             let outcome = JsRunOutcome {
                 scripts_executed,
@@ -373,13 +382,22 @@ fn extract_script_outcome(
                 console_logs: std::mem::take(&mut guard.console_logs),
                 scroll_to: guard.scroll_to,
                 last_url: guard.last_url.take(),
+                pending_navigation_url,
+                pending_navigation_replace,
                 history_entries: std::mem::take(&mut guard.history_entries),
                 submitted_forms: std::mem::take(&mut guard.submitted_forms),
                 pending_fetches: std::mem::take(&mut guard.pending_fetches),
+                settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
+                cancelled_fetch_ids: std::mem::take(&mut guard.cancelled_fetch_ids),
                 missing_module_urls,
                 default_prevented: false,
                 canvas_frames,
                 dialogs,
+                cookie_writes: std::mem::take(&mut guard.pending_cookie_writes),
+                outbound_agent_messages: std::mem::take(&mut guard.outbound_agent_messages),
+                removed_frame_ids: std::mem::take(&mut guard.removed_frame_ids),
+                idb_ops: Vec::new(),
+                realtime_commands: Vec::new(),
             };
             let err = eval_res.err().or_else(|| watchdog.check().err());
             (outcome, err)

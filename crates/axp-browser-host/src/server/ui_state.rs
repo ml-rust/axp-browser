@@ -1,11 +1,17 @@
 //! Host-side window-independent UI state holder backed by `axp-browser-ui`.
 
+use axp_browser_compositor::{CompositorFrameInput, composite_frame};
+use axp_browser_present::{
+    DamageRect, MAX_ENCODED_CAPTURE_BYTES, SensitiveReason, SensitiveRect, encode_rgba_png,
+    mask_rgba_for_agent,
+};
 use axp_browser_proto::ControlOwner;
 use axp_browser_ui::{
     ActorOrigin, CommandDispatcher, CommandOutcome, ControlNode, ControlRegistry, DevToolsTab,
-    LayoutInput, ProfileRowInput, TabLayoutItem, UiCommand, UiError, UiState,
+    LayoutInput, ProfileRowInput, TabLayoutItem, UiCommand, UiError, UiSensitiveReason, UiState,
     build_chrome_control_tree, compute_chrome_layout, opaque_control_id,
 };
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -40,6 +46,8 @@ pub struct HostUiState {
     viewport_width: u32,
     viewport_height: u32,
     attached: bool,
+    view_epoch: u64,
+    cached_capture: Option<(u64, String, String)>,
 }
 
 impl Default for HostUiState {
@@ -57,6 +65,8 @@ impl HostUiState {
             viewport_width,
             viewport_height,
             attached: false,
+            view_epoch: 1,
+            cached_capture: None,
         }
     }
 
@@ -83,6 +93,132 @@ impl HostUiState {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.ui.revision
+    }
+
+    /// Current monotonic view epoch bound into opaque UI control handles.
+    #[must_use]
+    pub const fn view_epoch(&self) -> u64 {
+        self.view_epoch
+    }
+
+    /// Advance and return the view epoch, invalidating previously issued handles.
+    pub const fn bump_view_epoch(&mut self) -> u64 {
+        self.view_epoch = self.view_epoch.saturating_add(1);
+        self.view_epoch
+    }
+
+    /// Format a raw control identifier as a view-epoch-bound handle (`v<epoch>:<raw_id>`).
+    #[must_use]
+    pub fn format_handle(&self, raw_id: &str) -> String {
+        format!("v{}:{raw_id}", self.view_epoch)
+    }
+
+    /// Resolve a view-epoch-bound control handle (`v<epoch>:<raw_id>`) to its raw control ID.
+    ///
+    /// Fails closed on any unprefixed, malformed, empty, or stale-epoch handle.
+    ///
+    /// # Errors
+    /// Returns an error string when `handle` lacks a valid `v<epoch>:` prefix or its epoch
+    /// does not match [`Self::view_epoch`].
+    pub fn resolve_handle<'a>(&self, handle: &'a str) -> Result<&'a str, String> {
+        let Some(rest) = handle.strip_prefix('v') else {
+            return Err("invalid control_id: missing view epoch prefix".to_owned());
+        };
+        let Some((epoch_str, raw_id)) = rest.split_once(':') else {
+            return Err("invalid control_id: malformed view epoch".to_owned());
+        };
+        if raw_id.is_empty() {
+            return Err("invalid control_id: empty handle identifier".to_owned());
+        }
+        let epoch = epoch_str
+            .parse::<u64>()
+            .map_err(|_| "invalid control_id: malformed view epoch".to_owned())?;
+        if epoch != self.view_epoch {
+            return Err("stale control_id: view epoch changed".to_owned());
+        }
+        Ok(raw_id)
+    }
+
+    /// Composite, mask, PNG-encode, and cache the current chrome frame artifacts.
+    ///
+    /// Returns `(masked_artifact_id, unmasked_artifact_id)` stored in `artifact_store`.
+    pub fn ensure_ui_capture_artifacts(
+        &mut self,
+        live_tabs: &[TabSnapshot],
+        active_tab_id: Option<u64>,
+        artifact_store: &axp_core::ArtifactStore,
+    ) -> Option<(String, String)> {
+        let cache_key = self.ui.revision.rotate_left(21)
+            ^ self.view_epoch.rotate_left(7)
+            ^ (live_tabs.len() as u64);
+        if let Some((key, masked_id, unmasked_id)) = &self.cached_capture
+            && *key == cache_key
+        {
+            return Some((masked_id.clone(), unmasked_id.clone()));
+        }
+
+        let input = self.layout_input_with_tabs(live_tabs, active_tab_id);
+        let (width, height) = self.viewport();
+        let layout = compute_chrome_layout(&input, width, height);
+        let controls = build_chrome_control_tree(&layout, &input);
+
+        let mut composited = composite_frame(&CompositorFrameInput {
+            width,
+            height,
+            layout_input: &input,
+            web_panes: &[],
+            overlays: &[],
+            frame_rev: self.ui.revision,
+        })
+        .ok()?;
+
+        let unmasked_png = encode_rgba_png(
+            composited.width,
+            composited.height,
+            &composited.rgba,
+            MAX_ENCODED_CAPTURE_BYTES,
+        )
+        .ok()?;
+        let unmasked_meta = artifact_store
+            .put_with_filename(
+                "image/png",
+                Some(format!(
+                    "ui-frame-unmasked-rev{}-ep{}.png",
+                    self.ui.revision, self.view_epoch
+                )),
+                Bytes::from(unmasked_png),
+            )
+            .ok()?;
+
+        let sensitive_rects = ui_sensitive_rects_to_present(&controls, 1.0);
+        mask_rgba_for_agent(
+            composited.width,
+            composited.height,
+            &mut composited.rgba,
+            &sensitive_rects,
+        )
+        .ok()?;
+
+        let masked_png = encode_rgba_png(
+            composited.width,
+            composited.height,
+            &composited.rgba,
+            MAX_ENCODED_CAPTURE_BYTES,
+        )
+        .ok()?;
+        let masked_meta = artifact_store
+            .put_with_filename(
+                "image/png",
+                Some(format!(
+                    "ui-frame-masked-rev{}-ep{}.png",
+                    self.ui.revision, self.view_epoch
+                )),
+                Bytes::from(masked_png),
+            )
+            .ok()?;
+
+        self.cached_capture = Some((cache_key, masked_meta.id.clone(), unmasked_meta.id.clone()));
+        Some((masked_meta.id, unmasked_meta.id))
     }
 
     /// Build a [`LayoutInput`] from live [`TabSnapshot`] records and the authoritative active tab.
@@ -144,21 +280,41 @@ impl HostUiState {
         build_chrome_control_tree(&layout, &input)
     }
 
-    /// Serialize the full `state://browser/ui` snapshot JSON payload from live tab state.
+    /// Serialize the full `state://browser/ui` snapshot JSON payload including optional frame
+    /// artifact identifiers.
     #[must_use]
-    pub fn snapshot_with_tabs(
+    pub fn snapshot_with_artifacts(
         &self,
         live_tabs: &[TabSnapshot],
         active_tab_id: Option<u64>,
         can_go_back: bool,
         can_go_forward: bool,
+        artifacts: Option<(String, String)>,
     ) -> Value {
         let input = self.layout_input_with_tabs(live_tabs, active_tab_id);
         let (w, h) = self.viewport();
         let layout = compute_chrome_layout(&input, w, h);
         let controls = build_chrome_control_tree(&layout, &input);
-        json!({
+        let frame_id = format!("frame-ui-rev-{}-ep-{}", self.ui.revision, self.view_epoch);
+        let elements: Vec<Value> = controls
+            .nodes()
+            .iter()
+            .filter(|n| n.bounds.width > 0 && n.bounds.height > 0)
+            .map(|n| {
+                json!({
+                    "id": self.format_handle(&n.id),
+                    "role": n.role,
+                    "x": n.bounds.x,
+                    "y": n.bounds.y,
+                    "width": n.bounds.width,
+                    "height": n.bounds.height,
+                })
+            })
+            .collect();
+        let controls_arr = ordered_control_values(self, &controls);
+        let mut payload = json!({
             "revision": self.ui.revision,
+            "view_epoch": self.view_epoch,
             "attached": self.is_attached(),
             "viewport": {
                 "width": w,
@@ -167,10 +323,26 @@ impl HostUiState {
             "active_tab_id": active_tab_id,
             "can_go_back": can_go_back,
             "can_go_forward": can_go_forward,
+            "frame_id": frame_id,
+            "perception": {
+                "element_count": elements.len(),
+                "frame_id": frame_id,
+            },
+            "elements": elements,
             "state": &self.ui,
             "layout": layout,
-            "controls": controls,
-        })
+            "controls": controls_arr,
+        });
+        if let Some((artifact_id, unmasked_artifact_id)) = artifacts
+            && let Some(map) = payload.as_object_mut()
+        {
+            map.insert("artifact_id".to_owned(), Value::String(artifact_id));
+            map.insert(
+                "unmasked_artifact_id".to_owned(),
+                Value::String(unmasked_artifact_id),
+            );
+        }
+        payload
     }
 
     /// Resolve a [`ControlNode`] back to a concrete [`UiCommand`] using live tab identifiers.
@@ -387,6 +559,67 @@ impl HostUiState {
             _ => None,
         }
     }
+}
+
+/// Convert chrome [`ControlRegistry`] sensitive rectangles into presentation
+/// [`SensitiveRect`]s, scaling outward with `floor`/`ceil` so no 1px unmasked fringe remains.
+#[must_use]
+pub fn ui_sensitive_rects_to_present(
+    controls: &ControlRegistry,
+    scale_factor: f32,
+) -> Vec<SensitiveRect> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    controls
+        .sensitive_rects()
+        .into_iter()
+        .map(|entry| {
+            let x0 = (entry.rect.x as f32 * scale).floor().max(0.0) as u32;
+            let y0 = (entry.rect.y as f32 * scale).floor().max(0.0) as u32;
+            let x1 = (entry.rect.x.saturating_add(entry.rect.width) as f32 * scale)
+                .ceil()
+                .max(x0 as f32) as u32;
+            let y1 = (entry.rect.y.saturating_add(entry.rect.height) as f32 * scale)
+                .ceil()
+                .max(y0 as f32) as u32;
+            let reason = match entry.reason {
+                UiSensitiveReason::PasswordInput => SensitiveReason::PasswordInput,
+                UiSensitiveReason::PasswordManagerField
+                | UiSensitiveReason::SyncSecret
+                | UiSensitiveReason::AiByokKey
+                | UiSensitiveReason::SensitiveOmniboxToken
+                | UiSensitiveReason::HostPolicyRule => SensitiveReason::HostPolicyRule,
+            };
+            SensitiveRect {
+                rect: DamageRect {
+                    x: x0,
+                    y: y0,
+                    width: x1.saturating_sub(x0),
+                    height: y1.saturating_sub(y0),
+                },
+                reason,
+            }
+        })
+        .collect()
+}
+
+fn ordered_control_values(ui: &HostUiState, controls: &ControlRegistry) -> Vec<Value> {
+    controls
+        .nodes()
+        .iter()
+        .map(|node| {
+            let handle = ui.format_handle(&node.id);
+            let mut obj = serde_json::to_value(node).unwrap_or_else(|_| json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("id".to_owned(), Value::String(handle.clone()));
+                map.insert("handle".to_owned(), Value::String(handle));
+            }
+            obj
+        })
+        .collect()
 }
 
 fn parse_devtools_tab_label(label: &str) -> Option<DevToolsTab> {

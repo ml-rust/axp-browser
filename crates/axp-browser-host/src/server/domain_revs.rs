@@ -5,7 +5,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tokio::sync::broadcast;
+
 const PRESENCE_URI: &str = "state://host/presence";
+const STATE_EVENT_CHANNEL_CAP: usize = 256;
+
+/// Live state-change notification emitted when any host `state://` URI advances.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStateEvent {
+    /// Target `state://` URI that changed.
+    pub uri: String,
+    /// Monotonic host revision associated with the change.
+    pub revision: u64,
+}
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -23,8 +35,9 @@ pub(crate) struct DomainRevTracker {
     transfers_committed_count: AtomicU64,
     transfers_staged_count: AtomicU64,
     transfers_cancelled_count: AtomicU64,
+    committed_transfer_ids: Mutex<Vec<String>>,
     prompts_resolved_count: AtomicU64,
-    recovery_clear_count: AtomicU64,
+    events_tx: broadcast::Sender<HostStateEvent>,
 }
 
 impl Default for DomainRevTracker {
@@ -45,21 +58,33 @@ impl DomainRevTracker {
             transfers_committed_count: AtomicU64::new(0),
             transfers_staged_count: AtomicU64::new(0),
             transfers_cancelled_count: AtomicU64::new(0),
+            committed_transfer_ids: Mutex::new(Vec::new()),
             prompts_resolved_count: AtomicU64::new(0),
-            recovery_clear_count: AtomicU64::new(0),
+            events_tx: broadcast::channel(STATE_EVENT_CHANNEL_CAP).0,
         }
     }
 
     /// Record `rev` for `uri`, retaining `max(existing, rev, baseline)` so revisions never regress.
     pub(crate) fn record(&self, uri: &str, rev: u64) {
+        let effective = rev.max(self.baseline);
         if let Ok(mut guard) = self.revs.lock() {
             let entry = guard.entry(uri.to_owned()).or_insert(self.baseline);
-            *entry = (*entry).max(rev.max(self.baseline));
+            *entry = (*entry).max(effective);
         }
         if uri == PRESENCE_URI {
             self.presence_updated_at_millis
                 .store(now_millis(), Ordering::Release);
         }
+        let _ = self.events_tx.send(HostStateEvent {
+            uri: uri.to_owned(),
+            revision: effective,
+        });
+    }
+
+    /// Subscribe to live [`HostStateEvent`] updates emitted by the host.
+    #[must_use]
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<HostStateEvent> {
+        self.events_tx.subscribe()
     }
 
     /// Return the last recorded Unix epoch millisecond timestamp for `state://host/presence`.
@@ -78,11 +103,23 @@ impl DomainRevTracker {
             .unwrap_or(self.baseline)
     }
 
-    /// Increment committed transfer counters.
-    pub(crate) fn record_transfer_committed(&self) {
+    /// Increment committed transfer counters and record `transfer_id`.
+    pub(crate) fn record_transfer_committed(&self, transfer_id: String) {
         self.transfers_total_count.fetch_add(1, Ordering::AcqRel);
         self.transfers_committed_count
             .fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.committed_transfer_ids.lock() {
+            guard.push(transfer_id);
+        }
+    }
+
+    /// Return committed transfer IDs recorded on this host.
+    #[must_use]
+    pub(crate) fn committed_transfer_ids(&self) -> Vec<String> {
+        self.committed_transfer_ids
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Increment staged/checked-upload transfer counters.
@@ -118,17 +155,6 @@ impl DomainRevTracker {
     #[must_use]
     pub(crate) fn prompts_resolved_count(&self) -> u64 {
         self.prompts_resolved_count.load(Ordering::Acquire)
-    }
-
-    /// Increment the crash-recovery clear counter.
-    pub(crate) fn record_recovery_clear(&self) {
-        self.recovery_clear_count.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Return the number of `clear_crashes` operations executed on this host.
-    #[must_use]
-    pub(crate) fn recovery_clear_count(&self) -> u64 {
-        self.recovery_clear_count.load(Ordering::Acquire)
     }
 }
 

@@ -3,14 +3,19 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use axp_browser_ipc::{WireRealtimeCommand, WireRealtimeEvent};
 use axp_browser_net::{
-    IpFilterPolicy, SseParser, WebSocketBroker, WsConnectionTicket, WsFrame, WsOpcode,
-    decode_server_frame, encode_client_frame_random, resolve_and_filter_host,
+    IpFilterPolicy, SseParser, WebSocketBroker, WsClientStream, WsConnectionTicket, WsFrame,
+    WsOpcode, decode_server_frame, encode_client_frame_random, resolve_and_filter_host,
 };
+use tokio::sync::{Mutex, mpsc};
 use url::{Host, Url};
 
+use crate::adapter::EngineAdapter;
 use crate::error::HostError;
+use crate::server::BrowserServerState;
 
 /// Maximum concurrent WebSocket sessions tracked by [`HostRealtimeBridge`].
 pub const MAX_HOST_WS_SESSIONS: usize = 128;
@@ -200,6 +205,15 @@ impl HostRealtimeBridge {
         .map_err(|err| HostError::InvalidInput(err.to_string()))
     }
 
+    /// Release a tracked WebSocket session and its broker slot without encoding a close frame.
+    pub fn release_websocket(&mut self, session_id: u64) -> bool {
+        let Some(state) = self.ws_sessions.remove(&session_id) else {
+            return false;
+        };
+        self.ws_broker.release(state.ticket.id);
+        true
+    }
+
     /// Feed a raw byte chunk into the session's incremental [`SseParser`].
     ///
     /// Lazily allocates a bounded parser when `session_id` has not been seen yet.
@@ -320,6 +334,361 @@ fn extract_host_str(url: &Url) -> Result<String, HostError> {
         None => Err(HostError::InvalidInput(
             "WebTransport URL missing host".to_owned(),
         )),
+    }
+}
+
+const WS_OUTBOUND_QUEUE_CAP: usize = 64;
+
+enum WsOutboundCmd {
+    Text(String),
+    Binary(Vec<u8>),
+    Close { code: Option<u16>, reason: String },
+}
+
+struct ActiveWsTask {
+    session_id: u64,
+    tx: mpsc::Sender<WsOutboundCmd>,
+    abort: tokio::task::AbortHandle,
+}
+
+/// Manages active live WebSocket Tokio tasks per `(tab_id, ws_id)` with broker enforcement.
+pub(crate) struct TabWsRegistry {
+    bridge: Arc<Mutex<HostRealtimeBridge>>,
+    next_session_id: u64,
+    tasks: HashMap<(u64, u64), ActiveWsTask>,
+}
+
+impl TabWsRegistry {
+    pub(crate) fn new(ip_policy: IpFilterPolicy) -> Self {
+        Self {
+            bridge: Arc::new(Mutex::new(HostRealtimeBridge::new(ip_policy))),
+            next_session_id: 1,
+            tasks: HashMap::new(),
+        }
+    }
+
+    pub(crate) async fn handle_commands<A: EngineAdapter + 'static>(
+        &mut self,
+        state: &Arc<BrowserServerState<A>>,
+        tab_id: u64,
+        frame_id: u64,
+        profile_id: &str,
+        page_url: &str,
+        commands: Vec<WireRealtimeCommand>,
+    ) {
+        for cmd in commands {
+            match cmd {
+                WireRealtimeCommand::WsOpen {
+                    ws_id,
+                    url,
+                    protocols,
+                } => {
+                    self.open_task(
+                        state, tab_id, frame_id, ws_id, profile_id, page_url, url, protocols,
+                    )
+                    .await;
+                }
+                WireRealtimeCommand::WsSendText { ws_id, text } => {
+                    if let Some(entry) = self.tasks.get(&(tab_id, ws_id)) {
+                        let _ = entry.tx.try_send(WsOutboundCmd::Text(text));
+                    }
+                }
+                WireRealtimeCommand::WsSendBinary { ws_id, data } => {
+                    if let Some(entry) = self.tasks.get(&(tab_id, ws_id)) {
+                        let _ = entry.tx.try_send(WsOutboundCmd::Binary(data));
+                    }
+                }
+                WireRealtimeCommand::WsClose {
+                    ws_id,
+                    code,
+                    reason,
+                } => {
+                    if let Some(entry) = self.tasks.remove(&(tab_id, ws_id)) {
+                        let _ = entry.tx.try_send(WsOutboundCmd::Close { code, reason });
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_task<A: EngineAdapter + 'static>(
+        &mut self,
+        state: &Arc<BrowserServerState<A>>,
+        tab_id: u64,
+        frame_id: u64,
+        ws_id: u64,
+        profile_id: &str,
+        page_url: &str,
+        url: String,
+        protocols: Vec<String>,
+    ) {
+        if let Some(old) = self.tasks.remove(&(tab_id, ws_id)) {
+            old.abort.abort();
+            self.bridge.lock().await.release_websocket(old.session_id);
+        }
+        let session_id = self.next_session_id;
+        self.next_session_id = self.next_session_id.wrapping_add(1);
+        let (tx, rx) = mpsc::channel(WS_OUTBOUND_QUEUE_CAP);
+        let bridge = Arc::clone(&self.bridge);
+        let state_cloned = Arc::clone(state);
+        let origin = Url::parse(page_url)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+            .filter(|o| o != "null");
+        let profile = profile_id.to_owned();
+        let protocol = protocols.into_iter().next();
+        let handle = tokio::spawn(async move {
+            run_live_ws_task(
+                bridge,
+                state_cloned,
+                session_id,
+                frame_id,
+                ws_id,
+                profile,
+                origin,
+                url,
+                protocol,
+                rx,
+            )
+            .await;
+        });
+        self.tasks.insert(
+            (tab_id, ws_id),
+            ActiveWsTask {
+                session_id,
+                tx,
+                abort: handle.abort_handle(),
+            },
+        );
+    }
+
+    pub(crate) async fn abort_tab(&mut self, tab_id: u64) {
+        let keys: Vec<(u64, u64)> = self
+            .tasks
+            .keys()
+            .copied()
+            .filter(|(tid, _)| *tid == tab_id)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let mut bridge = self.bridge.lock().await;
+        for key in keys {
+            if let Some(entry) = self.tasks.remove(&key) {
+                entry.abort.abort();
+                bridge.release_websocket(entry.session_id);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_live_ws_task<A: EngineAdapter + 'static>(
+    bridge: Arc<Mutex<HostRealtimeBridge>>,
+    state: Arc<BrowserServerState<A>>,
+    session_id: u64,
+    frame_id: u64,
+    ws_id: u64,
+    profile_id: String,
+    origin: Option<String>,
+    url: String,
+    protocol: Option<String>,
+    mut rx: mpsc::Receiver<WsOutboundCmd>,
+) {
+    let ticket = match bridge
+        .lock()
+        .await
+        .open_websocket(session_id, &profile_id, origin.as_deref(), &url)
+        .await
+    {
+        Ok(ticket) => ticket,
+        Err(err) => {
+            let _ = state
+                .adapter()
+                .send_realtime_event(
+                    frame_id,
+                    WireRealtimeEvent::WsError {
+                        ws_id,
+                        message: err.to_string(),
+                    },
+                )
+                .await;
+            return;
+        }
+    };
+    let (mut stream, negotiated) =
+        match WsClientStream::connect_default_tls(&ticket, origin.as_deref(), protocol.as_deref())
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                bridge.lock().await.release_websocket(session_id);
+                let _ = state
+                    .adapter()
+                    .send_realtime_event(
+                        frame_id,
+                        WireRealtimeEvent::WsError {
+                            ws_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                return;
+            }
+        };
+    let _ = state
+        .adapter()
+        .send_realtime_event(
+            frame_id,
+            WireRealtimeEvent::WsOpened {
+                ws_id,
+                protocol: negotiated.unwrap_or_default(),
+            },
+        )
+        .await;
+    pump_ws_frames(&state, frame_id, ws_id, &mut stream, &mut rx).await;
+    bridge.lock().await.release_websocket(session_id);
+}
+
+async fn pump_ws_frames<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    frame_id: u64,
+    ws_id: u64,
+    stream: &mut WsClientStream,
+    rx: &mut mpsc::Receiver<WsOutboundCmd>,
+) {
+    loop {
+        tokio::select! {
+            inbound = stream.recv_frame(DEFAULT_MAX_WS_FRAME_BYTES) => {
+                match inbound {
+                    Ok(Some(frame)) => {
+                        if let Some(ev) = server_frame_to_event(ws_id, frame) {
+                            let is_close = matches!(ev, WireRealtimeEvent::WsClosed { .. });
+                            let _ = state.adapter().send_realtime_event(frame_id, ev).await;
+                            if is_close {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = state.adapter().send_realtime_event(
+                            frame_id,
+                            WireRealtimeEvent::WsClosed {
+                                ws_id,
+                                code: 1000,
+                                reason: String::new(),
+                                was_clean: true,
+                            },
+                        ).await;
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = state.adapter().send_realtime_event(
+                            frame_id,
+                            WireRealtimeEvent::WsError {
+                                ws_id,
+                                message: err.to_string(),
+                            },
+                        ).await;
+                        break;
+                    }
+                }
+            }
+            outbound = rx.recv() => {
+                if !handle_ws_outbound(state, frame_id, ws_id, stream, outbound).await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn server_frame_to_event(ws_id: u64, frame: WsFrame) -> Option<WireRealtimeEvent> {
+    match frame.opcode {
+        WsOpcode::Text => {
+            let text = String::from_utf8(frame.payload).ok()?;
+            Some(WireRealtimeEvent::WsMessageText { ws_id, text })
+        }
+        WsOpcode::Binary => Some(WireRealtimeEvent::WsMessageBinary {
+            ws_id,
+            data: frame.payload,
+        }),
+        WsOpcode::Close => {
+            let code = frame
+                .payload
+                .get(..2)
+                .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                .unwrap_or(1000);
+            let reason = frame
+                .payload
+                .get(2..)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            Some(WireRealtimeEvent::WsClosed {
+                ws_id,
+                code,
+                reason,
+                was_clean: true,
+            })
+        }
+        WsOpcode::Ping | WsOpcode::Pong | WsOpcode::Continuation => None,
+    }
+}
+
+async fn handle_ws_outbound<A: EngineAdapter + 'static>(
+    state: &Arc<BrowserServerState<A>>,
+    frame_id: u64,
+    ws_id: u64,
+    stream: &mut WsClientStream,
+    outbound: Option<WsOutboundCmd>,
+) -> bool {
+    let Some(cmd) = outbound else {
+        return false;
+    };
+    match cmd {
+        WsOutboundCmd::Text(text) => {
+            let frame = WsFrame {
+                fin: true,
+                opcode: WsOpcode::Text,
+                payload: text.into_bytes(),
+            };
+            stream.send_frame(&frame).await.is_ok()
+        }
+        WsOutboundCmd::Binary(data) => {
+            let frame = WsFrame {
+                fin: true,
+                opcode: WsOpcode::Binary,
+                payload: data,
+            };
+            stream.send_frame(&frame).await.is_ok()
+        }
+        WsOutboundCmd::Close { code, reason } => {
+            let status = code.unwrap_or(1000);
+            let mut payload = Vec::with_capacity(2 + reason.len());
+            payload.extend_from_slice(&status.to_be_bytes());
+            payload.extend_from_slice(reason.as_bytes());
+            let _ = stream
+                .send_frame(&WsFrame {
+                    fin: true,
+                    opcode: WsOpcode::Close,
+                    payload,
+                })
+                .await;
+            let _ = state
+                .adapter()
+                .send_realtime_event(
+                    frame_id,
+                    WireRealtimeEvent::WsClosed {
+                        ws_id,
+                        code: status,
+                        reason,
+                        was_clean: true,
+                    },
+                )
+                .await;
+            false
+        }
     }
 }
 

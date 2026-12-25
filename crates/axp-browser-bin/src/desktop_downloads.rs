@@ -8,6 +8,23 @@ use axp_browser_net::{IpFilterPolicy, NetworkClient, NetworkClientConfig, Networ
 use axp_browser_proto::{BrowserSettings, HostEvent, ShellControlCommand};
 use tokio::sync::{Mutex, mpsc};
 
+/// Cloneable handle for running download-interception HEAD probes on background tasks.
+#[derive(Clone)]
+pub(crate) struct DesktopDownloadProbe {
+    pub(crate) manager: Arc<Mutex<DownloadManager>>,
+    pub(crate) client: Arc<NetworkClient>,
+}
+
+impl DesktopDownloads {
+    /// Clone the sendable handles needed for background download-interception probes.
+    pub(crate) fn probe_handle(&self) -> DesktopDownloadProbe {
+        DesktopDownloadProbe {
+            manager: Arc::clone(&self.manager),
+            client: Arc::clone(&self.client),
+        }
+    }
+}
+
 /// Active host-backed download manager handle and outbound host-event stream for a desktop session.
 pub struct DesktopDownloads {
     /// Authoritative host download manager handling lifecycle commands.
@@ -39,9 +56,21 @@ pub(crate) fn load_desktop_profile_and_settings(
 }
 
 /// Construct a [`DesktopDownloads`] handle sharing the host's authoritative [`DownloadManager`].
+#[cfg(test)]
 pub(crate) fn create_host_backed_downloads(
     manager: Arc<Mutex<DownloadManager>>,
     allow_loopback: bool,
+) -> Result<DesktopDownloads, String> {
+    let (event_tx, event_rx) = mpsc::channel(64);
+    create_host_backed_downloads_with_events(manager, allow_loopback, event_tx, event_rx)
+}
+
+/// Construct a [`DesktopDownloads`] handle using a caller-supplied [`HostEvent`] channel pair.
+pub(crate) fn create_host_backed_downloads_with_events(
+    manager: Arc<Mutex<DownloadManager>>,
+    allow_loopback: bool,
+    event_tx: mpsc::Sender<HostEvent>,
+    event_rx: mpsc::Receiver<HostEvent>,
 ) -> Result<DesktopDownloads, String> {
     let net_config = NetworkClientConfig {
         ip_policy: if allow_loopback {
@@ -55,7 +84,6 @@ pub(crate) fn create_host_backed_downloads(
         NetworkClient::new(net_config)
             .map_err(|err| format!("download network client init failed: {err}"))?,
     );
-    let (event_tx, event_rx) = mpsc::channel(64);
     Ok(DesktopDownloads {
         manager,
         client,
@@ -276,21 +304,18 @@ pub(crate) fn spawn_desktop_update_checker(
 
 /// Probe an `http://` or `https://` navigation URL with a lightweight `HEAD` request and start a
 /// download if the response headers indicate an attachment or non-renderable file.
-pub(crate) async fn check_http_download_intercept(
-    downloads: &DesktopDownloads,
+pub(crate) async fn check_http_download_intercept_probe(
+    probe: &DesktopDownloadProbe,
     url: &str,
 ) -> Option<u64> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
     let req = NetworkRequest::head(url);
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        downloads.client.send(req),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(2), probe.client.send(req))
+        .await
+        .ok()?
+        .ok()?;
     if !(200..300).contains(&resp.status) {
         return None;
     }
@@ -304,7 +329,99 @@ pub(crate) async fn check_http_download_intercept(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.as_str());
-    maybe_intercept_navigation_download(downloads, url, content_disposition, content_type).await
+    if !axp_browser_net::should_trigger_download(content_disposition, content_type) {
+        return None;
+    }
+    match probe.manager.lock().await.start_download(url, None).await {
+        Ok(id) => Some(id),
+        Err(err) => {
+            eprintln!("axp-browser desktop: navigation download start({url}) failed: {err}");
+            None
+        }
+    }
+}
+
+/// Probe an `http://` or `https://` navigation URL with a lightweight `HEAD` request and start a
+/// download if the response headers indicate an attachment or non-renderable file.
+#[cfg(test)]
+pub(crate) async fn check_http_download_intercept(
+    downloads: &DesktopDownloads,
+    url: &str,
+) -> Option<u64> {
+    check_http_download_intercept_probe(&downloads.probe_handle(), url).await
+}
+
+pub(crate) fn open_desktop_cookie_and_storage(
+    profile_dir: Option<&Path>,
+    profile_id: &str,
+) -> (
+    Arc<std::sync::Mutex<axp_browser_net::CookieJar>>,
+    Option<Arc<axp_browser_net::PartitionedStorage>>,
+) {
+    let Some(dir) = profile_dir else {
+        return (
+            Arc::new(std::sync::Mutex::new(axp_browser_net::CookieJar::new())),
+            None,
+        );
+    };
+    let cookies_path = dir.join("cookies.redb");
+    let jar = match axp_browser_net::CookieJar::open_persistent(&cookies_path, profile_id) {
+        Ok(jar) => jar,
+        Err(err) => {
+            eprintln!(
+                "axp-browser desktop: failed to open persistent cookie jar at {}: {err}; falling back to in-memory",
+                cookies_path.display()
+            );
+            axp_browser_net::CookieJar::new()
+        }
+    };
+    let storage_path = dir.join("webstorage.redb");
+    let storage = match axp_browser_net::PartitionedStorage::open(&storage_path) {
+        Ok(storage) => Some(Arc::new(storage)),
+        Err(err) => {
+            eprintln!(
+                "axp-browser desktop: failed to open persistent web storage at {}: {err}; web storage disabled",
+                storage_path.display()
+            );
+            None
+        }
+    };
+    (Arc::new(std::sync::Mutex::new(jar)), storage)
+}
+
+pub(crate) fn open_desktop_durable_store(
+    profile_dir: Option<&Path>,
+) -> Option<Arc<axp_browser_host::BrowserStore>> {
+    profile_dir.and_then(|dir| {
+        let session_store_path = dir.join("session.redb");
+        match axp_browser_host::BrowserStore::open(&session_store_path) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(err) => {
+                eprintln!(
+                    "axp-browser desktop: failed to open durable session store at {}: {err}; falling back to in-memory",
+                    session_store_path.display()
+                );
+                None
+            }
+        }
+    })
+}
+
+pub(crate) fn build_desktop_options(
+    profile_dir: Option<&Path>,
+    profile_id: &str,
+    allow_loopback: bool,
+    event_tx: &mpsc::Sender<HostEvent>,
+) -> axp_browser_host::BrowserServerOptions {
+    axp_browser_host::BrowserServerOptions {
+        durable_store: open_desktop_durable_store(profile_dir),
+        artifact_dir: profile_dir.map(|dir| dir.join("artifacts")),
+        state_dir: profile_dir.map(|dir| dir.join("axp-state")),
+        default_profile_id: profile_id.to_owned(),
+        allow_loopback_downloads: allow_loopback,
+        download_event_tx: Some(event_tx.clone()),
+        ..axp_browser_host::BrowserServerOptions::default()
+    }
 }
 
 #[cfg(test)]

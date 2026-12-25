@@ -311,9 +311,8 @@ fn media_play(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     let handle = require_live_handle(vm, this)?;
     let (muted, src) = read_media_state(&handle, vm, |st| (st.muted, st.current_src.clone()))?;
     let origin = with_bridge(vm, |s| {
-        s.last_url
+        s.base_url
             .as_deref()
-            .or(s.base_url.as_deref())
             .and_then(|u| url::Url::parse(u).ok())
             .map(|u| u.origin().ascii_serialization())
             .unwrap_or_default()
@@ -348,7 +347,16 @@ fn queue_media_range_fetch(vm: &mut Vm, url: &str, start_byte: u64, end_byte: u6
     }
     let range_val = format!("bytes={start_byte}-{end_byte}");
     let _ = with_bridge(vm, |state| {
-        if state.pending_fetches.len() >= MAX_PENDING_MEDIA_FETCHES {
+        let media_range_count = state
+            .pending_fetches
+            .iter()
+            .filter(|pf| {
+                pf.headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("range"))
+            })
+            .count();
+        if media_range_count >= MAX_PENDING_MEDIA_FETCHES {
             return;
         }
         let already_queued = state.pending_fetches.iter().any(|pf| {
@@ -361,12 +369,16 @@ fn queue_media_range_fetch(vm: &mut Vm, url: &str, start_byte: u64, end_byte: u6
         });
         if !already_queued {
             state.pending_fetches.push(JsPendingFetch {
+                request_id: crate::js::http_cache::next_fetch_request_id(),
                 url: url.to_owned(),
                 method: "GET".to_owned(),
                 headers: vec![("Range".to_owned(), range_val)],
                 body: None,
                 credentials: WireCredentialsMode::SameOrigin,
                 timeout_ms: None,
+                cache_mode: crate::js::FetchCacheMode::Default,
+                revalidation_etag: None,
+                request_origin: None,
             });
         }
     });
@@ -836,7 +848,7 @@ mod tests {
             script,
             Some("https://example.com/"),
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected JS error: {err:?}");
@@ -874,7 +886,7 @@ mod tests {
             script,
             Some("https://example.com/"),
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected JS error: {err:?}");
@@ -899,7 +911,7 @@ mod tests {
             dom,
             JsLimits::default(),
             Some("https://example.com/".to_owned()),
-            HashMap::new(),
+            crate::js::FetchCacheMap::default(),
             HashMap::new(),
             HashMap::new(),
         )));

@@ -1,38 +1,33 @@
 //! `SocketPairAdapter` multiplexing `EngineAdapter` calls over framed Unix IPC.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use axp_browser_ipc::{
-    FramedReader, FramedTransport, FramedWriter, HostToRenderer, IpcError,
-    MAX_LOCAL_STORAGE_WRITES, MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireNodeRef,
-    WireObservation, WireRequest, WireResponse,
+    FramedTransport, FramedWriter, HostToRenderer, MAX_IDB_OPS_PER_REPLY, MAX_LOCAL_STORAGE_WRITES,
+    MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireObservation, WireRealtimeEvent, WireRequest,
 };
 use axp_browser_net::{CookieJar, NetworkClient, PartitionedStorage};
 use tokio::sync::{Mutex, oneshot};
 
 use super::net_bridge::{
-    OriginTuple, build_default_network_client, build_loopback_network_client,
-    build_network_client_with_options, build_subresource_headers, check_same_origin_post,
-    execute_host_post, fetch_document_html, fetch_page_subresources_with_limit, parse_origin,
-    require_network_client, should_fetch_url,
+    OriginTuple, build_network_client_with_options, check_same_origin_post, fetch_document_html,
+    parse_origin, require_network_client, should_fetch_url,
 };
+pub use super::wire_codec::serve_renderer_loop;
 use super::wire_codec::{
-    check_subresource_ack, dispatch_command, expect_navigated, map_ipc, unexpected_or_error,
+    check_subresource_ack_with_idb, expect_navigated, map_ipc, run_mux_reader,
 };
-use crate::adapter::{
-    ActRequest, ActionResult, CaptureResult, EngineAdapter, NavigatedState, SettledState,
-    WatermarkState,
-};
+use crate::adapter::NavigatedState;
 use crate::cache::ObservationCache;
 use crate::error::HostError;
 use crate::validity::NodeValidityTable;
 
 #[derive(Debug, Default)]
-struct PendingState {
-    closed: Option<String>,
-    waiters: HashMap<u64, oneshot::Sender<Result<RendererToHost, HostError>>>,
+pub(super) struct PendingState {
+    pub(super) closed: Option<String>,
+    pub(super) waiters: HashMap<u64, oneshot::Sender<Result<RendererToHost, HostError>>>,
 }
 
 struct PendingGuard {
@@ -59,17 +54,18 @@ impl Drop for PendingGuard {
 }
 
 #[derive(Debug, Clone)]
-struct FrameMeta {
-    tab_id: u64,
-    origin_id: u64,
-    document_epoch: u64,
-    url: String,
-    origin: Option<OriginTuple>,
+pub(super) struct FrameMeta {
+    pub(super) tab_id: u64,
+    pub(super) origin_id: u64,
+    pub(super) document_epoch: u64,
+    pub(super) url: String,
+    pub(super) origin: Option<OriginTuple>,
+    pub(super) committed_origins: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct AdapterState {
-    frames: HashMap<u64, FrameMeta>,
+    pub(super) frames: HashMap<u64, FrameMeta>,
     validity: NodeValidityTable,
     pub(super) cache: ObservationCache,
 }
@@ -77,20 +73,27 @@ pub(super) struct AdapterState {
 pub(super) const LOCAL_STORAGE_KEY: &str = "__axp_local_storage_v1";
 
 /// Host-side `EngineAdapter` backed by a connected `FramedTransport` `socketpair`.
+#[derive(Clone)]
 pub struct SocketPairAdapter {
-    next_request_id: AtomicU64,
-    pub(super) next_stream_id: AtomicU64,
-    pub(super) subresource_errors: AtomicU64,
-    pub(super) storage_errors: AtomicU64,
-    last_http_status: AtomicU16,
-    pub(super) bench_mode: AtomicBool,
+    next_request_id: Arc<AtomicU64>,
+    pub(super) next_stream_id: Arc<AtomicU64>,
+    pub(super) subresource_errors: Arc<AtomicU64>,
+    pub(super) storage_errors: Arc<AtomicU64>,
+    last_http_status: Arc<AtomicU16>,
+    pub(super) bench_mode: Arc<AtomicBool>,
     writer: Arc<Mutex<FramedWriter>>,
     pending: Arc<Mutex<PendingState>>,
     pub(super) state: Arc<Mutex<AdapterState>>,
     pub(super) net_client: Result<NetworkClient, String>,
+    pub(super) cookie_jar: Option<Arc<std::sync::Mutex<CookieJar>>>,
     pub(super) fetch_https: bool,
     pub(super) profile_id: String,
     pub(super) web_storage: Option<Arc<PartitionedStorage>>,
+    pub(crate) oopif_bridge: Option<Arc<crate::oopif_bridge::OopifProcessPoolBridge>>,
+    pub(super) in_flight_fetches:
+        Arc<std::sync::Mutex<HashMap<(u64, u64), tokio::task::AbortHandle>>>,
+    pub(super) frame_fetch_limiters:
+        Arc<std::sync::Mutex<HashMap<u64, super::url_util::TabFetchLimiter>>>,
 }
 
 impl SocketPairAdapter {
@@ -99,7 +102,9 @@ impl SocketPairAdapter {
     /// Fetches both `http://` and `https://` document URLs through the strict SSRF-filtered client.
     #[must_use]
     pub fn new(transport: FramedTransport) -> Self {
-        Self::build_with_net_client(transport, build_default_network_client(), true)
+        let jar = Arc::new(std::sync::Mutex::new(CookieJar::new()));
+        let client = build_network_client_with_options(false, None, false, Arc::clone(&jar));
+        Self::build_with_net_client(transport, client, Some(jar), true)
     }
 
     /// Construct a `SocketPairAdapter` allowing loopback HTTP for local fixtures and tests.
@@ -108,7 +113,9 @@ impl SocketPairAdapter {
     /// for `https://` URLs so synthetic test domains do not trigger DNS lookups.
     #[must_use]
     pub fn for_loopback(transport: FramedTransport) -> Self {
-        Self::build_with_net_client(transport, build_loopback_network_client(), false)
+        let jar = Arc::new(std::sync::Mutex::new(CookieJar::new()));
+        let client = build_network_client_with_options(true, None, false, Arc::clone(&jar));
+        Self::build_with_net_client(transport, client, Some(jar), false)
     }
 
     /// Construct a `SocketPairAdapter` with an explicit caller-supplied `NetworkClient`.
@@ -116,7 +123,7 @@ impl SocketPairAdapter {
     /// Fetches both `http://` and `https://` document URLs through `net_client`.
     #[must_use]
     pub fn with_network_client(transport: FramedTransport, net_client: NetworkClient) -> Self {
-        Self::build_with_net_client(transport, Ok(net_client), true)
+        Self::build_with_net_client(transport, Ok(net_client), None, true)
     }
 
     /// Construct a `SocketPairAdapter` sharing a caller-owned `CookieJar`.
@@ -142,9 +149,9 @@ impl SocketPairAdapter {
             allow_loopback,
             proxy_url,
             browser_headers,
-            cookie_jar,
+            Arc::clone(&cookie_jar),
         );
-        Self::build_with_net_client(transport, client, true)
+        Self::build_with_net_client(transport, client, Some(cookie_jar), true)
     }
 
     /// Set the ephemeral profile ID used for cookie partitioning when no persistent
@@ -165,6 +172,7 @@ impl SocketPairAdapter {
     fn build_with_net_client(
         transport: FramedTransport,
         net_client: Result<NetworkClient, String>,
+        cookie_jar: Option<Arc<std::sync::Mutex<CookieJar>>>,
         fetch_https: bool,
     ) -> Self {
         let (reader, writer) = transport.into_split();
@@ -174,19 +182,23 @@ impl SocketPairAdapter {
             run_mux_reader(reader, pending_bg).await;
         });
         Self {
-            next_request_id: AtomicU64::new(1),
-            next_stream_id: AtomicU64::new(1),
-            subresource_errors: AtomicU64::new(0),
-            storage_errors: AtomicU64::new(0),
-            last_http_status: AtomicU16::new(0),
-            bench_mode: AtomicBool::new(false),
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            next_stream_id: Arc::new(AtomicU64::new(1)),
+            subresource_errors: Arc::new(AtomicU64::new(0)),
+            storage_errors: Arc::new(AtomicU64::new(0)),
+            last_http_status: Arc::new(AtomicU16::new(0)),
+            bench_mode: Arc::new(AtomicBool::new(false)),
             writer: Arc::new(Mutex::new(writer)),
             pending,
             state: Arc::new(Mutex::new(AdapterState::default())),
             net_client,
+            cookie_jar,
             fetch_https,
             profile_id: "default".to_owned(),
             web_storage: None,
+            oopif_bridge: None,
+            in_flight_fetches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            frame_fetch_limiters: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -267,6 +279,7 @@ impl SocketPairAdapter {
                 document_epoch,
                 url: String::new(),
                 origin: None,
+                committed_origins: HashSet::new(),
             },
         );
     }
@@ -328,7 +341,7 @@ impl SocketPairAdapter {
         status: u16,
         headers: Vec<(String, String)>,
         bytes: &[u8],
-    ) -> Result<Vec<(String, Option<String>)>, HostError> {
+    ) -> Result<super::wire_codec::SubresourceWrites, HostError> {
         let reply = self
             .call(HostToRenderer::SubresourceHeaders {
                 stream_id,
@@ -337,8 +350,11 @@ impl SocketPairAdapter {
                 total_len: Some(bytes.len() as u64),
             })
             .await?;
-        let (hdr_credits, mut writes) = check_subresource_ack(reply, stream_id)?;
+        let (hdr_credits, mut writes, mut child_writes, mut idb_ops) =
+            check_subresource_ack_with_idb(reply, stream_id)?;
         writes.truncate(MAX_LOCAL_STORAGE_WRITES);
+        child_writes.truncate(MAX_LOCAL_STORAGE_WRITES);
+        idb_ops.truncate(MAX_IDB_OPS_PER_REPLY);
 
         let mut remaining_credits = hdr_credits;
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
@@ -364,16 +380,39 @@ impl SocketPairAdapter {
                     eof: idx == last_idx,
                 })
                 .await?;
-            let (chunk_credits, ack) = check_subresource_ack(reply, stream_id)?;
+            let (chunk_credits, ack, child_ack, chunk_idb_ops) =
+                check_subresource_ack_with_idb(reply, stream_id)?;
             remaining_credits = remaining_credits.saturating_add(chunk_credits);
             let cap = MAX_LOCAL_STORAGE_WRITES.saturating_sub(writes.len());
             writes.extend(ack.into_iter().take(cap));
+            let child_cap = MAX_LOCAL_STORAGE_WRITES.saturating_sub(child_writes.len());
+            child_writes.extend(child_ack.into_iter().take(child_cap));
+            let idb_cap = MAX_IDB_OPS_PER_REPLY.saturating_sub(idb_ops.len());
+            idb_ops.extend(chunk_idb_ops.into_iter().take(idb_cap));
         }
-        Ok(writes)
+        Ok((writes, child_writes, idb_ops))
     }
 
-    async fn fetch_html_for_url(&self, url: &str) -> Result<(String, Option<String>), HostError> {
-        if !url.eq_ignore_ascii_case("about:blank") && !should_fetch_url(url, self.fetch_https) {
+    /// Deliver a host-managed realtime/WebSocket event into `frame_id`.
+    pub async fn send_realtime_event(
+        &self,
+        frame_id: u64,
+        event: WireRealtimeEvent,
+    ) -> Result<(), HostError> {
+        let _ = self
+            .call(HostToRenderer::RealtimeEvent { frame_id, event })
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn fetch_html_for_url(
+        &self,
+        url: &str,
+    ) -> Result<(String, Option<String>), HostError> {
+        if !url.eq_ignore_ascii_case("about:blank")
+            && !super::url_util::is_data_html_url(url)
+            && !should_fetch_url(url, self.fetch_https)
+        {
             self.last_http_status.store(0, Ordering::Relaxed);
             return Ok((url.to_owned(), None));
         }
@@ -423,7 +462,7 @@ impl SocketPairAdapter {
         result.map_err(|_| HostError::TransportClosed)?
     }
 
-    async fn cleanup_tab(&self, tab_id: u64) {
+    pub(super) async fn cleanup_tab(&self, tab_id: u64) {
         let mut state = self.state.lock().await;
         state.cache.invalidate_tab(tab_id);
         let removed: Vec<u64> = state
@@ -432,12 +471,19 @@ impl SocketPairAdapter {
             .filter_map(|(&fid, meta)| (meta.tab_id == tab_id).then_some(fid))
             .collect();
         for fid in removed {
+            self.cancel_all_fetches_sync(fid);
             state.frames.remove(&fid);
             state.validity.remove_frame(fid);
         }
     }
 
-    async fn record_frame_nav(&self, nav: &NavigatedState) {
+    pub(super) async fn record_frame_nav(&self, nav: &NavigatedState) {
+        self.cancel_all_fetches_sync(nav.frame_id);
+        let origin = parse_origin(&nav.url);
+        let mut committed_origins = std::collections::HashSet::new();
+        if let Some(ref o) = origin {
+            committed_origins.insert(super::net_bridge::format_origin(o));
+        }
         let mut state = self.state.lock().await;
         state.frames.insert(
             nav.frame_id,
@@ -446,13 +492,14 @@ impl SocketPairAdapter {
                 origin_id: nav.origin_id,
                 document_epoch: nav.document_epoch,
                 url: nav.url.clone(),
-                origin: parse_origin(&nav.url),
+                origin,
+                committed_origins,
             },
         );
         state.cache.invalidate_frame(nav.frame_id);
     }
 
-    async fn validate_and_cache_observation(
+    pub(super) async fn validate_and_cache_observation(
         &self,
         frame_id: u64,
         observation: WireObservation,
@@ -478,322 +525,33 @@ impl SocketPairAdapter {
         Ok(observation)
     }
 
-    async fn check_post_same_origin(&self, frame_id: u64, url: &str) -> Result<String, HostError> {
+    pub(super) async fn check_post_same_origin(
+        &self,
+        frame_id: u64,
+        url: &str,
+    ) -> Result<String, HostError> {
         let state = self.state.lock().await;
         let origin = state.frames.get(&frame_id).and_then(|m| m.origin.as_ref());
         check_same_origin_post(frame_id, origin, url)
     }
 
-    async fn finish_navigation(&self, reply: RendererToHost) -> Result<NavigatedState, HostError> {
+    pub(super) async fn finish_navigation(
+        &self,
+        reply: RendererToHost,
+    ) -> Result<NavigatedState, HostError> {
         let navigated = expect_navigated(reply)?;
         let nav = navigated.state;
         let mut subresources = navigated.subresources;
         self.record_frame_nav(&nav).await;
         self.persist_local_storage_writes(&nav.url, navigated.local_storage_writes);
+        self.persist_idb_ops(&nav.url, &navigated.idb_ops);
         if subresources.is_empty() {
             return Ok(nav);
         }
         subresources.truncate(self.max_subresource_hints());
-        if let Ok(client) = &self.net_client {
-            let max_bytes = self.max_subresource_bytes();
-            let (fetched, fetch_failures) = fetch_page_subresources_with_limit(
-                client,
-                &nav.url,
-                subresources,
-                self.fetch_https,
-                &self.profile_id,
-                max_bytes,
-            )
+        self.finish_nav_subresources(nav.frame_id, subresources)
             .await;
-            self.subresource_errors
-                .fetch_add(fetch_failures, Ordering::Relaxed);
-            for item in fetched {
-                let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-                let headers = build_subresource_headers(&item, nav.frame_id);
-                match self
-                    .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
-                    .await
-                {
-                    Ok(writes) => self.persist_local_storage_writes(&nav.url, writes),
-                    Err(_) => {
-                        self.subresource_errors.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
         Ok(nav)
-    }
-}
-
-impl EngineAdapter for SocketPairAdapter {
-    async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
-        let (effective_url, html) = self.fetch_html_for_url(url).await?;
-        let local_storage_seed = self.load_local_storage_seed(&effective_url);
-        let reply = self
-            .call(HostToRenderer::OpenUrl {
-                tab_id,
-                url: effective_url,
-                html,
-                local_storage_seed,
-            })
-            .await?;
-        self.finish_navigation(reply).await
-    }
-
-    async fn navigate(
-        &self,
-        tab_id: u64,
-        frame_id: u64,
-        url: &str,
-    ) -> Result<NavigatedState, HostError> {
-        let (effective_url, html) = self.fetch_html_for_url(url).await?;
-        let local_storage_seed = self.load_local_storage_seed(&effective_url);
-        let reply = self
-            .call(HostToRenderer::Navigate {
-                tab_id,
-                frame_id,
-                url: effective_url,
-                html,
-                local_storage_seed,
-            })
-            .await?;
-        self.finish_navigation(reply).await
-    }
-
-    async fn watermark(&self, frame_id: u64) -> Result<WatermarkState, HostError> {
-        match self.call(HostToRenderer::Watermark { frame_id }).await? {
-            RendererToHost::Watermark {
-                frame_id,
-                document_epoch,
-                mutation_seq,
-                cursor,
-            } => Ok(WatermarkState {
-                frame_id,
-                document_epoch,
-                mutation_seq,
-                cursor,
-            }),
-            other => Err(unexpected_or_error(other, "Watermark")),
-        }
-    }
-
-    async fn wait_settled(
-        &self,
-        frame_id: u64,
-        quiet_window_ms: u64,
-        max_wait_ms: u64,
-    ) -> Result<SettledState, HostError> {
-        self.wait_settled_rpc(frame_id, quiet_window_ms, max_wait_ms)
-            .await
-    }
-
-    async fn observe(
-        &self,
-        frame_id: u64,
-        since_cursor: Option<u64>,
-        max_nodes: u32,
-    ) -> Result<WireObservation, HostError> {
-        let reply = self
-            .call(HostToRenderer::Observe {
-                frame_id,
-                since_cursor,
-                max_nodes,
-            })
-            .await?;
-        match reply {
-            RendererToHost::Observation(obs) => {
-                self.validate_and_cache_observation(frame_id, obs, max_nodes)
-                    .await
-            }
-            other => Err(unexpected_or_error(other, "Observation")),
-        }
-    }
-
-    async fn find(
-        &self,
-        frame_id: u64,
-        query: &str,
-        limit: u32,
-    ) -> Result<Vec<WireNodeRef>, HostError> {
-        let reply = self
-            .call(HostToRenderer::Find {
-                frame_id,
-                query: query.to_string(),
-                limit,
-            })
-            .await?;
-        match reply {
-            RendererToHost::FindResult { matches, .. } => Ok(matches),
-            other => Err(unexpected_or_error(other, "FindResult")),
-        }
-    }
-
-    async fn act(&self, request: ActRequest) -> Result<ActionResult, HostError> {
-        let reply = self
-            .call(HostToRenderer::Act {
-                frame_id: request.frame_id,
-                origin_id: request.origin_id,
-                document_epoch: request.document_epoch,
-                control_generation: request.control_generation,
-                slot_index: request.slot_index,
-                slot_generation: request.slot_generation,
-                op: request.op,
-            })
-            .await?;
-        match reply {
-            RendererToHost::ActionOutcome {
-                applied,
-                mutation_seq,
-                detail,
-                dialogs,
-            } => Ok(ActionResult {
-                applied,
-                mutation_seq,
-                detail,
-                dialogs,
-            }),
-            RendererToHost::HttpPostRequest {
-                url,
-                payload_json,
-                mutation_seq,
-            } => {
-                let initiator_origin = self.check_post_same_origin(request.frame_id, &url).await?;
-                let client = require_network_client(&self.net_client)?;
-                execute_host_post(
-                    client,
-                    &url,
-                    &payload_json,
-                    mutation_seq,
-                    Some(initiator_origin),
-                    &self.profile_id,
-                )
-                .await
-            }
-            other => Err(unexpected_or_error(other, "ActionOutcome")),
-        }
-    }
-
-    async fn push_control_generation(&self, control_generation: u64) -> Result<u64, HostError> {
-        let reply = self
-            .call(HostToRenderer::PushControlGeneration { control_generation })
-            .await?;
-        match reply {
-            RendererToHost::ControlGenAck { control_generation } => Ok(control_generation),
-            other => Err(unexpected_or_error(other, "ControlGenAck")),
-        }
-    }
-
-    async fn capture(
-        &self,
-        frame_id: u64,
-        max_width: u32,
-        max_height: u32,
-    ) -> Result<CaptureResult, HostError> {
-        let reply = self
-            .call(HostToRenderer::Capture {
-                frame_id,
-                max_width,
-                max_height,
-            })
-            .await?;
-        match reply {
-            RendererToHost::CaptureFrame {
-                width,
-                height,
-                rgba,
-                sensitive_rects,
-            } => Ok(CaptureResult {
-                width,
-                height,
-                rgba,
-                sensitive_rects,
-            }),
-            other => Err(unexpected_or_error(other, "CaptureFrame")),
-        }
-    }
-
-    async fn send_input(
-        &self,
-        frame_id: u64,
-        event: axp_browser_ipc::WireInputEvent,
-    ) -> Result<crate::adapter::InputResult, HostError> {
-        self.send_input_rpc(frame_id, event).await
-    }
-
-    async fn query_devtools(
-        &self,
-        frame_id: u64,
-    ) -> Result<axp_browser_proto::DevToolsSnapshot, HostError> {
-        self.query_devtools_rpc(frame_id).await
-    }
-
-    async fn close(&self, tab_id: u64) -> Result<(), HostError> {
-        let reply = match self.call(HostToRenderer::Close { tab_id }).await {
-            Ok(reply) => reply,
-            Err(HostError::TransportClosed) => {
-                self.cleanup_tab(tab_id).await;
-                return Err(HostError::TransportClosed);
-            }
-            Err(err) => return Err(err),
-        };
-        match reply {
-            RendererToHost::Closed { .. } => {
-                self.cleanup_tab(tab_id).await;
-                Ok(())
-            }
-            other => Err(unexpected_or_error(other, "Closed")),
-        }
-    }
-}
-
-/// Child-side IPC loop serving `WireRequest` messages via `adapter`.
-pub async fn serve_renderer_loop<A: EngineAdapter>(
-    mut transport: FramedTransport,
-    adapter: A,
-) -> Result<(), HostError> {
-    loop {
-        let request = match transport.recv_request().await {
-            Ok(req) => req,
-            Err(IpcError::TransportClosed) => return Ok(()),
-            Err(err) => return Err(map_ipc(err)),
-        };
-        let response = WireResponse {
-            request_id: request.request_id,
-            reply: dispatch_command(&adapter, request.command).await,
-        };
-        if let Err(err) = transport.send_response(&response).await {
-            if matches!(err, IpcError::TransportClosed) {
-                return Ok(());
-            }
-            return Err(map_ipc(err));
-        }
-    }
-}
-
-async fn run_mux_reader(mut reader: FramedReader, pending: Arc<Mutex<PendingState>>) {
-    loop {
-        match reader.recv_response().await {
-            Ok(response) => {
-                if let Some(tx) = pending.lock().await.waiters.remove(&response.request_id) {
-                    let _ = tx.send(Ok(response.reply));
-                }
-            }
-            Err(err) => {
-                let is_closed = matches!(err, IpcError::TransportClosed);
-                let err_msg = err.to_string();
-                let mut pending = pending.lock().await;
-                pending.closed = Some(err_msg.clone());
-                for (_, tx) in pending.waiters.drain() {
-                    let mapped = if is_closed {
-                        HostError::TransportClosed
-                    } else {
-                        HostError::Ipc(err_msg.clone())
-                    };
-                    let _ = tx.send(Err(mapped));
-                }
-                return;
-            }
-        }
     }
 }
 
@@ -866,6 +624,8 @@ mod tests {
                         url: url.clone(),
                         subresources,
                         local_storage_writes: Vec::new(),
+                        outbound_cross_process_messages: Vec::new(),
+                        idb_ops: Vec::new(),
                     }
                 }
                 HostToRenderer::SubresourceHeaders { stream_id, .. } => {
@@ -875,6 +635,9 @@ mod tests {
                             stream_id,
                             credits: 1,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     } else {
                         RendererToHost::SubresourceCancel { stream_id }
@@ -886,6 +649,9 @@ mod tests {
                             stream_id,
                             credits: 1,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     } else {
                         RendererToHost::SubresourceCancel { stream_id }
@@ -992,7 +758,7 @@ mod tests {
         drop(adapter);
         let pushed_streams = child_task.await.expect("child task joins");
         server.abort();
-        assert_eq!(pushed_streams, 1);
+        assert_eq!(pushed_streams, 3);
     }
 
     #[tokio::test]
@@ -1075,6 +841,8 @@ mod tests {
                         url,
                         subresources: Vec::new(),
                         local_storage_writes: scripted_writes.pop_front().unwrap_or_default(),
+                        outbound_cross_process_messages: Vec::new(),
+                        idb_ops: Vec::new(),
                     }
                 }
                 HostToRenderer::Navigate {
@@ -1093,6 +861,8 @@ mod tests {
                         url,
                         subresources: Vec::new(),
                         local_storage_writes: scripted_writes.pop_front().unwrap_or_default(),
+                        outbound_cross_process_messages: Vec::new(),
+                        idb_ops: Vec::new(),
                     }
                 }
                 _ => RendererToHost::Error {
@@ -1200,6 +970,118 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 
+    async fn spawn_ok_server() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ok server");
+        let port = listener.local_addr().expect("local addr").port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn local_storage_restart_persists_top_origin_and_excludes_child_origin() {
+        let db_path = unique_storage_path("restart-origin-iso");
+        let _ = std::fs::remove_file(&db_path);
+        let (p1, srv1) = spawn_ok_server().await;
+        let (p2, srv2) = spawn_ok_server().await;
+        let (p3, srv3) = spawn_ok_server().await;
+
+        {
+            let storage = Arc::new(PartitionedStorage::open(&db_path).expect("open storage"));
+            let (host_transport, child_transport) =
+                FramedTransport::pair().expect("transport pair");
+            let adapter = SocketPairAdapter::for_loopback(host_transport)
+                .with_profile_id("prof-iso")
+                .with_web_storage(storage);
+            let writes = std::collections::VecDeque::from([
+                vec![("top_key".to_owned(), Some("top_val".to_owned()))],
+                vec![("child_key".to_owned(), Some("child_val".to_owned()))],
+                vec![("host_key".to_owned(), Some("host_val".to_owned()))],
+            ]);
+            let child_task = tokio::spawn(run_storage_fake_child(child_transport, writes));
+
+            let _ = adapter
+                .open_url(1, &format!("http://127.0.0.1:{p1}/top.html"))
+                .await
+                .expect("open top origin");
+            let _ = adapter
+                .open_url(2, &format!("http://127.0.0.1:{p2}/child.html"))
+                .await
+                .expect("open child port origin");
+            let _ = adapter
+                .open_url(3, &format!("http://localhost:{p1}/host.html"))
+                .await
+                .expect("open localhost origin");
+
+            assert_eq!(adapter.storage_error_count(), 0);
+            drop(adapter);
+            let seeds = child_task.await.expect("child task joins");
+            assert_eq!(seeds.len(), 3);
+            assert!(seeds.iter().all(Vec::is_empty));
+        }
+
+        let reopened = Arc::new(PartitionedStorage::open(&db_path).expect("reopen storage"));
+        let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport)
+            .with_profile_id("prof-iso")
+            .with_web_storage(reopened);
+        let child_task = tokio::spawn(run_storage_fake_child(
+            child_transport,
+            std::collections::VecDeque::new(),
+        ));
+
+        let _ = adapter
+            .open_url(1, &format!("http://127.0.0.1:{p1}/after.html"))
+            .await
+            .expect("reopen top origin");
+        let _ = adapter
+            .open_url(2, &format!("http://127.0.0.1:{p2}/after.html"))
+            .await
+            .expect("reopen child port origin");
+        let _ = adapter
+            .open_url(3, &format!("http://localhost:{p1}/after.html"))
+            .await
+            .expect("reopen localhost origin");
+        let _ = adapter
+            .open_url(4, &format!("http://127.0.0.1:{p3}/after.html"))
+            .await
+            .expect("reopen fresh port origin");
+        assert_eq!(adapter.storage_error_count(), 0);
+        drop(adapter);
+        let seeds = child_task.await.expect("child task joins");
+        assert_eq!(seeds.len(), 4);
+        assert_eq!(seeds[0], vec![("top_key".to_owned(), "top_val".to_owned())]);
+        assert_eq!(
+            seeds[1],
+            vec![("child_key".to_owned(), "child_val".to_owned())]
+        );
+        assert_eq!(
+            seeds[2],
+            vec![("host_key".to_owned(), "host_val".to_owned())]
+        );
+        assert!(seeds[3].is_empty());
+
+        srv1.abort();
+        srv2.abort();
+        srv3.abort();
+        let _ = std::fs::remove_file(&db_path);
+    }
+
     #[tokio::test]
     async fn local_storage_writes_are_clamped_to_max_limit() {
         let db_path = unique_storage_path("clamp");
@@ -1250,7 +1132,7 @@ mod tests {
         let storage = Arc::new(PartitionedStorage::open(&db_path).expect("open storage"));
         storage
             .set(
-                "default",
+                "default\0https://example.test",
                 "https://corrupt.example.test",
                 super::LOCAL_STORAGE_KEY,
                 b"{not valid json",
@@ -1278,7 +1160,7 @@ mod tests {
 
         let raw_after_nav = storage
             .get(
-                "default",
+                "default\0https://example.test",
                 "https://corrupt.example.test",
                 super::LOCAL_STORAGE_KEY,
             )
@@ -1295,7 +1177,7 @@ mod tests {
         assert_eq!(adapter.storage_error_count(), 3);
         let raw_after_write = storage
             .get(
-                "default",
+                "default\0https://example.test",
                 "https://corrupt.example.test",
                 super::LOCAL_STORAGE_KEY,
             )
@@ -1333,6 +1215,9 @@ mod tests {
                             stream_id,
                             credits: 0,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1378,8 +1263,33 @@ mod tests {
         let (host_transport, child_transport) = FramedTransport::pair().expect("transport pair");
         let adapter = SocketPairAdapter::for_loopback(host_transport).with_web_storage(storage);
 
-        let child_task = tokio::spawn(async move {
-            let mut child = child_transport;
+        let child_task = spawn_subresource_ack_child(child_transport);
+
+        let _ = adapter.open_url(1, &url).await.expect("first open_url");
+        let _ = adapter.open_url(2, &url).await.expect("second open_url");
+        assert_eq!(adapter.subresource_error_count(), 0);
+        assert_eq!(adapter.storage_error_count(), 0);
+
+        drop(adapter);
+        let seeds = child_task.await.expect("child task joins");
+        server.abort();
+        let _ = std::fs::remove_file(&db_path);
+
+        assert_eq!(seeds.len(), 2);
+        assert!(seeds[0].is_empty());
+        assert_eq!(
+            seeds[1],
+            vec![
+                ("from_fetch".to_owned(), "ok".to_owned()),
+                ("initial".to_owned(), "2".to_owned()),
+            ]
+        );
+    }
+
+    fn spawn_subresource_ack_child(
+        mut child: FramedTransport,
+    ) -> tokio::task::JoinHandle<Vec<Vec<(String, String)>>> {
+        tokio::spawn(async move {
             let mut received_seeds = Vec::new();
             let mut nav_count = 0usize;
             while let Ok(req) = child.recv_request().await {
@@ -1411,6 +1321,8 @@ mod tests {
                             url,
                             subresources,
                             local_storage_writes,
+                            outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceHeaders { stream_id, .. } => {
@@ -1418,10 +1330,13 @@ mod tests {
                             stream_id,
                             credits: 1,
                             local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceChunk { stream_id, eof, .. } => {
-                        let local_storage_writes = if eof {
+                        let writes = if eof {
                             vec![
                                 ("from_fetch".to_owned(), Some("ok".to_owned())),
                                 ("initial".to_owned(), Some("2".to_owned())),
@@ -1432,7 +1347,10 @@ mod tests {
                         RendererToHost::SubresourceAck {
                             stream_id,
                             credits: 1,
-                            local_storage_writes,
+                            local_storage_writes: writes,
+                            child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1440,36 +1358,19 @@ mod tests {
                         message: "unexpected command".to_owned(),
                     },
                 };
-                let resp = WireResponse {
-                    request_id: req.request_id,
-                    reply,
-                };
-                if child.send_response(&resp).await.is_err() {
+                if child
+                    .send_response(&WireResponse {
+                        request_id: req.request_id,
+                        reply,
+                    })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
             received_seeds
-        });
-
-        let _ = adapter.open_url(1, &url).await.expect("first open_url");
-        let _ = adapter.open_url(2, &url).await.expect("second open_url");
-        assert_eq!(adapter.subresource_error_count(), 0);
-        assert_eq!(adapter.storage_error_count(), 0);
-
-        drop(adapter);
-        let seeds = child_task.await.expect("child task joins");
-        server.abort();
-        let _ = std::fs::remove_file(&db_path);
-
-        assert_eq!(seeds.len(), 2);
-        assert!(seeds[0].is_empty());
-        assert_eq!(
-            seeds[1],
-            vec![
-                ("from_fetch".to_owned(), "ok".to_owned()),
-                ("initial".to_owned(), "2".to_owned()),
-            ]
-        );
+        })
     }
 
     #[tokio::test]
@@ -1509,6 +1410,226 @@ mod tests {
             .await
             .expect("403 HTML passthrough");
         assert_eq!(adapter.last_http_status(), Some(403));
+
+        drop(adapter);
+        let _ = child_task.await;
+        server.abort();
+    }
+
+    type PushedStatuses = Arc<Mutex<Vec<(u16, Option<String>)>>>;
+
+    async fn spawn_origin_test_server()
+    -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let api_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let api_requests_srv = Arc::clone(&api_requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let api_requests_srv = Arc::clone(&api_requests_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/top" => {
+                            let body = "<!doctype html><html><body>top</body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=top123; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/child" => {
+                            let body = "<!doctype html><html><body>child</body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => {
+                            api_requests_srv.lock().expect("lock").push(req);
+                            let body = "secret";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: http://localhost:{port}\r\nAccess-Control-Allow-Credentials: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, api_requests, server)
+    }
+
+    fn spawn_recording_child(
+        mut child_transport: FramedTransport,
+        pushed_statuses: PushedStatuses,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok(req) = child_transport.recv_request().await {
+                let reply = match req.command {
+                    HostToRenderer::OpenUrl { tab_id, url, .. } => RendererToHost::Navigated {
+                        tab_id,
+                        frame_id: 1,
+                        origin_id: 1,
+                        document_epoch: 1,
+                        url,
+                        subresources: Vec::new(),
+                        local_storage_writes: Vec::new(),
+                        outbound_cross_process_messages: Vec::new(),
+                        idb_ops: Vec::new(),
+                    },
+                    HostToRenderer::SubresourceHeaders {
+                        stream_id,
+                        status,
+                        headers,
+                        ..
+                    } => {
+                        let req_id = headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-axp-request-id"))
+                            .map(|(_, v)| v.clone());
+                        pushed_statuses.lock().expect("lock").push((status, req_id));
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 4,
+                            local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
+                        }
+                    }
+                    HostToRenderer::SubresourceChunk { stream_id, .. } => {
+                        RendererToHost::SubresourceAck {
+                            stream_id,
+                            credits: 4,
+                            local_storage_writes: Vec::new(),
+                            child_storage_writes: Vec::new(),
+                            outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
+                        }
+                    }
+                    _ => RendererToHost::Error {
+                        code: 4,
+                        message: "unexpected".to_owned(),
+                    },
+                };
+                if child_transport
+                    .send_response(&WireResponse {
+                        request_id: req.request_id,
+                        reply,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn make_origin_hint(
+        kind: WireSubresourceKind,
+        raw_url: String,
+        request_id: Option<u64>,
+        credentials: axp_browser_ipc::WireCredentialsMode,
+        request_origin: Option<String>,
+    ) -> WireSubresourceHint {
+        WireSubresourceHint {
+            kind,
+            raw_url,
+            request_id,
+            method: Some("GET".to_owned()),
+            body: None,
+            headers: Vec::new(),
+            credentials,
+            timeout_ms: None,
+            revalidation_etag: None,
+            request_origin,
+            iframe_slot: None,
+            iframe_size: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn forged_request_origin_over_ipc_is_rejected_and_cookie_origin_stays_top_level() {
+        let (port, api_requests, server) = spawn_origin_test_server().await;
+        let jar = Arc::new(Mutex::new(CookieJar::new()));
+        let (host_transport, child_transport) = FramedTransport::pair().expect("pair");
+        let adapter =
+            SocketPairAdapter::with_cookie_jar_and_options(host_transport, true, jar, None, false);
+        let pushed_statuses: PushedStatuses = Arc::new(Mutex::new(Vec::new()));
+        let child_task = spawn_recording_child(child_transport, Arc::clone(&pushed_statuses));
+
+        let top_url = format!("http://127.0.0.1:{port}/top");
+        let child_url = format!("http://localhost:{port}/child");
+        let api_url = format!("http://127.0.0.1:{port}/api");
+        let nav = adapter.open_url(1, &top_url).await.expect("open top");
+        assert_eq!(nav.frame_id, 1);
+
+        // 1. Forged request_origin over IPC must be rejected with status 0 and 0 network hits.
+        let forged_hint = make_origin_hint(
+            WireSubresourceKind::Fetch,
+            api_url.clone(),
+            Some(101),
+            axp_browser_ipc::WireCredentialsMode::Include,
+            Some("https://evil.example".to_owned()),
+        );
+        let _ = adapter
+            .fetch_and_push_subresources_batch(1, vec![forged_hint])
+            .await
+            .expect("forged batch");
+        assert!(api_requests.lock().expect("lock").is_empty());
+        assert!(
+            pushed_statuses
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|(st, id)| *st == 0 && id.as_deref() == Some("101"))
+        );
+
+        // 2. Commit a cross-origin iframe document on http://localhost:{port}, then fetch from it.
+        let iframe_doc_hint = make_origin_hint(
+            WireSubresourceKind::Document,
+            child_url,
+            None,
+            axp_browser_ipc::WireCredentialsMode::SameOrigin,
+            None,
+        );
+        let _ = adapter
+            .fetch_and_push_subresources_batch(1, vec![iframe_doc_hint])
+            .await
+            .expect("iframe doc batch");
+
+        let child_fetch_hint = make_origin_hint(
+            WireSubresourceKind::Fetch,
+            api_url,
+            Some(102),
+            axp_browser_ipc::WireCredentialsMode::Include,
+            Some(format!("http://localhost:{port}")),
+        );
+        let _ = adapter
+            .fetch_and_push_subresources_batch(1, vec![child_fetch_hint])
+            .await
+            .expect("committed child fetch batch");
+
+        let reqs = api_requests.lock().expect("lock").clone();
+        assert_eq!(reqs.len(), 1, "committed child origin must be allowed");
+        let lower = reqs[0].to_ascii_lowercase();
+        assert!(lower.contains(&format!("origin: http://localhost:{port}")));
+        assert!(lower.contains("cookie: sid=top123"));
 
         drop(adapter);
         let _ = child_task.await;

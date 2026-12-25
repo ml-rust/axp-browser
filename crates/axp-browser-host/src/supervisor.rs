@@ -368,6 +368,72 @@ impl EngineAdapter for SupervisedRenderer {
         let result = adapter.close(tab_id).await;
         self.record_if_transport_error(call_gen, result).await
     }
+
+    async fn navigate_cancellable_in_profile(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        profile_id: &str,
+        url: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<crate::adapter::NavigatedState>, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = EngineAdapter::navigate_cancellable_in_profile(
+            adapter.as_ref(),
+            tab_id,
+            frame_id,
+            profile_id,
+            url,
+            cancel,
+        )
+        .await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn tick_frame(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<crate::adapter::FrameTickResult, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result =
+            EngineAdapter::tick_frame(adapter.as_ref(), frame_id, advance_ms, run_raf).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn fetch_and_push_subresources(
+        &self,
+        frame_id: u64,
+        hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<u64, HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result =
+            EngineAdapter::fetch_and_push_subresources(adapter.as_ref(), frame_id, hints).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn drain_frame_subresources(
+        &self,
+        frame_id: u64,
+        initial_hints: Vec<axp_browser_ipc::WireSubresourceHint>,
+    ) -> Result<(u64, Option<(String, bool)>), HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result =
+            EngineAdapter::drain_frame_subresources(adapter.as_ref(), frame_id, initial_hints)
+                .await;
+        self.record_if_transport_error(call_gen, result).await
+    }
+
+    async fn send_realtime_event(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireRealtimeEvent,
+    ) -> Result<(), HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = EngineAdapter::send_realtime_event(adapter.as_ref(), frame_id, event).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
 }
 
 fn record_crash(state: &mut SupervisedState) {

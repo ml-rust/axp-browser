@@ -58,8 +58,10 @@ pub enum WireInputEvent {
 pub struct WireInputOutcome {
     /// `true` when the input changed DOM, focus, scroll, or requested navigation.
     pub applied: bool,
-    /// Optional resolved URL when the input activated a link or submitted a GET form.
+    /// Optional resolved URL when the input activated a link, submitted a GET form, or triggered script navigation.
     pub navigate_url: Option<String>,
+    /// `true` when the navigation came from `location.replace(...)` and must not push a history entry.
+    pub navigate_replace: bool,
     /// Renderer mutation sequence after handling the event.
     pub mutation_seq: u64,
     /// Renderer projection cursor after handling the event.

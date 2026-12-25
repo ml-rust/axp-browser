@@ -15,9 +15,6 @@ use ecmar::{
 
 use crate::js::backend::{JsLimits, WatchdogTimer};
 
-/// Global binding name holding the GC-rooted [`EcmarWrapperCache`] object.
-pub const WRAPPER_CACHE_GLOBAL: &str = "__axp_wrapper_cache";
-
 /// Key identifying a cached JS wrapper object: `(doc_id, slot_index, generation)`.
 pub type WrapperCacheKey = (Option<u32>, u32, u32);
 
@@ -211,6 +208,8 @@ pub fn get_vm_data_mut<T: 'static>(vm: &mut Vm) -> Option<&mut T> {
     vm.host_state_mut::<T>()
 }
 
+pub(crate) use crate::js::internal_roots::pin_internal_gc_root;
+
 /// Ensure the VM owns a GC-rooted [`EcmarWrapperCache`] handle and return it.
 pub fn ensure_wrapper_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = vm.host_state::<WrapperCacheRoot>() {
@@ -218,7 +217,7 @@ pub fn ensure_wrapper_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(EcmarWrapperCache::new()))?;
-    vm.set_global(WRAPPER_CACHE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     vm.set_host_state(WrapperCacheRoot(holder));
     Ok(holder)
 }
@@ -490,7 +489,7 @@ pub fn populate_dom_exception_obj(
 ) -> EcmaResult<JsValue> {
     let name_val = js_str(vm, name)?;
     let msg_val = js_str(vm, msg)?;
-    let code = crate::js::web_apis::dom_exception_code(name);
+    let code = crate::js::dom_exception::dom_exception_code(name);
     set_prop(vm, obj, "name", name_val)?;
     set_prop(vm, obj, "message", msg_val)?;
     set_prop(vm, obj, "code", js_num(f64::from(code)))?;
@@ -622,7 +621,7 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
     let watchdog_fn =
         watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
     let max_heap_bytes = if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
-        256 * 1024 * 1024
+        1024 * 1024 * 1024
     } else {
         64 * 1024 * 1024
     };

@@ -12,25 +12,51 @@ use crate::js::blob::lookup_blob;
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_object_with_proto, arg, arg_str, define_accessor, define_method, dom_exception,
-    get_this_data, get_vm_data, get_vm_data_mut, js_null, js_undef, set_prop, set_vm_data,
+    get_this_data, get_vm_data, js_null, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
     type_error,
 };
 use crate::js::fetch_api::decode_data_url;
-use crate::js::web_apis::{TimerEntry, TimerStore};
+use crate::js::http_cache::FetchCacheMode;
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
+use crate::js::web_apis::{TimerEntry, push_host_timer};
+use crate::js::web_std::{deserialize_value, serialize_for_transfer_with_ports};
 
 use super::runtime::{
     MAX_WORKER_SCRIPT_BYTES, WorkerEventPayload, WorkerOutbox, build_worker_realm,
-    deserialize_js_value, dispatch_to_worker_realm, drain_outbox, is_callable, make_error_event,
-    make_message_event, push_outbox_event, serialize_js_value, update_listener_vec,
+    dispatch_to_worker_realm, drain_outbox, drain_worker_pending_fetches, extract_transfer_arg,
+    is_callable, make_error_event, make_message_event, push_outbox_event, settle_worker_fetch,
+    update_listener_vec, worker_pending_fetch_ids,
 };
 
 const MAX_WORKERS: usize = 32;
 const MAX_WORKER_IMPORT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
+struct WorkerRegistry {
+    entries: Vec<(Handle, Rc<RefCell<WorkerInner>>)>,
+}
+
+impl HostData for WorkerRegistry {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for (handle, _) in &self.entries {
+            visitor(JsValue::from_handle(*handle));
+        }
+    }
+}
+
+#[derive(Default)]
 struct WorkerStore {
     active_count: Rc<Cell<usize>>,
     proto: Option<Handle>,
+    registry_holder: Option<Handle>,
 }
 
 struct WorkerInner {
@@ -64,6 +90,7 @@ enum ScriptResolveError {
 }
 
 struct WorkerData {
+    doc_id: Option<u32>,
     inner: Rc<RefCell<WorkerInner>>,
     onmessage: RefCell<Option<JsValue>>,
     onerror: RefCell<Option<JsValue>>,
@@ -107,16 +134,164 @@ impl HostData for WorkerData {
 /// Register the global `Worker` constructor on `window` and global scope.
 pub(crate) fn install_worker_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, proto) = vm.create_constructor(Box::new(worker_ctor))?;
+    let registry_holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(registry_holder, Box::new(WorkerRegistry::default()))?;
+    pin_internal_gc_root(vm, registry_holder);
     set_vm_data(
         vm,
         WorkerStore {
             active_count: Rc::new(Cell::new(0)),
             proto: Some(proto),
+            registry_holder: Some(registry_holder),
         },
     );
     let ctor_val = JsValue::from_handle(ctor);
     set_prop(vm, window, "Worker", ctor_val)?;
     vm.set_global("Worker", ctor_val);
+    Ok(())
+}
+
+/// Forward queued worker `fetch()` requests to the host bridge and settle any worker
+/// `fetch()` promises whose unique `request_id` responses have arrived.
+pub(crate) fn resolve_pending_worker_fetches(vm: &mut Vm) -> EcmaResult<usize> {
+    let Some(holder) = get_vm_data::<WorkerStore>(vm).and_then(|s| s.registry_holder) else {
+        return Ok(0);
+    };
+    let active: Vec<(Handle, Rc<RefCell<WorkerInner>>)> = vm
+        .host_data_mut::<WorkerRegistry>(holder)
+        .map(|reg| {
+            reg.entries.retain(|(_, inner)| {
+                inner
+                    .try_borrow()
+                    .is_ok_and(|g| !g.terminated && !g.self_closed && g.realm.is_some())
+            });
+            reg.entries.clone()
+        })
+        .unwrap_or_default();
+    let mut settled = 0usize;
+    for (worker_obj, inner_rc) in active {
+        flush_worker_pending_fetches(vm, worker_obj, &inner_rc)?;
+        let pending_ids: Vec<u64> = inner_rc
+            .try_borrow()
+            .ok()
+            .and_then(|g| g.realm.as_ref().map(worker_pending_fetch_ids))
+            .unwrap_or_default();
+        if pending_ids.is_empty() {
+            continue;
+        }
+        let mut arrived = Vec::new();
+        for req_id in pending_ids {
+            if let Some(resp) = with_bridge(vm, |state| state.take_fetch_response_by_id(req_id))? {
+                arrived.push((req_id, resp));
+            }
+        }
+        if arrived.is_empty() {
+            continue;
+        }
+        settled += arrived.len();
+        let events = {
+            let Ok(mut inner) = inner_rc.try_borrow_mut() else {
+                continue;
+            };
+            let outbox = Rc::clone(&inner.outbox);
+            if let Some(ref mut realm) = inner.realm {
+                for (req_id, resp) in arrived {
+                    settle_worker_fetch(realm, req_id, resp, &outbox);
+                }
+            }
+            if outbox.try_borrow().is_ok_and(|b| b.closed) {
+                inner.self_closed = true;
+                inner.realm = None;
+                inner.release_slot();
+            }
+            drain_outbox(&outbox)
+        };
+        flush_worker_pending_fetches(vm, worker_obj, &inner_rc)?;
+        schedule_deliveries(vm, worker_obj, events)?;
+    }
+    Ok(settled)
+}
+
+fn flush_worker_pending_fetches(
+    vm: &mut Vm,
+    worker_obj: Handle,
+    inner_rc: &Rc<RefCell<WorkerInner>>,
+) -> EcmaResult<()> {
+    let queued = inner_rc
+        .try_borrow()
+        .ok()
+        .map(|g| drain_worker_pending_fetches(&g.outbox))
+        .unwrap_or_default();
+    if queued.is_empty() {
+        return Ok(());
+    }
+    let mut cache_hits = Vec::new();
+    with_bridge(vm, |state| {
+        let base = state.active_document_url().map(str::to_owned);
+        let req_origin = crate::js::http_cache::origin_key_from_url(base.as_deref());
+        for req in queued {
+            if req.cache_mode == FetchCacheMode::OnlyIfCached {
+                let resolved = base
+                    .as_deref()
+                    .and_then(|b| Url::parse(b).ok())
+                    .and_then(|b| b.join(&req.raw_url).ok())
+                    .map(|u| u.to_string());
+                let resp = state
+                    .fetch_cache
+                    .lookup_http_cache(
+                        &req_origin,
+                        &req.method,
+                        &req.raw_url,
+                        resolved.as_deref(),
+                        req.credentials.as_header_str(),
+                        req.cache_mode,
+                        &req.headers,
+                    )
+                    .unwrap_or_else(|| crate::js::backend::JsFetchResponse {
+                        status: 0,
+                        url: resolved.unwrap_or(req.raw_url),
+                        headers: Vec::new(),
+                        body_bytes: std::sync::Arc::new(Vec::new()),
+                        timed_out: false,
+                    });
+                cache_hits.push((req.request_id, resp));
+                continue;
+            }
+            let req_origin = crate::js::http_cache::origin_key_from_url(base.as_deref());
+            match state.fetch_cache.resolve_or_build_pending(
+                base.as_deref(),
+                &req_origin,
+                &req.raw_url,
+                &req.method,
+                req.headers,
+                req.body,
+                req.credentials,
+                req.timeout_ms,
+                req.cache_mode,
+            ) {
+                Ok(resp) => cache_hits.push((req.request_id, resp)),
+                Err(mut pending) => {
+                    pending.request_id = req.request_id;
+                    state.pending_fetches.push(*pending);
+                }
+            }
+        }
+    })?;
+    if !cache_hits.is_empty() {
+        let events = {
+            let Ok(mut inner) = inner_rc.try_borrow_mut() else {
+                return Ok(());
+            };
+            let outbox = Rc::clone(&inner.outbox);
+            if let Some(ref mut realm) = inner.realm {
+                for (req_id, resp) in cache_hits {
+                    settle_worker_fetch(realm, req_id, resp, &outbox);
+                }
+            }
+            drain_outbox(&outbox)
+        };
+        schedule_deliveries(vm, worker_obj, events)?;
+    }
     Ok(())
 }
 
@@ -181,7 +356,13 @@ fn worker_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     }
     let inner = Rc::new(RefCell::new(inner_state));
 
-    let worker_obj = build_worker_object(vm, inner)?;
+    let worker_obj = build_worker_object(vm, Rc::clone(&inner))?;
+    if let Some(holder) = get_vm_data::<WorkerStore>(vm).and_then(|s| s.registry_holder)
+        && let Some(reg) = vm.host_data_mut::<WorkerRegistry>(holder)
+    {
+        reg.entries.push((worker_obj, Rc::clone(&inner)));
+    }
+    flush_worker_pending_fetches(vm, worker_obj, &inner)?;
     schedule_deliveries(vm, worker_obj, drain_outbox(&outbox))?;
     Ok(JsValue::from_handle(worker_obj))
 }
@@ -220,7 +401,10 @@ fn resolve_script_source(
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
     {
         let (bytes, _) = lookup_blob(vm, raw_url).ok_or(ScriptResolveError::NotFound)?;
-        return Ok((bytes_to_script(&bytes)?, None));
+        let base = with_bridge(vm, |state| state.base_url.clone())
+            .ok()
+            .flatten();
+        return Ok((bytes_to_script(&bytes)?, base));
     }
     if raw_url
         .get(..5)
@@ -228,7 +412,10 @@ fn resolve_script_source(
     {
         let resp = decode_data_url(raw_url, MAX_WORKER_SCRIPT_BYTES)
             .ok_or(ScriptResolveError::NotFound)?;
-        return Ok((bytes_to_script(&resp.body_bytes)?, None));
+        let base = with_bridge(vm, |state| state.base_url.clone())
+            .ok()
+            .flatten();
+        return Ok((bytes_to_script(&resp.body_bytes)?, base));
     }
     with_bridge(vm, |state| {
         let resolved = state
@@ -237,19 +424,12 @@ fn resolve_script_source(
             .and_then(|b| Url::parse(b).ok())
             .and_then(|b| b.join(raw_url).ok())
             .map(|u| u.to_string());
-        for candidate in std::iter::once(raw_url).chain(resolved.as_deref()) {
-            for creds in ["same-origin", "omit", "include"] {
-                let key = (
-                    "GET".to_owned(),
-                    candidate.to_owned(),
-                    String::new(),
-                    creds.to_owned(),
-                );
-                if let Some(resp) = state.fetch_cache.get(&key) {
-                    return bytes_to_script(&resp.body_bytes)
-                        .map(|text| (text, Some(candidate.to_owned())));
-                }
-            }
+        if let Some(resp) = state
+            .fetch_cache
+            .lookup_prefetched(raw_url, resolved.as_deref())
+        {
+            return bytes_to_script(&resp.body_bytes)
+                .map(|text| (text, resolved.or_else(|| Some(raw_url.to_owned()))));
         }
         Err(ScriptResolveError::NotFound)
     })
@@ -260,9 +440,8 @@ fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
     let map = with_bridge(vm, |state| {
         let mut map = HashMap::new();
         let mut used = 0usize;
-        for ((method, url, body_hash, _), resp) in &state.fetch_cache {
-            if method != "GET" || !body_hash.is_empty() || resp.status == 0 || map.contains_key(url)
-            {
+        for (url, resp) in state.fetch_cache.prefetched.as_ref() {
+            if resp.status == 0 || map.contains_key(url) {
                 continue;
             }
             let next = used.saturating_add(resp.body_bytes.len());
@@ -275,6 +454,20 @@ fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
                 String::from_utf8_lossy(&resp.body_bytes).into_owned(),
             );
         }
+        for ((_, url, _), entry) in &state.fetch_cache.http_cache.entries {
+            if entry.response.status == 0 || map.contains_key(url) {
+                continue;
+            }
+            let next = used.saturating_add(entry.response.body_bytes.len());
+            if next > MAX_WORKER_IMPORT_CACHE_BYTES {
+                break;
+            }
+            used = next;
+            map.insert(
+                url.clone(),
+                String::from_utf8_lossy(&entry.response.body_bytes).into_owned(),
+            );
+        }
         map
     })
     .unwrap_or_default();
@@ -282,11 +475,13 @@ fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
 }
 
 fn build_worker_object(vm: &mut Vm, inner: Rc<RefCell<WorkerInner>>) -> EcmaResult<Handle> {
+    let doc_id = active_doc_id(vm);
     let proto = get_vm_data::<WorkerStore>(vm).and_then(|s| s.proto);
     let obj = alloc_object_with_proto(vm, proto)?;
     vm.set_host_data(
         obj,
         Box::new(WorkerData {
+            doc_id,
             inner,
             onmessage: RefCell::new(None),
             onerror: RefCell::new(None),
@@ -330,6 +525,9 @@ fn schedule_deliveries(
     worker_obj: Handle,
     events: Vec<WorkerEventPayload>,
 ) -> EcmaResult<()> {
+    let doc_id = vm
+        .host_data::<WorkerData>(worker_obj)
+        .and_then(|d| d.doc_id);
     for event in events {
         let (id, max_timers) = with_bridge(vm, |state| {
             let next = state.next_timer_id;
@@ -340,20 +538,18 @@ fn schedule_deliveries(
         let callback = vm.alloc_host_fn(Box::new(move |vm, _args| {
             deliver_worker_event(vm, worker_obj, &payload)
         }))?;
-        let Some(store) = get_vm_data_mut::<TimerStore>(vm) else {
-            return Ok(());
-        };
-        if store.entries.len() >= max_timers {
-            return Ok(());
-        }
-        store.entries.push(TimerEntry {
-            id,
-            delay_ms: 0,
-            interval_ms: None,
-            nesting_level: 0,
-            callback,
-            doc_id: None,
-        });
+        let _ = push_host_timer(
+            vm,
+            TimerEntry {
+                id,
+                delay_ms: 0,
+                interval_ms: None,
+                nesting_level: 0,
+                callback,
+                doc_id,
+            },
+            max_timers,
+        )?;
     }
     Ok(())
 }
@@ -363,15 +559,20 @@ fn deliver_worker_event(
     worker_obj: Handle,
     payload: &WorkerEventPayload,
 ) -> EcmaResult<JsValue> {
-    let terminated = vm
+    let (terminated, doc_id) = vm
         .host_data::<WorkerData>(worker_obj)
-        .is_none_or(|d| d.inner.try_borrow().is_ok_and(|inner| inner.terminated));
+        .map_or((true, None), |d| {
+            (
+                d.inner.try_borrow().is_ok_and(|inner| inner.terminated),
+                d.doc_id,
+            )
+        });
     if terminated {
         return Ok(js_undef());
     }
     let (handler, listeners, event_obj) = match payload {
         WorkerEventPayload::Message(msg) => {
-            let val = deserialize_js_value(vm, msg);
+            let val = deserialize_value(vm, msg)?;
             let ev = make_message_event(vm, val)?;
             let Some(data) = vm.host_data::<WorkerData>(worker_obj) else {
                 return Ok(js_undef());
@@ -401,10 +602,10 @@ fn deliver_worker_event(
     let this_val = JsValue::from_handle(worker_obj);
     let ev_val = JsValue::from_handle(event_obj);
     if let Some(cb) = handler {
-        let _ = vm.call_value(cb, this_val, &[ev_val]);
+        let _ = call_in_doc(vm, doc_id, cb, this_val, &[ev_val]);
     }
     for cb in listeners {
-        let _ = vm.call_value(cb, this_val, &[ev_val]);
+        let _ = call_in_doc(vm, doc_id, cb, this_val, &[ev_val]);
     }
     Ok(js_undef())
 }
@@ -417,7 +618,8 @@ fn worker_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         .host_data::<WorkerData>(worker_obj)
         .map(|d| Rc::clone(&d.inner))
         .ok_or_else(|| type_error("invalid Worker receiver"))?;
-    let msg = serialize_js_value(vm, arg(args, 0));
+    let transfer = extract_transfer_arg(vm, arg(args, 1))?;
+    let msg = serialize_for_transfer_with_ports(vm, arg(args, 0), transfer)?.payload;
     let pending = {
         let Ok(mut inner) = inner_rc.try_borrow_mut() else {
             return Err(type_error("Worker re-entrancy error"));
@@ -437,6 +639,7 @@ fn worker_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         }
         drain_outbox(&outbox)
     };
+    flush_worker_pending_fetches(vm, worker_obj, &inner_rc)?;
     schedule_deliveries(vm, worker_obj, pending)?;
     Ok(js_undef())
 }

@@ -236,3 +236,159 @@ async fn recovery_reads_real_crashes_receipts_and_state_uri() -> TestResult {
     assert_eq!(after["total_count"], json!(0));
     Ok(())
 }
+
+#[tokio::test]
+async fn ai_approval_stage_approve_reject_and_stale_reuse() -> TestResult {
+    let state = test_state()?;
+    let provider = BrowserStateProvider::new(Arc::clone(&state));
+
+    let preview = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({
+            "action": "stage_approval",
+            "summary": "Dry run entry",
+            "requested_action": "noop",
+            "dry_run": true,
+        }),
+    )
+    .await?;
+    assert_eq!(preview["status"], json!("pending"));
+    let empty_state = provider
+        .read("state://browser/ai")
+        .ok_or("missing state://browser/ai")?;
+    assert_eq!(empty_state.value["approval_queue"], json!([]));
+
+    let staged_approve = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({
+            "action": "stage_approval",
+            "summary": "Submit purchase order",
+            "requested_action": "click:#buy",
+        }),
+    )
+    .await?;
+    let approve_id = staged_approve["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?
+        .to_owned();
+    assert_eq!(staged_approve["status"], json!("pending"));
+    assert_eq!(staged_approve["summary"], json!("Submit purchase order"));
+    assert_eq!(staged_approve["requested_action"], json!("click:#buy"));
+
+    let staged_reject = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({
+            "action": "stage_approval",
+            "summary": "Delete account",
+            "requested_action": "click:#delete",
+        }),
+    )
+    .await?;
+    let reject_id = staged_reject["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?
+        .to_owned();
+    assert_ne!(approve_id, reject_id);
+
+    let ai_state = provider
+        .read("state://browser/ai")
+        .ok_or("missing state://browser/ai")?;
+    let queue = ai_state.value["approval_queue"]
+        .as_array()
+        .ok_or("approval_queue not an array")?;
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0]["approval_id"], json!(approve_id));
+    assert_eq!(queue[0]["status"], json!("pending"));
+    assert_eq!(queue[1]["approval_id"], json!(reject_id));
+    assert_eq!(queue[1]["status"], json!("pending"));
+
+    let approved = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({ "action": "approve", "approval_id": approve_id }),
+    )
+    .await?;
+    assert_eq!(approved["status"], json!("approved"));
+    assert!(approved["resolved_at_millis"].is_u64());
+
+    let stale_reject = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({ "action": "reject", "approval_id": approve_id }),
+    )
+    .await;
+    assert!(
+        stale_reject.is_err(),
+        "rejecting an already-approved approval_id must fail"
+    );
+
+    let final_state = provider
+        .read("state://browser/ai")
+        .ok_or("missing state://browser/ai")?;
+    let final_queue = final_state.value["approval_queue"]
+        .as_array()
+        .ok_or("approval_queue not an array")?;
+    assert_eq!(final_queue[0]["status"], json!("approved"));
+    assert_eq!(final_queue[1]["status"], json!("pending"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ai_approval_reject_and_unknown_id_fail_closed() -> TestResult {
+    let state = test_state()?;
+    let provider = BrowserStateProvider::new(Arc::clone(&state));
+    let staged = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({
+            "action": "stage_approval",
+            "summary": "Delete account",
+            "requested_action": "click:#delete",
+        }),
+    )
+    .await?;
+    let reject_id = staged["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?
+        .to_owned();
+
+    let rejected = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({ "action": "reject", "approval_id": reject_id }),
+    )
+    .await?;
+    assert_eq!(rejected["status"], json!("rejected"));
+    assert!(rejected["resolved_at_millis"].is_u64());
+
+    let stale_approve = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({ "action": "approve", "approval_id": reject_id }),
+    )
+    .await;
+    assert!(
+        stale_approve.is_err(),
+        "approving an already-rejected approval_id must fail"
+    );
+
+    let missing = dispatch_browser_capability(
+        &state,
+        BROWSER_AI,
+        &json!({ "action": "approve", "approval_id": "apr_missing" }),
+    )
+    .await;
+    assert!(missing.is_err(), "unknown approval_id must fail");
+
+    let final_state = provider
+        .read("state://browser/ai")
+        .ok_or("missing state://browser/ai")?;
+    let final_queue = final_state.value["approval_queue"]
+        .as_array()
+        .ok_or("approval_queue not an array")?;
+    assert_eq!(final_queue[0]["status"], json!("rejected"));
+    Ok(())
+}

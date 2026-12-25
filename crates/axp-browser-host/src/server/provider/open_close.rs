@@ -20,7 +20,7 @@ pub(crate) async fn handle_open<A: EngineAdapter + 'static>(
     let requested_profile = optional_str(params, "profile_id")?;
     let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run,
@@ -79,7 +79,7 @@ pub(crate) async fn handle_close<A: EngineAdapter + 'static>(
         }));
     }
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run: false,

@@ -15,7 +15,7 @@ use crate::js::dom_ranges::{
 use crate::js::ecmar_rt::{
     alloc_object, arg, define_accessor, define_method, define_readonly_prop, dom_exception,
     get_prop, get_this_data, get_vm_data, install_host_data_object, js_bool, js_null, js_num,
-    js_str, js_undef, set_prop, set_vm_data, type_error,
+    js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
@@ -24,7 +24,6 @@ use crate::js::iframe::{DocumentHandle, with_doc_dom};
 
 pub(super) const MAX_WALKER_STEPS: usize = 65_536;
 pub(super) const MAX_ANCESTOR_HOPS: usize = 512;
-const SELECTION_ROOT_GLOBAL: &str = "__axp_selection_root";
 
 pub(super) const SHOW_ALL: u32 = 0xFFFF_FFFF;
 const SHOW_ELEMENT: u32 = 0x1;
@@ -548,7 +547,7 @@ fn ensure_selection_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(SelectionState::default()))?;
-    vm.set_global(SELECTION_ROOT_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, SelectionRoot(holder));
     Ok(holder)
 }

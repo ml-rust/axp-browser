@@ -1,6 +1,7 @@
 # Internal planning, research, and agent session state
 .agents/
 .claude/
+design/
 research/
 plans/
 devlog/

@@ -1,7 +1,8 @@
 //! `fetch()` `Response` and `Headers` JS object construction and body consumption helpers.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use ecmar::heap::{HeapObject, JsArrayBuffer, JsTypedArray, TypedArrayKind};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
@@ -10,8 +11,11 @@ use crate::js::backend::JsFetchResponse;
 use crate::js::ecmar_rt::{
     PairIterKind, alloc_array, alloc_object, arg, arg_f64, arg_str, build_pair_iterator,
     define_accessor, define_method, define_readonly_prop, define_symbol_iterator, get_this_data,
-    install_host_data_object, js_bool, js_null, js_num, js_str, make_rejected_promise,
-    make_resolved_promise, make_type_error_obj, set_prop, type_error,
+    install_host_data_object, js_bool, js_null, js_num, js_str, make_pending_promise,
+    make_rejected_promise, make_resolved_promise, make_type_error_obj, set_prop, type_error,
+};
+use crate::js::streams::{
+    ReadableInner, build_readable_stream_obj, is_readable_stream_used, make_byte_readable_stream,
 };
 
 /// Header list attached to a `Response.headers` object.
@@ -47,12 +51,98 @@ impl HostData for ResponseBlobData {
     }
 }
 
+const MAX_STREAMING_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone)]
+enum BodyConsumerKind {
+    Text,
+    Json,
+    ArrayBuffer,
+    Blob { content_type: String },
+    Bytes,
+}
+
+struct PendingBodyConsumer {
+    kind: BodyConsumerKind,
+    resolve: JsValue,
+    reject: JsValue,
+}
+
+/// Shared body accumulation state for a streaming `fetch()` `Response`.
+#[derive(Default)]
+pub(crate) struct StreamingBodyState {
+    bytes: Vec<u8>,
+    eof: bool,
+    consumed: bool,
+    overflowed: bool,
+    pending: Vec<PendingBodyConsumer>,
+}
+
+impl StreamingBodyState {
+    /// Append an inbound chunk unless already disturbed or over the buffering cap.
+    pub(crate) fn push_chunk(&mut self, chunk: &[u8], stream_used: bool) {
+        if chunk.is_empty() || self.overflowed || (stream_used && !self.consumed) {
+            return;
+        }
+        if self.bytes.len().saturating_add(chunk.len()) > MAX_STREAMING_BUFFER_BYTES {
+            self.overflowed = true;
+            self.bytes.clear();
+            return;
+        }
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    /// Returns `true` if a `text()`/`json()`/`arrayBuffer()`/`blob()`/`bytes()` consumer
+    /// has already claimed this response body (so enqueueing into `ReadableInner` is unnecessary).
+    pub(crate) fn is_consumed(&self) -> bool {
+        self.consumed
+    }
+
+    /// Mark EOF and settle any pending body consumer promises.
+    pub(crate) fn finish_and_settle(&mut self, vm: &mut Vm) -> EcmaResult<()> {
+        self.eof = true;
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        let overflowed = self.overflowed;
+        for consumer in pending {
+            if overflowed {
+                let reason = make_type_error_obj(vm, "response body exceeded buffering limit")?;
+                let _ = vm.call_value(consumer.reject, JsValue::undefined(), &[reason]);
+                continue;
+            }
+            match build_body_value(vm, &consumer.kind, &bytes) {
+                Ok(Ok(val)) => {
+                    let _ = vm.call_value(consumer.resolve, JsValue::undefined(), &[val]);
+                }
+                Ok(Err(reason)) => {
+                    let _ = vm.call_value(consumer.reject, JsValue::undefined(), &[reason]);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    /// Trace GC handles held by pending body consumer promises.
+    pub(crate) fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for consumer in &self.pending {
+            visitor(consumer.resolve);
+            visitor(consumer.reject);
+        }
+    }
+}
+
 struct FetchResponseData {
     status: u16,
     url: String,
     headers: Vec<(String, String)>,
-    body_bytes: Vec<u8>,
+    body_bytes: std::sync::Arc<Vec<u8>>,
     body_used: Cell<bool>,
+    body_stream: RefCell<Option<Handle>>,
+    streaming_state: Option<Rc<RefCell<StreamingBodyState>>>,
 }
 
 impl HostData for FetchResponseData {
@@ -62,6 +152,19 @@ impl HostData for FetchResponseData {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(slot) = self.body_stream.try_borrow()
+            && let Some(h) = *slot
+        {
+            visitor(JsValue::from_handle(h));
+        }
+        if let Some(st) = &self.streaming_state
+            && let Ok(inner) = st.try_borrow()
+        {
+            inner.trace(visitor);
+        }
     }
 }
 
@@ -122,41 +225,29 @@ pub(crate) fn alloc_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> EcmaResult<Handl
     }))
 }
 
-/// Build a JS `Response` object backed by `resp`.
-pub(crate) fn build_fetch_response_object(
-    resp: JsFetchResponse,
-    vm: &mut Vm,
-) -> EcmaResult<Handle> {
-    let headers_obj = install_host_data_object(
-        vm,
-        vm.object_proto(),
-        FetchHeadersData {
-            headers: resp.headers.clone(),
-        },
-    )?;
+fn build_fetch_headers_object(vm: &mut Vm, headers: Vec<(String, String)>) -> EcmaResult<Handle> {
+    let headers_obj =
+        install_host_data_object(vm, vm.object_proto(), FetchHeadersData { headers })?;
     define_method(vm, headers_obj, "get", Box::new(fetch_headers_get))?;
     define_method(vm, headers_obj, "has", Box::new(fetch_headers_has))?;
     attach_fetch_headers_iterators(vm, headers_obj)?;
+    Ok(headers_obj)
+}
 
-    let ok = (200..300).contains(&resp.status);
-    let url_str = resp.url.clone();
-    let status = resp.status;
-    let obj = install_host_data_object(
-        vm,
-        vm.object_proto(),
-        FetchResponseData {
-            status,
-            url: resp.url,
-            headers: resp.headers,
-            body_bytes: resp.body_bytes,
-            body_used: Cell::new(false),
-        },
-    )?;
-    let url_val = js_str(vm, &url_str)?;
+fn attach_response_properties(
+    vm: &mut Vm,
+    obj: Handle,
+    ok: bool,
+    status: u16,
+    url_str: &str,
+    headers_obj: Handle,
+) -> EcmaResult<()> {
+    let url_val = js_str(vm, url_str)?;
     define_readonly_prop(vm, obj, "ok", js_bool(ok))?;
     define_readonly_prop(vm, obj, "status", js_num(f64::from(status)))?;
     define_readonly_prop(vm, obj, "url", url_val)?;
     define_readonly_prop(vm, obj, "headers", JsValue::from_handle(headers_obj))?;
+    define_accessor(vm, obj, "body", Some(Box::new(fetch_response_body)), None)?;
     define_accessor(
         vm,
         obj,
@@ -170,7 +261,73 @@ pub(crate) fn build_fetch_response_object(
     define_method(vm, obj, "blob", Box::new(resp_blob))?;
     define_method(vm, obj, "bytes", Box::new(resp_bytes))?;
     define_method(vm, obj, "clone", Box::new(resp_clone))?;
+    Ok(())
+}
+
+/// Build a JS `Response` object backed by `resp`.
+pub(crate) fn build_fetch_response_object(
+    resp: JsFetchResponse,
+    vm: &mut Vm,
+) -> EcmaResult<Handle> {
+    let headers_obj = build_fetch_headers_object(vm, resp.headers.clone())?;
+    let ok = (200..300).contains(&resp.status);
+    let url_str = resp.url.clone();
+    let status = resp.status;
+    let obj = install_host_data_object(
+        vm,
+        vm.object_proto(),
+        FetchResponseData {
+            status,
+            url: resp.url,
+            headers: resp.headers,
+            body_bytes: resp.body_bytes,
+            body_used: Cell::new(false),
+            body_stream: RefCell::new(None),
+            streaming_state: None,
+        },
+    )?;
+    attach_response_properties(vm, obj, ok, status, &url_str, headers_obj)?;
     Ok(obj)
+}
+
+/// Return value of [`make_streaming_response`]: JS `Response` handle, stream state, and body buffer.
+pub(crate) type StreamingResponseParts = (
+    Handle,
+    Rc<RefCell<ReadableInner>>,
+    Rc<RefCell<StreamingBodyState>>,
+);
+
+/// Build a streaming JS `Response` object backed by an open `ReadableStream`.
+///
+/// Returns the `Response` handle, shared [`ReadableInner`], and shared [`StreamingBodyState`]
+/// so callers can push chunks incrementally while also resolving `text()`/`json()`/etc. on EOF.
+pub(crate) fn make_streaming_response(
+    status: u16,
+    url: String,
+    headers: Vec<(String, String)>,
+    vm: &mut Vm,
+) -> EcmaResult<StreamingResponseParts> {
+    let inner = Rc::new(RefCell::new(ReadableInner::default()));
+    let body_state = Rc::new(RefCell::new(StreamingBodyState::default()));
+    let stream = build_readable_stream_obj(vm, Rc::clone(&inner))?;
+    let headers_obj = build_fetch_headers_object(vm, headers.clone())?;
+    let ok = (200..300).contains(&status);
+    let url_str = url.clone();
+    let obj = install_host_data_object(
+        vm,
+        vm.object_proto(),
+        FetchResponseData {
+            status,
+            url,
+            headers,
+            body_bytes: std::sync::Arc::new(Vec::new()),
+            body_used: Cell::new(false),
+            body_stream: RefCell::new(Some(stream)),
+            streaming_state: Some(Rc::clone(&body_state)),
+        },
+    )?;
+    attach_response_properties(vm, obj, ok, status, &url_str, headers_obj)?;
+    Ok((obj, inner, body_state))
 }
 
 fn fetch_headers_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -241,57 +398,148 @@ fn fetch_headers_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     build_pair_iterator(vm, pairs, PairIterKind::Values)
 }
 
-fn consume_response_body(vm: &Vm, this: JsValue) -> EcmaResult<Option<Vec<u8>>> {
-    let data = get_this_data::<FetchResponseData>(vm, this)
-        .ok_or_else(|| type_error("invalid Response receiver"))?;
+fn is_response_body_used(vm: &Vm, data: &FetchResponseData) -> bool {
     if data.body_used.get() {
-        return Ok(None);
+        return true;
     }
-    data.body_used.set(true);
-    Ok(Some(data.body_bytes.clone()))
+    if let Some(stream) = data.body_stream.try_borrow().ok().and_then(|s| *s)
+        && is_readable_stream_used(vm, stream)
+    {
+        data.body_used.set(true);
+        return true;
+    }
+    false
+}
+
+fn build_body_value(
+    vm: &mut Vm,
+    kind: &BodyConsumerKind,
+    bytes: &[u8],
+) -> EcmaResult<Result<JsValue, JsValue>> {
+    match kind {
+        BodyConsumerKind::Text => {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            Ok(Ok(js_str(vm, &text)?))
+        }
+        BodyConsumerKind::Json => {
+            let text = String::from_utf8_lossy(bytes);
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(parsed) => Ok(Ok(json_value_to_js(vm, &parsed)?)),
+                Err(err) => Ok(Err(js_str(
+                    vm,
+                    &format!("SyntaxError: Invalid JSON in fetch response: {err}"),
+                )?)),
+            }
+        }
+        BodyConsumerKind::ArrayBuffer => {
+            let buf = alloc_array_buffer(vm, bytes.to_vec())?;
+            Ok(Ok(JsValue::from_handle(buf)))
+        }
+        BodyConsumerKind::Blob { content_type } => {
+            let blob = build_blob_object(vm, bytes.to_vec(), content_type.clone())?;
+            Ok(Ok(JsValue::from_handle(blob)))
+        }
+        BodyConsumerKind::Bytes => {
+            let arr = alloc_uint8_array(vm, bytes.to_vec())?;
+            Ok(Ok(JsValue::from_handle(arr)))
+        }
+    }
+}
+
+fn consume_response_as(vm: &mut Vm, this: JsValue, kind: BodyConsumerKind) -> EcmaResult<JsValue> {
+    enum Action {
+        AlreadyUsed,
+        Ready(Vec<u8>),
+        Overflowed,
+        Pending(Rc<RefCell<StreamingBodyState>>),
+    }
+    let action = {
+        let data = get_this_data::<FetchResponseData>(vm, this)
+            .ok_or_else(|| type_error("invalid Response receiver"))?;
+        if is_response_body_used(vm, data) {
+            Action::AlreadyUsed
+        } else {
+            data.body_used.set(true);
+            if let Some(st) = &data.streaming_state {
+                let mut inner = st
+                    .try_borrow_mut()
+                    .map_err(|_| type_error("Response body busy"))?;
+                inner.consumed = true;
+                if inner.overflowed {
+                    Action::Overflowed
+                } else if inner.eof {
+                    Action::Ready(std::mem::take(&mut inner.bytes))
+                } else {
+                    Action::Pending(Rc::clone(st))
+                }
+            } else {
+                Action::Ready((*data.body_bytes).clone())
+            }
+        }
+    };
+    match action {
+        Action::AlreadyUsed => reject_type_error("body stream already read", vm),
+        Action::Overflowed => reject_type_error("response body exceeded buffering limit", vm),
+        Action::Ready(bytes) => match build_body_value(vm, &kind, &bytes)? {
+            Ok(val) => make_resolved_promise(vm, val),
+            Err(reason) => make_rejected_promise(vm, reason),
+        },
+        Action::Pending(st) => {
+            let (promise, resolve, reject) = make_pending_promise(vm)?;
+            st.try_borrow_mut()
+                .map_err(|_| type_error("Response body busy"))?
+                .pending
+                .push(PendingBodyConsumer {
+                    kind,
+                    resolve,
+                    reject,
+                });
+            Ok(JsValue::from_handle(promise))
+        }
+    }
+}
+
+fn fetch_response_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let cached_or_bytes = {
+        let data = get_this_data::<FetchResponseData>(vm, this)
+            .ok_or_else(|| type_error("invalid Response receiver"))?;
+        if let Some(stream) = data.body_stream.try_borrow().ok().and_then(|s| *s) {
+            Ok(stream)
+        } else {
+            Err((*data.body_bytes).clone())
+        }
+    };
+    let stream = match cached_or_bytes {
+        Ok(stream) => stream,
+        Err(bytes) => {
+            let stream = make_byte_readable_stream(vm, bytes)?;
+            if let Some(data) = get_this_data::<FetchResponseData>(vm, this)
+                && let Ok(mut slot) = data.body_stream.try_borrow_mut()
+            {
+                *slot = Some(stream);
+            }
+            stream
+        }
+    };
+    Ok(JsValue::from_handle(stream))
 }
 
 fn fetch_response_body_used(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let data = get_this_data::<FetchResponseData>(vm, this)
         .ok_or_else(|| type_error("invalid Response receiver"))?;
-    Ok(js_bool(data.body_used.get()))
+    Ok(js_bool(is_response_body_used(vm, data)))
 }
 
 fn resp_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(bytes) = consume_response_body(vm, this)? else {
-        return reject_type_error("body stream already read", vm);
-    };
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    let val = js_str(vm, &text)?;
-    make_resolved_promise(vm, val)
+    consume_response_as(vm, this, BodyConsumerKind::Text)
 }
 
 fn resp_json(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(bytes) = consume_response_body(vm, this)? else {
-        return reject_type_error("body stream already read", vm);
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(parsed) => {
-            let val = json_value_to_js(vm, &parsed)?;
-            make_resolved_promise(vm, val)
-        }
-        Err(err) => {
-            let reason = js_str(
-                vm,
-                &format!("SyntaxError: Invalid JSON in fetch response: {err}"),
-            )?;
-            make_rejected_promise(vm, reason)
-        }
-    }
+    consume_response_as(vm, this, BodyConsumerKind::Json)
 }
 
 fn resp_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(bytes) = consume_response_body(vm, this)? else {
-        return reject_type_error("body stream already read", vm);
-    };
-    let buf = alloc_array_buffer(vm, bytes)?;
-    make_resolved_promise(vm, JsValue::from_handle(buf))
+    consume_response_as(vm, this, BodyConsumerKind::ArrayBuffer)
 }
 
 fn resp_blob(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -304,11 +552,7 @@ fn resp_blob(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
             .map(|(_, v)| v.trim().to_ascii_lowercase())
             .unwrap_or_default()
     };
-    let Some(bytes) = consume_response_body(vm, this)? else {
-        return reject_type_error("body stream already read", vm);
-    };
-    let blob = build_blob_object(vm, bytes, content_type)?;
-    make_resolved_promise(vm, JsValue::from_handle(blob))
+    consume_response_as(vm, this, BodyConsumerKind::Blob { content_type })
 }
 
 fn build_blob_object(vm: &mut Vm, bytes: Vec<u8>, content_type: String) -> EcmaResult<Handle> {
@@ -391,27 +635,60 @@ fn blob_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
 }
 
 fn resp_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(bytes) = consume_response_body(vm, this)? else {
-        return reject_type_error("body stream already read", vm);
-    };
-    let arr = alloc_uint8_array(vm, bytes)?;
-    make_resolved_promise(vm, JsValue::from_handle(arr))
+    consume_response_as(vm, this, BodyConsumerKind::Bytes)
 }
 
 fn resp_clone(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let cloned = {
+    let (status, url, headers, body_bytes, streaming_state) = {
         let data = get_this_data::<FetchResponseData>(vm, this)
             .ok_or_else(|| type_error("invalid Response receiver"))?;
-        if data.body_used.get() {
+        if is_response_body_used(vm, data) {
             return Err(type_error("Response body is already used"));
         }
-        JsFetchResponse {
-            status: data.status,
-            url: data.url.clone(),
-            headers: data.headers.clone(),
-            body_bytes: data.body_bytes.clone(),
-            timed_out: false,
-        }
+        let body_bytes = if let Some(st) = &data.streaming_state
+            && let Ok(inner) = st.try_borrow()
+            && inner.eof
+        {
+            std::sync::Arc::new(inner.bytes.clone())
+        } else {
+            data.body_bytes.clone()
+        };
+        (
+            data.status,
+            data.url.clone(),
+            data.headers.clone(),
+            body_bytes,
+            data.streaming_state.clone(),
+        )
+    };
+    if let Some(st) = streaming_state
+        && !st.try_borrow().is_ok_and(|inner| inner.eof)
+    {
+        let headers_obj = build_fetch_headers_object(vm, headers.clone())?;
+        let ok = (200..300).contains(&status);
+        let url_str = url.clone();
+        let obj = install_host_data_object(
+            vm,
+            vm.object_proto(),
+            FetchResponseData {
+                status,
+                url,
+                headers,
+                body_bytes,
+                body_used: Cell::new(false),
+                body_stream: RefCell::new(None),
+                streaming_state: Some(st),
+            },
+        )?;
+        attach_response_properties(vm, obj, ok, status, &url_str, headers_obj)?;
+        return Ok(JsValue::from_handle(obj));
+    }
+    let cloned = JsFetchResponse {
+        status,
+        url,
+        headers,
+        body_bytes,
+        timed_out: false,
     };
     Ok(JsValue::from_handle(build_fetch_response_object(
         cloned, vm,

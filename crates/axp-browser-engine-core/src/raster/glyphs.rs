@@ -1,8 +1,10 @@
 //! Vector glyph outline builder backed by `skrifa` (`OutlinePen` -> `kurbo::BezPath`).
 
+use std::sync::Arc;
+
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, MetadataProvider};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 use vello_cpu::kurbo::BezPath;
 
 /// Maximum number of glyphs processed for a single text run to bound CPU time.
@@ -14,6 +16,7 @@ const MAX_GLYPHS_PER_RUN: usize = 2_048;
 /// or `MAX_GLYPHS_PER_RUN` characters have been visited.
 /// Uses OpenType-to-viewport Y inversion (`baseline_y - y`). Returns `true` if at least one
 /// glyph outline was emitted.
+#[allow(dead_code)]
 pub(super) fn append_text_run_advancing(
     font: &FontRef<'_>,
     text: &str,
@@ -22,6 +25,31 @@ pub(super) fn append_text_run_advancing(
     baseline_y: f64,
     max_x: f64,
     out: &mut BezPath,
+) -> (bool, f64) {
+    let mut no_fallback = |_ch: char| None;
+    append_text_run_advancing_with_fallback(
+        font,
+        text,
+        font_px,
+        start_x,
+        baseline_y,
+        max_x,
+        out,
+        &mut no_fallback,
+    )
+}
+
+/// Append vector glyph outlines, invoking `resolve_fallback` when the primary font lacks a glyph.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_text_run_advancing_with_fallback(
+    font: &FontRef<'_>,
+    text: &str,
+    font_px: f32,
+    start_x: f64,
+    baseline_y: f64,
+    max_x: f64,
+    out: &mut BezPath,
+    resolve_fallback: &mut dyn FnMut(char) -> Option<Arc<[u8]>>,
 ) -> (bool, f64) {
     if text.is_empty()
         || !font_px.is_finite()
@@ -35,8 +63,6 @@ pub(super) fn append_text_run_advancing(
     let size = Size::new(font_px);
     let location = LocationRef::default();
     let charmap = font.charmap();
-    let metrics = font.glyph_metrics(size, location);
-    let outlines = font.outline_glyphs();
     let fallback_advance = f64::from(font_px) * 0.5;
 
     let mut pen_x = start_x;
@@ -48,30 +74,84 @@ pub(super) fn append_text_run_advancing(
         if ch == '\n' || ch == '\r' {
             continue;
         }
-        let glyph_id = charmap.map(ch).unwrap_or_default();
-        if let Some(glyph) = outlines.get(glyph_id) {
-            let mut pen = OffsetFlipPen {
-                path: out,
-                ox: pen_x,
-                oy: baseline_y,
-            };
-            if glyph
-                .draw(DrawSettings::unhinted(size, location), &mut pen)
-                .is_ok()
-            {
-                emitted = true;
-            }
-        }
-        let advance = metrics
-            .advance_width(glyph_id)
-            .map_or(fallback_advance, f64::from);
-        if advance.is_finite() && advance >= 0.0 {
-            pen_x += advance;
+        let (drew, adv) = if let Some(glyph_id) = charmap.map(ch).filter(|g| g.to_u32() != 0) {
+            draw_glyph_and_advance(
+                font,
+                glyph_id,
+                size,
+                location,
+                pen_x,
+                baseline_y,
+                fallback_advance,
+                out,
+            )
+        } else if let Some(fb_bytes) = resolve_fallback(ch)
+            && let Ok(fb_font) = FontRef::from_index(&fb_bytes, 0)
+            && let Some(fb_gid) = fb_font.charmap().map(ch).filter(|g| g.to_u32() != 0)
+        {
+            draw_glyph_and_advance(
+                &fb_font,
+                fb_gid,
+                size,
+                location,
+                pen_x,
+                baseline_y,
+                fallback_advance,
+                out,
+            )
         } else {
-            pen_x += fallback_advance;
-        }
+            draw_glyph_and_advance(
+                font,
+                GlyphId::default(),
+                size,
+                location,
+                pen_x,
+                baseline_y,
+                fallback_advance,
+                out,
+            )
+        };
+        emitted |= drew;
+        pen_x += adv;
     }
     (emitted, pen_x)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_and_advance(
+    font: &FontRef<'_>,
+    glyph_id: GlyphId,
+    size: Size,
+    location: LocationRef<'_>,
+    pen_x: f64,
+    baseline_y: f64,
+    fallback_advance: f64,
+    out: &mut BezPath,
+) -> (bool, f64) {
+    let mut emitted = false;
+    if let Some(glyph) = font.outline_glyphs().get(glyph_id) {
+        let mut pen = OffsetFlipPen {
+            path: out,
+            ox: pen_x,
+            oy: baseline_y,
+        };
+        if glyph
+            .draw(DrawSettings::unhinted(size, location), &mut pen)
+            .is_ok()
+        {
+            emitted = true;
+        }
+    }
+    let advance = font
+        .glyph_metrics(size, location)
+        .advance_width(glyph_id)
+        .map_or(fallback_advance, f64::from);
+    let adv = if advance.is_finite() && advance >= 0.0 {
+        advance
+    } else {
+        fallback_advance
+    };
+    (emitted, adv)
 }
 
 /// Return the scaled ascender height in pixels for `font_px`, falling back to `0.8 * font_px`.

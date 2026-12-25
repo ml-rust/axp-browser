@@ -231,8 +231,11 @@ fn populate_sources(dom: &SlabDom, base_url: &str, snap: &mut DevToolsSnapshot) 
 }
 
 fn populate_storage(renderer: &CoreRenderer, frame: &FrameState, snap: &mut DevToolsSnapshot) {
-    let origin = normalized_origin(&frame.url);
-    if let Some(local) = renderer.local_storage_by_origin.get(&origin) {
+    let key = (
+        super::frame_state::schemeful_site(&frame.url),
+        normalized_origin(&frame.url),
+    );
+    if let Some(local) = renderer.local_storage_by_origin.get(&key) {
         let mut keys: Vec<&String> = local.keys().collect();
         keys.sort_unstable();
         for key in keys {

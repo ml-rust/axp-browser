@@ -11,6 +11,7 @@ use axp_browser_present::{
     validate_canvas_budget,
 };
 use axp_browser_proto::{BROWSER_CAPTURE, ModalityKind};
+use axp_browser_ui::{build_chrome_control_tree, compute_chrome_layout};
 use axp_core::{Error as AxpError, InProcessOutput};
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ use crate::server::provider::schemas::{
 };
 use crate::server::refs::decode_hex_opaque_ref;
 use crate::server::state::{BrowserServerState, TabRecord};
+use crate::server::ui_state::ui_sensitive_rects_to_present;
 
 const MAX_OBSERVE_NODES_FOR_TARGET_CROP: u32 = 4_096;
 
@@ -156,6 +158,8 @@ async fn capture_surface<A: EngineAdapter + 'static>(
                     )
                 })
                 .map_err(map_host_err)?;
+            let layout = compute_chrome_layout(&layout_input, win_w, win_h);
+            let controls = build_chrome_control_tree(&layout, &layout_input);
 
             let mut composited = composite_frame(&CompositorFrameInput {
                 width: win_w,
@@ -169,11 +173,12 @@ async fn capture_surface<A: EngineAdapter + 'static>(
 
             // Security invariant: always pass the FULL composited frame through
             // mask_rgba_for_agent BEFORE any crop, downscale, digest, or PNG encode.
+            let chrome_sensitive_rects = ui_sensitive_rects_to_present(&controls, 1.0);
             redacted += mask_rgba_for_agent(
                 composited.width,
                 composited.height,
                 &mut composited.rgba,
-                &[],
+                &chrome_sensitive_rects,
             )
             .map_err(exec_failed)?;
             Ok((
@@ -270,18 +275,14 @@ fn check_capture_policy<A: EngineAdapter + 'static>(
     tab: &TabRecord,
     tab_id: u64,
 ) -> Result<(), AxpError> {
+    let session_id = state.active_session_id();
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_CAPTURE)
+        .check_agent_capability(session_id, &tab.profile_id, BROWSER_CAPTURE)
         .map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_modality(
-            state.session_id(),
-            tab_id,
-            &tab.profile_id,
-            ModalityKind::Image,
-        )
+        .check_agent_modality(session_id, tab_id, &tab.profile_id, ModalityKind::Image)
         .map_err(map_host_err)
 }
 

@@ -17,6 +17,18 @@ pub enum ExtractFormat {
     Text,
 }
 
+/// Surface target for `axp-browser screenshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ScreenshotTarget {
+    /// Capture only the webpage viewport surface.
+    #[default]
+    Viewport,
+    /// Capture only the composited browser chrome surface.
+    Chrome,
+    /// Capture the full composited browser window (chrome + webpage viewport).
+    Window,
+}
+
 /// Standalone AXP-native browser CLI.
 #[derive(Debug, Parser)]
 #[command(
@@ -109,6 +121,9 @@ pub enum Command {
         /// Allow fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
         /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
         #[arg(long)]
         proxy: Option<String>,
@@ -191,6 +206,9 @@ pub enum Command {
     Screenshot {
         /// Target HTTP/HTTPS URL to capture.
         url: String,
+        /// Surface to capture (`viewport`, `chrome`, or `window`).
+        #[arg(long, value_enum, default_value_t = ScreenshotTarget::Viewport)]
+        target: ScreenshotTarget,
         /// Capture full-page extent (mutually exclusive with `--selector`).
         #[arg(long, conflicts_with = "selector")]
         full_page: bool,
@@ -209,6 +227,9 @@ pub enum Command {
         /// Allow fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
         /// Optional outbound HTTP proxy URL (`http://[user:pass@]host:port`).
         #[arg(long)]
         proxy: Option<String>,
@@ -254,6 +275,9 @@ pub enum Command {
         /// Allow host fetches to loopback `http://` targets for local fixtures or tests.
         #[arg(long)]
         allow_loopback: bool,
+        /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
     },
     /// Export a redacted single-page PDF 1.4 capture of a URL.
     Pdf {
@@ -359,6 +383,7 @@ pub enum Command {
 
 /// Run the CLI using process arguments.
 pub fn run() -> ExitCode {
+    axp_browser_sandbox::configure_process_allocator();
     run_from(std::env::args_os())
 }
 
@@ -468,27 +493,6 @@ fn dispatch_capture(command: Command) -> ExitCode {
                 use_browser_headers,
             )
         }
-        Command::Screenshot {
-            url,
-            full_page,
-            selector,
-            width,
-            height,
-            output,
-            allow_loopback,
-            proxy,
-            browser_headers,
-        } => crate::screenshot::run_screenshot(
-            url,
-            full_page,
-            selector,
-            width,
-            height,
-            output,
-            allow_loopback,
-            proxy,
-            browser_headers,
-        ),
         Command::Attach {
             session,
             socket,
@@ -503,7 +507,15 @@ fn dispatch_capture(command: Command) -> ExitCode {
             width,
             height,
             allow_loopback,
-        } => run_desktop(profile, url, width, height, allow_loopback),
+            allow_degraded_sandbox,
+        } => run_desktop(
+            profile,
+            url,
+            width,
+            height,
+            allow_loopback,
+            allow_degraded_sandbox,
+        ),
         Command::Viewer {
             sideband,
             token,
@@ -523,6 +535,38 @@ fn dispatch_capture(command: Command) -> ExitCode {
             send_text,
             click,
         ),
+        Command::Screenshot { .. } | Command::BenchUrl { .. } => dispatch_render_cmd(command),
+        other => dispatch_media(other),
+    }
+}
+
+fn dispatch_render_cmd(command: Command) -> ExitCode {
+    match command {
+        Command::Screenshot {
+            url,
+            target,
+            full_page,
+            selector,
+            width,
+            height,
+            output,
+            allow_loopback,
+            allow_degraded_sandbox,
+            proxy,
+            browser_headers,
+        } => crate::screenshot::run_screenshot(
+            url,
+            target,
+            full_page,
+            selector,
+            width,
+            height,
+            output,
+            allow_loopback,
+            allow_degraded_sandbox,
+            proxy,
+            browser_headers,
+        ),
         Command::BenchUrl {
             url,
             click,
@@ -530,6 +574,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             numeric,
             timeout_secs,
             allow_loopback,
+            allow_degraded_sandbox,
             proxy,
             browser_headers,
         } => crate::bench_url::run_bench_url(crate::bench_url::BenchUrlOptions {
@@ -539,6 +584,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             numeric,
             timeout_secs,
             allow_loopback,
+            allow_degraded_sandbox,
             proxy,
             browser_headers,
         }),
@@ -678,8 +724,16 @@ fn run_desktop(
     width: u32,
     height: u32,
     allow_loopback: bool,
+    allow_degraded_sandbox: bool,
 ) -> ExitCode {
-    crate::desktop::run_desktop(profile, url, width, height, allow_loopback)
+    crate::desktop::run_desktop(
+        profile,
+        url,
+        width,
+        height,
+        allow_loopback,
+        allow_degraded_sandbox,
+    )
 }
 
 #[cfg(not(feature = "desktop"))]
@@ -689,6 +743,7 @@ fn run_desktop(
     _width: u32,
     _height: u32,
     _allow_loopback: bool,
+    _allow_degraded_sandbox: bool,
 ) -> ExitCode {
     eprintln!("desktop shell is disabled in this headless build; rebuild with --features desktop");
     ExitCode::from(2)
@@ -1034,12 +1089,14 @@ mod tests {
             shot.command,
             Command::Screenshot {
                 url: "http://127.0.0.1:8080/page".to_owned(),
+                target: ScreenshotTarget::Viewport,
                 full_page: true,
                 selector: None,
                 width: 800,
                 height: 600,
                 output: PathBuf::from("/tmp/shot.png"),
                 allow_loopback: true,
+                allow_degraded_sandbox: false,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
             }
@@ -1089,6 +1146,44 @@ mod tests {
     }
 
     #[test]
+    fn parses_screenshot_target_flag() -> Result<(), clap::Error> {
+        let chrome_shot = Cli::try_parse_from([
+            "axp-browser",
+            "screenshot",
+            "http://127.0.0.1:8080/page",
+            "--target",
+            "chrome",
+            "-o",
+            "/tmp/chrome.png",
+        ])?;
+        assert!(matches!(
+            chrome_shot.command,
+            Command::Screenshot {
+                target: ScreenshotTarget::Chrome,
+                ..
+            }
+        ));
+
+        let window_shot = Cli::try_parse_from([
+            "axp-browser",
+            "screenshot",
+            "http://127.0.0.1:8080/page",
+            "--target",
+            "window",
+            "-o",
+            "/tmp/window.png",
+        ])?;
+        assert!(matches!(
+            window_shot.command,
+            Command::Screenshot {
+                target: ScreenshotTarget::Window,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn parses_desktop_subcommand() -> Result<(), clap::Error> {
         let default_desktop = Cli::try_parse_from(["axp-browser", "desktop"])?;
         assert_eq!(
@@ -1099,6 +1194,7 @@ mod tests {
                 width: 1280,
                 height: 720,
                 allow_loopback: false,
+                allow_degraded_sandbox: false,
             }
         );
 
@@ -1123,6 +1219,7 @@ mod tests {
                 width: 1440,
                 height: 900,
                 allow_loopback: true,
+                allow_degraded_sandbox: false,
             }
         );
         Ok(())
@@ -1213,6 +1310,7 @@ mod tests {
                 numeric: false,
                 timeout_secs: 120,
                 allow_loopback: false,
+                allow_degraded_sandbox: false,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
             }

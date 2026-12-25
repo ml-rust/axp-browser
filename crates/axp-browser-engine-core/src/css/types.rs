@@ -627,6 +627,8 @@ pub struct ComputedStyle {
     pub font_italic: bool,
     /// Inherited `white-space` mode (default `normal`).
     pub white_space: WhiteSpace,
+    /// Inherited explicit text direction from CSS `direction` or HTML `dir` (`None` = auto).
+    pub direction: Option<crate::text_shaping::TextDirection>,
     /// Floating alignment mode (non-inherited, default `none`).
     pub float: Float,
     /// Inherited `text-transform` mode (default `none`).
@@ -728,6 +730,7 @@ impl Default for ComputedStyle {
             font_weight: 400,
             font_italic: false,
             white_space: WhiteSpace::Normal,
+            direction: None,
             float: Float::None,
             text_transform: TextTransform::None,
             cursor: Cursor::Auto,
@@ -764,6 +767,7 @@ pub(super) struct InheritedFlags {
     pub(super) color_set: bool,
     pub(super) font_size_set: bool,
     pub(super) white_space_set: bool,
+    pub(super) direction_set: bool,
     pub(super) text_transform_set: bool,
     pub(super) cursor_set: bool,
 }
@@ -772,7 +776,9 @@ pub(super) struct InheritedFlags {
 pub(super) struct Declaration {
     pub(super) property: String,
     pub(super) value: String,
+    pub(super) normalized_value: String,
     pub(super) important: bool,
+    pub(super) has_var: bool,
 }
 
 #[derive(Debug, Clone)]

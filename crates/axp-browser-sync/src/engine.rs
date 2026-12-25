@@ -108,6 +108,11 @@ impl<B: SyncBackend> SyncEngine<B> {
         &self.state
     }
 
+    /// Returns a shared reference to the underlying storage backend.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// Exports monotonic sequence numbers and per-device cursors for persistence.
     pub fn checkpoint(&self) -> SyncCheckpoint {
         SyncCheckpoint {

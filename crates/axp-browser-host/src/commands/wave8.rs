@@ -5,11 +5,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axp_browser_proto::{ActionReceipt, CrashReport};
+use axp_browser_proto::{ActionReceipt, CrashKind, CrashReport};
+use axp_browser_store::StoredSetting;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
 use crate::commands::envelope::{ActorContext, BrowserCommandService, ExecOptions};
+use crate::commands::idempotency::CommandIdempotencyStore;
 use crate::error::HostError;
 use crate::geolocation::PendingPermissionSummary;
 
@@ -17,10 +20,14 @@ use crate::geolocation::PendingPermissionSummary;
 pub(crate) const PROMPTS_URI: &str = "state://browser/prompts";
 /// Canonical state URI exposing live sync engine status.
 pub(crate) const SYNC_URI: &str = "state://browser/sync";
+/// Canonical state URI exposing live AI settings and approval queue.
+pub(crate) const AI_URI: &str = "state://browser/ai";
 /// Canonical state URI exposing live crash store and action receipt recovery status.
 pub(crate) const RECOVERY_URI: &str = "state://browser/recovery";
 
+#[cfg(feature = "ai")]
 const DEFAULT_AI_MAX_TOKENS: u32 = 256;
+const AI_APPROVAL_QUEUE_KEY: &str = "ai.approval_queue";
 
 /// Resolution action applied to an in-flight human-plane permission prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +75,10 @@ pub struct SyncStatusSummary {
     pub device_id: Option<String>,
     /// Highest local segment sequence emitted by this device.
     pub local_seq: u64,
+    /// Sorted filenames of persisted encrypted `.seg` files on disk for this profile.
+    pub persisted_segments: Vec<String>,
+    /// SHA-256 manifest digest (`sha256:<64-lowercase-hex>`) over sorted persisted segments.
+    pub manifest_sha256: Option<String>,
     /// Highest `OrSet` tag counter emitted by this device.
     pub tag_counter: u64,
     /// Number of distinct remote devices tracked in pulled cursors.
@@ -277,6 +288,18 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
 
     /// Return live status for the host's [`axp_browser_sync::SyncEngine`].
     pub fn sync_status(&self) -> Result<SyncStatusSummary, HostError> {
+        let inactive = |feature_enabled: bool, mode: &str| SyncStatusSummary {
+            feature_enabled,
+            configured: false,
+            mode: mode.to_owned(),
+            profile_id: None,
+            device_id: None,
+            local_seq: 0,
+            persisted_segments: Vec::new(),
+            manifest_sha256: None,
+            tag_counter: 0,
+            tracked_devices: 0,
+        };
         #[cfg(feature = "sync")]
         {
             let guard = self
@@ -286,45 +309,37 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
                 .lock()
                 .map_err(|_| HostError::Server("sync lock poisoned".to_owned()))?;
             let Some(engine) = guard.as_ref() else {
-                return Ok(SyncStatusSummary {
-                    feature_enabled: true,
-                    configured: false,
-                    mode: "unconfigured".to_owned(),
-                    profile_id: None,
-                    device_id: None,
-                    local_seq: 0,
-                    tag_counter: 0,
-                    tracked_devices: 0,
-                });
+                return Ok(inactive(true, "unconfigured"));
             };
             let cp = engine.checkpoint();
             let mode = match engine.mode() {
                 axp_browser_sync::SyncMode::Disabled => "disabled",
                 axp_browser_sync::SyncMode::Enabled => "enabled",
             };
+            let backend = engine.backend();
+            let profile = engine.profile_id();
+            let persisted_segments = backend
+                .list_persisted_segments(profile)
+                .map_err(|err| HostError::Server(err.to_string()))?;
+            let manifest_sha256 = backend
+                .manifest_sha256(profile)
+                .map_err(|err| HostError::Server(err.to_string()))?;
             Ok(SyncStatusSummary {
                 feature_enabled: true,
                 configured: true,
                 mode: mode.to_owned(),
-                profile_id: Some(engine.profile_id().to_owned()),
+                profile_id: Some(profile.to_owned()),
                 device_id: Some(engine.device_id().to_owned()),
                 local_seq: cp.local_seq,
+                persisted_segments,
+                manifest_sha256,
                 tag_counter: cp.tag_counter,
                 tracked_devices: cp.pulled_by_device.len(),
             })
         }
         #[cfg(not(feature = "sync"))]
         {
-            Ok(SyncStatusSummary {
-                feature_enabled: false,
-                configured: false,
-                mode: "feature_disabled".to_owned(),
-                profile_id: None,
-                device_id: None,
-                local_seq: 0,
-                tag_counter: 0,
-                tracked_devices: 0,
-            })
+            Ok(inactive(false, "feature_disabled"))
         }
     }
 
@@ -531,6 +546,204 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
         }
     }
 
+    fn load_ai_approval_queue(&self) -> Result<Vec<Value>, HostError> {
+        let Some(setting) = self
+            .state
+            .persistent_store()
+            .store()
+            .get_setting(AI_APPROVAL_QUEUE_KEY)
+            .map_err(|err| HostError::Storage(err.to_string()))?
+        else {
+            return Ok(Vec::new());
+        };
+        match setting.value {
+            Value::Array(items) => Ok(items),
+            _ => Err(HostError::Storage(
+                "ai.approval_queue setting is not a JSON array".to_owned(),
+            )),
+        }
+    }
+
+    fn save_ai_approval_queue(&self, queue: &[Value]) -> Result<(), HostError> {
+        let setting = StoredSetting {
+            key: AI_APPROVAL_QUEUE_KEY.to_owned(),
+            value: Value::Array(queue.to_vec()),
+            category: "ai".to_owned(),
+            updated_at_millis: self.state.persistent_store().now_millis(),
+        };
+        self.state
+            .persistent_store()
+            .store()
+            .set_setting(&setting)
+            .map_err(|err| HostError::Storage(err.to_string()))
+    }
+
+    /// Stage a new pending AI approval entry in `ai.approval_queue`.
+    pub fn ai_stage_approval(
+        &self,
+        summary: &str,
+        requested_action: Option<&str>,
+        _actor: &ActorContext,
+        opts: &ExecOptions,
+    ) -> Result<Value, HostError> {
+        if summary.trim().is_empty() {
+            return Err(HostError::InvalidParams(
+                "AI approval `summary` must not be empty".to_owned(),
+            ));
+        }
+        self.check_expected_revision(opts)?;
+        let digest = CommandIdempotencyStore::canonical_request_digest(
+            "ai.stage_approval",
+            &json!({ "summary": summary, "requested_action": requested_action }),
+        );
+        if let Some(replayed) = self.lookup_idempotency::<Value>(opts, &digest)? {
+            return Ok(replayed);
+        }
+        let mut queue = self.load_ai_approval_queue()?;
+        let next_num = queue
+            .iter()
+            .filter_map(|e| {
+                e.get("approval_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.strip_prefix("apr_"))
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let approval_id = format!("apr_{next_num}");
+        let entry = json!({
+            "approval_id": approval_id,
+            "summary": summary,
+            "requested_action": requested_action,
+            "status": "pending",
+            "created_at_millis": self.state.persistent_store().now_millis(),
+        });
+        if opts.dry_run {
+            return Ok(entry);
+        }
+        queue.push(entry.clone());
+        self.save_ai_approval_queue(&queue)?;
+        let rev = self.state.next_rev();
+        self.state.persistent_store().bump_revision();
+        self.state.notify_state_changed(AI_URI, rev);
+        self.record_idempotency(opts, digest, &entry)?;
+        Ok(entry)
+    }
+
+    /// Approve or reject a pending AI approval entry, rejecting unknown or already-resolved IDs.
+    pub fn ai_respond_approval(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        _actor: &ActorContext,
+        opts: &ExecOptions,
+    ) -> Result<Value, HostError> {
+        if approval_id.trim().is_empty() {
+            return Err(HostError::InvalidParams(
+                "AI `approval_id` must not be empty".to_owned(),
+            ));
+        }
+        self.check_expected_revision(opts)?;
+        let digest = CommandIdempotencyStore::canonical_request_digest(
+            "ai.respond_approval",
+            &json!({ "approval_id": approval_id, "approve": approve }),
+        );
+        if let Some(replayed) = self.lookup_idempotency::<Value>(opts, &digest)? {
+            return Ok(replayed);
+        }
+        let mut queue = self.load_ai_approval_queue()?;
+        let Some(entry) = queue
+            .iter_mut()
+            .find(|e| e.get("approval_id").and_then(Value::as_str) == Some(approval_id))
+        else {
+            return Err(HostError::InvalidParams(format!(
+                "AI approval `{approval_id}` not found"
+            )));
+        };
+        let current_status = entry
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if current_status != "pending" {
+            return Err(HostError::InvalidParams(format!(
+                "AI approval `{approval_id}` is already `{current_status}` and cannot be reused"
+            )));
+        }
+        let new_status = if approve { "approved" } else { "rejected" };
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("status".to_owned(), json!(new_status));
+            obj.insert(
+                "resolved_at_millis".to_owned(),
+                json!(self.state.persistent_store().now_millis()),
+            );
+        }
+        let updated = entry.clone();
+        if opts.dry_run {
+            return Ok(updated);
+        }
+        self.save_ai_approval_queue(&queue)?;
+        let rev = self.state.next_rev();
+        self.state.persistent_store().bump_revision();
+        self.state.notify_state_changed(AI_URI, rev);
+        self.record_idempotency(opts, digest, &updated)?;
+        Ok(updated)
+    }
+
+    /// Clear all staged entries from `ai.approval_queue`.
+    pub fn ai_clear_approvals(
+        &self,
+        _actor: &ActorContext,
+        opts: &ExecOptions,
+    ) -> Result<Value, HostError> {
+        self.check_expected_revision(opts)?;
+        let existing = self.load_ai_approval_queue()?;
+        if opts.dry_run {
+            return Ok(json!({ "cleared_count": existing.len(), "dry_run": true }));
+        }
+        self.save_ai_approval_queue(&[])?;
+        let rev = self.state.next_rev();
+        self.state.persistent_store().bump_revision();
+        self.state.notify_state_changed(AI_URI, rev);
+        Ok(json!({ "cleared_count": existing.len(), "revision": rev, "dry_run": false }))
+    }
+
+    /// Persist a structured crash report into [`crate::crash_store::CrashStore`].
+    pub fn record_crash(
+        &self,
+        report_id: Option<&str>,
+        kind: CrashKind,
+        message: &str,
+        url: Option<&str>,
+        opts: &ExecOptions,
+    ) -> Result<CrashReport, HostError> {
+        self.check_expected_revision(opts)?;
+        if message.trim().is_empty() {
+            return Err(HostError::InvalidParams(
+                "crash report `message` must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = unix_now_ms();
+        let report = CrashReport {
+            report_id: report_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("crash-{now_ms}")),
+            timestamp_ms: now_ms,
+            kind,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            message: message.to_owned(),
+            renderer_slot: None,
+            sanitized_url: url.map(str::to_owned),
+        };
+        if opts.dry_run {
+            return Ok(report);
+        }
+        self.state.crash_store().write(&report)?;
+        let rev = self.state.next_rev();
+        self.state.notify_state_changed(RECOVERY_URI, rev);
+        Ok(report)
+    }
+
     /// List persisted crash reports from [`crate::crash_store::CrashStore`].
     pub fn list_crashes(&self) -> Result<Vec<CrashReport>, HostError> {
         self.state.crash_store().list()
@@ -568,7 +781,6 @@ impl<A: EngineAdapter + 'static> BrowserCommandService<'_, A> {
         }
         let existing = self.state.crash_store().list()?;
         self.state.crash_store().clear()?;
-        self.state.domain_revs.record_recovery_clear();
         let rev = self.state.next_rev();
         self.state.notify_state_changed(RECOVERY_URI, rev);
         let result = ClearCrashesResult {

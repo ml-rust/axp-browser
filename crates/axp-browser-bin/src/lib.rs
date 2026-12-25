@@ -21,6 +21,7 @@ mod ext_cli;
 mod extract;
 #[cfg(feature = "media")]
 mod media_cli;
+mod oopif_setup;
 mod panic_hook;
 mod profile_storage;
 mod renderer_child;
@@ -35,7 +36,7 @@ pub use ai_cli::{AiAction, AiArgs, AiProviderCli, run_ai};
 pub use attach::{resolve_attach_socket_path, run_attach, validate_session_id};
 pub use bench_core::{BenchFixture, BenchSummary, parse_fixture, run_bench_core};
 pub use bench_url::{BenchUrlOptions, BenchUrlReport, bench_url_async, run_bench_url};
-pub use cli::{Cli, Command, ExtractFormat, run, run_from};
+pub use cli::{Cli, Command, ExtractFormat, ScreenshotTarget, run, run_from};
 #[cfg(feature = "desktop")]
 pub use desktop::run_desktop;
 #[cfg(feature = "desktop")]

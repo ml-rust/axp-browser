@@ -14,16 +14,16 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, define_readonly_prop, get_prop, get_this_data,
     get_this_data_mut, get_vm_data, install_host_data_object, js_num, js_str, js_undef,
-    make_pending_promise, make_resolved_promise, range_error, set_prop, set_vm_data,
-    throw_dom_exception, type_error,
+    make_pending_promise, make_resolved_promise, pin_internal_gc_root, range_error, set_prop,
+    set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::fetch_response::alloc_uint8_array;
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 const MAX_WEBTRANSPORT_SESSIONS: usize = 32;
 const MAX_WEBTRANSPORT_COMMANDS: usize = 1024;
 const MAX_DATAGRAM_BYTES: usize = 65_535;
 const DEFAULT_MAX_URL_BYTES: usize = 64 * 1024;
-const WEBTRANSPORT_STORE_GLOBAL: &str = "__axp_webtransport_store";
 
 /// Outbound command emitted by a JS `WebTransport` session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +113,7 @@ impl HostData for WebTransportStore {
 
 struct WebTransportData {
     id: u64,
+    doc_id: Option<u32>,
     closed: bool,
     ready_settled: bool,
     ready_resolve: Option<JsValue>,
@@ -189,7 +190,7 @@ fn ensure_store(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(WebTransportStore::new()))?;
-    vm.set_global(WEBTRANSPORT_STORE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, WebTransportStoreRoot(holder));
     Ok(holder)
 }
@@ -260,7 +261,7 @@ fn deliver_wt_ready(vm: &mut Vm, id: u64) -> EcmaResult<()> {
     let Some(handle) = session_handle_for(vm, id) else {
         return Ok(());
     };
-    let resolve = {
+    let (doc_id, resolve) = {
         let Some(data) = vm.host_data_mut::<WebTransportData>(handle) else {
             return Ok(());
         };
@@ -269,10 +270,10 @@ fn deliver_wt_ready(vm: &mut Vm, id: u64) -> EcmaResult<()> {
         }
         data.ready_settled = true;
         data.ready_reject = None;
-        data.ready_resolve.take()
+        (data.doc_id, data.ready_resolve.take())
     };
     if let Some(res) = resolve {
-        let _ = vm.call_value(res, js_undef(), &[js_undef()])?;
+        let _ = call_in_doc(vm, doc_id, res, js_undef(), &[js_undef()])?;
     }
     Ok(())
 }
@@ -281,13 +282,15 @@ fn deliver_wt_datagram(vm: &mut Vm, id: u64, bytes: Vec<u8>) -> EcmaResult<()> {
     let Some(handle) = session_handle_for(vm, id) else {
         return Ok(());
     };
-    let ctrl = vm
+    let (doc_id, ctrl) = vm
         .host_data::<WebTransportData>(handle)
-        .and_then(|d| d.datagram_controller);
+        .map_or((None, None), |d| (d.doc_id, d.datagram_controller));
     if let Some(ctrl_handle) = ctrl {
         let arr = alloc_uint8_array(vm, bytes)?;
         let enqueue = get_prop(vm, ctrl_handle, "enqueue")?;
-        let _ = vm.call_value(
+        let _ = call_in_doc(
+            vm,
+            doc_id,
             enqueue,
             JsValue::from_handle(ctrl_handle),
             &[JsValue::from_handle(arr)],
@@ -300,7 +303,7 @@ fn deliver_wt_closed(vm: &mut Vm, id: u64, close_code: u32, reason: String) -> E
     let Some(handle) = session_handle_for(vm, id) else {
         return Ok(());
     };
-    let (ready_rej, closed_res, ctrl) = {
+    let (doc_id, ready_rej, closed_res, ctrl) = {
         let Some(data) = vm.host_data_mut::<WebTransportData>(handle) else {
             return Ok(());
         };
@@ -317,6 +320,7 @@ fn deliver_wt_closed(vm: &mut Vm, id: u64, close_code: u32, reason: String) -> E
         };
         data.closed_reject = None;
         (
+            data.doc_id,
             ready_rej,
             data.closed_resolve.take(),
             data.datagram_controller.take(),
@@ -325,15 +329,15 @@ fn deliver_wt_closed(vm: &mut Vm, id: u64, close_code: u32, reason: String) -> E
     remove_session_handle(vm, id);
     let info = make_close_info(vm, close_code, &reason)?;
     if let Some(rej) = ready_rej {
-        let _ = vm.call_value(rej, js_undef(), &[info])?;
+        let _ = call_in_doc(vm, doc_id, rej, js_undef(), &[info])?;
     }
     if let Some(res) = closed_res {
-        let _ = vm.call_value(res, js_undef(), &[info])?;
+        let _ = call_in_doc(vm, doc_id, res, js_undef(), &[info])?;
     }
     if let Some(ctrl_handle) = ctrl
         && let Ok(close_fn) = get_prop(vm, ctrl_handle, "close")
     {
-        let _ = vm.call_value(close_fn, JsValue::from_handle(ctrl_handle), &[]);
+        let _ = call_in_doc(vm, doc_id, close_fn, JsValue::from_handle(ctrl_handle), &[]);
     }
     Ok(())
 }
@@ -342,7 +346,7 @@ fn deliver_wt_error(vm: &mut Vm, id: u64, message: String) -> EcmaResult<()> {
     let Some(handle) = session_handle_for(vm, id) else {
         return Ok(());
     };
-    let (ready_rej, closed_rej, ctrl) = {
+    let (doc_id, ready_rej, closed_rej, ctrl) = {
         let Some(data) = vm.host_data_mut::<WebTransportData>(handle) else {
             return Ok(());
         };
@@ -359,6 +363,7 @@ fn deliver_wt_error(vm: &mut Vm, id: u64, message: String) -> EcmaResult<()> {
         };
         data.closed_resolve = None;
         (
+            data.doc_id,
             ready_rej,
             data.closed_reject.take(),
             data.datagram_controller.take(),
@@ -367,15 +372,21 @@ fn deliver_wt_error(vm: &mut Vm, id: u64, message: String) -> EcmaResult<()> {
     remove_session_handle(vm, id);
     let err = make_error_obj(vm, "WebTransportError", &message)?;
     if let Some(rej) = ready_rej {
-        let _ = vm.call_value(rej, js_undef(), &[err])?;
+        let _ = call_in_doc(vm, doc_id, rej, js_undef(), &[err])?;
     }
     if let Some(rej) = closed_rej {
-        let _ = vm.call_value(rej, js_undef(), &[err])?;
+        let _ = call_in_doc(vm, doc_id, rej, js_undef(), &[err])?;
     }
     if let Some(ctrl_handle) = ctrl
         && let Ok(err_fn) = get_prop(vm, ctrl_handle, "error")
     {
-        let _ = vm.call_value(err_fn, JsValue::from_handle(ctrl_handle), &[err]);
+        let _ = call_in_doc(
+            vm,
+            doc_id,
+            err_fn,
+            JsValue::from_handle(ctrl_handle),
+            &[err],
+        );
     }
     Ok(())
 }
@@ -555,6 +566,7 @@ fn webtransport_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
 
     let data = WebTransportData {
         id,
+        doc_id: active_doc_id(vm),
         closed: false,
         ready_settled: false,
         ready_resolve: Some(ready_res),

@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use axp_browser_net::{
-    CookieJar, IpFilterPolicy, NetworkClient, NetworkClientConfig, TransferBroker, TransferLimits,
-};
+use axp_browser_net::{CookieJar, TransferBroker, TransferLimits};
 use axp_browser_proto::{
     BrowserSettings, DiscardBlockers, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
 };
@@ -15,7 +13,6 @@ use axp_browser_sandbox::SandboxReport;
 use axp_browser_store::{BrowserStore, UndoEntry};
 use axp_core::{ArtifactStore, HostStateStore};
 use tokio::sync::{Mutex, Semaphore};
-use zeroize::Zeroize;
 
 use crate::activation::UserActivationState;
 use crate::adapter::EngineAdapter;
@@ -26,7 +23,7 @@ use crate::commands::{
 };
 use crate::control::{ControlArbiter, TabInFlightTracker};
 use crate::crash_store::CrashStore;
-use crate::downloads::{DownloadManager, DownloadManagerConfig, DownloadStore};
+use crate::downloads::DownloadManager;
 use crate::error::HostError;
 use crate::frame_tree::{FrameEntry, FrameTree, RectF32};
 use crate::geolocation::PermissionPromptCoordinator;
@@ -44,35 +41,6 @@ use crate::server::tab_snapshot::TabSnapshot;
 
 /// Maximum number of concurrent `browser.capture` operations allowed per host instance.
 pub(crate) const MAX_CONCURRENT_CAPTURES: usize = 4;
-
-fn init_download_manager(
-    download_dir: PathBuf,
-    allow_loopback: bool,
-) -> Result<DownloadManager, HostError> {
-    let dl_store = DownloadStore::in_memory()?;
-    let ip_policy = if allow_loopback {
-        IpFilterPolicy::AllowLoopback
-    } else {
-        IpFilterPolicy::PublicOnly
-    };
-    let dl_client = Arc::new(
-        NetworkClient::new(NetworkClientConfig {
-            ip_policy,
-            ..NetworkClientConfig::default()
-        })
-        .map_err(|err| HostError::Server(format!("init download client: {err}")))?,
-    );
-    let (dl_event_tx, _dl_event_rx) = tokio::sync::mpsc::channel(64);
-    Ok(DownloadManager::new(
-        DownloadManagerConfig {
-            download_dir,
-            ..DownloadManagerConfig::default()
-        },
-        dl_store,
-        dl_client,
-        dl_event_tx,
-    ))
-}
 
 /// Mutable server-side record for a single open browser tab.
 #[derive(Debug, Clone)]
@@ -113,6 +81,7 @@ pub struct TabRecord {
     pub muted: bool,
 }
 
+use crate::server::options::init_download_manager;
 pub(crate) use crate::server::options::{
     BrowserServerOptions, CapturePermitGate, CapturePermitToken,
 };
@@ -138,6 +107,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     subsystems: Arc<HostSubsystems>,
     session_key: SessionKey,
     session_id: u64,
+    pub(crate) transport_sessions: StdMutex<crate::server::provider::TransportSessionTable>,
     pub(crate) tabs: Mutex<HashMap<u64, TabRecord>>,
     pub(super) snapshots: StdMutex<HashMap<u64, TabSnapshot>>,
     pub(crate) active_tab_by_window: StdMutex<HashMap<u64, u64>>,
@@ -153,6 +123,7 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     next_tab_id: AtomicU64,
     rev: AtomicU64,
     pub(crate) domain_revs: crate::server::domain_revs::DomainRevTracker,
+    pub(super) host_event_tx: Option<tokio::sync::mpsc::Sender<axp_browser_proto::HostEvent>>,
     pub(super) state_store: StdMutex<Option<HostStateStore>>,
     pub(super) durable_store: Option<Arc<BrowserStore>>,
     persistent_store: crate::server::persistent_store::PersistentStoreHandle,
@@ -199,13 +170,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             Some(ledger) => ledger,
             None => Arc::new(ReceiptLedger::in_memory()?),
         };
-        let mut key_bytes = [0u8; 32];
-        if let Err(err) = getrandom::fill(&mut key_bytes) {
-            key_bytes.zeroize();
-            return Err(HostError::Entropy(err.to_string()));
-        }
-        let session_key = SessionKey::from_bytes(key_bytes);
-        key_bytes.zeroize();
+        let session_key = crate::server::state_tabs::generate_session_key()?;
         let (transfer_dir, temp_transfers) = open_transfer_root(options.transfer_root)?;
         let upload_root = transfer_dir.join("uploads");
         create_dir_0700(&upload_root)?;
@@ -228,7 +193,16 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             options.durable_store.clone(),
         )?;
         let initial_rev = persistent_store.revision();
-        let downloads = init_download_manager(download_dir, options.allow_loopback_downloads)?;
+        let hydrated = crate::server::state_tabs::hydrate_durable_tabs(
+            options.durable_store.as_deref(),
+            initial_rev,
+        );
+        let downloads = init_download_manager(
+            download_dir,
+            options.state_dir.as_deref(),
+            options.allow_loopback_downloads,
+            options.download_event_tx.clone(),
+        )?;
         let permissions = SitePermissionBroker::in_memory()?;
         let mut windows = HashMap::new();
         windows.insert(DEFAULT_WINDOW_ID, WindowRecord::default_primary());
@@ -251,9 +225,10 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             subsystems,
             session_key,
             session_id: 1,
-            tabs: Mutex::new(HashMap::new()),
-            snapshots: StdMutex::new(HashMap::new()),
-            active_tab_by_window: StdMutex::new(HashMap::new()),
+            transport_sessions: StdMutex::default(),
+            tabs: Mutex::new(hydrated.tabs),
+            snapshots: StdMutex::new(hydrated.snapshots),
+            active_tab_by_window: StdMutex::new(hydrated.active_tab_by_window),
             windows: StdMutex::new(windows),
             next_window_id: AtomicU64::new(DEFAULT_WINDOW_ID + 1),
             closed_tabs: StdMutex::new(VecDeque::new()),
@@ -265,9 +240,10 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             permission_prompts: Arc::new(PermissionPromptCoordinator::new()),
             crash_store: Arc::new(CrashStore::new(crashes_dir)),
             command_idempotency: StdMutex::new(CommandIdempotencyStore::default()),
-            next_tab_id: AtomicU64::new(1),
+            next_tab_id: AtomicU64::new(hydrated.next_tab_id),
             rev: AtomicU64::new(initial_rev.max(1)),
             domain_revs: crate::server::domain_revs::DomainRevTracker::with_baseline(initial_rev),
+            host_event_tx: options.download_event_tx,
             state_store: StdMutex::new(None),
             durable_store: options.durable_store,
             persistent_store,
@@ -738,6 +714,12 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub const fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    /// Active invoking agent session ID, falling back to [`Self::session_id`].
+    #[must_use]
+    pub fn active_session_id(&self) -> u64 {
+        crate::server::provider::current_agent_session_id(self.session_id)
     }
 
     /// Borrow the ephemeral per-server HMAC signing key.

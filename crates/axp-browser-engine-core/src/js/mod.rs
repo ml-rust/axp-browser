@@ -1,16 +1,20 @@
 //! Embedded pure-Rust JavaScript runtime (`ecmar`) with bounded DOM bridge.
 
 mod actor;
+mod actor_events;
 mod actor_ops;
 mod autoplay;
 mod backend;
 mod blob;
 mod class_list;
+mod cross_origin;
 mod crypto;
 mod cssom_sheet;
 mod data_url;
 mod dom_bridge;
+pub(crate) mod dom_bridge_doc;
 mod dom_constructors;
+mod dom_exception;
 mod dom_extras;
 mod dom_index;
 mod dom_ranges;
@@ -18,6 +22,7 @@ mod ecmar_backend;
 mod ecmar_dom;
 mod ecmar_rt;
 mod element;
+mod element_select;
 mod event_ctors;
 mod events;
 mod events_plain;
@@ -27,14 +32,20 @@ pub(crate) mod focus_forms;
 mod frame_promise;
 pub(crate) mod gc_roots;
 mod history;
+pub(crate) mod http_cache;
 mod iframe;
 pub(crate) mod iframe_globals;
-mod iframe_isolated;
+#[cfg(debug_assertions)]
+pub(crate) mod iframe_leak_check;
 mod iframe_lifecycle;
 mod iframe_nav;
+mod iframe_prototypes;
+mod iframe_src;
+mod iframe_store;
 mod indexed_db;
+mod internal_roots;
 mod isolated_world;
-mod location;
+pub(crate) mod location;
 mod media_api;
 mod media_mse;
 mod module_imports;
@@ -42,9 +53,11 @@ mod modules;
 mod observer;
 mod observer_proto;
 mod performance;
+mod post_message;
 mod realm;
 mod realm_ops;
 mod realtime;
+pub(crate) mod remote_window;
 mod runtime;
 mod shadow;
 mod streams;
@@ -58,6 +71,7 @@ mod webaudio;
 mod webtransport;
 mod worker;
 mod xhr;
+mod xhr_pending;
 
 pub(crate) use actor::{JsRealmActor, TurnState};
 pub(crate) use autoplay::monotonic_now_ms;
@@ -68,12 +82,14 @@ pub use autoplay::{
 
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
 pub(crate) use data_url::decode_data_url_script;
+pub(crate) use dom_bridge::FetchCacheMap;
 pub use dom_bridge::JsPendingFetch;
 pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};
 pub use ecmar_dom::{
     EcmarDomOutcome, MAX_DOM_MUTATIONS, MAX_TEXT_BYTES, execute_dom_script_with_ecmar,
 };
-pub(crate) use iframe::ChildFrameDoc;
+pub use http_cache::FetchCacheMode;
+pub(crate) use iframe::{ChildFrameDoc, NESTED_DOC_ID_BASE, parse_iframe_sandbox_flags};
 pub use isolated_world::{IsolatedWorldOutcome, execute_isolated_content_scripts};
 pub(crate) use module_imports::{parse_dynamic_module_imports, parse_static_module_imports};
 pub use modules::{
@@ -89,3 +105,4 @@ pub(crate) use runtime::execute_document_scripts_with_partial;
 pub use runtime::{execute_document_scripts, execute_document_scripts_with_modules};
 pub(crate) use web_apis::{has_body_onload_attr, parse_selector_cached};
 pub use web_modern::MAX_GEOLOCATION_WATCHES;
+pub(crate) use web_std::SerializedValue;

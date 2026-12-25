@@ -3,17 +3,14 @@
 use ecmar::{EcmaResult, JsValue, Vm};
 
 use crate::js::dom_bridge::with_bridge;
-use crate::js::ecmar_rt::{arg, arg_f64, get_vm_data, js_num, js_undef, set_vm_data, type_error};
+use crate::js::ecmar_rt::{
+    arg, arg_f64, get_vm_data, js_num, js_undef, pin_internal_gc_root, set_vm_data, type_error,
+};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_globals::{enter_child_frame_globals, restore_window_globals};
 use crate::js::iframe_lifecycle::is_callable;
 
-const CALL_IN_FRAME_GLOBAL: &str = "__axp_call_in_frame";
-const PROMISE_ORIG_THEN_GLOBAL: &str = "__axp_promise_orig_then";
-const PROMISE_WRAP_FACTORY_GLOBAL: &str = "__axp_promise_wrap_factory";
-
-const WRAP_FACTORY_SRC: &str =
-    "(function(docId, fn) { return function(v) { return __axp_call_in_frame(docId, fn, v); }; })";
+const WRAP_FACTORY_SRC: &str = "(function(callInFrame) { return function(docId, fn) { return function(v) { return callInFrame(docId, fn, v); }; }; })";
 
 #[derive(Clone, Copy)]
 struct FramePromiseHooks {
@@ -42,11 +39,18 @@ pub(crate) fn install_frame_promise_then_wrapper(vm: &mut Vm) -> EcmaResult<()> 
     }
 
     let call_in_frame = vm.alloc_stateless_method(builtin_call_in_frame)?;
-    vm.set_global(CALL_IN_FRAME_GLOBAL, call_in_frame);
+    if let Some(h) = call_in_frame.as_handle() {
+        pin_internal_gc_root(vm, h);
+    }
 
-    let wrap_factory = vm.eval_source(WRAP_FACTORY_SRC)?;
-    vm.set_global(PROMISE_ORIG_THEN_GLOBAL, orig_then);
-    vm.set_global(PROMISE_WRAP_FACTORY_GLOBAL, wrap_factory);
+    let make_wrap_factory = vm.eval_source(WRAP_FACTORY_SRC)?;
+    let wrap_factory = vm.call_value(make_wrap_factory, js_undef(), &[call_in_frame])?;
+    if let Some(h) = orig_then.as_handle() {
+        pin_internal_gc_root(vm, h);
+    }
+    if let Some(h) = wrap_factory.as_handle() {
+        pin_internal_gc_root(vm, h);
+    }
     set_vm_data(
         vm,
         FramePromiseHooks {
@@ -138,7 +142,6 @@ fn frame_aware_promise_then(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::backend::JsLimits;
@@ -150,7 +153,7 @@ mod tests {
             r#"<html><body><iframe id="f"></iframe><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var log = [];
             var frame = document.getElementById('f');
@@ -197,7 +200,7 @@ mod tests {
             r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         let script = r#"
             var log = [];
             var host = document.getElementById('host');
@@ -244,7 +247,7 @@ mod tests {
             r#"<html><body><input id="cb" class="a b" data-k="v" checked /></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
-        let cache = HashMap::new();
+        let cache = crate::js::FetchCacheMap::default();
         realm
             .eval_script(
                 &mut dom,

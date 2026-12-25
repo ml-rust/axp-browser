@@ -1,728 +1,283 @@
 //! Vector scene builders and painters for `browsr://welcome` and `browsr://settings`.
 
-use axp_browser_proto::{
-    FilterListKind, SETTINGS_URL, SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL,
-};
-
-use crate::chrome::PixelRect;
-use crate::chrome_font::{GLYPH_H, draw_text_rgba};
-use crate::chrome_icons::{ChromeIcon, draw_icon};
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::{VectorPainter, fill_rect, lerp_rgba};
+use crate::agent_sessions::AGENT_ROUTES;
+use crate::exceptions::{exception_spec, paint_exception_page};
 use crate::model::ShellState;
+use crate::shell::font_bitmap::draw_text_rgba_scaled;
+use crate::shell::font_vector::{UiFont, draw_text_styled};
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::{VectorPainter, clamp_scale_factor, fill_rect, scale_rect, scale_u32};
 
-use super::actions::InternalHitTarget;
+use super::actions::{normalize_internal_route, settings_route_for_category};
+use super::agent_pages::build_agent_page_styled;
+use super::home_page::build_home_page_styled;
+use super::library_pages::{LIBRARY_ROUTES, build_library_page_styled};
+use super::manager_ui::{StyledLabel, push_styled};
 use super::managers::build_manager_scene;
-use super::privacy_panel::build_privacy_panel;
-use super::sync_settings::{SYNC_SETTINGS_URL, build_downloads_panel, build_sync_panel};
-use super::welcome::build_welcome_scene;
-use super::widgets::{
-    PageScene, build_accent_swatches, build_layout_cards, build_search_grid, build_toggle_row,
-    paint_option_card,
-};
+use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled, paint_onboarding_card};
+use super::settings_pages::build_settings_route_styled;
+use super::settings_specs::SETTINGS_ROUTES;
+use super::widgets::PageScene;
 
-const CARD_RADIUS: f64 = 12.0;
-const SMALL_RADIUS: f64 = 8.0;
-const RAIL_W: u32 = 200;
+struct RenderedInternalPage {
+    scene: PageScene,
+    styled: Vec<StyledLabel>,
+    legacy_heading: Option<(u32, u32, u32, &'static str)>,
+}
 
-/// Render the active `browsr://` screen inside `content_rect`.
+/// Render the active `browsr://` screen inside logical `content_rect`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_internal_page(
     buf: &mut [u8],
     cw: u32,
     ch: u32,
     state: &ShellState,
     content_rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
+    scale: f32,
 ) {
     let Some(url) = state.active_tab().map(|t| t.url.as_str()) else {
         return;
     };
-    fill_rect(buf, cw, ch, content_rect, palette.bg);
+    let s = clamp_scale_factor(scale);
+    fill_rect(buf, cw, ch, scale_rect(content_rect, s), palette.content_bg);
+    if let Some(route_id) = normalize_internal_route(url)
+        && let Some(spec) = exception_spec(route_id)
+    {
+        paint_exception_page(buf, cw, ch, content_rect, s, spec, palette, accent);
+        return;
+    }
     let mut painter = VectorPainter::new(cw, ch);
-    let mut scene = PageScene::new();
+    painter.set_scale(s);
+    let Some(page) =
+        dispatch_internal_route(url, &mut painter, state, content_rect, palette, accent)
+    else {
+        return;
+    };
+    painter.render_into_rgba(buf, cw, ch);
+    paint_internal_page_labels(buf, cw, ch, page, palette, s);
+}
 
-    if url == WELCOME_URL {
-        build_welcome_scene(
-            Some(&mut painter),
-            &mut scene,
-            state,
+fn dispatch_internal_route(
+    url: &str,
+    painter: &mut VectorPainter,
+    state: &ShellState,
+    content_rect: PixelRect,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+) -> Option<RenderedInternalPage> {
+    let route_id = normalize_internal_route(url)?;
+    let mut scene = PageScene::new();
+    let mut styled: Vec<StyledLabel> = Vec::new();
+    let legacy_heading: Option<(u32, u32, u32, &'static str)> = None;
+
+    if route_id == "home" {
+        let (sc, st) = build_home_page_styled(state, content_rect, palette, Some(painter), accent);
+        scene = sc;
+        styled = st;
+    } else if ONBOARDING_ROUTES.contains(&route_id) {
+        paint_onboarding_card(
+            painter,
+            route_id,
+            &state.onboarding,
             content_rect,
             palette,
             accent,
         );
-    } else if url == SETTINGS_URL || url == SYNC_SETTINGS_URL {
-        build_settings_scene(
-            Some(&mut painter),
-            &mut scene,
-            state,
+        let (sc, st) = build_onboarding_scene_styled(
+            route_id,
+            &state.onboarding,
             content_rect,
             palette,
             accent,
         );
+        scene = sc;
+        styled = st;
+    } else if route_id == "settings" {
+        let resolved = settings_route_for_category(state.active_settings_category);
+        let (sc, st) = build_settings_route_styled(
+            resolved,
+            state,
+            "",
+            state.internal_page_scroll_y,
+            content_rect,
+            palette,
+            Some(painter),
+            accent,
+        );
+        scene = sc;
+        styled = st;
+    } else if SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id) {
+        let (sc, st) = build_settings_route_styled(
+            route_id,
+            state,
+            "",
+            state.internal_page_scroll_y,
+            content_rect,
+            palette,
+            Some(painter),
+            accent,
+        );
+        scene = sc;
+        styled = st;
+    } else if LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id) {
+        let (sc, st) = build_library_page_styled(
+            route_id,
+            state,
+            "",
+            state.internal_page_scroll_y,
+            content_rect,
+            palette,
+            Some(painter),
+            accent,
+        );
+        scene = sc;
+        styled = st;
+    } else if AGENT_ROUTES.contains(&route_id) {
+        let (sc, st) = build_agent_page_styled(
+            route_id,
+            state,
+            content_rect,
+            palette,
+            Some(painter),
+            accent,
+        );
+        scene = sc;
+        styled = st;
     } else if !build_manager_scene(
         url,
-        Some(&mut painter),
+        Some(painter),
         &mut scene,
         state,
         content_rect,
         palette,
         accent,
     ) {
+        return None;
+    }
+
+    Some(RenderedInternalPage {
+        scene,
+        styled,
+        legacy_heading,
+    })
+}
+
+fn paint_internal_page_labels(
+    buf: &mut [u8],
+    cw: u32,
+    ch: u32,
+    page: RenderedInternalPage,
+    palette: &ShellPalette,
+    s: f32,
+) {
+    if page.legacy_heading.is_none() && !page.styled.is_empty() {
+        for op in page.styled {
+            draw_text_styled(
+                buf,
+                cw,
+                ch,
+                scale_u32(op.x, s),
+                scale_u32(op.y, s),
+                scale_u32(op.max_w, s),
+                op.font_px * s,
+                op.font,
+                op.color,
+                &op.text,
+            );
+        }
         return;
     }
-
-    painter.render_into_rgba(buf, cw, ch);
-    for op in scene.labels {
-        draw_text_rgba(
-            buf, cw, ch, op.x, op.y, op.max_w, op.scale, op.color, &op.text,
+    for op in &page.styled {
+        draw_text_styled(
+            buf,
+            cw,
+            ch,
+            scale_u32(op.x, s),
+            scale_u32(op.y, s),
+            scale_u32(op.max_w, s),
+            op.font_px * s,
+            op.font,
+            op.color,
+            &op.text,
         );
     }
-}
-
-pub(super) fn build_settings_scene(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    rect: PixelRect,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    let rail_w = RAIL_W.min(rect.width / 3);
-    let rail = PixelRect {
-        x: rect.x,
-        y: rect.y,
-        width: rail_w,
-        height: rect.height,
-    };
-    let active_cat = if state
-        .active_tab()
-        .is_some_and(|t| t.url == SYNC_SETTINGS_URL)
-    {
-        SettingsCategory::Sync
-    } else {
-        state.active_settings_category
-    };
-    build_settings_nav_rail(
-        painter.as_deref_mut(),
-        scene,
-        active_cat,
-        rail,
-        palette,
-        accent,
-    );
-
-    let main_x = rect.x.saturating_add(rail_w).saturating_add(28);
-    let main_w = rect
-        .width
-        .saturating_sub(rail_w)
-        .saturating_sub(56)
-        .min(640);
-    let main_y = rect.y.saturating_add(24);
-    scene.text(main_x, main_y, main_w, 2, palette.text, active_cat.label());
-    let body_y = main_y.saturating_add(32);
-
-    match active_cat {
-        SettingsCategory::Appearance => {
-            build_appearance_panel(
-                painter, scene, state, main_x, body_y, main_w, palette, accent,
-            );
-        }
-        SettingsCategory::Search => {
-            build_search_panel(
-                painter, scene, state, main_x, body_y, main_w, palette, accent,
-            );
-        }
-        SettingsCategory::ContentBlocking => {
-            build_blocking_panel(
-                painter, scene, state, main_x, body_y, main_w, palette, accent,
-            );
-        }
-        SettingsCategory::PrivacySecurity => {
-            build_privacy_panel(
-                painter, scene, state, main_x, body_y, main_w, palette, accent,
-            );
-        }
-        SettingsCategory::Profiles => {
-            build_profiles_panel(
-                painter, scene, state, main_x, body_y, main_w, palette, accent,
-            );
-        }
-        SettingsCategory::AgentAxp => {
-            build_agent_panel(painter, scene, state, main_x, body_y, main_w, palette);
-        }
-        SettingsCategory::Sync => {
-            build_sync_panel(
-                painter, scene, state, main_x, body_y, main_w, palette, accent,
-            );
-        }
-        SettingsCategory::Downloads => {
-            build_downloads_panel(
-                painter, scene, state, main_x, body_y, main_w, palette, accent,
+    if let Some((hx, hy, hw, heading)) = page.legacy_heading {
+        let mut h_ops = Vec::new();
+        push_styled(
+            &mut h_ops,
+            hx,
+            hy,
+            hw,
+            28.0,
+            UiFont::Bold,
+            palette.text,
+            heading,
+        );
+        for op in h_ops {
+            draw_text_styled(
+                buf,
+                cw,
+                ch,
+                scale_u32(op.x, s),
+                scale_u32(op.y, s),
+                scale_u32(op.max_w, s),
+                op.font_px * s,
+                op.font,
+                op.color,
+                &op.text,
             );
         }
     }
-}
-
-fn build_settings_nav_rail(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    active_cat: SettingsCategory,
-    rail: PixelRect,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    if let Some(p) = painter.as_deref_mut() {
-        let rx = f64::from(rail.x);
-        let ry = f64::from(rail.y);
-        let rw = f64::from(rail.width);
-        let rh = f64::from(rail.height);
-        p.fill_rounded_rect_f64(rx, ry, rw, rh, 0.0, palette.omnibox_bg);
-        let div_x = f64::from(rail.x.saturating_add(rail.width).saturating_sub(1));
-        p.fill_rounded_rect_f64(div_x, ry, 1.0, rh, 0.0, palette.divider);
-    }
-
-    let mut ry = rail.y.saturating_add(20);
-    scene.text(
-        rail.x.saturating_add(16),
-        ry,
-        rail.width.saturating_sub(24),
-        2,
-        palette.text,
-        "Settings",
-    );
-    ry = ry.saturating_add(32);
-
-    for &cat in SettingsCategory::ALL {
-        let row = PixelRect {
-            x: rail.x.saturating_add(8),
-            y: ry,
-            width: rail.width.saturating_sub(16),
-            height: 34,
-        };
-        let selected = active_cat == cat;
-        if let Some(p) = painter.as_deref_mut()
-            && selected
+    for op in page.scene.labels {
+        if let Some((_, _, _, heading)) = page.legacy_heading
+            && op.text == heading
+            && op.scale >= 2
         {
-            p.fill_rounded_rect(
-                row,
-                SMALL_RADIUS,
-                lerp_rgba(palette.omnibox_bg, accent, 0.16),
-            );
-            let bar = PixelRect {
-                x: row.x,
-                y: row.y.saturating_add(7),
-                width: 3,
-                height: 20,
-            };
-            p.fill_rounded_rect(bar, 1.5, accent);
-            draw_icon(
-                p,
-                ChromeIcon::ChevronRight,
-                f64::from(row.x.saturating_add(row.width).saturating_sub(14)),
-                f64::from(row.y) + f64::from(row.height) * 0.5,
-                12.0,
-                1.5,
-                accent,
-            );
+            continue;
         }
-        let color = if selected {
-            palette.text
-        } else {
-            palette.text_muted
-        };
-        scene.text(
-            row.x.saturating_add(12),
-            row.y.saturating_add(row.height.saturating_sub(GLYPH_H) / 2),
-            row.width.saturating_sub(32),
-            1,
-            color,
-            cat.label(),
-        );
-        scene.hit(row, InternalHitTarget::SelectSettingsCategory(cat));
-        ry = ry.saturating_add(38);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_appearance_panel(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    scene.text(x, y, w, 1, palette.text_muted, "THEME");
-    y = y.saturating_add(14);
-    let seg_w = w.saturating_sub(16) / 3;
-    for (idx, &theme) in ThemePreference::ALL.iter().enumerate() {
-        let btn = PixelRect {
-            x: x.saturating_add((idx as u32).saturating_mul(seg_w.saturating_add(8))),
-            y,
-            width: seg_w,
-            height: 34,
-        };
-        paint_option_card(
-            painter.as_deref_mut(),
-            btn,
-            state.settings.theme == theme,
-            palette,
-            accent,
-        );
-        let tw = (theme.label().len() as u32).saturating_mul(6);
-        scene.text(
-            btn.x.saturating_add(btn.width.saturating_sub(tw) / 2),
-            btn.y.saturating_add(btn.height.saturating_sub(GLYPH_H) / 2),
-            btn.width.saturating_sub(8),
-            1,
-            palette.text,
-            theme.label(),
-        );
-        scene.hit(btn, InternalHitTarget::SelectTheme(theme));
-    }
-    y = y.saturating_add(50);
-
-    scene.text(x, y, w, 1, palette.text_muted, "ACCENT COLOR");
-    y = y.saturating_add(14);
-    y = build_accent_swatches(painter.as_deref_mut(), scene, state, x, y, palette);
-    y = y.saturating_add(18);
-
-    scene.text(x, y, w, 1, palette.text_muted, "LAYOUT");
-    y = y.saturating_add(14);
-    y = build_layout_cards(
-        painter.as_deref_mut(),
-        scene,
-        state,
-        x,
-        y,
-        w,
-        palette,
-        accent,
-    );
-    y = y.saturating_add(18);
-
-    scene.text(x, y, w, 1, palette.text_muted, "DEFAULT PAGE ZOOM");
-    y = y.saturating_add(14);
-    let minus = PixelRect {
-        x,
-        y,
-        width: 34,
-        height: 32,
-    };
-    let val_rect = PixelRect {
-        x: x.saturating_add(42),
-        y,
-        width: 72,
-        height: 32,
-    };
-    let plus = PixelRect {
-        x: x.saturating_add(122),
-        y,
-        width: 34,
-        height: 32,
-    };
-    paint_option_card(painter.as_deref_mut(), minus, false, palette, accent);
-    paint_option_card(painter.as_deref_mut(), val_rect, false, palette, accent);
-    paint_option_card(painter, plus, false, palette, accent);
-    scene.text(minus.x + 14, minus.y + 12, 16, 1, palette.text, "-");
-    scene.text(
-        val_rect.x + 22,
-        val_rect.y + 12,
-        50,
-        1,
-        palette.text,
-        format!("{}%", state.settings.clamped_zoom()),
-    );
-    scene.text(plus.x + 14, plus.y + 12, 16, 1, palette.text, "+");
-    scene.hit(minus, InternalHitTarget::ZoomOut);
-    scene.hit(plus, InternalHitTarget::ZoomIn);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_search_panel(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    scene.text(x, y, w, 1, palette.text_muted, "DEFAULT SEARCH ENGINE");
-    y = y.saturating_add(14);
-    y = build_search_grid(
-        painter.as_deref_mut(),
-        scene,
-        state,
-        x,
-        y,
-        w,
-        palette,
-        accent,
-    );
-    y = y.saturating_add(16);
-    build_toggle_row(
-        painter,
-        scene,
-        PixelRect {
-            x,
-            y,
-            width: w,
-            height: 38,
-        },
-        "Show search suggestions",
-        state.settings.search_suggestions,
-        InternalHitTarget::ToggleSearchSuggestions,
-        palette,
-        accent,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_blocking_panel(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    let shield_on = state.settings.content_blocking.shield_mode != ShieldMode::Off;
-    y = build_toggle_row(
-        painter.as_deref_mut(),
-        scene,
-        PixelRect {
-            x,
-            y,
-            width: w,
-            height: 36,
-        },
-        "Block ads, trackers and more",
-        shield_on,
-        InternalHitTarget::ToggleShield,
-        palette,
-        accent,
-    );
-    y = y.saturating_add(14);
-    y = build_blocking_filter_lists(
-        painter.as_deref_mut(),
-        scene,
-        state,
-        x,
-        y,
-        w,
-        palette,
-        accent,
-    );
-    y = y.saturating_add(8);
-    build_blocking_custom_rules(painter, scene, state, x, y, w, palette, accent);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_blocking_filter_lists(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) -> u32 {
-    scene.text(x, y, w, 1, palette.text_muted, "FILTER LISTS");
-    y = y.saturating_add(14);
-
-    for &list in FilterListKind::ALL {
-        let row = PixelRect {
-            x,
-            y,
-            width: w,
-            height: 42,
-        };
-        let enabled = state
-            .settings
-            .content_blocking
-            .enabled_lists
-            .contains(&list);
-        paint_option_card(painter.as_deref_mut(), row, enabled, palette, accent);
-        let check = PixelRect {
-            x: row.x + 12,
-            y: row.y + 12,
-            width: 18,
-            height: 18,
-        };
-        if let Some(p) = painter.as_deref_mut() {
-            if enabled {
-                p.fill_rounded_rect(check, 5.0, accent);
-                draw_icon(
-                    p,
-                    ChromeIcon::Check,
-                    f64::from(check.x + 9),
-                    f64::from(check.y + 9),
-                    11.0,
-                    1.8,
-                    [255, 255, 255, 255],
-                );
-            } else {
-                p.fill_rounded_rect(check, 5.0, palette.input_bg);
-                p.stroke_rounded_rect(check, 5.0, 1.0, palette.divider);
-            }
+        if page
+            .styled
+            .iter()
+            .any(|st| st.x == op.x && st.y == op.y && st.text == op.text)
+        {
+            continue;
         }
-        scene.text(
-            row.x + 40,
-            row.y + 9,
-            row.width.saturating_sub(52),
-            1,
-            palette.text,
-            list.label(),
-        );
-        scene.text(
-            row.x + 40,
-            row.y + 23,
-            row.width.saturating_sub(52),
-            1,
-            palette.text_muted,
-            list.description(),
-        );
-        scene.hit(row, InternalHitTarget::ToggleFilterList(list));
-        y = y.saturating_add(48);
-    }
-    y
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_blocking_custom_rules(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    scene.text(x, y, w, 1, palette.text_muted, "CUSTOM ADBLOCK RULES");
-    y = y.saturating_add(14);
-    let add_w = 64u32;
-    let input_rect = PixelRect {
-        x,
-        y,
-        width: w.saturating_sub(add_w + 8),
-        height: 32,
-    };
-    let add_rect = PixelRect {
-        x: x.saturating_add(input_rect.width + 8),
-        y,
-        width: add_w,
-        height: 32,
-    };
-    if let Some(p) = painter.as_deref_mut() {
-        p.fill_rounded_rect(input_rect, SMALL_RADIUS, palette.input_bg);
-        let border = if state.custom_rule_editor_focused {
-            accent
-        } else {
-            palette.input_border
-        };
-        p.stroke_rounded_rect(input_rect, SMALL_RADIUS, 1.0, border);
-        p.fill_rounded_rect(add_rect, SMALL_RADIUS, accent);
-    }
-    let empty = state.custom_rule_input.is_empty();
-    let display = if empty {
-        "||example.com^"
-    } else {
-        state.custom_rule_input.as_str()
-    };
-    let text_col = if empty {
-        palette.text_muted
-    } else {
-        palette.text
-    };
-    scene.text(
-        input_rect.x + 10,
-        input_rect.y + 12,
-        input_rect.width.saturating_sub(20),
-        1,
-        text_col,
-        display,
-    );
-    scene.text(
-        add_rect.x + 22,
-        add_rect.y + 12,
-        40,
-        1,
-        [255, 255, 255, 255],
-        "Add",
-    );
-    scene.hit(input_rect, InternalHitTarget::FocusCustomRuleInput);
-    scene.hit(add_rect, InternalHitTarget::AddCustomRule);
-    y = y.saturating_add(40);
-    build_blocking_custom_rule_rows(painter, scene, state, x, y, w, palette, accent);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_blocking_custom_rule_rows(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    let rules = &state.settings.content_blocking.custom_rules;
-    for (idx, rule) in rules.iter().take(4).enumerate() {
-        let row = PixelRect {
-            x,
-            y,
-            width: w,
-            height: 26,
-        };
-        paint_option_card(painter.as_deref_mut(), row, false, palette, accent);
-        let rm = PixelRect {
-            x: row.x + row.width.saturating_sub(26),
-            y: row.y + 3,
-            width: 20,
-            height: 20,
-        };
-        if let Some(p) = painter.as_deref_mut() {
-            draw_icon(
-                p,
-                ChromeIcon::Close,
-                f64::from(rm.x + 10),
-                f64::from(rm.y + 10),
-                10.0,
-                1.4,
-                palette.text_muted,
-            );
-        }
-        scene.text(
-            row.x + 10,
-            row.y + 9,
-            row.width.saturating_sub(44),
-            1,
-            palette.text,
-            rule.clone(),
-        );
-        scene.hit(rm, InternalHitTarget::RemoveCustomRule(idx));
-        y = y.saturating_add(30);
-    }
-    if rules.len() > 4 {
-        let extra = rules.len() - 4;
-        scene.text(
-            x + 10,
-            y + 4,
-            w.saturating_sub(20),
-            1,
-            palette.text_muted,
-            format!("+{extra} more"),
+        draw_text_rgba_scaled(
+            buf,
+            cw,
+            ch,
+            scale_u32(op.x, s),
+            scale_u32(op.y, s),
+            scale_u32(op.max_w, s),
+            op.scale.max(1) as f32 * s,
+            op.color,
+            &op.text,
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_profiles_panel(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    state: &ShellState,
-    x: u32,
-    mut y: u32,
-    w: u32,
-    palette: &ChromePalette,
-    accent: [u8; 4],
-) {
-    for profile in &state.profiles {
-        let row = PixelRect {
-            x,
-            y,
-            width: w,
-            height: 44,
-        };
-        let active = profile.meta.id == state.active_profile_id;
-        paint_option_card(painter.as_deref_mut(), row, active, palette, accent);
-        if let Some(p) = painter.as_deref_mut() {
-            let c = [
-                profile.meta.accent_rgb[0],
-                profile.meta.accent_rgb[1],
-                profile.meta.accent_rgb[2],
-                255,
-            ];
-            p.fill_circle(f64::from(row.x + 22), f64::from(row.y + 22), 11.0, c);
-        }
-        scene.text(
-            row.x + 44,
-            row.y + 12,
-            row.width.saturating_sub(60),
-            1,
-            palette.text,
-            profile.meta.display_name.clone(),
-        );
-        let status = if active { "Active" } else { "Idle" };
-        scene.text(
-            row.x + 44,
-            row.y + 26,
-            row.width.saturating_sub(60),
-            1,
-            palette.text_muted,
-            status,
-        );
-        y = y.saturating_add(50);
-    }
-}
-
-fn build_agent_panel(
+#[cfg(test)]
+pub(super) fn build_settings_scene(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     state: &ShellState,
-    x: u32,
-    y: u32,
-    w: u32,
-    palette: &ChromePalette,
+    rect: PixelRect,
+    palette: &ShellPalette,
+    accent: [u8; 4],
 ) {
-    let card = PixelRect {
-        x,
-        y,
-        width: w,
-        height: 74,
-    };
-    if let Some(p) = painter {
-        p.fill_rounded_rect(card, CARD_RADIUS, palette.omnibox_bg);
-        p.stroke_rounded_rect(card, CARD_RADIUS, 1.0, palette.divider);
-    }
-    scene.text(
-        card.x + 14,
-        card.y + 14,
-        card.width.saturating_sub(28),
-        1,
-        palette.text,
-        "AXP v1.0 native runtime",
+    let resolved = settings_route_for_category(state.active_settings_category);
+    let (sc, _) = build_settings_route_styled(
+        resolved,
+        state,
+        "",
+        state.internal_page_scroll_y,
+        rect,
+        palette,
+        painter,
+        accent,
     );
-    let active_agent = state.active_tab().is_some_and(|t| t.agent_active);
-    let label = if active_agent {
-        "Active tab control: Agent"
-    } else {
-        "Active tab control: User"
-    };
-    scene.text(
-        card.x + 14,
-        card.y + 32,
-        card.width.saturating_sub(28),
-        1,
-        palette.text_muted,
-        label,
-    );
-    scene.text(
-        card.x + 14,
-        card.y + 48,
-        card.width.saturating_sub(28),
-        1,
-        palette.text_muted,
-        "Capability grants and takeover banner enforced.",
-    );
+    *scene = sc;
 }

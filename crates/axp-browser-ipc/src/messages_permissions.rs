@@ -128,3 +128,19 @@ pub enum WireGeolocationResult {
         message: String,
     },
 }
+
+/// Compute a lowercase 16-hex-character 64-bit FNV-1a digest of `bytes`.
+///
+/// Returns an empty string when `bytes` is empty.
+#[must_use]
+pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}

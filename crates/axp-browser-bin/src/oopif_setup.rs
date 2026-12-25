@@ -1,0 +1,98 @@
+//! Shared helper to construct a host-owned [`OopifProcessPoolBridge`] for CLI commands.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axp_browser_host::{ChildRendererConfig, OopifProcessPoolBridge};
+use axp_browser_net::{CookieJar, PartitionedStorage};
+
+const DEFAULT_OOPIF_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Resolve the executable path used to spawn `renderer-child` site processes.
+///
+/// Uses `CARGO_BIN_EXE_axp-browser` under `cargo test`, falls back to the sibling
+/// `axp-browser` binary when `current_exe()` is a test harness under `deps/`, and
+/// otherwise returns `current_exe()` directly regardless of the binary's filename.
+#[cfg(unix)]
+pub(crate) fn resolve_renderer_child_binary() -> PathBuf {
+    resolve_renderer_child_binary_from(
+        std::env::var_os("CARGO_BIN_EXE_axp-browser").map(PathBuf::from),
+        std::env::current_exe().ok(),
+    )
+}
+
+#[cfg(unix)]
+fn resolve_renderer_child_binary_from(
+    env_bin: Option<PathBuf>,
+    current_exe: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(path) = env_bin
+        && path.is_file()
+    {
+        return path;
+    }
+    let Some(exe) = current_exe else {
+        return PathBuf::from("axp-browser");
+    };
+    if let Some(deps_dir) = exe.parent()
+        && deps_dir.file_name().and_then(|n| n.to_str()) == Some("deps")
+        && let Some(profile_dir) = deps_dir.parent()
+    {
+        let sibling = profile_dir.join("axp-browser");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    exe
+}
+
+/// Construct a default [`OopifProcessPoolBridge`] sharing `cookie_jar` and matching
+/// the parent command's loopback, degraded-sandbox, proxy, and header settings.
+///
+/// Enables the Linux renderer sandbox by default (`sandbox: cfg!(target_os = "linux")`).
+/// When `allow_degraded_sandbox` is `false`, a child site process refuses to start if
+/// the sandbox cannot be applied.
+///
+/// Never returns `None`: if spawning a child site process fails, the host renders
+/// an error document in that iframe rather than falling back to the parent process.
+#[cfg(unix)]
+pub(crate) fn default_oopif_bridge(
+    profile_id: &str,
+    cookie_jar: Arc<Mutex<CookieJar>>,
+    web_storage: Option<Arc<PartitionedStorage>>,
+    allow_loopback: bool,
+    allow_degraded_sandbox: bool,
+    proxy_url: Option<String>,
+    browser_headers: bool,
+) -> Arc<OopifProcessPoolBridge> {
+    let binary = resolve_renderer_child_binary();
+    let config = ChildRendererConfig {
+        binary,
+        sandbox: cfg!(target_os = "linux"),
+        allow_degraded_sandbox,
+        allow_jit: true,
+        open_timeout: DEFAULT_OOPIF_OPEN_TIMEOUT,
+        allow_loopback,
+        proxy_url,
+        browser_headers,
+    };
+    Arc::new(OopifProcessPoolBridge::new(
+        profile_id,
+        config,
+        cookie_jar,
+        web_storage,
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_renderer_child_binary_uses_current_exe_under_any_name() {
+        let custom = PathBuf::from("/usr/local/bin/custom-named-browser");
+        let resolved = resolve_renderer_child_binary_from(None, Some(custom.clone()));
+        assert_eq!(resolved, custom);
+    }
+}

@@ -3,7 +3,9 @@
 //! Every [`ControlNode`] in the registry produces a corresponding [`accesskit::Node`],
 //! ensuring zero drift between hit-testing, agent control discovery, and screen readers.
 
-use accesskit::{Action, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+use std::collections::{HashMap, HashSet};
+
+use accesskit::{Action, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
 
 use crate::controls::{ControlNode, ControlNodeAction, ControlRegistry};
 
@@ -34,12 +36,21 @@ fn role_from_control(role: &str) -> Role {
         "region" => Role::Region,
         "document" => Role::Document,
         "status" => Role::Status,
+        "checkbox" => Role::CheckBox,
+        "switch" => Role::Switch,
+        "dialog" => Role::Dialog,
+        "menu" => Role::Menu,
+        "link" => Role::Link,
+        "listbox" => Role::ListBox,
+        "option" => Role::ListBoxOption,
+        "combobox" => Role::ComboBox,
         _ => Role::GenericContainer,
     }
 }
 
 fn project_node(ctrl: &ControlNode) -> Node {
-    let mut node = Node::new(role_from_control(&ctrl.role));
+    let role = role_from_control(&ctrl.role);
+    let mut node = Node::new(role);
     node.set_label(ctrl.name.clone());
     node.set_bounds(Rect {
         x0: f64::from(ctrl.bounds.x),
@@ -47,11 +58,27 @@ fn project_node(ctrl: &ControlNode) -> Node {
         x1: f64::from(ctrl.bounds.x.saturating_add(ctrl.bounds.width)),
         y1: f64::from(ctrl.bounds.y.saturating_add(ctrl.bounds.height)),
     });
+    if role == Role::Status {
+        node.set_live(Live::Polite);
+    }
     if let Some(val) = &ctrl.value {
         node.set_value(val.clone());
     }
+    if let Some(shortcut) = &ctrl.shortcut {
+        node.set_keyboard_shortcut(shortcut.clone());
+    }
     if let Some(selected) = ctrl.selected {
-        node.set_selected(selected);
+        let is_toggle_control = matches!(role, Role::CheckBox | Role::Switch)
+            || ctrl.actions.contains(&ControlNodeAction::Toggle);
+        if is_toggle_control {
+            node.set_toggled(if selected {
+                Toggled::True
+            } else {
+                Toggled::False
+            });
+        } else {
+            node.set_selected(selected);
+        }
     }
     if let Some(expanded) = ctrl.expanded {
         node.set_expanded(expanded);
@@ -69,22 +96,28 @@ fn project_node(ctrl: &ControlNode) -> Node {
             ControlNodeAction::Focus => node.add_action(Action::Focus),
             ControlNodeAction::SetValue => node.add_action(Action::SetValue),
             ControlNodeAction::SecondaryClick => node.add_action(Action::ShowContextMenu),
-            ControlNodeAction::Hover
-            | ControlNodeAction::DoubleClick
-            | ControlNodeAction::Scroll
-            | ControlNodeAction::Drag => {}
+            ControlNodeAction::Scroll => {
+                node.add_action(Action::ScrollUp);
+                node.add_action(Action::ScrollDown);
+            }
+            ControlNodeAction::Hover | ControlNodeAction::DoubleClick | ControlNodeAction::Drag => {
+            }
         }
     }
     node
 }
 
 /// Build an [`accesskit::TreeUpdate`] projecting every [`ControlNode`] in `registry`
-/// directly into an [`accesskit::Node`] with 1:1 parity.
+/// directly into an [`accesskit::Node`] with 1:1 parity and real parent-child hierarchy.
 #[must_use]
 pub fn build_accesskit_tree(registry: &ControlRegistry, window_title: &str) -> TreeUpdate {
     let controls = registry.nodes();
-    let mut nodes: Vec<(NodeId, Node)> = Vec::with_capacity(controls.len() + 1);
-    let mut root_children: Vec<NodeId> = Vec::with_capacity(controls.len());
+    let valid_ids: HashSet<NodeId> = controls
+        .iter()
+        .map(|ctrl| node_id_from_opaque(&ctrl.id))
+        .collect();
+    let mut children_by_parent: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut root_children: Vec<NodeId> = Vec::new();
     let mut focus = ROOT_NODE_ID;
 
     for ctrl in controls {
@@ -92,8 +125,26 @@ pub fn build_accesskit_tree(registry: &ControlRegistry, window_title: &str) -> T
         if ctrl.focused {
             focus = nid;
         }
-        root_children.push(nid);
-        nodes.push((nid, project_node(ctrl)));
+        let parent = ctrl
+            .parent_id
+            .as_deref()
+            .map(node_id_from_opaque)
+            .filter(|pid| *pid != nid && valid_ids.contains(pid));
+        if let Some(pid) = parent {
+            children_by_parent.entry(pid).or_default().push(nid);
+        } else {
+            root_children.push(nid);
+        }
+    }
+
+    let mut nodes: Vec<(NodeId, Node)> = Vec::with_capacity(controls.len() + 1);
+    for ctrl in controls {
+        let nid = node_id_from_opaque(&ctrl.id);
+        let mut node = project_node(ctrl);
+        if let Some(children) = children_by_parent.remove(&nid) {
+            node.set_children(children);
+        }
+        nodes.push((nid, node));
     }
 
     let mut root = Node::new(Role::Window);
@@ -113,10 +164,8 @@ pub fn build_accesskit_tree(registry: &ControlRegistry, window_title: &str) -> T
 mod tests {
     use super::*;
     use crate::controls::build_chrome_control_tree;
-    use crate::layout::{
-        DevToolsTab, LayoutInput, SidebarMode, TabLayoutItem, compute_chrome_layout,
-    };
-    use crate::layout_types::ProfileRowInput;
+    use crate::layout::{DevToolsTab, LayoutInput, SidebarMode, compute_chrome_layout};
+    use crate::layout_types::{ProfileRowInput, TabLayoutItem};
 
     #[test]
     fn tree_update_emits_every_interactive_control() {
@@ -167,7 +216,26 @@ mod tests {
             .expect("root window node present");
         assert_eq!(root.role(), Role::Window);
         assert_eq!(root.label(), Some("axp-browser"));
-        assert_eq!(root.children().len(), reg.len());
+
+        // Verify real parent-child hierarchy: root holds only top-level controls,
+        // and controls with valid parent_id appear as children of their parent.
+        let valid_ids: HashSet<NodeId> = reg
+            .nodes()
+            .iter()
+            .map(|c| node_id_from_opaque(&c.id))
+            .collect();
+        let expected_top_level = reg
+            .nodes()
+            .iter()
+            .filter(|c| {
+                c.parent_id
+                    .as_deref()
+                    .map(node_id_from_opaque)
+                    .is_none_or(|pid| !valid_ids.contains(&pid))
+            })
+            .count();
+        assert_eq!(root.children().len(), expected_top_level);
+        assert!(expected_top_level < reg.len());
 
         for ctrl in reg.nodes() {
             let expected_id = node_id_from_opaque(&ctrl.id);
@@ -188,6 +256,29 @@ mod tests {
             if ctrl.focused {
                 assert_eq!(update.focus, expected_id);
             }
+            if let Some(shortcut) = &ctrl.shortcut {
+                assert_eq!(node.keyboard_shortcut(), Some(shortcut.as_str()));
+            }
+            if role_from_control(&ctrl.role) == Role::Status {
+                assert_eq!(node.live(), Some(Live::Polite));
+            }
+        }
+    }
+
+    #[test]
+    fn role_mapping_and_state_attributes() {
+        let cases = [
+            ("checkbox", Role::CheckBox),
+            ("switch", Role::Switch),
+            ("dialog", Role::Dialog),
+            ("menu", Role::Menu),
+            ("link", Role::Link),
+            ("listbox", Role::ListBox),
+            ("option", Role::ListBoxOption),
+            ("combobox", Role::ComboBox),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(role_from_control(raw), expected, "role {raw}");
         }
     }
 }

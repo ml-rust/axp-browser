@@ -19,13 +19,12 @@ use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
     dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut,
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise,
-    range_error, set_prop, set_vm_data, type_error,
+    pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::layout::{LayoutTree, Viewport, compute_layout};
 
-const ADOPTED_ROOTS_GLOBAL: &str = "__axp_adopted_sheets_root";
 const MAX_CSS_RULES: usize = 4_096;
 const MAX_ADOPTED_SHEETS: usize = 64;
 const MAX_LAYOUT_CACHE_DOCS: usize = 16;
@@ -163,7 +162,7 @@ fn ensure_adopted_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(AdoptedSheetsGcRoot::default()))?;
-    vm.set_global(ADOPTED_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(
         vm,
         AdoptedSheetsState {
@@ -794,7 +793,7 @@ mod tests {
             dom,
             JsLimits::default(),
             Some("http://127.0.0.1:8080/".to_owned()),
-            HashMap::new(),
+            crate::js::FetchCacheMap::default(),
             HashMap::new(),
             HashMap::new(),
         )));

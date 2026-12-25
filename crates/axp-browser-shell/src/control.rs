@@ -286,6 +286,22 @@ mod tests {
                 workspace_id: "main".to_owned(),
                 tab_id: Some(1),
             },
+            ShellControlCommand::SyncConfigure {
+                enabled: true,
+                backend: "webdav".to_owned(),
+            },
+            ShellControlCommand::SyncTrigger,
+            ShellControlCommand::ExtensionSetEnabled {
+                id: "ublock".to_owned(),
+                enabled: true,
+            },
+            ShellControlCommand::AgentControl {
+                action: "takeover".to_owned(),
+            },
+            ShellControlCommand::SettingsUpdate {
+                key: "default_zoom_percent".to_owned(),
+                value: "110".to_owned(),
+            },
         ];
 
         for cmd in &privileged_cmds {
@@ -306,13 +322,33 @@ mod tests {
 
     #[test]
     fn encodes_and_decodes_control_frame_roundtrip() {
-        let cmd = ShellControlCommand::OpenExternalUrl {
-            url: "https://example.org/docs".to_owned(),
-            activation_token: Some("act-1".to_owned()),
-        };
-        let encoded = encode_control_frame(&cmd).expect("encode");
-        let decoded = decode_control_frame(&encoded).expect("decode");
-        assert_eq!(decoded, cmd);
+        let cmds = [
+            ShellControlCommand::OpenExternalUrl {
+                url: "https://example.org/docs".to_owned(),
+                activation_token: Some("act-1".to_owned()),
+            },
+            ShellControlCommand::SyncConfigure {
+                enabled: true,
+                backend: "local_dir".to_owned(),
+            },
+            ShellControlCommand::SyncTrigger,
+            ShellControlCommand::ExtensionSetEnabled {
+                id: "ext-42".to_owned(),
+                enabled: false,
+            },
+            ShellControlCommand::AgentControl {
+                action: "resume".to_owned(),
+            },
+            ShellControlCommand::SettingsUpdate {
+                key: "search_engine".to_owned(),
+                value: "DuckDuckGo".to_owned(),
+            },
+        ];
+        for cmd in cmds {
+            let encoded = encode_control_frame(&cmd).expect("encode");
+            let decoded = decode_control_frame(&encoded).expect("decode");
+            assert_eq!(decoded, cmd);
+        }
     }
 
     #[test]

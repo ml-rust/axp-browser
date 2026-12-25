@@ -87,14 +87,56 @@ impl CoreRenderer {
                 url,
                 html,
                 local_storage_seed,
-            } => self.open_url(tab_id, &url, html.as_deref(), local_storage_seed),
+                idb_seed,
+            } => {
+                self.open_url_with_idb(tab_id, &url, html.as_deref(), local_storage_seed, idb_seed)
+            }
+            HostToRenderer::OpenChildFrame {
+                tab_id,
+                child_frame_id,
+                parent_frame_id,
+                top_frame_id,
+                parent_length,
+                viewport_width,
+                viewport_height,
+                referrer,
+                url,
+                html,
+                local_storage_seed,
+                idb_seed,
+            } => self.open_child_frame(super::oopif_routing::OpenChildFrameArgs {
+                tab_id,
+                child_frame_id,
+                parent_frame_id,
+                top_frame_id,
+                parent_length,
+                viewport_width,
+                viewport_height,
+                referrer,
+                url,
+                html,
+                local_storage_seed,
+                idb_seed,
+            }),
+            HostToRenderer::DeliverCrossProcessMessage { frame_id, message } => {
+                self.deliver_cross_process_message(frame_id, message)
+            }
+            HostToRenderer::QueryOopifRects { frame_id } => self.query_oopif_rects(frame_id),
             HostToRenderer::Navigate {
                 tab_id,
                 frame_id,
                 url,
                 html,
                 local_storage_seed,
-            } => self.navigate(tab_id, frame_id, &url, html.as_deref(), local_storage_seed),
+                idb_seed,
+            } => self.navigate_with_idb(
+                tab_id,
+                frame_id,
+                &url,
+                html.as_deref(),
+                local_storage_seed,
+                idb_seed,
+            ),
             HostToRenderer::Watermark { frame_id } => self.watermark(frame_id),
             HostToRenderer::WaitSettled {
                 frame_id,
@@ -111,6 +153,17 @@ impl CoreRenderer {
                 query,
                 limit,
             } => self.find(frame_id, &query, limit),
+            other => self.handle_aux_command_sync(other),
+        };
+
+        result.unwrap_or_else(error_to_reply)
+    }
+
+    fn handle_aux_command_sync(
+        &mut self,
+        command: HostToRenderer,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        match command {
             HostToRenderer::Act {
                 frame_id,
                 origin_id,
@@ -154,22 +207,21 @@ impl CoreRenderer {
                 status,
                 headers,
                 total_len,
-            } => Ok(self
-                .subresources
-                .record_headers(stream_id, status, headers, total_len)),
+            } => Ok(self.handle_subresource_headers(stream_id, status, headers, total_len)),
             HostToRenderer::SubresourceChunk {
                 stream_id,
                 seq,
                 bytes,
                 eof,
             } => Ok(self.handle_subresource_chunk(stream_id, seq, bytes, eof)),
-            other => self.handle_aux_command_sync(other),
-        };
-
-        result.unwrap_or_else(error_to_reply)
+            HostToRenderer::RealtimeEvent { frame_id, event } => {
+                self.handle_realtime_event(frame_id, event)
+            }
+            other => self.handle_tail_command_sync(other),
+        }
     }
 
-    fn handle_aux_command_sync(
+    fn handle_tail_command_sync(
         &mut self,
         command: HostToRenderer,
     ) -> Result<RendererToHost, CoreEngineError> {
@@ -240,7 +292,8 @@ impl CoreRenderer {
             HostToRenderer::TickFrame {
                 frame_id,
                 advance_ms,
-            } => self.tick_frame(frame_id, advance_ms),
+                run_raf,
+            } => self.tick_frame_with_raf(frame_id, advance_ms, run_raf),
             HostToRenderer::ClickSelector { frame_id, selector } => {
                 self.click_selector(frame_id, &selector)
             }

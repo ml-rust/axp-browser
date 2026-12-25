@@ -4,17 +4,18 @@ Contributions — bug reports, design feedback, tests, documentation fixes, and 
 
 ## Design principles
 
-Proposals and changes are weighed against four principles:
+Proposals and changes are weighed against six principles:
 
 - **Security first:** Preserve process isolation, least-privilege sandboxing, and strict trust boundaries between the host and untrusted web content.
 - **Honest guarantees:** State clearly what works today and what remains on the roadmap. Never claim unverified behavior.
 - **ANAS 0.3.0 compliance:** Follow the [AXP Native Application Standard (ANAS 0.3.0 §16.3)](https://github.com/axp-foundation/axp-native/blob/main/spec/anas/ANAS.md#163-mandatory-instructions-for-developers-and-coding-agents) and verify changes against the [§16.2 pull request checklist](https://github.com/axp-foundation/axp-native/blob/main/spec/anas/ANAS.md#162-pull-request-checklist-mandatory) before opening a PR.
 - **Clean boundaries:** Keep semantic projection independent of engine, paint, network, and IPC details. Keep unsafe code strictly confined to low-level OS and wire boundaries.
 - **Minimal complexity:** Prefer small, focused modules over monolithic files.
+- **AXP-first common flow:** Every browser capability is built AXP-first and headless-first. Visual pages and desktop controls are an on-demand human interface over that exact same underlying command and state path — never a parallel UI-only implementation.
 
 ## Development setup
 
-`axp-browser` is a Rust workspace (`edition = "2024"`, minimum Rust `1.89`) targeting Linux x86-64 first.
+`axp-browser` is a Rust workspace (`edition = "2024"`, minimum Rust `1.95`) targeting Linux x86-64 first.
 
 1. Install the stable Rust toolchain with `rustfmt` and `clippy` (configured in `rust-toolchain.toml`).
 2. Install [`cargo-nextest`](https://nexte.st/) for running the test suite.

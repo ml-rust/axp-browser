@@ -3,12 +3,12 @@
   "args": [
     "serve",
     "--data-dir",
-    "/mnt/tmp/axp-browser-restart-probe",
+    "/tmp/axp-browser-restart-probe",
     "--socket",
-    "/mnt/tmp/axp-browser-restart-probe/axp.sock",
+    "/tmp/axp-browser-restart-probe/axp.sock",
     "--enforce-agent-grants"
   ],
-  "endpoint": "unix:///mnt/tmp/axp-browser-restart-probe/axp.sock",
+  "endpoint": "unix:///tmp/axp-browser-restart-probe/axp.sock",
   "token": null,
   "state_uri": "state://browser/settings",
   "startup_timeout_ms": 10000,

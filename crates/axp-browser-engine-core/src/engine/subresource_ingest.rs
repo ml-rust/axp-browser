@@ -3,54 +3,86 @@
 
 use std::sync::Arc;
 
-use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 use url::Url;
 
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
-use crate::js::{
-    ChildFrameDoc, JsFetchResponse, JsRealmActor, ModuleFetchResponse, TurnState,
-    parse_static_module_imports,
-};
+use crate::js::JsFetchResponse;
 use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
-use super::bench::{
-    PendingScriptEntry, collect_ordered_scripts, is_tracked_script_url, queue_module_static_imports,
-};
+use super::bench::is_tracked_script_url;
 use super::frame_state::{
-    PendingIframeLoad, SubresourceKind, append_external_stylesheet, append_pending_fetch_hints,
-    apply_script_to_frame, apply_turn_side_effects, classify_subresource, diff_local_storage,
-    is_module_script_url, normalized_origin, parse_fetch_subresource_meta, replay_document_scripts,
+    SubresourceKind, append_external_stylesheet, apply_script_to_frame, classify_subresource,
+    diff_local_storage, normalized_origin, parse_fetch_subresource_meta, replay_document_scripts,
     target_frame_id,
 };
+pub(super) use super::iframe_ingest::collect_iframe_missing_scripts;
+use super::iframe_ingest::{
+    collect_iframe_scripts, mark_iframe_script_completed, register_ingested_script_source,
+    run_same_origin_iframe_turn,
+};
 use super::renderer::CoreRenderer;
+
+type SubresourceWrites = (
+    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+);
 
 impl CoreRenderer {
     pub(super) fn ingest_completed_subresource(
         &mut self,
         completed: CompletedSubresource,
-    ) -> Vec<(String, Option<String>)> {
+    ) -> SubresourceWrites {
+        let frame_id_opt = target_frame_id(&completed.headers, self.last_active_frame_id);
+        let has_cookie_sync = completed
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-axp-cookie-sync") && v.trim() == "1");
+        if has_cookie_sync
+            && let Some(fid) = frame_id_opt
+            && let Some(frame) = self.frames.get_mut(&fid)
+        {
+            let lines: Vec<String> = completed
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("x-axp-cookie"))
+                .map(|(_, v)| v.clone())
+                .collect();
+            frame.pending_cookie_sync = Some(lines);
+        }
         let kind = classify_subresource(&completed.headers);
-        if matches!(kind, Some(SubresourceKind::Fetch)) {
-            return self.ingest_fetch_subresource(&completed);
-        }
-        if !(200..300).contains(&completed.status) {
-            return Vec::new();
-        }
-        match kind {
+        let mut writes = match kind {
+            Some(SubresourceKind::Fetch) => self.ingest_fetch_subresource(&completed),
+            Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
             Some(SubresourceKind::Image) => {
                 self.ingest_image_subresource(&completed);
                 Vec::new()
             }
+            _ if !(200..300).contains(&completed.status) => Vec::new(),
             Some(SubresourceKind::Stylesheet) => {
                 self.ingest_stylesheet_subresource(&completed);
                 Vec::new()
             }
-            Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
             Some(SubresourceKind::Document) => self.ingest_document_subresource(&completed),
-            Some(SubresourceKind::Fetch) | None => Vec::new(),
+            None => Vec::new(),
+        };
+        let mut child_writes = Vec::new();
+        if let Some(fid) = frame_id_opt
+            && let Some(frame) = self.frames.get_mut(&fid)
+        {
+            for (idx, (doc_url, raw)) in std::mem::take(&mut frame.pending_cookie_writes)
+                .into_iter()
+                .enumerate()
+            {
+                writes.push((
+                    format!("\0axp_cookie_w:{idx}"),
+                    Some(format!("{doc_url}\t{raw}")),
+                ));
+            }
+            child_writes = std::mem::take(&mut frame.pending_child_storage_writes);
         }
+        (writes, child_writes)
     }
 
     fn ingest_fetch_subresource(
@@ -60,64 +92,167 @@ impl CoreRenderer {
         let Some(meta) = parse_fetch_subresource_meta(&completed.headers) else {
             return Vec::new();
         };
-        let body_bytes = completed.body.clone();
+        let body_bytes = Arc::new(completed.body.clone());
         let response_headers: Vec<(String, String)> = completed
             .headers
             .iter()
             .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("x-axp-"))
             .cloned()
             .collect();
-        Arc::make_mut(&mut self.fetch_cache).insert(
-            (
-                meta.method.clone(),
-                meta.url.clone(),
-                meta.body_hash.clone(),
-                meta.credentials.clone(),
-            ),
-            JsFetchResponse {
-                status: completed.status,
-                url: meta.url.clone(),
-                headers: response_headers,
-                body_bytes,
-                timed_out: meta.timed_out,
-            },
+        let frame_id_opt = target_frame_id(&completed.headers, self.last_active_frame_id);
+        let fallback_origin = frame_id_opt
+            .and_then(|fid| self.frames.get(&fid))
+            .map(|f| normalized_origin(&f.url))
+            .unwrap_or_default();
+        let (cache_mode, req_headers, req_origin) = meta
+            .request_id
+            .and_then(|id| self.pending_fetch_meta.remove(&id))
+            .unwrap_or((
+                crate::js::FetchCacheMode::Default,
+                Vec::new(),
+                fallback_origin,
+            ));
+        let raw_resp = JsFetchResponse {
+            status: completed.status,
+            url: meta.url.clone(),
+            headers: response_headers,
+            body_bytes,
+            timed_out: meta.timed_out,
+        };
+        let effective_resp = Arc::make_mut(&mut self.fetch_cache).apply_http_response(
+            &req_origin,
+            &meta.method,
+            &meta.url,
+            &meta.credentials,
+            cache_mode,
+            req_headers,
+            &meta.cache_headers,
+            raw_resp,
         );
-        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+        if let Some(req_id) = meta.request_id {
+            Arc::make_mut(&mut self.fetch_cache).insert_by_id(req_id, effective_resp);
+        } else if meta.method.eq_ignore_ascii_case("GET") && effective_resp.status != 0 {
+            Arc::make_mut(&mut self.fetch_cache)
+                .insert_prefetched(meta.url.clone(), effective_resp);
+        }
+        let Some(frame_id) = frame_id_opt else {
             return Vec::new();
         };
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return Vec::new();
+        let (initial_done, top_site, origin) = {
+            let Some(frame) = self.frames.get_mut(&frame_id) else {
+                return Vec::new();
+            };
+            let was_pending = frame.pending_fetch_urls.remove(&(
+                meta.method,
+                meta.url,
+                meta.body_hash,
+                meta.credentials,
+            ));
+            let done = was_pending && frame.pending_fetch_urls.is_empty();
+            (
+                done,
+                super::frame_state::schemeful_site(&frame.url),
+                normalized_origin(&frame.url),
+            )
         };
-        frame
-            .pending_fetch_urls
-            .remove(&(meta.method, meta.url, meta.body_hash, meta.credentials));
-        if frame.pending_fetch_urls.is_empty()
-            && let Some(html) = frame.initial_html.take()
-        {
-            let origin = normalized_origin(&frame.url);
-            let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-            let before_local_storage = local_storage.clone();
-            replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
-            let writes = diff_local_storage(&before_local_storage, local_storage);
-            Arc::make_mut(&mut self.fetch_cache).retain(|_, resp| resp.status != 0);
-            return writes;
+        if initial_done {
+            if meta.request_id.is_some() {
+                return self.settle_initial_fetch_turn(frame_id, &top_site, &origin);
+            }
+            if let Some(frame) = self.frames.get_mut(&frame_id)
+                && let Some(html) = frame.initial_html.take()
+            {
+                let local_storage = self
+                    .local_storage_by_origin
+                    .entry((top_site, origin))
+                    .or_default();
+                let before_local_storage = local_storage.clone();
+                replay_document_scripts(frame, &html, &self.fetch_cache, local_storage);
+                return diff_local_storage(&before_local_storage, local_storage);
+            }
         }
         Vec::new()
     }
 
+    fn settle_initial_fetch_turn(
+        &mut self,
+        frame_id: u64,
+        top_site: &str,
+        origin: &str,
+    ) -> Vec<(String, Option<String>)> {
+        if let Some(frame) = self.frames.get_mut(&frame_id) {
+            frame.initial_html = None;
+        }
+        let ls_key = (top_site.to_owned(), origin.to_owned());
+        let before_ls = self
+            .local_storage_by_origin
+            .get(&ls_key)
+            .cloned()
+            .unwrap_or_default();
+        if let Ok(axp_browser_ipc::RendererToHost::TickFrameResult {
+            pending_subresources,
+            navigate_url,
+            navigate_replace,
+            ..
+        }) = self.tick_frame_with_raf(frame_id, 0, false)
+            && let Some(frame) = self.frames.get_mut(&frame_id)
+        {
+            frame.pending_tick_subresources.extend(pending_subresources);
+            if let Some(url) = navigate_url {
+                frame.pending_navigation = Some((url, navigate_replace));
+            }
+        }
+        let after_ls = self
+            .local_storage_by_origin
+            .get(&ls_key)
+            .cloned()
+            .unwrap_or_default();
+        diff_local_storage(&before_ls, &after_ls)
+    }
+
     fn ingest_image_subresource(&mut self, completed: &CompletedSubresource) {
-        let key = completed
-            .headers
-            .iter()
-            .find_map(|(name, value)| {
-                let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                    || name.eq_ignore_ascii_case("content-location")
-                    || name.eq_ignore_ascii_case("location");
-                let trimmed = value.trim();
-                (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-            })
+        let key = super::bench_subresources::subresource_url_header(&completed.headers)
             .unwrap_or_else(|| format!("stream:{}", completed.stream_id));
-        let _ = self.image_cache.insert_or_decode(key, &completed.body);
+        let decoded_ok = (200..300).contains(&completed.status)
+            && self
+                .image_cache
+                .insert_or_decode(key, &completed.body)
+                .is_ok();
+        let ev = if decoded_ok { "load" } else { "error" };
+        let limits = self.active_js_limits();
+        if let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id)
+            && let Some(raw_url) =
+                super::bench_subresources::subresource_url_header(&completed.headers)
+            && let Some(frame) = self.frames.get_mut(&frame_id)
+        {
+            if !decoded_ok {
+                let ls_key = (
+                    super::frame_state::schemeful_site(&frame.url),
+                    normalized_origin(&frame.url),
+                );
+                let origin = ls_key.1.clone();
+                let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
+                super::bench_subresources_dynamic::dispatch_dynamic_image_event_on_frame(
+                    frame,
+                    &raw_url,
+                    ev,
+                    limits,
+                    &self.fetch_cache,
+                    local_storage,
+                    &origin,
+                    &mut self.pending_fetch_meta,
+                );
+            }
+            super::bench_subresources_dynamic::dispatch_dynamic_image_event_on_agents(
+                frame,
+                &raw_url,
+                ev,
+                limits,
+                &self.fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            );
+        }
     }
 
     fn ingest_stylesheet_subresource(&mut self, completed: &CompletedSubresource) {
@@ -149,88 +284,163 @@ impl CoreRenderer {
         frame.cursor = frame.cursor.saturating_add(1);
     }
 
+    fn ingest_failed_script_subresource(
+        &mut self,
+        frame_id: u64,
+        url_opt: Option<&str>,
+        limits: crate::js::JsLimits,
+        max_hints: usize,
+    ) -> Vec<(String, Option<String>)> {
+        let mut is_tracked = false;
+        if let Some(raw_url) = url_opt {
+            if let Some(frame) = self.frames.get_mut(&frame_id) {
+                let resolved = resolve_url_against_base(&frame.url, raw_url);
+                is_tracked = is_tracked_script_url(frame, raw_url)
+                    || frame.pending_script_urls.contains(&resolved);
+                frame.pending_script_urls.remove(&resolved);
+                frame.pending_script_urls.remove(raw_url);
+                let _ = mark_iframe_script_completed(frame, &resolved, raw_url, "", max_hints);
+                let _ = super::bench_subresources_dynamic::ingest_agent_script_subresource(
+                    frame,
+                    raw_url,
+                    "error",
+                    None,
+                    limits,
+                    &self.fetch_cache,
+                    &mut self.local_storage_by_origin,
+                    &mut self.pending_fetch_meta,
+                );
+            }
+            self.dispatch_dynamic_script_event(frame_id, raw_url, "error", limits);
+        }
+        if !is_tracked {
+            return Vec::new();
+        }
+        let mut writes = self.try_finalize_pending_scripts(frame_id);
+        writes.extend(self.try_finalize_pending_iframes(frame_id));
+        writes
+    }
+
     fn ingest_script_subresource(
         &mut self,
         completed: &CompletedSubresource,
     ) -> Vec<(String, Option<String>)> {
-        let Ok(raw) = std::str::from_utf8(&completed.body) else {
-            return Vec::new();
-        };
-        let source = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-        if source.trim().is_empty() {
-            return Vec::new();
-        }
+        let limits = self.active_js_limits();
         let max_hints = self.max_subresource_hints();
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
             return Vec::new();
         };
+        let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
+        if !(200..300).contains(&completed.status) {
+            return self.ingest_failed_script_subresource(
+                frame_id,
+                url_opt.as_deref(),
+                limits,
+                max_hints,
+            );
+        }
+        let Ok(raw) = std::str::from_utf8(&completed.body) else {
+            return Vec::new();
+        };
+        let source = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
-        let url_opt = completed.headers.iter().find_map(|(name, value)| {
-            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                || name.eq_ignore_ascii_case("content-location")
-                || name.eq_ignore_ascii_case("location");
-            let trimmed = value.trim();
-            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
         let allow_origin = completed.headers.iter().find_map(|(name, value)| {
             name.eq_ignore_ascii_case("access-control-allow-origin")
                 .then(|| value.trim().to_owned())
         });
-        let (is_module_url, is_tracked) = if let Some(ref raw_url) = url_opt {
-            let resolved = resolve_url_against_base(&frame.url, raw_url);
-            let is_mod = is_module_script_url(&frame.dom, &frame.url, raw_url)
-                || is_module_script_url(&frame.dom, &frame.url, &resolved)
-                || frame.module_script_urls.contains(&resolved)
-                || (frame.pending_script_urls.contains(&resolved)
-                    && !is_tracked_script_url(frame, raw_url));
-            let module_sources = Arc::make_mut(&mut frame.module_sources);
-            module_sources.insert(
-                resolved.clone(),
-                ModuleFetchResponse {
-                    source: source.to_owned(),
-                    allow_origin: allow_origin.clone(),
-                },
-            );
-            module_sources.insert(
-                raw_url.clone(),
-                ModuleFetchResponse {
-                    source: source.to_owned(),
-                    allow_origin,
-                },
-            );
-            frame
-                .script_sources
-                .insert(resolved.clone(), source.to_owned());
-            frame
-                .script_sources
-                .insert(raw_url.clone(), source.to_owned());
-            let tracked = is_tracked_script_url(frame, raw_url)
-                || frame.pending_script_urls.contains(&resolved);
-            frame.pending_script_urls.remove(&resolved);
-            frame.pending_script_urls.remove(raw_url);
-            let iframe_tracked =
-                mark_iframe_script_completed(frame, &resolved, raw_url, source, max_hints);
-            if is_mod {
-                queue_module_static_imports(frame, &resolved, source, max_hints);
+        let (is_dom_module_script, is_module_url, is_tracked) = match url_opt.as_deref() {
+            Some(raw_url) => {
+                register_ingested_script_source(frame, raw_url, source, allow_origin, max_hints)
             }
-            (is_mod, tracked || iframe_tracked)
-        } else {
-            (false, false)
+            None => (false, false, false),
         };
-        if is_tracked || is_module_url {
+        if is_tracked || (is_module_url && !is_dom_module_script) {
             let mut writes = self.try_finalize_pending_scripts(frame_id);
             writes.extend(self.try_finalize_pending_iframes(frame_id));
+            if let Some(ref raw_url) = url_opt {
+                self.dispatch_dynamic_script_event(frame_id, raw_url, "load", limits);
+            }
             return writes;
         }
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-        let before_local_storage = local_storage.clone();
-        if let Err(err) = apply_script_to_frame(frame, source, &self.fetch_cache, local_storage) {
-            frame.last_script_error = Some(err.to_string());
+        if let Some(ref raw_url) = url_opt
+            && super::bench_subresources_dynamic::ingest_agent_script_subresource(
+                frame,
+                raw_url,
+                "load",
+                Some(source),
+                limits,
+                &self.fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            )
+        {
+            return Vec::new();
         }
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
+        let before_local_storage = local_storage.clone();
+        if !source.trim().is_empty() {
+            let res = if is_dom_module_script {
+                super::iframe_ingest::eval_dynamic_module_script(
+                    frame,
+                    url_opt.as_deref(),
+                    source,
+                    limits,
+                    &self.fetch_cache,
+                    local_storage,
+                )
+            } else {
+                apply_script_to_frame(frame, source, &self.fetch_cache, local_storage).map(|_| ())
+            };
+            if let Err(err) = res {
+                frame.last_script_error = Some(err.to_string());
+            }
+        }
+        if let Some(ref raw_url) = url_opt {
+            self.dispatch_dynamic_script_event(frame_id, raw_url, "load", limits);
+        }
+        let Some(frame) = self.frames.get(&frame_id) else {
+            return Vec::new();
+        };
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         diff_local_storage(&before_local_storage, local_storage)
+    }
+
+    fn dispatch_dynamic_script_event(
+        &mut self,
+        frame_id: u64,
+        raw_url: &str,
+        event_type: &str,
+        limits: crate::js::JsLimits,
+    ) {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let origin = ls_key.1.clone();
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
+        super::bench_subresources_dynamic::dispatch_dynamic_script_event_on_frame(
+            frame,
+            raw_url,
+            event_type,
+            limits,
+            &self.fetch_cache,
+            local_storage,
+            &origin,
+            &mut self.pending_fetch_meta,
+        );
     }
 
     fn ingest_document_subresource(
@@ -248,98 +458,148 @@ impl CoreRenderer {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
-        let Some(raw_url) = completed.headers.iter().find_map(|(name, value)| {
-            let is_url_hdr = name.eq_ignore_ascii_case("x-axp-url")
-                || name.eq_ignore_ascii_case("content-location")
-                || name.eq_ignore_ascii_case("location");
-            let trimmed = value.trim();
-            (is_url_hdr && !trimmed.is_empty()).then(|| trimmed.to_owned())
-        }) else {
+        let Some(raw_url) = super::bench_subresources::subresource_url_header(&completed.headers)
+        else {
             return Vec::new();
         };
+        let final_url_header = completed.headers.iter().find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("x-axp-final-url")
+                .then(|| v.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
         let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
+        let effective_base_url = final_url_header.unwrap_or_else(|| resolved_url.clone());
+        let top_url = frame.url.clone();
+        super::navigation::apply_child_storage_header(
+            &mut self.local_storage_by_origin,
+            &completed.headers,
+            &top_url,
+            &effective_base_url,
+        );
         let resolved_no_frag = strip_url_fragment(&resolved_url);
         let raw_no_frag = strip_url_fragment(&raw_url);
-        let matching_slots: Vec<(u32, u32, String)> = frame
-            .dom
-            .iter_slots()
-            .filter_map(|slot| {
-                if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe"))
-                    || !frame.dom.is_connected(slot.slot_index)
-                {
-                    return None;
-                }
-                let src = slot.attr("src")?.trim();
-                let is_blob = src
-                    .get(..5)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
-                if src.is_empty() || src.eq_ignore_ascii_case("about:blank") || is_blob {
-                    return None;
-                }
-                let slot_resolved = resolve_url_against_base(&frame.url, src);
-                (strip_url_fragment(&slot_resolved) == resolved_no_frag
-                    || strip_url_fragment(src) == raw_no_frag)
-                    .then_some((slot.slot_index, slot.generation, slot_resolved))
-            })
-            .collect();
+        let matching_slots = super::iframe_ingest::collect_matching_iframe_slots(
+            frame,
+            resolved_no_frag,
+            raw_no_frag,
+        );
 
-        for (iframe_slot, generation, slot_resolved) in matching_slots {
-            let loaded = frame.child_frames.get(&iframe_slot).is_some_and(|c| {
-                c.generation == generation
-                    && c.loaded
-                    && strip_url_fragment(&c.url) == resolved_no_frag
-            });
-            let pending = frame.pending_iframes.get(&iframe_slot).is_some_and(|p| {
-                p.generation == generation
-                    && strip_url_fragment(&p.resolved_url) == resolved_no_frag
-            });
-            if loaded || pending {
-                continue;
-            }
-            let effective_url = if !resolved_url.contains('#')
-                && let Some(frag_idx) = slot_resolved.find('#')
-            {
-                format!("{resolved_url}{}", &slot_resolved[frag_idx..])
-            } else {
-                resolved_url.clone()
-            };
-            let child_dom = parse_html_chunked(html);
-            let manifest = collect_ordered_scripts(&child_dom, &effective_url);
-            let iframe_import_map = Arc::new(manifest.import_map);
-            frame.child_frames.insert(
-                iframe_slot,
-                ChildFrameDoc {
-                    dom: child_dom,
-                    url: effective_url.clone(),
-                    generation,
-                    loaded: false,
-                    write_buf: String::new(),
-                },
-            );
-            let missing_scripts = collect_iframe_missing_scripts(
+        if completed
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-axp-replace-crashed") && v.trim() == "1")
+        {
+            super::iframe_ingest::replace_crashed_iframe_slots(
                 frame,
-                &iframe_import_map,
-                &manifest.entries,
-                &effective_url,
-                max_hints,
+                &matching_slots,
+                &effective_base_url,
+                html,
             );
-            frame.pending_iframes.insert(
-                iframe_slot,
-                PendingIframeLoad {
-                    generation,
-                    resolved_url: effective_url,
-                    pending_script_urls: missing_scripts,
-                    pending_script_order: manifest.entries,
-                    import_map: iframe_import_map,
-                },
-            );
+            return Vec::new();
         }
-        self.try_finalize_pending_iframes(frame_id)
+        if let Some(oopif_fid) = completed.headers.iter().find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("x-axp-oopif-frame-id")
+                .then(|| v.trim().parse::<u64>().ok())
+                .flatten()
+        }) {
+            attach_oopif_remote_child(
+                frame,
+                &completed.headers,
+                &matching_slots,
+                oopif_fid,
+                &effective_base_url,
+            );
+            return Vec::new();
+        }
+        let effective_no_frag = strip_url_fragment(&effective_base_url);
+        super::iframe_ingest::register_matching_iframe_slots(
+            frame,
+            matching_slots,
+            html,
+            resolved_no_frag,
+            effective_no_frag,
+            &effective_base_url,
+            max_hints,
+        );
+        let matching_agent_slots = super::agent_routing::match_agent_iframe_slots(
+            &mut frame.agent_pool,
+            resolved_no_frag,
+            raw_no_frag,
+        );
+        let mut writes = self.try_finalize_pending_iframes(frame_id);
+        if !matching_agent_slots.is_empty() {
+            writes.extend(self.finalize_matching_agent_slots(
+                frame_id,
+                matching_agent_slots,
+                &effective_base_url,
+                html,
+            ));
+        }
+        writes
     }
 
-    fn try_finalize_pending_iframes(&mut self, frame_id: u64) -> Vec<(String, Option<String>)> {
+    fn finalize_matching_agent_slots(
+        &mut self,
+        frame_id: u64,
+        matching_agent_slots: Vec<(u64, u32, u32, String, Option<String>)>,
+        effective_base_url: &str,
+        html: &str,
+    ) -> Vec<(String, Option<String>)> {
         let limits = self.active_js_limits();
-        let max_hints = self.max_subresource_hints();
+        let fetch_cache = Arc::clone(&self.fetch_cache);
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
+        let top_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let before_ls = self
+            .local_storage_by_origin
+            .get(&top_key)
+            .cloned()
+            .unwrap_or_default();
+        for (parent_fid, iframe_slot, generation, slot_resolved, sandbox_attr) in
+            matching_agent_slots
+        {
+            let effective_url = if !effective_base_url.contains('#')
+                && let Some(frag_idx) = slot_resolved.find('#')
+            {
+                format!("{effective_base_url}{}", &slot_resolved[frag_idx..])
+            } else {
+                effective_base_url.to_owned()
+            };
+            let (opaque_origin, allow_scripts) =
+                crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
+            let child_dom = parse_html_chunked(html);
+            super::agent_routing::finalize_nested_agent_iframe(
+                frame,
+                parent_fid,
+                iframe_slot,
+                generation,
+                &effective_url,
+                child_dom,
+                opaque_origin,
+                allow_scripts,
+                limits,
+                &fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            );
+        }
+        let after_ls = self
+            .local_storage_by_origin
+            .get(&top_key)
+            .cloned()
+            .unwrap_or_default();
+        diff_local_storage(&before_ls, &after_ls)
+    }
+
+    pub(super) fn try_finalize_pending_iframes(
+        &mut self,
+        frame_id: u64,
+    ) -> Vec<(String, Option<String>)> {
+        let limits = self.active_js_limits();
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
@@ -352,309 +612,119 @@ impl CoreRenderer {
             return Vec::new();
         }
         ready_slots.sort_unstable();
-        let origin = normalized_origin(&frame.url);
-        let local_storage = self.local_storage_by_origin.entry(origin).or_default();
-        let before_storage = local_storage.clone();
+        let top_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let before_storage = self
+            .local_storage_by_origin
+            .get(&top_key)
+            .cloned()
+            .unwrap_or_default();
         let fetch_cache = Arc::clone(&self.fetch_cache);
 
         for iframe_slot in ready_slots {
-            let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
-                continue;
-            };
-            let still_live = frame
-                .dom
-                .get_checked(iframe_slot, pending.generation)
-                .is_some()
-                && frame.dom.is_connected(iframe_slot);
-            if !still_live {
-                frame.child_frames.remove(&iframe_slot);
-                continue;
-            }
-            let iframe_url = pending.resolved_url.clone();
-            let (mut classic_scripts, module_entries) =
-                collect_iframe_scripts(frame, &iframe_url, pending.pending_script_order);
-            if let Some(child) = frame.child_frames.get_mut(&iframe_slot) {
-                child.loaded = true;
-                child.url = pending.resolved_url;
-            }
-            let epoch = frame.document_epoch;
-            let raf_mode = frame.js_raf_mode;
-            let farbling_seed = frame.js_farbling_seed;
-            let module_sources = Arc::clone(&frame.module_sources);
-            let turn_state = TurnState {
-                dom: std::mem::take(&mut frame.dom),
-                local_storage: std::mem::take(local_storage),
-                session_storage: std::mem::take(&mut frame.session_storage),
-                child_frames: std::mem::take(&mut frame.child_frames),
-            };
-            let actor = frame
-                .js_actor
-                .get_or_insert_with(|| JsRealmActor::new(epoch));
-            if classic_scripts.len() > 1 {
-                let combined = classic_scripts.join("\n;\n");
-                classic_scripts = vec![combined];
-            }
-            let (returned, outcome, err) = actor.run_child_iframe(
-                turn_state,
-                iframe_slot,
-                pending.generation,
-                classic_scripts,
-                module_entries,
-                limits,
-                Some(iframe_url),
-                Arc::clone(&fetch_cache),
-                module_sources,
-                pending.import_map,
-                raf_mode,
-                farbling_seed,
-            );
-            frame.dom = returned.dom;
-            *local_storage = returned.local_storage;
-            frame.session_storage = returned.session_storage;
-            frame.child_frames = returned.child_frames;
-            if let Some(error) = err {
-                frame.last_script_error = Some(error.to_string());
-            }
-            apply_turn_side_effects(frame, &outcome);
-            append_pending_fetch_hints(
-                &mut frame.pending_tick_subresources,
-                &outcome.pending_fetches,
-                max_hints,
-            );
+            self.finalize_one_pending_iframe(frame_id, iframe_slot, &top_key, limits, &fetch_cache);
         }
-        diff_local_storage(&before_storage, local_storage)
+        let after_storage = self
+            .local_storage_by_origin
+            .get(&top_key)
+            .cloned()
+            .unwrap_or_default();
+        diff_local_storage(&before_storage, &after_storage)
     }
-}
 
-fn collect_iframe_missing_scripts(
-    frame: &mut super::frame_state::FrameState,
-    import_map: &crate::js::ImportMap,
-    entries: &[PendingScriptEntry],
-    iframe_url: &str,
-    max_hints: usize,
-) -> std::collections::HashSet<String> {
-    let mut missing = std::collections::HashSet::new();
-    let mut new_hints = Vec::new();
-    let budget = max_hints.saturating_sub(frame.pending_tick_subresources.len());
-    for entry in entries {
-        match entry {
-            PendingScriptEntry::ExternalModule { resolved_url, .. } => {
-                if let Some(src) = frame
-                    .module_sources
-                    .get(resolved_url)
-                    .map(|m| m.source.clone())
-                {
-                    let rem = budget.saturating_sub(new_hints.len());
-                    queue_iframe_module_imports(
-                        import_map,
-                        &frame.module_sources,
-                        &mut frame.seen_subresource_urls,
-                        &mut missing,
-                        &mut new_hints,
-                        resolved_url,
-                        &src,
-                        rem,
-                    );
-                } else {
-                    push_missing_script(
-                        resolved_url,
-                        &mut missing,
-                        &mut frame.seen_subresource_urls,
-                        &mut new_hints,
-                        budget,
-                    );
-                }
-            }
-            PendingScriptEntry::ExternalClassic { resolved_url, .. }
-            | PendingScriptEntry::ExternalDefer { resolved_url, .. } => {
-                if !frame.script_sources.contains_key(resolved_url) {
-                    push_missing_script(
-                        resolved_url,
-                        &mut missing,
-                        &mut frame.seen_subresource_urls,
-                        &mut new_hints,
-                        budget,
-                    );
-                }
-            }
-            PendingScriptEntry::InlineModule(src) => {
-                let rem = budget.saturating_sub(new_hints.len());
-                queue_iframe_module_imports(
-                    import_map,
-                    &frame.module_sources,
-                    &mut frame.seen_subresource_urls,
-                    &mut missing,
-                    &mut new_hints,
-                    iframe_url,
-                    src,
-                    rem,
-                );
-            }
-            PendingScriptEntry::InlineClassic(_) | PendingScriptEntry::ImportMap(_) => {}
+    fn finalize_one_pending_iframe(
+        &mut self,
+        frame_id: u64,
+        iframe_slot: u32,
+        top_key: &(String, String),
+        limits: crate::js::JsLimits,
+        fetch_cache: &Arc<crate::js::FetchCacheMap>,
+    ) {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
+            return;
+        };
+        let still_live = frame
+            .dom
+            .get_checked(iframe_slot, pending.generation)
+            .is_some()
+            && frame.dom.is_connected(iframe_slot);
+        if !still_live {
+            frame.child_frames.remove(&iframe_slot);
+            return;
         }
-    }
-    frame.pending_tick_subresources.extend(new_hints);
-    missing
-}
-
-fn push_missing_script(
-    url: &str,
-    missing: &mut std::collections::HashSet<String>,
-    seen: &mut std::collections::HashSet<String>,
-    new_hints: &mut Vec<WireSubresourceHint>,
-    budget: usize,
-) {
-    if new_hints.len() < budget && !missing.contains(url) && seen.insert(url.to_owned()) {
-        missing.insert(url.to_owned());
-        new_hints.push(WireSubresourceHint::get(
-            WireSubresourceKind::Script,
-            url.to_owned(),
-        ));
-    }
-}
-
-fn mark_iframe_script_completed(
-    frame: &mut crate::engine::frame_state::FrameState,
-    resolved: &str,
-    raw_url: &str,
-    source: &str,
-    max_hints: usize,
-) -> bool {
-    let mut iframe_tracked = false;
-    let mut queues: Vec<(u32, String)> = Vec::new();
-    for (&slot, pending) in &mut frame.pending_iframes {
-        if pending.pending_script_urls.remove(resolved)
-            || pending.pending_script_urls.remove(raw_url)
+        let iframe_url = pending.resolved_url.clone();
+        let (classic_scripts, module_entries) =
+            collect_iframe_scripts(frame, &iframe_url, pending.pending_script_order);
+        let (opaque_origin, allow_scripts) = frame
+            .child_frames
+            .get(&iframe_slot)
+            .map_or((false, true), |c| (c.opaque_origin, c.allow_scripts));
+        if let Some(child) = frame.child_frames.get_mut(&iframe_slot) {
+            child.loaded = true;
+            child.url = pending.resolved_url;
+        }
+        if super::agent_routing::finalize_cross_origin_iframe(
+            frame,
+            iframe_slot,
+            pending.generation,
+            &iframe_url,
+            opaque_origin,
+            allow_scripts,
+            classic_scripts.clone(),
+            module_entries.clone(),
+            limits,
+            fetch_cache,
+            Arc::clone(&pending.import_map),
+            &mut self.local_storage_by_origin,
+            &mut self.pending_fetch_meta,
+        )
+        .is_some()
         {
-            iframe_tracked = true;
-            if !is_classic_iframe_entry(&pending.pending_script_order, raw_url, resolved) {
-                queues.push((slot, resolved.to_owned()));
-            }
+            return;
         }
-    }
-    for (slot, mod_url) in queues {
-        let mut new_hints = Vec::new();
-        if let Some(pending) = frame.pending_iframes.get_mut(&slot) {
-            queue_iframe_module_imports(
-                &pending.import_map,
-                &frame.module_sources,
-                &mut frame.seen_subresource_urls,
-                &mut pending.pending_script_urls,
-                &mut new_hints,
-                &mod_url,
-                source,
-                max_hints.saturating_sub(frame.pending_tick_subresources.len()),
+        let local_storage = self
+            .local_storage_by_origin
+            .entry(top_key.clone())
+            .or_default();
+        let outcome = run_same_origin_iframe_turn(
+            frame,
+            local_storage,
+            iframe_slot,
+            pending.generation,
+            classic_scripts,
+            module_entries,
+            limits,
+            fetch_cache,
+            pending.import_map,
+        );
+        let mut outbound = outcome.outbound_agent_messages;
+        if !outbound.is_empty() {
+            super::agent_routing::drain_agent_messages(
+                frame,
+                &mut outbound,
+                limits,
+                fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
             );
         }
-        frame.pending_tick_subresources.extend(new_hints);
-    }
-    iframe_tracked
-}
-
-fn is_classic_iframe_entry(
-    entries: &[PendingScriptEntry],
-    raw_url: &str,
-    resolved_url: &str,
-) -> bool {
-    entries.iter().any(|entry| match entry {
-        PendingScriptEntry::ExternalClassic {
-            raw_url: r,
-            resolved_url: res,
-        }
-        | PendingScriptEntry::ExternalDefer {
-            raw_url: r,
-            resolved_url: res,
-        } => r == raw_url || res == resolved_url,
-        _ => false,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn queue_iframe_module_imports(
-    import_map: &crate::js::ImportMap,
-    module_sources: &std::collections::HashMap<String, ModuleFetchResponse>,
-    seen_urls: &mut std::collections::HashSet<String>,
-    pending_urls: &mut std::collections::HashSet<String>,
-    new_hints: &mut Vec<WireSubresourceHint>,
-    root_url: &str,
-    root_source: &str,
-    hint_budget: usize,
-) {
-    let mut visited = std::collections::HashSet::new();
-    let mut stack = vec![(root_url.to_owned(), root_source.to_owned())];
-    while let Some((mod_url, src)) = stack.pop() {
-        if !visited.insert(mod_url.clone()) {
-            continue;
-        }
-        for spec in parse_static_module_imports(&src) {
-            let Some(resolved) = import_map.resolve(&spec, Some(&mod_url)) else {
-                continue;
-            };
-            if let Some(cached) = module_sources.get(&resolved) {
-                if !visited.contains(&resolved) {
-                    stack.push((resolved, cached.source.clone()));
-                }
-                continue;
-            }
-            pending_urls.insert(resolved.clone());
-            if new_hints.len() < hint_budget && seen_urls.insert(resolved.clone()) {
-                new_hints.push(WireSubresourceHint::get(
-                    WireSubresourceKind::Script,
-                    resolved,
-                ));
-            }
+        let default_origin = normalized_origin(&frame.url);
+        for pf in &outcome.pending_fetches {
+            let req_origin = pf
+                .request_origin
+                .clone()
+                .unwrap_or_else(|| default_origin.clone());
+            self.pending_fetch_meta.insert(
+                pf.request_id,
+                (pf.cache_mode, pf.headers.clone(), req_origin),
+            );
         }
     }
-}
-
-fn collect_iframe_scripts(
-    frame: &super::frame_state::FrameState,
-    iframe_url: &str,
-    entries: Vec<PendingScriptEntry>,
-) -> (Vec<String>, Vec<(String, String)>) {
-    let mut classic = Vec::new();
-    let mut modules = Vec::new();
-    for entry in entries {
-        match entry {
-            PendingScriptEntry::InlineClassic(src) => {
-                classic.push(src);
-            }
-            PendingScriptEntry::InlineModule(src) => {
-                modules.push((iframe_url.to_owned(), src));
-            }
-            PendingScriptEntry::ExternalClassic {
-                raw_url,
-                resolved_url,
-            }
-            | PendingScriptEntry::ExternalDefer {
-                raw_url,
-                resolved_url,
-            } => {
-                if let Some(src) = frame
-                    .script_sources
-                    .get(&resolved_url)
-                    .or_else(|| frame.script_sources.get(&raw_url))
-                {
-                    classic.push(src.clone());
-                }
-            }
-            PendingScriptEntry::ExternalModule {
-                raw_url,
-                resolved_url,
-            } => {
-                if let Some(src) = frame
-                    .module_sources
-                    .get(&resolved_url)
-                    .or_else(|| frame.module_sources.get(&raw_url))
-                    .map(|m| m.source.clone())
-                {
-                    modules.push((resolved_url, src));
-                }
-            }
-            PendingScriptEntry::ImportMap(_) => {}
-        }
-    }
-    (classic, modules)
 }
 
 /// Resolve `raw` against `base_url` if possible, falling back to `raw`.
@@ -669,24 +739,49 @@ pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
         .map_or_else(|| trimmed.to_owned(), |u| u.to_string())
 }
 
-/// Return `url` without any `#fragment` component.
-pub(super) fn strip_url_fragment(url: &str) -> &str {
-    url.split('#').next().unwrap_or(url)
-}
+pub(super) use crate::js::http_cache::strip_url_fragment;
 
-pub(super) fn has_document_hint(
-    hints: &[WireSubresourceHint],
-    base_url: &str,
-    src: &str,
-    resolved: &str,
-) -> bool {
-    let target = strip_url_fragment(resolved);
-    let src_no_frag = strip_url_fragment(src);
-    hints.iter().any(|h| {
-        h.kind == WireSubresourceKind::Document
-            && (strip_url_fragment(&h.raw_url) == src_no_frag
-                || strip_url_fragment(&resolve_url_against_base(base_url, &h.raw_url)) == target)
-    })
+fn attach_oopif_remote_child(
+    frame: &mut super::frame_state::FrameState,
+    headers: &[(String, String)],
+    matching_slots: &[(u32, u32, String, Option<String>)],
+    oopif_fid: u64,
+    effective_base_url: &str,
+) {
+    let oopif_origin = headers
+        .iter()
+        .find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("x-axp-oopif-origin")
+                .then(|| v.trim().to_owned())
+        })
+        .unwrap_or_else(|| normalized_origin(effective_base_url));
+    let oopif_slot = headers
+        .iter()
+        .find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("x-axp-oopif-slot")
+                .then(|| v.trim().parse::<u32>().ok())
+                .flatten()
+        })
+        .or_else(|| matching_slots.first().map(|s| s.0));
+    if let Some(iframe_slot) = oopif_slot {
+        let name = frame
+            .dom
+            .get(iframe_slot)
+            .and_then(|n| n.attr("name"))
+            .unwrap_or("")
+            .to_owned();
+        let parent_fid = frame.frame_tree.current_doc_frame_id();
+        frame.child_frames.remove(&iframe_slot);
+        frame.pending_iframes.remove(&iframe_slot);
+        frame.frame_tree.attach_remote_child_frame(
+            parent_fid,
+            oopif_fid,
+            iframe_slot,
+            &name,
+            effective_base_url,
+            &oopif_origin,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -984,5 +1079,133 @@ mod tests {
             }
             other => panic!("unexpected query result: {other:?}"),
         }
+    }
+
+    fn push_doc_subresource(
+        renderer: &mut CoreRenderer,
+        stream_id: u64,
+        frame_id: u64,
+        url: &str,
+        html: &str,
+        seed_json: Option<String>,
+    ) -> RendererToHost {
+        let mut headers = vec![
+            ("x-axp-kind".to_owned(), "document".to_owned()),
+            ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+            ("x-axp-url".to_owned(), url.to_owned()),
+            ("content-type".to_owned(), "text/html".to_owned()),
+        ];
+        if let Some(seed) = seed_json {
+            headers.push(("x-axp-child-storage".to_owned(), seed));
+        }
+        let _ = renderer.handle_command_sync(axp_browser_ipc::HostToRenderer::SubresourceHeaders {
+            stream_id,
+            status: 200,
+            headers,
+            total_len: Some(html.len() as u64),
+        });
+        renderer.handle_subresource_chunk(stream_id, 0, html.as_bytes().to_vec(), true)
+    }
+
+    #[test]
+    fn cross_origin_iframe_local_storage_is_double_keyed_and_emits_child_writes() {
+        let mut renderer = CoreRenderer::new();
+        let top_html = r#"<!doctype html><html><body>
+            <iframe src="https://child.example/frame.html"></iframe>
+        </body></html>"#;
+        let child_write_html = r#"<!doctype html><html><body>
+            <script>localStorage.setItem('cid', 'from-a');</script>
+        </body></html>"#;
+        let child_read_html = r#"<!doctype html><html><body>
+            <script>
+                parent.postMessage(String(localStorage.getItem('cid')), '*');
+            </script>
+        </body></html>"#;
+        let top_b_html = r#"<!doctype html><html><body>
+            <div id="msg">none</div>
+            <script>
+                window.addEventListener('message', function(e) {
+                    document.getElementById('msg').textContent = String(e.data);
+                });
+            </script>
+            <iframe src="https://child.example/frame.html"></iframe>
+        </body></html>"#;
+
+        let RendererToHost::Navigated { frame_id: f_a, .. } = renderer
+            .open_url(1, "https://top-a.example/", Some(top_html), Vec::new())
+            .expect("open top-a")
+        else {
+            panic!("expected Navigated");
+        };
+        let ack_a = push_doc_subresource(
+            &mut renderer,
+            1,
+            f_a,
+            "https://child.example/frame.html",
+            child_write_html,
+            None,
+        );
+        match ack_a {
+            RendererToHost::SubresourceAck {
+                child_storage_writes,
+                ..
+            } => assert_eq!(
+                child_storage_writes,
+                vec![(
+                    "https://child.example".to_owned(),
+                    "cid".to_owned(),
+                    Some("from-a".to_owned())
+                )]
+            ),
+            other => panic!("expected SubresourceAck, got {other:?}"),
+        }
+
+        let RendererToHost::Navigated { frame_id: f_b, .. } = renderer
+            .open_url(2, "https://top-b.example/", Some(top_b_html), Vec::new())
+            .expect("open top-b")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = push_doc_subresource(
+            &mut renderer,
+            2,
+            f_b,
+            "https://child.example/frame.html",
+            child_read_html,
+            None,
+        );
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(f_b, "#msg")
+            .expect("query #msg")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("null"));
+
+        let RendererToHost::Navigated { frame_id: f_b2, .. } = renderer
+            .open_url(3, "https://top-b.example/", Some(top_b_html), Vec::new())
+            .expect("open top-b reload")
+        else {
+            panic!("expected Navigated");
+        };
+        let seed_json =
+            serde_json::to_string(&vec![("cid", "seeded-from-disk")]).expect("serialize seed");
+        let _ = push_doc_subresource(
+            &mut renderer,
+            3,
+            f_b2,
+            "https://child.example/frame.html",
+            child_read_html,
+            Some(seed_json),
+        );
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(f_b2, "#msg")
+            .expect("query #msg reloaded")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("seeded-from-disk"));
     }
 }

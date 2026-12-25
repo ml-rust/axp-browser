@@ -10,7 +10,8 @@ use crate::js::ecmar_rt::{
     StatelessMethodFn, alloc_array, alloc_object, arg, arg_bool, arg_f64, arg_str, define_method,
     define_readonly_prop, define_stateless_accessor, define_stateless_method, get_prop,
     get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut, install_host_data_object,
-    js_null, js_num, js_str, js_undef, range_error, set_prop, set_vm_data, type_error,
+    js_null, js_num, js_str, js_undef, pin_internal_gc_root, range_error, set_prop, set_vm_data,
+    type_error,
 };
 use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
@@ -22,7 +23,6 @@ const MAX_LINE_DASH_SEGMENTS: usize = 256;
 const DEFAULT_CANVAS_WIDTH: u32 = 300;
 const DEFAULT_CANVAS_HEIGHT: u32 = 150;
 const IDENTITY_TRANSFORM: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-const CANVAS_CTX_CACHE_GLOBAL: &str = "__axp_canvas_ctx_cache__";
 
 struct CanvasCtxCacheRoot(Handle);
 
@@ -189,7 +189,7 @@ fn ensure_canvas_ctx_cache(vm: &mut Vm) -> EcmaResult<Handle> {
         return Ok(root.0);
     }
     let holder = install_host_data_object(vm, None, CanvasCtxCache::default())?;
-    vm.set_global(CANVAS_CTX_CACHE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, CanvasCtxCacheRoot(holder));
     Ok(holder)
 }

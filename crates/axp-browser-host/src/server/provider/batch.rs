@@ -102,7 +102,7 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
                     .await?;
                 state
                     .subsystems()
-                    .consume_agent_action(state.session_id())?;
+                    .consume_agent_action(state.active_session_id())?;
                 Ok(guard)
             }
         },
@@ -110,12 +110,7 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
     .await
     .map_err(map_host_err)?;
 
-    let mut invalidated = std::collections::HashSet::new();
-    for step in &steps {
-        if invalidated.insert(step.frame_id) {
-            invalidate_frame_cache(state, step.frame_id);
-        }
-    }
+    sync_batch_post_execution(state, &steps, &step_tabs, &result.steps).await;
 
     InProcessOutput::json(&json!({
         "batch_op_id": result.batch_op_id,
@@ -124,6 +119,40 @@ pub(crate) async fn handle_batch<A: EngineAdapter + 'static>(
         "stopped_early": result.stopped_early,
         "stop_reason": result.stop_reason,
     }))
+}
+
+async fn sync_batch_post_execution<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    steps: &[BatchStep],
+    step_tabs: &[u64],
+    receipts: &[axp_browser_proto::ActionReceipt],
+) {
+    let mut invalidated = std::collections::HashSet::new();
+    for (idx, step) in steps.iter().enumerate() {
+        if invalidated.insert(step.frame_id) {
+            invalidate_frame_cache(state, step.frame_id);
+        }
+        if let (Some(&tab_id), Some(receipt)) = (step_tabs.get(idx), receipts.get(idx))
+            && receipt.status == axp_browser_proto::ActionStatus::Verified
+            && let Ok(tab) = state.get_tab(tab_id).await
+        {
+            if let Ok(wm) = state.adapter().watermark(step.frame_id).await
+                && (wm.document_epoch != tab.document_epoch
+                    || wm.mutation_seq != tab.mutation_seq
+                    || wm.cursor != tab.cursor)
+            {
+                state
+                    .update_tab_watermark(
+                        tab_id,
+                        wm.document_epoch,
+                        wm.mutation_seq,
+                        Some(wm.cursor),
+                    )
+                    .await;
+            }
+            state.refresh_devtools_snapshot(tab_id, step.frame_id).await;
+        }
+    }
 }
 
 async fn resolve_batch_step<A: EngineAdapter + 'static>(
@@ -153,7 +182,7 @@ async fn resolve_batch_step<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_BATCH)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_BATCH)
         .map_err(map_host_err)?;
     check_expected_revision(top_params, tab.mutation_seq)?;
     check_expected_revision(item, tab.mutation_seq)?;

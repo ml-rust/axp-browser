@@ -11,8 +11,8 @@ pub(crate) use crate::js::dom_constructors::install_custom_elements_api;
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
     alloc_array, arg, arg_str, define_accessor, define_readonly_prop, define_stateless_accessor,
-    define_stateless_method, dom_exception, get_prop, install_host_data_object, js_bool, js_null,
-    js_num, js_str, js_undef, range_error, set_prop, type_error,
+    define_stateless_method, get_prop, install_host_data_object, js_bool, js_null, js_num, js_str,
+    js_undef, range_error, set_prop, throw_dom_exception, type_error,
 };
 use crate::js::element::{
     ElementHandle, dom_prototypes, element_append_child, make_element_object,
@@ -45,7 +45,7 @@ pub(crate) fn element_attach_shadow(
         }
     };
 
-    let root_handle = with_doc_dom(vm, host.doc_id, |state| {
+    let Some(root_handle) = with_doc_dom(vm, host.doc_id, |state| {
         state.dom.get_checked(host.slot, host.generation)?;
         let root_slot = state.dom.attach_shadow(host.slot, mode)?;
         let generation = state.dom.get(root_slot).map_or(0, |n| n.generation);
@@ -56,12 +56,13 @@ pub(crate) fn element_attach_shadow(
             doc_id: host.doc_id,
         })
     })?
-    .ok_or_else(|| {
-        dom_exception(
+    else {
+        return Err(throw_dom_exception(
+            vm,
             "NotSupportedError",
             "shadow root cannot be attached to this host",
-        )
-    })?;
+        ));
+    };
 
     Ok(JsValue::from_handle(make_shadow_root_object(
         root_handle,
@@ -289,8 +290,9 @@ fn shadow_replace_child(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     crate::js::dom_extras::element_remove_child(vm, this, &[old_child])
 }
 
-fn shadow_clone_node(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Err(dom_exception(
+fn shadow_clone_node(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Err(throw_dom_exception(
+        vm,
         "NotSupportedError",
         "ShadowRoot nodes cannot be cloned",
     ))
@@ -465,7 +467,7 @@ fn shadow_query_selector(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
-        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+        .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))?;
     let found = with_doc_dom(vm, handle.doc_id, |state| {
         find_in_subtree(
             &state.dom,
@@ -489,7 +491,7 @@ fn shadow_query_selector_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&selector, max_bytes, "selector")?;
     let list = parse_selector_list_strict(&selector)
-        .map_err(|()| dom_exception("SyntaxError", "invalid selector"))?;
+        .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))?;
     let handles = with_doc_dom(vm, handle.doc_id, |state| {
         find_in_subtree(
             &state.dom,

@@ -10,8 +10,8 @@ use crate::js::dom_bridge::{
 };
 use crate::js::ecmar_rt::{
     alloc_object, arg_f64, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, get_this_data, install_host_data_object, js_null, js_num, js_str, js_undef,
-    set_prop, type_error,
+    get_this_data, install_host_data_object, js_null, js_num, js_str, js_undef, set_prop,
+    throw_dom_exception, type_error,
 };
 
 const MAX_STORAGE_KEYS: usize = 256;
@@ -57,7 +57,14 @@ fn build_storage_object(vm: &mut Vm, kind: StorageKind) -> EcmaResult<Handle> {
     Ok(obj)
 }
 
-fn read_storage_kind(vm: &Vm, this: JsValue) -> EcmaResult<StorageKind> {
+fn read_storage_kind(vm: &mut Vm, this: JsValue) -> EcmaResult<StorageKind> {
+    if with_bridge(vm, |state| state.active_doc_is_opaque())? {
+        return Err(throw_dom_exception(
+            vm,
+            "SecurityError",
+            "Access to storage is denied for an opaque-origin document.",
+        ));
+    }
     get_this_data::<StorageKind>(vm, this)
         .cloned()
         .ok_or_else(|| type_error("invalid Storage receiver"))
@@ -67,9 +74,10 @@ fn storage_map_mut<'a>(
     state: &'a mut DomBridgeState,
     kind: &StorageKind,
 ) -> &'a mut HashMap<String, String> {
+    let origin = state.active_document_origin();
     match kind {
-        StorageKind::Local => &mut state.local_storage,
-        StorageKind::Session => &mut state.session_storage,
+        StorageKind::Local => state.local_storage_by_origin.entry(origin).or_default(),
+        StorageKind::Session => state.session_storage_by_origin.entry(origin).or_default(),
     }
 }
 
@@ -85,10 +93,9 @@ fn storage_get_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn current_document_url(state: &DomBridgeState) -> String {
     state
-        .last_url
-        .clone()
-        .or_else(|| state.base_url.clone())
+        .document_base_url_for(state.active_doc)
         .unwrap_or_default()
+        .to_owned()
 }
 
 fn dispatch_storage_event(
@@ -143,7 +150,8 @@ fn storage_set_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         Some((true, old, url))
     })?;
     let Some((changed, old, url)) = outcome else {
-        return Err(dom_exception(
+        return Err(throw_dom_exception(
+            vm,
             "QuotaExceededError",
             "storage key limit exceeded",
         ));
@@ -214,7 +222,6 @@ fn storage_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use crate::dom::parse_html_chunked;
     use crate::js::{JsLimits, eval_script_on_dom_with_fetch};
@@ -244,7 +251,7 @@ mod tests {
             script,
             Some("https://example.test/"),
             JsLimits::default(),
-            &HashMap::new(),
+            &crate::js::FetchCacheMap::default(),
             None,
         );
         assert!(err.is_none(), "unexpected script error: {err:?}");

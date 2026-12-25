@@ -728,7 +728,7 @@ fn cookies_key_by_tuple_filter_header_and_strip_default_ports() -> Result<(), Ne
     );
     assert_eq!(
         https_app.as_deref(),
-        Some("sid=root; sid=app-v2; sec=only-https")
+        Some("sid=app-v2; sec=only-https; sid=root")
     );
 
     let http_app = jar.cookie_header(
@@ -738,7 +738,7 @@ fn cookies_key_by_tuple_filter_header_and_strip_default_ports() -> Result<(), Ne
         "/app/x",
         false,
     );
-    assert_eq!(http_app.as_deref(), Some("sid=root; sid=app-v2"));
+    assert_eq!(http_app.as_deref(), Some("sid=app-v2; sid=root"));
 
     let prefix_miss = jar.cookie_header(
         "p1",
@@ -1203,7 +1203,7 @@ async fn network_client_stores_set_cookie_and_respects_cors_denial()
                 .await
                 .unwrap_or_default();
             let resp = if head.starts_with("GET /login ") {
-                "HTTP/1.1 200 OK\r\nset-cookie: sid=live123; Path=/; HttpOnly\r\nset-cookie: =malformed\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                "HTTP/1.1 200 OK\r\nset-cookie: sid=live123; Path=/; HttpOnly\r\nset-cookie: =\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
             } else if head.starts_with("GET /cors-denied ") {
                 "HTTP/1.1 200 OK\r\nset-cookie: leaked=nope; Path=/\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
             } else {

@@ -1,17 +1,17 @@
 //! Tab record, snapshot, dispatch-tracking, and state-notification helpers for
 //! [`BrowserServerState`].
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
 
-use axp_browser_proto::DevToolsSnapshot;
-use axp_browser_store::StoredTabRecord;
+use axp_browser_proto::{DevToolsSnapshot, DiscardBlockers, TabLifecycleState};
+use axp_browser_store::{BrowserStore, StoredTabRecord};
 use axp_core::HostStateStore;
-use std::sync::Mutex as StdMutex;
 use tokio::sync::Mutex;
 
 use crate::adapter::EngineAdapter;
-use crate::commands::{ClosedTabEntry, MAX_CLOSED_TABS, PresentationMode};
-use crate::control::{InFlightGuard, InFlightOp};
+use crate::commands::{ClosedTabEntry, DEFAULT_WINDOW_ID, MAX_CLOSED_TABS, PresentationMode};
+use crate::control::{ControlArbiter, InFlightGuard, InFlightOp, TabInFlightTracker};
 use crate::crash_store::CrashStore;
 use crate::downloads::DownloadManager;
 use crate::error::HostError;
@@ -19,6 +19,77 @@ use crate::geolocation::PermissionPromptCoordinator;
 use crate::permissions::SitePermissionBroker;
 use crate::server::state::{BrowserServerState, TabRecord};
 use crate::server::tab_snapshot::TabSnapshot;
+
+/// Generate a fresh random [`axp_browser_proto::SessionKey`], zeroizing the temporary buffer.
+pub(super) fn generate_session_key() -> Result<axp_browser_proto::SessionKey, HostError> {
+    use zeroize::Zeroize;
+    let mut key_bytes = [0u8; 32];
+    if let Err(err) = getrandom::fill(&mut key_bytes) {
+        key_bytes.zeroize();
+        return Err(HostError::Entropy(err.to_string()));
+    }
+    let session_key = axp_browser_proto::SessionKey::from_bytes(key_bytes);
+    key_bytes.zeroize();
+    Ok(session_key)
+}
+
+/// Hydrated tab collections loaded from a durable [`BrowserStore`] on startup.
+pub(super) struct HydratedTabs {
+    pub(super) tabs: HashMap<u64, TabRecord>,
+    pub(super) snapshots: HashMap<u64, TabSnapshot>,
+    pub(super) active_tab_by_window: HashMap<u64, u64>,
+    pub(super) next_tab_id: u64,
+}
+
+/// Hydrate open tab records and derived indexes from `store`, if configured.
+pub(super) fn hydrate_durable_tabs(store: Option<&BrowserStore>, initial_rev: u64) -> HydratedTabs {
+    let mut tabs = HashMap::new();
+    let mut snapshots = HashMap::new();
+    let mut active_tab_by_window = HashMap::new();
+    let mut min_tab_id: Option<u64> = None;
+    let mut max_tab_id: u64 = 0;
+    let snap_rev = initial_rev.max(1);
+
+    if let Some(store) = store {
+        for stored in store.list_tabs().unwrap_or_default() {
+            let tab_id = stored.tab_id;
+            let record = TabRecord {
+                tab_id,
+                window_id: DEFAULT_WINDOW_ID,
+                profile_id: stored.profile_id,
+                root_frame_id: tab_id,
+                origin_id: 0,
+                document_epoch: 1,
+                url: stored.url,
+                mutation_seq: stored.mutation_seq,
+                cursor: 0,
+                viewport_rev: 0,
+                arbiter: ControlArbiter::default(),
+                in_flight: Arc::new(StdMutex::new(TabInFlightTracker::default())),
+                surface_token: None,
+                lifecycle_state: TabLifecycleState::Active,
+                discard_blockers: DiscardBlockers::default(),
+                pinned: false,
+                muted: false,
+            };
+            snapshots.insert(tab_id, TabSnapshot::from_record(&record, snap_rev));
+            tabs.insert(tab_id, record);
+            min_tab_id = Some(min_tab_id.map_or(tab_id, |m| m.min(tab_id)));
+            max_tab_id = max_tab_id.max(tab_id);
+        }
+    }
+
+    if let Some(active_id) = min_tab_id {
+        active_tab_by_window.insert(DEFAULT_WINDOW_ID, active_id);
+    }
+
+    HydratedTabs {
+        tabs,
+        snapshots,
+        active_tab_by_window,
+        next_tab_id: max_tab_id.saturating_add(1).max(1),
+    }
+}
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     /// Insert or update a tab record and emit `summary` and `rev` notifications.
@@ -46,6 +117,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         if let Ok(mut snaps) = self.snapshots.lock() {
             snaps.insert(tab_id, snapshot);
         }
+        let _ = self.with_ui_state(|ui| {
+            ui.bump_view_epoch();
+        });
         self.notify_tab_changed(tab_id, revision);
     }
 
@@ -54,6 +128,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         if let Ok(mut active) = self.active_tab_by_window.lock() {
             active.insert(window_id, tab_id);
         }
+        let _ = self.with_ui_state(|ui| {
+            ui.bump_view_epoch();
+        });
         let revision = self.next_rev();
         self.notify_tab_changed(tab_id, revision);
         self.notify_state_changed(super::state_provider::UI_URI, revision);
@@ -184,6 +261,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         if let Ok(mut snaps) = self.snapshots.lock() {
             snaps.remove(&tab_id);
         }
+        let _ = self.with_ui_state(|ui| {
+            ui.bump_view_epoch();
+        });
         if let Ok(mut history) = self.tab_history.lock() {
             history.remove_tab(tab_id);
         }
@@ -212,13 +292,41 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         true
     }
 
-    /// Emit a state-change SSE notification for `uri` on the attached `HostStateStore`.
+    /// Emit a state-change SSE notification for `uri` on the attached `HostStateStore`
+    /// and publish a non-blocking [`axp_browser_proto::HostEvent::StateChanged`] sideband event.
     pub(crate) fn notify_state_changed(&self, uri: &str, revision: u64) {
         self.domain_revs.record(uri, revision);
         self.persistent_store().record_revision(revision);
         if let Some(store) = self.clone_state_store() {
             store.notify_changed(uri.to_owned(), "application/json", revision);
         }
+        if let Some(tx) = &self.host_event_tx {
+            let _ = tx.try_send(axp_browser_proto::HostEvent::StateChanged {
+                uri: uri.to_owned(),
+                revision,
+            });
+        }
+    }
+
+    /// Return a lock-friendly snapshot of open tabs as `(tab_id, title, url)` tuples
+    /// alongside the authoritative active tab ID for the primary window.
+    #[must_use]
+    pub fn desktop_tabs_snapshot(&self) -> (Vec<(u64, String, String)>, Option<u64>) {
+        let tabs = self
+            .list_snapshots()
+            .into_iter()
+            .map(|snap| (snap.tab_id, snap.url.clone(), snap.url))
+            .collect();
+        let active_tab_id = self.active_tab_id(DEFAULT_WINDOW_ID);
+        (tabs, active_tab_id)
+    }
+
+    /// Subscribe to live host state-change events emitted via `Self::notify_state_changed`.
+    #[must_use]
+    pub fn subscribe_state_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::server::domain_revs::HostStateEvent> {
+        self.domain_revs.subscribe()
     }
 
     /// Return a sorted list of snapshots for all currently open tabs.

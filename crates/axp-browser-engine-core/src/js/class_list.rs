@@ -7,14 +7,12 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, StatelessMethodFn, WrapperCacheKey,
     alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_method, dom_exception,
-    get_vm_data, install_host_data_object, js_bool, js_undef, range_error, set_prop, set_vm_data,
+    get_vm_data, install_host_data_object, js_bool, js_undef, pin_internal_gc_root, range_error,
+    set_prop, set_vm_data,
 };
 use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
 use crate::js::observer::record_attribute_mutation;
-
-const DOM_TOKEN_LIST_PROTO_GLOBAL: &str = "__axp_proto_dom_token_list";
-const CLASS_LIST_CACHE_GLOBAL: &str = "__axp_class_list_cache";
 
 #[derive(Clone, Copy)]
 struct DomTokenListProto(Handle);
@@ -28,7 +26,7 @@ fn ensure_class_list_cache(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(EcmarWrapperCache::new()))?;
-    vm.set_global(CLASS_LIST_CACHE_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, ClassListCacheRoot(holder));
     Ok(holder)
 }
@@ -69,7 +67,7 @@ fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         return Ok(proto.0);
     }
     let proto = alloc_object_with_proto(vm, vm.object_proto())?;
-    vm.set_global(DOM_TOKEN_LIST_PROTO_GLOBAL, JsValue::from_handle(proto));
+    pin_internal_gc_root(vm, proto);
     set_vm_data(vm, DomTokenListProto(proto));
     let methods: &[(&str, StatelessMethodFn)] = &[
         ("add", class_list_add),

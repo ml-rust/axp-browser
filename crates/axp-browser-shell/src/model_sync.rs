@@ -7,7 +7,6 @@ use axp_browser_proto::{
 };
 
 use crate::ai_drawer::AiDrawerState;
-use crate::chrome_permissions::PermissionQueue;
 use crate::context_menu::ContextMenuState;
 use crate::devtools::DevToolsState;
 use crate::internal_pages::SyncSettingsUiState;
@@ -16,6 +15,8 @@ use crate::model::{
     SidebarMode, SplitNode, TabItem, ThemeMode, Workspace,
 };
 use crate::palette::CommandPalette;
+use crate::route_nav::RouteNavState;
+use crate::shell::permissions::PermissionQueue;
 use crate::tokens::{ProfileSwitcherState, derive_initials, derive_tint_rgb};
 
 impl ShellState {
@@ -81,6 +82,12 @@ impl ShellState {
             ai_drawer: AiDrawerState::new(),
             sync_ui: SyncSettingsUiState::default(),
             context_menu: ContextMenuState::default(),
+            popovers: crate::popovers::PopoverStack::new(),
+            modal_dialog: crate::dialogs::ModalDialogState::new(),
+            toasts: crate::exceptions::ToastQueue::new(),
+            onboarding: crate::internal_pages::OnboardingState::default(),
+            agent_sessions: crate::agent_sessions::AgentSessionController::new(),
+            devtools_workspace: crate::devtools_suite::DevToolsWorkspace::new(),
             permissions: PermissionQueue::new(),
             autoplay_blocked: None,
             stored_permissions: Vec::new(),
@@ -88,6 +95,10 @@ impl ShellState {
             report_site_category: BrokenSiteCategory::Layout,
             report_site_url: None,
             update_ready: None,
+            route_nav: RouteNavState::default(),
+            last_copied_url: None,
+            internal_page_scroll_y: 0,
+            wheel_pixel_accum: 0.0,
             host_backed: true,
             pending_control_commands: Vec::new(),
         };
@@ -155,8 +166,15 @@ impl ShellState {
                 .and_then(|id| ws.tabs.iter().find(|t| t.tab_id == id))
                 .map(|t| t.url.clone())
         };
+        if let Some(next_url) = &synced_url
+            && self.omnibox.text != *next_url
+        {
+            self.internal_page_scroll_y = 0;
+        }
         if !self.omnibox.focused {
-            self.omnibox.text = synced_url.unwrap_or_default();
+            let next = synced_url.unwrap_or_default();
+            self.omnibox.input.set_text(next.clone());
+            self.omnibox.text = next;
         }
     }
 

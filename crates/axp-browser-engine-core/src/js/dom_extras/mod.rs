@@ -6,7 +6,9 @@
 mod attributes;
 mod computed_style;
 mod element;
+mod inline_script;
 mod media_query;
+mod node_editable;
 mod node_ops;
 mod style;
 mod traversal;
@@ -14,7 +16,12 @@ mod window;
 
 pub(crate) use computed_style::invalidate_computed_style_cache;
 pub(crate) use element::{attach_extra_element_apis, element_append, element_remove_child};
-pub(crate) use media_query::{current_media_env, evict_doc_media_queries};
+pub(crate) use inline_script::{
+    evict_doc_inline_scripts, maybe_exec_inline_script, notify_slotchange,
+};
+pub(crate) use media_query::{
+    current_media_env, evict_doc_media_queries, sync_active_viewport_globals,
+};
 #[cfg(test)]
 pub(crate) use media_query::{notify_media_query_changes, set_viewport_media};
 pub(crate) use node_ops::{
@@ -28,6 +35,6 @@ pub(crate) use traversal::{el_get_child_nodes, el_replace_child, evict_doc_datas
 pub(crate) use window::{
     document_close, document_create_element_ns, document_element_from_point,
     document_get_document_element, document_get_title, document_open, document_set_title,
-    document_write, document_writeln, format_console_arg, install_console_extras,
-    install_window_extras, is_valid_xml_name, node_has_child_nodes,
+    document_write, document_writeln, install_console_extras, install_window_extras,
+    is_valid_xml_name, node_has_child_nodes,
 };

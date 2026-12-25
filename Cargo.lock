@@ -290,6 +290,7 @@ dependencies = [
 name = "axp-browser-bin"
 version = "0.1.0"
 dependencies = [
+ "axp-browser-compositor",
  "axp-browser-engine-core",
  "axp-browser-host",
  "axp-browser-ipc",
@@ -300,6 +301,7 @@ dependencies = [
  "axp-browser-proto",
  "axp-browser-sandbox",
  "axp-browser-shell",
+ "axp-browser-ui",
  "clap",
  "image",
  "serde",
@@ -334,8 +336,10 @@ version = "0.1.0"
 dependencies = [
  "axp-browser-ipc",
  "axp-browser-proto",
+ "brotli",
  "cssparser",
  "ecmar",
+ "flate2",
  "getrandom 0.3.4",
  "html5ever",
  "image",
@@ -1629,7 +1633,7 @@ dependencies = [
 [[package]]
 name = "ecmar"
 version = "0.1.0"
-source = "git+https://github.com/ml-rust/ecmar.git?rev=105db16#105db1623feaf63ae0fc7f690173738e5d80858d"
+source = "git+https://github.com/ml-rust/ecmar.git?rev=06c8a3c#06c8a3c8a2e78ae9157372a1eb7723a3a1fa65ed"
 dependencies = [
  "cranelift-codegen 0.137.5",
  "cranelift-frontend 0.137.5",

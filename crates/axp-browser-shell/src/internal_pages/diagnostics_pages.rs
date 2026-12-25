@@ -4,11 +4,11 @@ use axp_browser_proto::{
     BrokenSiteCategory, BrokenSiteReport, CrashKind, CrashReport, ShieldMode, sanitize_report_url,
 };
 
-use crate::chrome::PixelRect;
-use crate::chrome_font::GLYPH_H;
-use crate::chrome_paint::ChromePalette;
-use crate::chrome_vector::VectorPainter;
 use crate::model::ShellState;
+use crate::shell::font_bitmap::GLYPH_H;
+use crate::shell::layout::PixelRect;
+use crate::shell::paint::ShellPalette;
+use crate::shell::vector::VectorPainter;
 
 use super::actions::InternalHitTarget;
 use super::managers::{draw_empty_card, page_header};
@@ -32,7 +32,7 @@ pub(super) fn build_crashes_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let (x, mut y, w) = page_header(
@@ -87,14 +87,7 @@ pub(super) fn build_crashes_scene(
         height: 28,
     };
     paint_option_card(painter.as_deref_mut(), clear_rect, false, palette, accent);
-    scene.text(
-        clear_rect.x.saturating_add(12),
-        clear_rect.y.saturating_add(8),
-        clear_rect.width.saturating_sub(24),
-        1,
-        palette.text,
-        "Clear All",
-    );
+    scene.text_centered(clear_rect, 1, palette.text, "Clear All");
     scene.hit(clear_rect, InternalHitTarget::ClearCrashReports);
     y = y.saturating_add(48);
 
@@ -122,7 +115,7 @@ fn draw_crash_row(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     row_rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     idx: usize,
     report: &CrashReport,
@@ -167,14 +160,7 @@ fn draw_crash_row(
         height: 26,
     };
     paint_option_card(painter, delete_rect, false, palette, accent);
-    scene.text(
-        delete_rect.x.saturating_add(12),
-        delete_rect.y.saturating_add(7),
-        delete_rect.width.saturating_sub(24),
-        1,
-        palette.text,
-        "Delete",
-    );
+    scene.text_centered(delete_rect, 1, palette.text, "Delete");
     scene.hit(delete_rect, InternalHitTarget::DeleteCrashReport(idx));
 }
 
@@ -194,7 +180,7 @@ pub(super) fn build_report_site_scene(
     scene: &mut PageScene,
     state: &ShellState,
     rect: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let (x, mut y, w) = page_header(
@@ -283,7 +269,7 @@ fn draw_preview_card(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     card: PixelRect,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
     preview: &BrokenSiteReport,
     shield_mode: ShieldMode,
@@ -339,7 +325,7 @@ fn draw_category_grid(
     x: u32,
     y: u32,
     w: u32,
-    palette: &ChromePalette,
+    palette: &ShellPalette,
     accent: [u8; 4],
 ) -> u32 {
     let cols = 3u32;

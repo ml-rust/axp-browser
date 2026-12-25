@@ -9,12 +9,12 @@ use crate::css::{ColorScheme, MediaEnv};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
     get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null,
-    js_str, js_undef, set_prop, set_vm_data,
+    js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 pub(super) const DEFAULT_VIEWPORT_WIDTH: f64 = 1280.0;
 pub(super) const DEFAULT_VIEWPORT_HEIGHT: f64 = 720.0;
-const MQL_ROOTS_GLOBAL: &str = "__axp_mql_roots";
 const MAX_MQL_ENTRIES: usize = 256;
 const MAX_MQL_LISTENERS: usize = 64;
 
@@ -98,7 +98,7 @@ fn ensure_mql_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(MqlGcRoots::default()))?;
-    vm.set_global(MQL_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<MediaQueryStore>(vm) {
         store.gc_root = Some(holder);
     }
@@ -166,13 +166,50 @@ pub(crate) fn evict_doc_media_queries(vm: &mut Vm, doc_id: u32) {
     }
 }
 
+/// Return the active document's viewport `(width, height)` in CSS pixels.
+#[must_use]
+pub(crate) fn active_viewport_size(vm: &Vm) -> (f64, f64) {
+    let from_tree = crate::js::dom_bridge::with_bridge(vm, |state| {
+        let fid = state
+            .frame_tree
+            .frame_id_for_doc(state.active_doc)
+            .unwrap_or_else(|| state.frame_tree.root_frame_id());
+        state.frame_tree.node(fid).map(|n| n.viewport_size)
+    })
+    .ok()
+    .flatten();
+    if let Some((w, h)) = from_tree
+        && w > 0
+        && h > 0
+    {
+        return (f64::from(w), f64::from(h));
+    }
+    let store = get_vm_data::<MediaQueryStore>(vm);
+    let w = store.map_or(DEFAULT_VIEWPORT_WIDTH, |s| s.viewport_width);
+    let h = store.map_or(DEFAULT_VIEWPORT_HEIGHT, |s| s.viewport_height);
+    (w, h)
+}
+
+/// Synchronize bare global `innerWidth`, `innerHeight`, `outerWidth`, and `outerHeight`
+/// with the active document's viewport size.
+pub(crate) fn sync_active_viewport_globals(vm: &mut Vm) {
+    let (w, h) = active_viewport_size(vm);
+    let wv = crate::js::ecmar_rt::js_num(w);
+    let hv = crate::js::ecmar_rt::js_num(h);
+    vm.set_global("innerWidth", wv);
+    vm.set_global("innerHeight", hv);
+    vm.set_global("outerWidth", wv);
+    vm.set_global("outerHeight", hv);
+}
+
 /// Return the current viewport and color-scheme [`MediaEnv`] for `vm`.
 #[must_use]
 pub(crate) fn current_media_env(vm: &Vm) -> MediaEnv {
+    let (w, h) = active_viewport_size(vm);
     let store = get_vm_data::<MediaQueryStore>(vm);
     MediaEnv {
-        viewport_width: store.map_or(DEFAULT_VIEWPORT_WIDTH as f32, |s| s.viewport_width as f32),
-        viewport_height: store.map_or(DEFAULT_VIEWPORT_HEIGHT as f32, |s| s.viewport_height as f32),
+        viewport_width: w as f32,
+        viewport_height: h as f32,
         color_scheme: store.map_or(ColorScheme::Light, |s| s.color_scheme),
     }
 }
@@ -201,10 +238,27 @@ pub(crate) fn set_viewport_media(
         store.viewport_height = h;
         store.color_scheme = color_scheme;
     }
+    let _ = crate::js::dom_bridge::with_bridge(vm, |state| {
+        let fid = state
+            .frame_tree
+            .frame_id_for_doc(state.active_doc)
+            .unwrap_or_else(|| state.frame_tree.root_frame_id());
+        state
+            .frame_tree
+            .set_viewport_size(fid, (w.round() as u32, h.round() as u32));
+    });
+    sync_active_viewport_globals(vm);
     notify_media_query_changes(vm)
 }
 
-type MediaQueryChange = (u64, String, bool, Vec<JsValue>, Option<JsValue>);
+type MediaQueryChange = (
+    u64,
+    Option<u32>,
+    String,
+    bool,
+    Vec<JsValue>,
+    Option<JsValue>,
+);
 
 /// Re-evaluate all registered `MediaQueryList` objects and dispatch `change` events on flips.
 pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
@@ -222,6 +276,7 @@ pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
                 entry.matches = now;
                 changed.push((
                     entry.id,
+                    entry.doc_id,
                     entry.media.clone(),
                     now,
                     entry.listeners.clone(),
@@ -235,10 +290,10 @@ pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
         && let Some(roots) = vm.host_data::<MqlGcRoots>(root_handle)
     {
         for item in &mut changed {
-            item.4 = roots.objects.get(&item.0).copied();
+            item.5 = roots.objects.get(&item.0).copied();
         }
     }
-    for (_id, media, matches, listeners, mql_opt) in changed {
+    for (_id, doc_id, media, matches, listeners, mql_opt) in changed {
         let ev = alloc_object(vm)?;
         let type_val = js_str(vm, "change")?;
         let media_val = js_str(vm, &media)?;
@@ -253,12 +308,12 @@ pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
                 && let Ok(onchange) = get_prop(vm, mql_h, "onchange")
                 && is_callable(onchange)
             {
-                let _ = vm.call_value(onchange, this_val, &[JsValue::from_handle(ev)])?;
+                let _ = call_in_doc(vm, doc_id, onchange, this_val, &[JsValue::from_handle(ev)])?;
             }
         }
         for cb in listeners {
             if is_callable(cb) {
-                let _ = vm.call_value(cb, this_val, &[JsValue::from_handle(ev)])?;
+                let _ = call_in_doc(vm, doc_id, cb, this_val, &[JsValue::from_handle(ev)])?;
             }
         }
     }
@@ -365,9 +420,7 @@ pub(super) fn window_match_media(
         env.color_scheme,
     );
     let root = ensure_mql_gc_root(vm)?;
-    let active_doc = crate::js::dom_bridge::with_bridge(vm, |s| s.active_doc)
-        .ok()
-        .flatten();
+    let active_doc = active_doc_id(vm);
     let id = match get_vm_data_mut::<MediaQueryStore>(vm) {
         Some(store) => {
             let id = store.next_id;

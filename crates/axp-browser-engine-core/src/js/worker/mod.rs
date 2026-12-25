@@ -3,4 +3,4 @@
 mod host;
 mod runtime;
 
-pub(crate) use host::install_worker_api;
+pub(crate) use host::{install_worker_api, resolve_pending_worker_fetches};

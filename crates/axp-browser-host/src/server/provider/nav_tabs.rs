@@ -25,7 +25,7 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_NAVIGATE)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_NAVIGATE)
         .map_err(map_host_err)?;
     check_expected_revision(params, tab.mutation_seq)?;
 
@@ -49,7 +49,7 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
         }
     };
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run,
@@ -89,6 +89,7 @@ pub(crate) async fn handle_navigate<A: EngineAdapter + 'static>(
         "history_len": outcome.history.len,
         "can_go_back": outcome.history.can_go_back,
         "can_go_forward": outcome.history.can_go_forward,
+        "control_generation": tab.arbiter.control_generation(),
         "undo_token": undo_token,
     }))
 }
@@ -112,7 +113,11 @@ async fn handle_tabs_list<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), state.default_profile_id(), BROWSER_TABS)
+        .check_agent_capability(
+            state.active_session_id(),
+            state.default_profile_id(),
+            BROWSER_TABS,
+        )
         .map_err(map_host_err)?;
 
     let snapshots = state.list_snapshots();
@@ -156,7 +161,7 @@ async fn handle_tabs_switch<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_TABS)
         .map_err(map_host_err)?;
     check_expected_revision(params, tab.mutation_seq)?;
     if dry_run {
@@ -168,7 +173,7 @@ async fn handle_tabs_switch<A: EngineAdapter + 'static>(
         }));
     }
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run: false,
@@ -194,7 +199,7 @@ async fn handle_tabs_new<A: EngineAdapter + 'static>(
     let requested_profile = optional_str(params, "profile_id")?;
     let dry_run = optional_bool(params, "dry_run")?.unwrap_or(false);
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = ExecOptions {
         dry_run,
@@ -254,10 +259,10 @@ async fn handle_tabs_duplicate<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_TABS)
         .map_err(map_host_err)?;
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = tabs_exec_opts(params)?;
     let result = state
@@ -274,10 +279,14 @@ async fn handle_tabs_reopen<A: EngineAdapter + 'static>(
 ) -> Result<InProcessOutput, AxpError> {
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), state.default_profile_id(), BROWSER_TABS)
+        .check_agent_capability(
+            state.active_session_id(),
+            state.default_profile_id(),
+            BROWSER_TABS,
+        )
         .map_err(map_host_err)?;
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = tabs_exec_opts(params)?;
     let result = state
@@ -298,10 +307,10 @@ async fn handle_tabs_flag<A: EngineAdapter + 'static>(
     let tab = state.get_tab(tab_id).await.map_err(map_host_err)?;
     state
         .subsystems()
-        .check_agent_capability(state.session_id(), &tab.profile_id, BROWSER_TABS)
+        .check_agent_capability(state.active_session_id(), &tab.profile_id, BROWSER_TABS)
         .map_err(map_host_err)?;
     let actor = ActorContext::Agent {
-        session_id: state.session_id(),
+        session_id: state.active_session_id(),
     };
     let opts = tabs_exec_opts(params)?;
     let result = match (pinned, muted) {
@@ -338,8 +347,63 @@ pub(super) async fn handle_tabs<A: EngineAdapter + 'static>(
         "unpin" => handle_tabs_flag(state, params, Some(false), None).await,
         "mute" => handle_tabs_flag(state, params, None, Some(true)).await,
         "unmute" => handle_tabs_flag(state, params, None, Some(false)).await,
+        "close_extra" => handle_tabs_close_extra(state, params).await,
         other => Err(invalid_params(format!(
-            "unsupported tabs action `{other}`; expected list, switch, new, duplicate, reopen, pin, unpin, mute, or unmute"
+            "unsupported tabs action `{other}`; expected list, switch, new, duplicate, reopen, pin, unpin, mute, unmute, or close_extra"
         ))),
     }
+}
+
+async fn handle_tabs_close_extra<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    params: &Value,
+) -> Result<InProcessOutput, AxpError> {
+    state
+        .subsystems()
+        .check_agent_capability(
+            state.active_session_id(),
+            state.default_profile_id(),
+            BROWSER_TABS,
+        )
+        .map_err(map_host_err)?;
+    let actor = ActorContext::Agent {
+        session_id: state.active_session_id(),
+    };
+    let opts = tabs_exec_opts(params)?;
+    let keep_count = params
+        .get("keep_count")
+        .and_then(Value::as_u64)
+        .map_or(1usize, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let mut snapshots = state.list_snapshots();
+    snapshots.sort_by_key(|s| s.tab_id);
+    let primary_id = if keep_count > 0 {
+        snapshots.first().map(|s| s.tab_id)
+    } else {
+        None
+    };
+    let mut closed_ids = Vec::new();
+    for snap in snapshots.into_iter().skip(keep_count) {
+        if !opts.dry_run {
+            state
+                .commands()
+                .close_tab(&actor, snap.tab_id, &opts)
+                .await
+                .map_err(map_host_err)?;
+        }
+        closed_ids.push(snap.tab_id);
+    }
+    if let Some(keep_id) = primary_id
+        && !opts.dry_run
+    {
+        let _ = state
+            .commands()
+            .activate_tab(&actor, 1, keep_id, &opts)
+            .await;
+    }
+    InProcessOutput::json(&json!({
+        "kept_tab_id": primary_id,
+        "closed_tab_ids": closed_ids,
+        "closed_count": closed_ids.len(),
+        "dry_run": opts.dry_run,
+    }))
 }

@@ -20,9 +20,14 @@ mod geolocation;
 mod har;
 mod lifecycle;
 mod link_router;
+mod live_loop;
 #[cfg(unix)]
 mod multi_process_adapter;
 mod oopif;
+mod oopif_bridge;
+mod oopif_bridge_commit;
+mod oopif_bridge_routing;
+mod oopif_bridge_security;
 mod os_keyring;
 mod permissions;
 mod process_pool;
@@ -49,8 +54,8 @@ mod webauthn;
 
 pub use activation::{TRANSIENT_ACTIVATION_WINDOW, UserActivationState};
 pub use adapter::{
-    ActRequest, ActionResult, CaptureResult, EngineAdapter, InProcessTestAdapter, InputResult,
-    NavigatedState, SettledState, WatermarkState,
+    ActRequest, ActionResult, CaptureResult, EngineAdapter, FrameTickResult, InProcessTestAdapter,
+    InputResult, NavigatedState, SettledState, WatermarkState,
 };
 pub use axp_browser_store::{BrowserStore, StoredTabRecord, UndoEntry};
 pub use backend_router::{
@@ -116,9 +121,21 @@ pub use link_router::{
     HostPattern, LinkRouteRule, LinkRouter, RouteDecision, RouteSource,
     apply_cross_profile_isolation,
 };
+pub use live_loop::{
+    BACKGROUND_TAB_INTERVAL_MS, FOREGROUND_RAF_INTERVAL_MS, HistoryNavKind, LiveBgEvent,
+    LiveTabScheduler, TabFrameUpdate, spawn_headless_live_loop,
+};
 #[cfg(unix)]
 pub use multi_process_adapter::MultiProcessEngine;
 pub use oopif::{OpenerEdge, OpenerOp, OpenerRegistry};
+pub use oopif_bridge::{
+    CRASHED_SITE_ERROR_HTML, CrashedOopifSlot, OopifFrameBinding, OopifProcessPoolBridge,
+    OopifRouteDecision, classify_child_frame_site,
+};
+pub use oopif_bridge_security::{
+    MAX_CROSS_PROCESS_PAYLOAD_BYTES, MAX_PORTS_PER_MESSAGE, MAX_PORTS_PER_PROCESS,
+    MAX_QUEUED_MESSAGES_PER_PROCESS,
+};
 pub use os_keyring::{FallbackVaultKeyring, KeyringBackend, KeyringManager, OsKeyringBackend};
 pub use permissions::{AgentGrantBroker, SitePermissionBroker, StoredPermission};
 pub use process_pool::{
@@ -139,7 +156,8 @@ pub use server::{
     build_browser_app_state_with_options, build_browser_provider, build_browser_runtime,
     build_browser_runtime_with_options, decode_hex_opaque_ref, detect_challenge_interstitial,
     detect_challenge_interstitial_multi, dispatch_browser_capability, encode_hex,
-    mint_surface_token, serve_browser_unix, serve_browser_unix_with_shutdown, validate_profile_id,
+    mint_surface_token, serve_browser_unix, serve_browser_unix_with_shutdown,
+    ui_sensitive_rects_to_present, validate_profile_id,
 };
 #[cfg(target_os = "linux")]
 pub use server::{

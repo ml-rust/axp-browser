@@ -9,14 +9,13 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::registry::html_element_ctor;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_bool, arg_str, define_accessor, define_readonly_prop, get_prop,
-    get_vm_data, get_vm_data_mut, js_bool, js_num, js_str, js_undef, range_error, set_prop,
-    type_error,
+    get_vm_data, get_vm_data_mut, js_bool, js_num, js_str, js_undef, pin_internal_gc_root,
+    range_error, set_prop, type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::events::{add_handle_listener, remove_handle_listener};
 use crate::js::iframe::{read_doc_id, record_child_listener, with_doc_dom};
-
-const LIFECYCLE_ROOTS_GLOBAL: &str = "__axp_lifecycle_roots";
+use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LifecycleTarget {
@@ -27,6 +26,7 @@ enum LifecycleTarget {
 #[derive(Clone)]
 struct LifecycleListenerEntry {
     id: u64,
+    doc_id: Option<u32>,
     target: LifecycleTarget,
     event_type: String,
     callback: JsValue,
@@ -67,7 +67,7 @@ fn ensure_lifecycle_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(LifecycleGcRoots::default()))?;
-    vm.set_global(LIFECYCLE_ROOTS_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     if let Some(store) = get_vm_data_mut::<LifecycleListenerStore>(vm) {
         store.gc_root = Some(holder);
     }
@@ -249,7 +249,72 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
         set_prop(vm, window, name, ctor_val)?;
         vm.set_global(name, ctor_val);
     }
+    let (img_ctor, img_proto) = vm.create_constructor(Box::new(image_ctor))?;
+    if let Some(&html_img_proto) = protos.get("HTMLImageElement")
+        && let Some(mut obj) = vm.heap.obj_mut(img_proto)
+    {
+        obj.set_proto(Some(html_img_proto));
+    } else if let Some(&html_el_proto) = protos.get("HTMLElement")
+        && let Some(mut obj) = vm.heap.obj_mut(img_proto)
+    {
+        obj.set_proto(Some(html_el_proto));
+    }
+    let img_ctor_val = JsValue::from_handle(img_ctor);
+    crate::js::ecmar_rt::set_vm_data(vm, ImageProto(img_proto));
+    set_prop(vm, window, "Image", img_ctor_val)?;
+    vm.set_global("Image", img_ctor_val);
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ImageProto(Handle);
+
+fn image_dim_arg(vm: &Vm, args: &[JsValue], idx: usize) -> Option<u32> {
+    let val = *args.get(idx)?;
+    if val.is_undefined() {
+        return None;
+    }
+    let n = vm.to_number(val);
+    if !n.is_finite() {
+        return Some(0);
+    }
+    let clamped = n.trunc().clamp(0.0, f64::from(u32::MAX));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(clamped as u32)
+}
+
+fn image_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = active_doc_id(vm);
+    let width = image_dim_arg(vm, args, 0);
+    let height = image_dim_arg(vm, args, 1);
+    let mut attrs = Vec::new();
+    if let Some(w) = width {
+        attrs.push(("width".to_owned(), w.to_string()));
+    }
+    if let Some(h) = height {
+        attrs.push(("height".to_owned(), h.to_string()));
+    }
+    let handle = with_doc_dom(vm, doc_id, |state| {
+        let slot = state.dom.alloc_slot(
+            crate::dom::NodeKind::Element {
+                tag: "img".to_owned(),
+            },
+            attrs,
+        );
+        let generation = state.dom.get(slot).map_or(0, |n| n.generation);
+        ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }
+    })?;
+    let obj = crate::js::element::make_element_object(handle, vm)?;
+    if let Some(proto_h) = get_vm_data::<ImageProto>(vm).map(|p| p.0)
+        && let Some(mut js_obj) = vm.heap.obj_mut(obj)
+    {
+        js_obj.set_proto(Some(proto_h));
+    }
+    Ok(JsValue::from_handle(obj))
 }
 
 /// All 12 standard DOM `Node` type constants.
@@ -502,6 +567,7 @@ fn add_lifecycle_listener(
     if !is_callable(callback) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
+    let doc_id = active_doc_id(vm);
     let root = ensure_lifecycle_gc_root(vm)?;
     let store = get_vm_data_mut::<LifecycleListenerStore>(vm)
         .ok_or_else(|| type_error("lifecycle listener store not initialized"))?;
@@ -512,6 +578,7 @@ fn add_lifecycle_listener(
     store.next_id = id;
     store.entries.push(LifecycleListenerEntry {
         id,
+        doc_id,
         target,
         event_type,
         callback,
@@ -544,7 +611,7 @@ fn dispatch_to_target(
     custom_event: Option<JsValue>,
 ) -> EcmaResult<()> {
     let normalized = event_name.to_ascii_lowercase();
-    let listeners: Vec<JsValue> = {
+    let listeners: Vec<(Option<u32>, JsValue)> = {
         let Some(store) = get_vm_data::<LifecycleListenerStore>(vm) else {
             return Ok(());
         };
@@ -552,10 +619,30 @@ fn dispatch_to_target(
             .entries
             .iter()
             .filter(|entry| entry.target == target && entry.event_type == normalized)
-            .map(|entry| entry.callback)
+            .map(|entry| (entry.doc_id, entry.callback))
             .collect()
     };
-    if listeners.is_empty() {
+    let prop_name = match target {
+        LifecycleTarget::Document => "document",
+        LifecycleTarget::Window => "window",
+    };
+    let target_obj = vm.get_global(prop_name).unwrap_or_else(js_undef);
+    let on_handler = if normalized != "load" {
+        target_obj.as_handle().and_then(|h| {
+            let on_prop = format!("on{normalized}");
+            let val = vm.get_property(JsValue::from_handle(h), &on_prop).ok()?;
+            let callable = val.as_handle().is_some_and(|ch| {
+                matches!(
+                    vm.heap.cell(ch),
+                    Some(ecmar::heap::CellRef::Function(_) | ecmar::heap::CellRef::NativeFn(_))
+                )
+            });
+            callable.then_some(val)
+        })
+    } else {
+        None
+    };
+    if listeners.is_empty() && on_handler.is_none() {
         return Ok(());
     }
     let entered = with_bridge(vm, |state| {
@@ -569,11 +656,6 @@ fn dispatch_to_target(
         return Err(range_error("event dispatch re-entrancy depth exceeded"));
     }
 
-    let prop_name = match target {
-        LifecycleTarget::Document => "document",
-        LifecycleTarget::Window => "window",
-    };
-    let target_obj = vm.get_global(prop_name).unwrap_or_else(js_undef);
     let event_obj = match custom_event {
         Some(ev) => ev,
         None => {
@@ -586,10 +668,18 @@ fn dispatch_to_target(
     };
 
     let mut call_result = Ok(());
-    for listener in listeners {
-        if let Err(err) = vm.call_value(listener, target_obj, &[event_obj]) {
+    if let Some(handler) = on_handler {
+        let active_doc = active_doc_id(vm);
+        if let Err(err) = call_in_doc(vm, active_doc, handler, target_obj, &[event_obj]) {
             call_result = Err(err);
-            break;
+        }
+    }
+    if call_result.is_ok() {
+        for (doc_id, listener) in listeners {
+            if let Err(err) = call_in_doc(vm, doc_id, listener, target_obj, &[event_obj]) {
+                call_result = Err(err);
+                break;
+            }
         }
     }
     let _ = with_bridge(vm, |state| {

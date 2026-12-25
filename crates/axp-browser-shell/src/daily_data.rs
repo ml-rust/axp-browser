@@ -4,8 +4,8 @@
 use axp_browser_proto::{DownloadProgressEvent, DownloadState};
 use serde::{Deserialize, Serialize};
 
-use crate::chrome::PixelRect;
 use crate::model::ShellState;
+use crate::shell::layout::PixelRect;
 
 /// Single local browsing history record shown on `browsr://history`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

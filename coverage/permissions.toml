@@ -1,10 +1,9 @@
 module = "permissions"
-expose = [
-  "browser.permissions.list",
-  "browser.permissions.inspect",
-]
+expose = []
 
 [restricted]
+"browser.permissions.list" = "Listing site permissions reveals origin capability grants and user preferences."
+"browser.permissions.inspect" = "Inspecting site permissions exposes origin-scoped security settings."
 "browser.permissions.grant" = "Granting site permissions expands origin access to device or browser capabilities."
 "browser.permissions.revoke" = "Revoking site permissions alters origin capability grants."
 "browser.permissions.reset" = "Resetting site permissions modifies security prompts and grants."

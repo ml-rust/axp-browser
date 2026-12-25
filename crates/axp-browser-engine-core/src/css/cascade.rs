@@ -7,8 +7,8 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
 use super::at_rules::{LayerRegistry, MediaEnv};
 use super::at_rules_ext::{ContainerSize, element_in_scope, eval_container_query};
-use super::custom_props::{contains_var_call, resolve_var_references};
-use super::parser::{apply_declaration, parse_declaration_list};
+use super::custom_props::resolve_var_references;
+use super::parser::{apply_declaration, apply_declaration_normalized, parse_declaration_list};
 use super::property_registry::{PropertyRegistry, validate_syntax_value};
 use super::rule_index::{
     RuleScratch, RuleSet, media_env_key, merge_parsed_sheet, parse_stylesheet_cached,
@@ -18,6 +18,7 @@ use super::style_map::{StyleInterner, StyleMap};
 use super::types::{
     ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
 };
+use super::ua_defaults::{parse_font_style, parse_font_weight, ua_default_style};
 
 pub(super) struct CascadeContext<'a> {
     pub(super) rules: &'a [StyleRule],
@@ -104,6 +105,7 @@ fn compute_styles_with_state_and_extra(
             &sheet,
             &mut layers,
             &mut properties,
+            None,
             &mut rules,
             &mut next_order,
         );
@@ -287,6 +289,7 @@ pub(super) fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
         font_weight: parent_style.font_weight,
         font_italic: parent_style.font_italic,
         white_space: parent_style.white_space,
+        direction: parent_style.direction,
         text_transform: parent_style.text_transform,
         cursor: parent_style.cursor,
         ..ComputedStyle::default()
@@ -350,8 +353,11 @@ pub(super) fn resolve_element_style(
     containers: &[ContainerSize],
     scratch: &mut CascadeScratch,
 ) -> (ComputedStyle, Option<Arc<HashMap<String, String>>>) {
-    let mut style = ua_default_style(tag, slot, parent_style);
-    let mut flags = InheritedFlags::default();
+    let (mut style, direction_set) = ua_default_style(tag, slot, parent_style);
+    let mut flags = InheritedFlags {
+        direction_set,
+        ..InheritedFlags::default()
+    };
 
     collect_matching_rules(dom, slot, tag, cctx, containers, scratch);
     partition_rule_decls(cctx.rules, scratch);
@@ -517,6 +523,9 @@ fn apply_inherited_fallbacks(
     if !flags.white_space_set {
         style.white_space = parent_style.white_space;
     }
+    if !flags.direction_set {
+        style.direction = parent_style.direction;
+    }
     if !flags.text_transform_set {
         style.text_transform = parent_style.text_transform;
     }
@@ -604,13 +613,52 @@ fn apply_with_vars(
     decl: &Declaration,
     props: Option<&HashMap<String, String>>,
 ) {
-    if contains_var_call(&decl.value) {
+    if decl.has_var {
         let Some(val) = resolve_var_references(&decl.value, props) else {
             return;
         };
         apply_cascaded_declaration(style, flags, &decl.property, &val);
     } else {
-        apply_cascaded_declaration(style, flags, &decl.property, &decl.value);
+        apply_cascaded_declaration_normalized(
+            style,
+            flags,
+            &decl.property,
+            &decl.value,
+            &decl.normalized_value,
+        );
+    }
+}
+
+fn apply_cascaded_declaration_normalized(
+    style: &mut ComputedStyle,
+    flags: &mut InheritedFlags,
+    property: &str,
+    raw_value: &str,
+    normalized_value: &str,
+) {
+    match property {
+        "font-family" => {
+            if let Some(family) = parse_font_family_list(raw_value) {
+                style.font_family = Some(family);
+            }
+        }
+        "font-weight" => {
+            if let Some(weight) = parse_font_weight(normalized_value) {
+                style.font_weight = weight;
+            }
+        }
+        "font-style" => {
+            if let Some(italic) = parse_font_style(normalized_value) {
+                style.font_italic = italic;
+            }
+        }
+        "direction" => {
+            if let Some(dir) = parse_css_direction(normalized_value) {
+                style.direction = Some(dir);
+                flags.direction_set = true;
+            }
+        }
+        _ => apply_declaration_normalized(style, flags, property, normalized_value),
     }
 }
 
@@ -636,7 +684,24 @@ fn apply_cascaded_declaration(
                 style.font_italic = italic;
             }
         }
+        "direction" => {
+            if let Some(dir) = parse_css_direction(value) {
+                style.direction = Some(dir);
+                flags.direction_set = true;
+            }
+        }
         _ => apply_declaration(style, flags, property, value),
+    }
+}
+
+fn parse_css_direction(raw_val: &str) -> Option<crate::text_shaping::TextDirection> {
+    let value = raw_val.trim();
+    if value.eq_ignore_ascii_case("rtl") {
+        Some(crate::text_shaping::TextDirection::Rtl)
+    } else if value.eq_ignore_ascii_case("ltr") {
+        Some(crate::text_shaping::TextDirection::Ltr)
+    } else {
+        None
     }
 }
 
@@ -659,70 +724,6 @@ fn parse_font_family_list(raw_val: &str) -> Option<String> {
         }
     }
     (!families.is_empty()).then(|| families.join(", "))
-}
-
-fn parse_font_weight(raw_val: &str) -> Option<u16> {
-    let value = raw_val.trim();
-    if value.eq_ignore_ascii_case("bold") || value.eq_ignore_ascii_case("bolder") {
-        return Some(700);
-    }
-    if value.eq_ignore_ascii_case("normal") {
-        return Some(400);
-    }
-    if value.eq_ignore_ascii_case("lighter") {
-        return Some(300);
-    }
-    value
-        .parse::<u16>()
-        .ok()
-        .filter(|weight| (100..=900).contains(weight))
-}
-
-fn parse_font_style(raw_val: &str) -> Option<bool> {
-    let value = raw_val.split_ascii_whitespace().next()?;
-    if value.eq_ignore_ascii_case("italic") || value.eq_ignore_ascii_case("oblique") {
-        return Some(true);
-    }
-    if value.eq_ignore_ascii_case("normal") {
-        return Some(false);
-    }
-    None
-}
-
-fn ua_default_style(tag: &str, slot: &NodeSlot, parent_style: &ComputedStyle) -> ComputedStyle {
-    let display = match tag {
-        "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template" => {
-            Display::None
-        }
-        "dialog" => {
-            if slot.attr("open").is_some() {
-                Display::Block
-            } else {
-                Display::None
-            }
-        }
-        "table" => Display::Table,
-        "tr" => Display::TableRow,
-        "td" | "th" => Display::TableCell,
-        "span" | "a" | "em" | "strong" | "b" | "i" | "cite" | "var" | "code" | "label"
-        | "small" | "sub" | "sup" | "input" | "button" | "textarea" | "select" => Display::Inline,
-        _ => Display::Block,
-    };
-    let font_weight = match tag {
-        "b" | "strong" | "th" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => 700,
-        _ => parent_style.font_weight,
-    };
-    let font_italic = match tag {
-        "i" | "em" | "cite" | "var" => true,
-        _ => parent_style.font_italic,
-    };
-    ComputedStyle {
-        display,
-        font_family: parent_style.font_family.clone(),
-        font_weight,
-        font_italic,
-        ..ComputedStyle::default()
-    }
 }
 
 #[cfg(test)]
@@ -1052,6 +1053,176 @@ mod tests {
                 b: 0,
                 a: 255
             })
+        );
+    }
+
+    #[test]
+    fn prenormalized_declaration_handles_var_references() {
+        let dom = crate::dom::parse_html_chunked(
+            r#"<html><head><style>
+                :root { --accent: #112233; --pad: ENV(unknown-inset, 12px); }
+                #t { color: var(--accent); padding-top: var(--pad); display: FLEX; }
+            </style></head><body><div id="t"></div></body></html>"#,
+        );
+        let styles = compute_styles(&dom);
+        let s = style_at(&styles, find_slot_by_id(&dom, "t"));
+        assert_eq!(
+            s.color,
+            Some(super::super::types::Color {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 255
+            })
+        );
+        assert_eq!(s.padding.top, 12.0);
+        assert_eq!(s.display, Display::Flex);
+    }
+
+    #[test]
+    fn prenormalized_declaration_handles_inline_styles() {
+        let dom = crate::dom::parse_html_chunked(
+            r#"<html><body><div id="t" style="DISPLAY: GRID; OVERFLOW: HIDDEN; padding-left: env(unknown-inset, 8px);"></div></body></html>"#,
+        );
+        let styles = compute_styles(&dom);
+        let s = style_at(&styles, find_slot_by_id(&dom, "t"));
+        assert_eq!(s.display, Display::Grid);
+        assert!(s.overflow_hidden);
+        assert_eq!(s.padding.left, 8.0);
+    }
+
+    #[test]
+    fn prenormalized_declaration_handles_js_style_mutations() {
+        let mut dom =
+            crate::dom::parse_html_chunked(r#"<html><body><div id="t"></div></body></html>"#);
+        let mut realm = crate::js::FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                "var el = document.getElementById('t'); el.style.display = 'flex'; el.style.color = '#00ff00';",
+                crate::js::JsLimits::default(),
+                None,
+                None,
+                &cache,
+            )
+            .expect("eval js style mutation");
+        let styles = compute_styles(&dom);
+        let s = style_at(&styles, find_slot_by_id(&dom, "t"));
+        assert_eq!(s.display, Display::Flex);
+        assert_eq!(
+            s.color,
+            Some(super::super::types::Color {
+                r: 0,
+                g: 255,
+                b: 0,
+                a: 255
+            })
+        );
+    }
+
+    #[test]
+    fn prenormalized_declaration_handles_stylesheet_add_edit_remove() {
+        let mut dom = crate::dom::parse_html_chunked(
+            r#"<html><head></head><body><div id="t"></div></body></html>"#,
+        );
+        let mut realm = crate::js::FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                "var s = document.createElement('style'); s.id = 'dyn'; s.textContent = '#t { display: flex; }'; document.head.appendChild(s);",
+                crate::js::JsLimits::default(),
+                None,
+                None,
+                &cache,
+            )
+            .expect("add stylesheet");
+        assert_eq!(
+            style_at(&compute_styles(&dom), find_slot_by_id(&dom, "t")).display,
+            Display::Flex
+        );
+
+        realm
+            .eval_script(
+                &mut dom,
+                "document.getElementById('dyn').textContent = '#t { display: grid; }';",
+                crate::js::JsLimits::default(),
+                None,
+                None,
+                &cache,
+            )
+            .expect("edit stylesheet");
+        assert_eq!(
+            style_at(&compute_styles(&dom), find_slot_by_id(&dom, "t")).display,
+            Display::Grid
+        );
+
+        realm
+            .eval_script(
+                &mut dom,
+                "document.getElementById('dyn').remove();",
+                crate::js::JsLimits::default(),
+                None,
+                None,
+                &cache,
+            )
+            .expect("remove stylesheet");
+        assert_eq!(
+            style_at(&compute_styles(&dom), find_slot_by_id(&dom, "t")).display,
+            Display::Block
+        );
+    }
+
+    #[test]
+    fn direction_css_and_html_dir_attribute_inherit_and_override() {
+        use crate::text_shaping::TextDirection;
+
+        let dom = parse_html_chunked(
+            "<div id='outer' dir='rtl'>\
+                <span id='inh'>hello</span>\
+                <span id='ltr' dir='ltr'>world</span>\
+                <span id='auto' dir='auto'>auto</span>\
+                <span id='css' style='direction: ltr'>css</span>\
+             </div>\
+             <div id='css_rtl' style='direction: rtl'><span id='css_child'>مرحبا</span></div>",
+        );
+        let styles = compute_styles(&dom);
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "outer")).direction,
+            Some(TextDirection::Rtl)
+        );
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "inh")).direction,
+            Some(TextDirection::Rtl)
+        );
+        assert_eq!(
+            style_at(
+                &styles,
+                first_text_child(&dom, find_slot_by_id(&dom, "inh"))
+            )
+            .direction,
+            Some(TextDirection::Rtl)
+        );
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "ltr")).direction,
+            Some(TextDirection::Ltr)
+        );
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "auto")).direction,
+            None
+        );
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "css")).direction,
+            Some(TextDirection::Ltr)
+        );
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "css_rtl")).direction,
+            Some(TextDirection::Rtl)
+        );
+        assert_eq!(
+            style_at(&styles, find_slot_by_id(&dom, "css_child")).direction,
+            Some(TextDirection::Rtl)
         );
     }
 }

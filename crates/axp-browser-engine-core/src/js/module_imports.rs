@@ -11,6 +11,7 @@ pub(crate) fn parse_static_module_imports(source: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut expect_from_or_spec = false;
     let mut expect_spec_after_from = false;
+    let mut can_start_regex = true;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -20,19 +21,23 @@ pub(crate) fn parse_static_module_imports(source: &str) -> Vec<String> {
         }
         // Line comment `// ...`
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = skip_line_comment(bytes, i);
             continue;
         }
         // Block comment `/* ... */`
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        // Regex literal `/pattern/flags` in expression position or division operator
+        if b == b'/' {
+            if can_start_regex {
+                i = skip_regex_literal(bytes, i);
+                can_start_regex = false;
+            } else {
                 i += 1;
+                can_start_regex = true;
             }
-            i = (i + 2).min(bytes.len());
             continue;
         }
         // String literal `'...'` or `"..."`
@@ -47,6 +52,7 @@ pub(crate) fn parse_static_module_imports(source: &str) -> Vec<String> {
             }
             expect_from_or_spec = false;
             expect_spec_after_from = false;
+            can_start_regex = false;
             continue;
         }
         // Template literal `` `...` ``
@@ -54,12 +60,14 @@ pub(crate) fn parse_static_module_imports(source: &str) -> Vec<String> {
             i = skip_template_literal(bytes, i);
             expect_from_or_spec = false;
             expect_spec_after_from = false;
+            can_start_regex = false;
             continue;
         }
         // Semicolon resets statement-level expectation
         if b == b';' {
             expect_from_or_spec = false;
             expect_spec_after_from = false;
+            can_start_regex = true;
             i += 1;
             continue;
         }
@@ -87,12 +95,19 @@ pub(crate) fn parse_static_module_imports(source: &str) -> Vec<String> {
             } else if expect_spec_after_from {
                 expect_spec_after_from = false;
             }
+            can_start_regex = is_regex_preceding_keyword(&bytes[start..i]);
+            continue;
+        }
+        if b.is_ascii_digit() {
+            can_start_regex = false;
+            i += 1;
             continue;
         }
         // Punctuation inside import/export clauses (`{`, `}`, `*`, `,`, `as`, etc.)
         if !matches!(b, b'{' | b'}' | b'*' | b',') && expect_spec_after_from {
             expect_spec_after_from = false;
         }
+        can_start_regex = !matches!(b, b')' | b']' | b'}');
         i += 1;
     }
     out
@@ -104,31 +119,41 @@ pub(crate) fn parse_dynamic_module_imports(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut out = Vec::new();
+    let mut can_start_regex = true;
 
     while i < bytes.len() {
         let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = skip_line_comment(bytes, i);
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if b == b'/' {
+            if can_start_regex {
+                i = skip_regex_literal(bytes, i);
+                can_start_regex = false;
+            } else {
                 i += 1;
+                can_start_regex = true;
             }
-            i = (i + 2).min(bytes.len());
             continue;
         }
         if b == b'\'' || b == b'"' {
             let (_, next) = read_string_literal(bytes, i);
             i = next;
+            can_start_regex = false;
             continue;
         }
         if b == b'`' {
             i = skip_template_literal(bytes, i);
+            can_start_regex = false;
             continue;
         }
         if is_ident_start(b) {
@@ -154,8 +179,15 @@ pub(crate) fn parse_dynamic_module_imports(source: &str) -> Vec<String> {
                     }
                 }
             }
+            can_start_regex = is_regex_preceding_keyword(&bytes[start..i]);
             continue;
         }
+        if b.is_ascii_digit() {
+            can_start_regex = false;
+            i += 1;
+            continue;
+        }
+        can_start_regex = !matches!(b, b')' | b']' | b'}');
         i += 1;
     }
     out
@@ -169,8 +201,80 @@ fn is_ident_part(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+fn is_regex_preceding_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"return"
+            | b"throw"
+            | b"case"
+            | b"delete"
+            | b"void"
+            | b"typeof"
+            | b"yield"
+            | b"await"
+            | b"in"
+            | b"instanceof"
+            | b"new"
+            | b"of"
+            | b"else"
+            | b"do"
+            | b"export"
+            | b"default"
+    )
+}
+
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        i += 1;
+    }
+    (i + 2).min(bytes.len())
+}
+
+fn skip_regex_literal(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\n' || b == b'\r' {
+            return start + 1;
+        }
+        if b == b'/' && !in_class {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return i;
+        }
         i += 1;
     }
     i
@@ -190,6 +294,9 @@ fn read_string_literal(bytes: &[u8], start: usize) -> (String, usize) {
         if b == quote {
             return (String::from_utf8_lossy(&value).into_owned(), i + 1);
         }
+        if b == b'\n' || b == b'\r' {
+            return (String::from_utf8_lossy(&value).into_owned(), i);
+        }
         value.push(b);
         i += 1;
     }
@@ -207,6 +314,80 @@ fn skip_template_literal(bytes: &[u8], start: usize) -> usize {
         if b == b'`' {
             return i + 1;
         }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            i = skip_template_expr(bytes, i + 2);
+            continue;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn skip_template_expr(bytes: &[u8], mut i: usize) -> usize {
+    let mut brace_depth = 1usize;
+    let mut can_start_regex = true;
+    while i < bytes.len() && brace_depth > 0 {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment(bytes, i);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if b == b'/' {
+            if can_start_regex {
+                i = skip_regex_literal(bytes, i);
+                can_start_regex = false;
+            } else {
+                i += 1;
+                can_start_regex = true;
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let (_, next) = read_string_literal(bytes, i);
+            i = next;
+            can_start_regex = false;
+            continue;
+        }
+        if b == b'`' {
+            i = skip_template_literal(bytes, i);
+            can_start_regex = false;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            can_start_regex = true;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth -= 1;
+            can_start_regex = false;
+            i += 1;
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_part(bytes[i]) {
+                i += 1;
+            }
+            can_start_regex = is_regex_preceding_keyword(&bytes[start..i]);
+            continue;
+        }
+        if b.is_ascii_digit() {
+            can_start_regex = false;
+            i += 1;
+            continue;
+        }
+        can_start_regex = !matches!(b, b')' | b']');
         i += 1;
     }
     i
@@ -259,5 +440,30 @@ mod tests {
             parse_dynamic_module_imports(src),
             vec!["three", "three/addons/controls/OrbitControls.js"]
         );
+    }
+
+    #[test]
+    fn skips_regex_literals_without_false_positives() {
+        let src = r#"
+            const re = /import fake from ".\/re.js"; import(".\/dyn-re.js")/gi;
+            const withClass = /[/'"]import fake2 from ".\/cls.js"/;
+            const ratio = a / b;
+            import real from "./real.js";
+            const d = import("./real-dyn.js");
+        "#;
+        assert_eq!(parse_static_module_imports(src), vec!["./real.js"]);
+        assert_eq!(parse_dynamic_module_imports(src), vec!["./real-dyn.js"]);
+    }
+
+    #[test]
+    fn skips_nested_template_literals_accurately() {
+        let src = r#"
+            const t = `outer ${obj ? { a: `inner ${1 + 2} import fake from "./inner.js"` }.a : "x"} import fake2 from "./outer.js"`;
+            const t2 = `prefix ${import("./inside-tpl.js")} suffix`;
+            import real from "./after-tpl.js";
+            const d = import("./after-dyn.js");
+        "#;
+        assert_eq!(parse_static_module_imports(src), vec!["./after-tpl.js"]);
+        assert_eq!(parse_dynamic_module_imports(src), vec!["./after-dyn.js"]);
     }
 }

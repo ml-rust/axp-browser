@@ -2363,6 +2363,14 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
         let mut received_chunks: Vec<(u32, usize, bool)> = Vec::new();
         let mut cancelled_stream = false;
 
+        let ack = |stream_id| RendererToHost::SubresourceAck {
+            stream_id,
+            credits: 4,
+            local_storage_writes: Vec::new(),
+            child_storage_writes: Vec::new(),
+            outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
+        };
         while let Ok(req) = renderer_tx.recv_request().await {
             let reply = match req.command {
                 HostToRenderer::SubresourceHeaders { stream_id: 99, .. } => {
@@ -2381,11 +2389,7 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
                         headers,
                         total_len,
                     });
-                    RendererToHost::SubresourceAck {
-                        stream_id,
-                        credits: 4,
-                        local_storage_writes: Vec::new(),
-                    }
+                    ack(stream_id)
                 }
                 HostToRenderer::SubresourceChunk {
                     stream_id,
@@ -2394,11 +2398,7 @@ async fn socketpair_push_subresource_streams_headers_and_chunks() -> TestResult 
                     eof,
                 } => {
                     received_chunks.push((seq, bytes.len(), eof));
-                    RendererToHost::SubresourceAck {
-                        stream_id,
-                        credits: 4,
-                        local_storage_writes: Vec::new(),
-                    }
+                    ack(stream_id)
                 }
                 _ => RendererToHost::Error {
                     code: 4,
@@ -2688,6 +2688,7 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         mcp_bootstrap_token: None,
         allow_loopback_downloads: false,
         capture_permit_gate: None,
+        download_event_tx: None,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;
     assert_eq!(state.default_profile_id(), "work-1");
@@ -4725,6 +4726,263 @@ fn unit7_permissions_and_agent_grants() -> TestResult {
     Ok(())
 }
 
+async fn unix_rpc_with_bearer(
+    socket_path: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+    bearer: Option<&str>,
+) -> TestResult<serde_json::Value> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    let auth = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let resp_body = unix_http_exchange(socket_path, req.as_bytes()).await?;
+    Ok(serde_json::from_str(&resp_body)?)
+}
+
+async fn spawn_app_unix_server_with_options(
+    options: axp_browser_host::BrowserServerOptions,
+) -> TestResult<(
+    TestUnixServer,
+    std::sync::Arc<axp_browser_host::BrowserServerState<InProcessTestAdapter>>,
+)> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        build_browser_app_state_and_state_with_options, serve_browser_unix_with_shutdown,
+    };
+    use tokio::sync::oneshot;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("axp-browser-grant-{}-{nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let socket_path = dir.join("axp.sock");
+
+    let adapter = Arc::new(InProcessTestAdapter::new());
+    let (app_state, state) =
+        build_browser_app_state_and_state_with_options(Arc::clone(&adapter), options)?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_path = socket_path.clone();
+    let task = tokio::spawn(async move {
+        serve_browser_unix_with_shutdown(&server_path, app_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    for _ in 0..50 {
+        if tokio::net::UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok((
+                TestUnixServer {
+                    dir,
+                    socket_path,
+                    adapter,
+                    shutdown_tx,
+                    task,
+                },
+                state,
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err("unix socket never became ready".into())
+}
+
+async fn open_cap_session(
+    socket_path: &std::path::Path,
+    cap: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let resp = unix_rpc(
+        socket_path,
+        "session.open",
+        serde_json::json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": [format!("tool:{cap}")],
+        }),
+    )
+    .await?;
+    assert!(resp.get("error").is_none(), "session.open({cap}): {resp}");
+    let sid = resp["result"]["session_id"]
+        .as_str()
+        .ok_or("session_id")?
+        .to_owned();
+    let tok = resp["result"]["cap_token"]
+        .as_str()
+        .ok_or("cap_token")?
+        .to_owned();
+    Ok((sid, tok))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unit7_session_open_binds_grants_and_isolates_sessions() -> TestResult {
+    use axp_browser_host::BrowserServerOptions;
+    use axp_browser_proto::{BROWSER_DIAGNOSTICS, BROWSER_SETTINGS};
+    use serde_json::json;
+
+    let mut opts = BrowserServerOptions::insecure_for_tests();
+    opts.enforce_agent_grants = true;
+    let (server, state) = spawn_app_unix_server_with_options(opts).await?;
+
+    // Unseeded in-process session 1 must remain fail-closed.
+    assert!(
+        state
+            .subsystems()
+            .check_agent_capability(state.session_id(), "default", BROWSER_DIAGNOSTICS)
+            .is_err(),
+        "ungranted in-process session 1 must fail closed"
+    );
+
+    let (sid_a, tok_a) = open_cap_session(&server.socket_path, BROWSER_DIAGNOSTICS).await?;
+    let (sid_b, tok_b) = open_cap_session(&server.socket_path, BROWSER_SETTINGS).await?;
+
+    // (a) Granted capability succeeds via job.start with enforce_agent_grants = true.
+    let diag_ok = run_cap_job(
+        &server.socket_path,
+        &sid_a,
+        &tok_a,
+        BROWSER_DIAGNOSTICS,
+        json!({ "action": "summary" }),
+    )
+    .await?;
+    assert!(diag_ok.is_object(), "session A diagnostics: {diag_ok}");
+
+    let settings_ok = run_cap_job(
+        &server.socket_path,
+        &sid_b,
+        &tok_b,
+        BROWSER_SETTINGS,
+        json!({ "action": "get" }),
+    )
+    .await?;
+    assert!(settings_ok.is_object(), "session B settings: {settings_ok}");
+
+    // (b) & (c) Multi-session isolation: neither session can invoke the other's capability.
+    for (sid, tok, cap, params) in [
+        (&sid_a, &tok_a, BROWSER_SETTINGS, json!({ "action": "get" })),
+        (
+            &sid_b,
+            &tok_b,
+            BROWSER_DIAGNOSTICS,
+            json!({ "action": "summary" }),
+        ),
+    ] {
+        let denied = unix_rpc(
+            &server.socket_path,
+            "job.start",
+            json!({
+                "session_id": sid,
+                "cap_token": tok,
+                "kind": "capability",
+                "name": cap,
+                "params": params,
+            }),
+        )
+        .await?;
+        assert!(
+            denied.get("error").is_some(),
+            "expected deny for {cap}: {denied}"
+        );
+    }
+
+    // In-process session 1 is still fail-closed after transport sessions ran.
+    assert!(
+        state
+            .subsystems()
+            .check_agent_capability(state.session_id(), "default", BROWSER_DIAGNOSTICS)
+            .is_err(),
+        "transport sync must not grant in-process session 1"
+    );
+
+    shutdown_test_unix_server(server).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unit7_mcp_edge_grants_enforce_default_and_deny_omitted() -> TestResult {
+    use axp_browser_host::{BrowserServerOptions, MCP_DEFAULT_BROWSER_CAPABILITIES};
+    use axp_browser_proto::{BROWSER_COOKIES, BROWSER_TABS, BROWSER_TRANSFER};
+    use serde_json::json;
+
+    let token = "test-mcp-bootstrap-secret-002";
+    let mut opts = BrowserServerOptions::insecure_for_tests();
+    opts.enforce_agent_grants = true;
+    opts.mcp_edge = true;
+    opts.mcp_bootstrap_token = Some(token.to_owned());
+    let (server, _state) = spawn_app_unix_server_with_options(opts).await?;
+
+    let mcp_caps: Vec<String> = MCP_DEFAULT_BROWSER_CAPABILITIES
+        .iter()
+        .map(|cap| format!("tool:{cap}"))
+        .collect();
+    let open = unix_rpc_with_bearer(
+        &server.socket_path,
+        "session.open",
+        json!({
+            "protocol_version": "1.0.0",
+            "sandbox_tier": "dev-none",
+            "capabilities": mcp_caps,
+        }),
+        Some(token),
+    )
+    .await?;
+    assert!(open.get("error").is_none(), "mcp session.open: {open}");
+    let sid = open["result"]["session_id"].as_str().ok_or("sid")?;
+    let cap_token = open["result"]["cap_token"].as_str().ok_or("cap_token")?;
+
+    // Default MCP capability executes via job.start.
+    let tabs_ok = run_cap_job(
+        &server.socket_path,
+        sid,
+        cap_token,
+        BROWSER_TABS,
+        json!({ "action": "list" }),
+    )
+    .await?;
+    assert!(
+        tabs_ok.is_object(),
+        "mcp default browser.tabs should succeed: {tabs_ok}"
+    );
+
+    // Omitted sensitive capabilities fail closed.
+    for omitted in [BROWSER_COOKIES, BROWSER_TRANSFER] {
+        let denied = unix_rpc_with_bearer(
+            &server.socket_path,
+            "job.start",
+            json!({
+                "session_id": sid,
+                "cap_token": cap_token,
+                "kind": "capability",
+                "name": omitted,
+                "params": { "action": "get", "url": "https://example.test/" },
+            }),
+            Some(token),
+        )
+        .await?;
+        assert!(
+            denied.get("error").is_some(),
+            "mcp session must be denied omitted capability {omitted}: {denied}"
+        );
+    }
+
+    shutdown_test_unix_server(server).await?;
+    Ok(())
+}
+
 #[test]
 fn unit7_vault_and_webauthn_validation() -> TestResult {
     use std::num::NonZeroU32;
@@ -5289,6 +5547,7 @@ impl EngineAdapter for EchoInputAdapter {
         Ok(axp_browser_host::InputResult {
             applied: true,
             navigate_url: nav,
+            navigate_replace: false,
             mutation_seq: 42,
             cursor: 9,
         })
@@ -6294,6 +6553,111 @@ async fn capture_target_ref_crops_element_and_rejects_forged_or_mutual_exclusion
     srv.finish().await
 }
 
+fn solid_redacted_digest(width: u32, height: u32) -> String {
+    let pixel_count = (width as usize) * (height as usize);
+    let mut buf = Vec::with_capacity(pixel_count * 4);
+    for _ in 0..pixel_count {
+        buf.extend_from_slice(&[0x18, 0x18, 0x18, 0xFF]);
+    }
+    axp_browser_net::sha256_hex(&buf)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_chrome_and_window_redact_omnibox_sensitive_rect() -> TestResult {
+    use axp_browser_ui::{LayoutInput, TabLayoutItem, compute_chrome_layout, omnibox_input_rect};
+    use serde_json::json;
+
+    let srv = CaptureTestServer::start("chrome-mask").await?;
+    let layout_input = LayoutInput {
+        window_id: 1,
+        show_home_button: true,
+        tabs: vec![TabLayoutItem {
+            tab_id: srv.tab_id,
+            title: "https://example.test".to_owned(),
+            url: "https://example.test".to_owned(),
+            active: true,
+            agent_active: false,
+        }],
+        ..LayoutInput::default()
+    };
+    let layout = compute_chrome_layout(&layout_input, 1280, 800);
+    let omnibox = omnibox_input_rect(&layout, layout_input.show_home_button);
+    let expected_digest = solid_redacted_digest(omnibox.width, omnibox.height);
+    let right_buttons = [
+        layout.home_button.unwrap_or_default(),
+        layout.theme_button,
+        layout.settings_button,
+        layout.layout_toggle_button,
+        layout.profile_button,
+    ];
+
+    for target in ["chrome", "window"] {
+        let full = run_cap_job(
+            &srv.socket_path,
+            &srv.sid,
+            &srv.token,
+            "browser.capture",
+            json!({ "tab_id": srv.tab_id, "target": target }),
+        )
+        .await?;
+        assert_eq!(full["status"], "exited", "{target} capture failed: {full}");
+        let redacted_regions = full["result"]["redacted_regions"]
+            .as_u64()
+            .ok_or("missing redacted_regions")?;
+        assert!(
+            redacted_regions >= 1,
+            "{target} expected redacted_regions >= 1, got {redacted_regions}"
+        );
+
+        let region = json!({
+            "x": omnibox.x, "y": omnibox.y,
+            "width": omnibox.width, "height": omnibox.height,
+        });
+        let omnibox_crop = run_cap_job(
+            &srv.socket_path,
+            &srv.sid,
+            &srv.token,
+            "browser.capture",
+            json!({ "tab_id": srv.tab_id, "target": target, "region": region }),
+        )
+        .await?;
+        assert_eq!(
+            omnibox_crop["status"], "exited",
+            "{target} omnibox crop failed: {omnibox_crop}"
+        );
+        assert_eq!(
+            omnibox_crop["result"]["digest_hex"], expected_digest,
+            "{target} omnibox pixels were not 100% redacted to [0x18, 0x18, 0x18, 0xFF]"
+        );
+
+        for btn in right_buttons.into_iter().filter(|b| b.is_non_empty()) {
+            let btn_region =
+                json!({ "x": btn.x, "y": btn.y, "width": btn.width, "height": btn.height });
+            let btn_crop = run_cap_job(
+                &srv.socket_path,
+                &srv.sid,
+                &srv.token,
+                "browser.capture",
+                json!({ "tab_id": srv.tab_id, "target": target, "region": btn_region }),
+            )
+            .await?;
+            assert_eq!(
+                btn_crop["status"], "exited",
+                "{target} toolbar button crop failed: {btn_crop}"
+            );
+            assert_ne!(
+                btn_crop["result"]["digest_hex"],
+                solid_redacted_digest(btn.width, btn.height),
+                "{target} right-side toolbar button at ({}, {}) was erroneously blacked out",
+                btn.x,
+                btn.y
+            );
+        }
+    }
+
+    srv.finish().await
+}
+
 struct DialogAdapter;
 
 impl EngineAdapter for DialogAdapter {
@@ -7065,22 +7429,35 @@ async fn cookies_set_get_and_clear_origin_scoped() -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 async fn cookies_rejects_missing_grant_and_invalid_scheme() -> TestResult {
     use axp_browser_host::BrowserServerOptions;
+    use axp_browser_proto::BROWSER_DIAGNOSTICS;
     use serde_json::json;
 
-    let (srv, _state) =
+    let (srv, state) =
         spawn_test_unix_server_with_options(BrowserServerOptions::production()).await?;
-    let (sid, token) = open_v1_session(&srv.socket_path).await?;
-
-    let denied = run_cap_job(
+    // Unseeded in-process session 1 must stay fail-closed under production options.
+    assert!(
+        state
+            .subsystems()
+            .check_agent_capability(state.session_id(), "default", "browser.cookies")
+            .is_err(),
+        "ungranted in-process session 1 must fail closed"
+    );
+    // Transport session without tool:browser.cookies must be denied.
+    let (sid, token) = open_cap_session(&srv.socket_path, BROWSER_DIAGNOSTICS).await?;
+    let denied = unix_rpc(
         &srv.socket_path,
-        &sid,
-        &token,
-        "browser.cookies",
-        json!({ "action": "get", "url": "https://a.test/" }),
+        "job.start",
+        json!({
+            "session_id": sid,
+            "cap_token": token,
+            "kind": "capability",
+            "name": "browser.cookies",
+            "params": { "action": "get", "url": "https://a.test/" },
+        }),
     )
     .await?;
-    assert_eq!(
-        denied["status"], "failed",
+    assert!(
+        denied.get("error").is_some(),
         "expected grant denial: {denied}"
     );
     shutdown_test_unix_server(srv).await?;
@@ -7948,6 +8325,99 @@ async fn durable_store_undo_and_artifact_persistence() -> Result<(), Box<dyn std
         .get(&meta.id)
         .ok_or("artifact missing after reopen")?;
     assert_eq!(loaded.data.as_ref(), png_bytes);
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_store_hydrates_open_tabs_and_excludes_closed_on_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axp_browser_host::{
+        BrowserServerOptions, BrowserServerState, BrowserStore, ControlArbiter, TabInFlightTracker,
+        TabRecord,
+    };
+    use axp_browser_proto::{DiscardBlockers, TabLifecycleState};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_root = std::env::temp_dir().join(format!(
+        "axp-browser-host-hydrate-{}-{nanos}",
+        std::process::id()
+    ));
+    let db_path = tmp_root.join("session.redb");
+
+    let store = Arc::new(BrowserStore::open(&db_path)?);
+    let state1 = BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            durable_store: Some(Arc::clone(&store)),
+            ..BrowserServerOptions::insecure_for_tests()
+        },
+    )?;
+
+    let make_tab = |tab_id: u64, url: &str, profile_id: &str, mutation_seq: u64| TabRecord {
+        tab_id,
+        window_id: 1,
+        profile_id: profile_id.to_owned(),
+        root_frame_id: tab_id,
+        origin_id: 0,
+        document_epoch: 1,
+        url: url.to_owned(),
+        mutation_seq,
+        cursor: 0,
+        viewport_rev: 0,
+        arbiter: ControlArbiter::default(),
+        in_flight: Arc::new(StdMutex::new(TabInFlightTracker::default())),
+        surface_token: None,
+        lifecycle_state: TabLifecycleState::Active,
+        discard_blockers: DiscardBlockers::default(),
+        pinned: false,
+        muted: false,
+    };
+
+    let open_tab_id = state1.alloc_tab_id();
+    let closed_tab_id = state1.alloc_tab_id();
+    state1
+        .upsert_tab(make_tab(
+            open_tab_id,
+            "https://example.test/open",
+            "default",
+            7,
+        ))
+        .await;
+    state1
+        .upsert_tab(make_tab(
+            closed_tab_id,
+            "https://example.test/closed",
+            "default",
+            9,
+        ))
+        .await;
+    assert!(state1.remove_tab(closed_tab_id).await);
+    drop(state1);
+
+    let state2 = BrowserServerState::with_options(
+        Arc::new(InProcessTestAdapter::new()),
+        BrowserServerOptions {
+            durable_store: Some(Arc::clone(&store)),
+            ..BrowserServerOptions::insecure_for_tests()
+        },
+    )?;
+
+    let snaps = state2.list_snapshots();
+    assert_eq!(snaps.len(), 1, "only open tab should hydrate: {snaps:?}");
+    let hydrated = &snaps[0];
+    assert_eq!(hydrated.tab_id, open_tab_id);
+    assert_eq!(hydrated.url, "https://example.test/open");
+    assert_eq!(hydrated.profile_id, "default");
+    assert_eq!(hydrated.mutation_seq, 7);
+    assert_eq!(state2.active_tab_id(1), Some(open_tab_id));
+    assert!(state2.alloc_tab_id() > open_tab_id);
 
     let _ = std::fs::remove_dir_all(&tmp_root);
     Ok(())

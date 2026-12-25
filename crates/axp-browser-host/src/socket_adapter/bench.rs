@@ -1,19 +1,19 @@
 //! Host-side benchmark-mode RPC helpers and multi-round subresource draining
 //! for [`SocketPairAdapter`].
 
-use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axp_browser_ipc::{
     HostToRenderer, MAX_BENCH_SUBRESOURCE_HINTS, MAX_SUBRESOURCE_HINTS, RendererToHost,
-    WireSubresourceHint, WireSubresourceKind,
+    WireSubresourceHint,
 };
 
 use super::adapter::SocketPairAdapter;
 use super::net_bridge::{
-    MAX_BENCH_SUBRESOURCE_BYTES, MAX_SUBRESOURCE_BYTES, build_subresource_headers,
-    fetch_page_subresources_with_limit,
+    MAX_BENCH_SUBRESOURCE_BYTES, MAX_SUBRESOURCE_BYTES, fetch_single_hint, host_key_for_url,
 };
+use super::url_util::{TabFetchLimiter, acquire_fetch_permits};
 use super::wire_codec::unexpected_or_error;
 use crate::error::HostError;
 
@@ -31,8 +31,26 @@ pub struct TickFrameOutcome {
     pub pending_timers: u32,
     /// Number of `requestAnimationFrame` callbacks still queued after this tick.
     pub pending_raf: u32,
+    /// Renderer DOM/layout mutation sequence after this tick.
+    pub mutation_seq: u64,
+    /// Milliseconds until the next due timer (`Some(0)` if animation frames are queued, `None` when idle).
+    pub next_due_ms: Option<u64>,
     /// Most recent JavaScript error recorded on the frame, if any.
     pub last_script_error: Option<String>,
+    /// Optional script-initiated navigation URL (`http`/`https`) requested during this or an earlier turn.
+    pub navigate_url: Option<String>,
+    /// `true` when the script navigation came from `location.replace(...)`.
+    pub navigate_replace: bool,
+    /// Unique request IDs of in-flight fetches or XHRs aborted during this tick.
+    pub cancelled_fetch_ids: Vec<u64>,
+    /// Pending `document.cookie` writes `(document_url, raw_assignment)` recorded during this tick.
+    pub cookie_writes: Vec<(String, String)>,
+    /// Bounded child-origin `localStorage` write diffs `(origin, key, value)` from isolated agents.
+    pub child_storage_writes: Vec<(String, String, Option<String>)>,
+    /// Outbound cross-process messages emitted during this tick.
+    pub outbound_cross_process_messages: Vec<axp_browser_ipc::WireCrossProcessMessage>,
+    /// Outbound realtime/WebSocket commands emitted during this tick.
+    pub realtime_commands: Vec<axp_browser_ipc::WireRealtimeCommand>,
 }
 
 /// Result returned by [`SocketPairAdapter::click_selector`].
@@ -42,6 +60,10 @@ pub struct ClickSelectorOutcome {
     pub clicked: bool,
     /// Most recent JavaScript error recorded on the frame, if any.
     pub last_script_error: Option<String>,
+    /// Optional script-initiated navigation URL (`http`/`https`) requested by the click handler.
+    pub navigate_url: Option<String>,
+    /// `true` when the script navigation came from `location.replace(...)`.
+    pub navigate_replace: bool,
 }
 
 /// Result returned by [`SocketPairAdapter::query_selector_text`].
@@ -99,10 +121,21 @@ impl SocketPairAdapter {
         frame_id: u64,
         advance_ms: u64,
     ) -> Result<TickFrameOutcome, HostError> {
+        self.tick_frame_with_raf(frame_id, advance_ms, true).await
+    }
+
+    /// Advance a frame's event loop on its own renderer process without recursing into OOPIF children.
+    pub(crate) async fn tick_frame_single_process(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<TickFrameOutcome, HostError> {
         let reply = self
             .call(HostToRenderer::TickFrame {
                 frame_id,
                 advance_ms,
+                run_raf,
             })
             .await?;
         match reply {
@@ -111,16 +144,78 @@ impl SocketPairAdapter {
                 pending_subresources,
                 pending_timers,
                 pending_raf,
+                mutation_seq,
+                next_due_ms,
                 last_script_error,
-            } => Ok(TickFrameOutcome {
-                frame_id,
-                pending_subresources,
-                pending_timers,
-                pending_raf,
-                last_script_error,
-            }),
+                navigate_url,
+                navigate_replace,
+                cancelled_fetch_ids,
+                cookie_writes,
+                child_storage_writes,
+                outbound_cross_process_messages,
+                realtime_commands,
+                idb_ops,
+            } => {
+                self.apply_script_cookie_writes(&cookie_writes);
+                if !child_storage_writes.is_empty() || !idb_ops.is_empty() {
+                    let base_url = self.frame_url(frame_id).await.unwrap_or_default();
+                    if !child_storage_writes.is_empty() {
+                        let committed = self.frame_committed_origins(frame_id).await;
+                        let _ = self.persist_child_local_storage_writes(
+                            &base_url,
+                            &committed,
+                            child_storage_writes.clone(),
+                        );
+                    }
+                    self.persist_idb_ops(&base_url, &idb_ops);
+                }
+                Ok(TickFrameOutcome {
+                    frame_id,
+                    pending_subresources,
+                    pending_timers,
+                    pending_raf,
+                    mutation_seq,
+                    next_due_ms,
+                    last_script_error,
+                    navigate_url,
+                    navigate_replace,
+                    cancelled_fetch_ids,
+                    cookie_writes,
+                    child_storage_writes,
+                    outbound_cross_process_messages,
+                    realtime_commands,
+                })
+            }
             other => Err(unexpected_or_error(other, "TickFrameResult")),
         }
+    }
+
+    /// Advance a frame's event loop, draining due timers and optionally one `rAF` wave when `run_raf` is `true`.
+    pub async fn tick_frame_with_raf(
+        &self,
+        frame_id: u64,
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<TickFrameOutcome, HostError> {
+        self.reap_crashed_oopif_children(frame_id).await;
+        let out = self
+            .tick_frame_single_process(frame_id, advance_ms, run_raf)
+            .await?;
+        if let Some(bridge) = self.oopif_bridge.as_ref() {
+            bridge.register_parent_adapter(frame_id, self.clone()).await;
+            if !out.outbound_cross_process_messages.is_empty() {
+                bridge
+                    .route_cross_process_messages(
+                        frame_id,
+                        out.outbound_cross_process_messages.clone(),
+                    )
+                    .await;
+            }
+            bridge
+                .tick_children_and_route(frame_id, advance_ms, run_raf)
+                .await;
+        }
+        Ok(out)
     }
 
     /// Click the first element matching CSS `selector` in `frame_id`.
@@ -139,9 +234,13 @@ impl SocketPairAdapter {
             RendererToHost::ClickSelectorResult {
                 clicked,
                 last_script_error,
+                navigate_url,
+                navigate_replace,
             } => Ok(ClickSelectorOutcome {
                 clicked,
                 last_script_error,
+                navigate_url,
+                navigate_replace,
             }),
             other => Err(unexpected_or_error(other, "ClickSelectorResult")),
         }
@@ -167,82 +266,232 @@ impl SocketPairAdapter {
         }
     }
 
-    /// Repeatedly fetch and push subresources until no new `pending_subresources`
-    /// are discovered or [`MAX_SUBRESOURCE_ROUNDS`] rounds complete.
-    ///
-    /// Returns the total number of subresources fetched and pushed across all rounds.
-    pub async fn drain_subresources(
+    /// Open `url` with pre-supplied `html` directly in the renderer (bypassing the initial fetch).
+    pub async fn open_url_with_html(
+        &self,
+        tab_id: u64,
+        url: &str,
+        html: &str,
+    ) -> Result<crate::adapter::NavigatedState, HostError> {
+        let local_storage_seed = self.load_local_storage_seed(url);
+        let idb_seed = self.load_idb_seed(url);
+        let reply = self
+            .call(HostToRenderer::OpenUrl {
+                tab_id,
+                url: url.to_owned(),
+                html: Some(html.to_owned()),
+                local_storage_seed,
+                idb_seed,
+            })
+            .await?;
+        self.finish_navigation(reply).await
+    }
+
+    pub(super) async fn navigate_cancellable_impl(
+        &self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<crate::adapter::NavigatedState>, HostError> {
+        if *cancel.borrow() {
+            return Ok(None);
+        }
+        let (effective_url, html) = tokio::select! {
+            biased;
+            () = async {
+                while !*cancel.borrow() {
+                    if cancel.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => return Ok(None),
+            res = self.fetch_html_for_url(url) => res?,
+        };
+        if *cancel.borrow() {
+            return Ok(None);
+        }
+        let local_storage_seed = self.load_local_storage_seed(&effective_url);
+        let idb_seed = self.load_idb_seed(&effective_url);
+        let reply = self
+            .call(HostToRenderer::Navigate {
+                tab_id,
+                frame_id,
+                url: effective_url,
+                html,
+                local_storage_seed,
+                idb_seed,
+            })
+            .await?;
+        self.finish_navigation(reply).await.map(Some)
+    }
+
+    pub(super) async fn tick_frame_adapter_result(
         &self,
         frame_id: u64,
-        initial_hints: Vec<WireSubresourceHint>,
-    ) -> Result<u64, HostError> {
-        let base_url = self.frame_url(frame_id).await.unwrap_or_default();
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        let mut queue = initial_hints;
-        let mut total_pushed = 0u64;
+        advance_ms: u64,
+        run_raf: bool,
+    ) -> Result<crate::adapter::FrameTickResult, HostError> {
+        let out = self
+            .tick_frame_with_raf(frame_id, advance_ms, run_raf)
+            .await?;
+        Ok(crate::adapter::FrameTickResult {
+            frame_id: out.frame_id,
+            pending_subresources: out.pending_subresources,
+            pending_timers: out.pending_timers,
+            pending_raf: out.pending_raf,
+            mutation_seq: out.mutation_seq,
+            next_due_ms: out.next_due_ms,
+            last_script_error: out.last_script_error,
+            navigate_url: out.navigate_url,
+            navigate_replace: out.navigate_replace,
+            cancelled_fetch_ids: out.cancelled_fetch_ids,
+            realtime_commands: out.realtime_commands,
+        })
+    }
 
-        for _ in 0..MAX_SUBRESOURCE_ROUNDS {
-            if queue.is_empty() {
-                let tick = self.tick_frame(frame_id, 0).await?;
-                queue = tick.pending_subresources;
-            }
-            let max_hints = self.max_subresource_hints();
-            let mut batch = Vec::new();
-            let mut remaining = Vec::new();
-            for hint in queue.drain(..) {
-                if batch.len() >= max_hints {
-                    remaining.push(hint);
-                    continue;
+    /// Abort specific in-flight host network tasks for `frame_id`.
+    pub fn cancel_fetches_sync(&self, frame_id: u64, request_ids: &[u64]) {
+        if request_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.in_flight_fetches.lock() {
+            for &req_id in request_ids {
+                if let Some(handle) = map.remove(&(frame_id, req_id)) {
+                    handle.abort();
                 }
-                let is_doc = matches!(hint.kind, WireSubresourceKind::Document);
-                let method = hint.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
-                let resolved = super::net_bridge::resolve_subresource_url(&base_url, &hint.raw_url)
-                    .unwrap_or_else(|| hint.raw_url.clone());
-                if is_doc || seen.insert((method, resolved)) {
-                    batch.push(hint);
-                }
-            }
-            queue = remaining;
-            if batch.is_empty() {
-                break;
-            }
-            let Ok(client) = &self.net_client else {
-                break;
-            };
-            let max_bytes = self.max_subresource_bytes();
-            let (fetched, fetch_failures) = fetch_page_subresources_with_limit(
-                client,
-                &base_url,
-                batch,
-                self.fetch_https,
-                &self.profile_id,
-                max_bytes,
-            )
-            .await;
-            self.subresource_errors
-                .fetch_add(fetch_failures, Ordering::Relaxed);
-            for item in fetched {
-                let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-                let headers = build_subresource_headers(&item, frame_id);
-                match self
-                    .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
-                    .await
-                {
-                    Ok(writes) => {
-                        total_pushed = total_pushed.saturating_add(1);
-                        self.persist_local_storage_writes(&base_url, writes);
-                    }
-                    Err(_) => {
-                        self.subresource_errors.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            let tick = self.tick_frame(frame_id, 0).await?;
-            queue.extend(tick.pending_subresources);
-            if queue.is_empty() {
-                break;
             }
         }
-        Ok(total_pushed)
+    }
+
+    /// Abort all in-flight host network tasks for `frame_id` (on navigation or tab close).
+    pub fn cancel_all_fetches_sync(&self, frame_id: u64) {
+        if let Ok(mut map) = self.in_flight_fetches.lock() {
+            let keys: Vec<(u64, u64)> = map
+                .keys()
+                .copied()
+                .filter(|(fid, _)| *fid == frame_id)
+                .collect();
+            for key in keys {
+                if let Some(handle) = map.remove(&key) {
+                    handle.abort();
+                }
+            }
+        }
+        if let Ok(mut limiters) = self.frame_fetch_limiters.lock() {
+            limiters.remove(&frame_id);
+        }
+    }
+
+    /// Return the number of background `Fetch` tasks currently in flight for `frame_id`.
+    #[must_use]
+    pub fn in_flight_fetch_count(&self, frame_id: u64) -> usize {
+        self.in_flight_fetches
+            .lock()
+            .map(|m| m.keys().filter(|(fid, _)| *fid == frame_id).count())
+            .unwrap_or(0)
+    }
+
+    pub(super) async fn frame_committed_origins(
+        &self,
+        frame_id: u64,
+    ) -> std::collections::HashSet<String> {
+        self.state
+            .lock()
+            .await
+            .frames
+            .get(&frame_id)
+            .map(|m| m.committed_origins.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn record_committed_frame_origin(&self, frame_id: u64, url: &str) {
+        let Some(origin) = super::net_bridge::parse_origin(url)
+            .as_ref()
+            .map(super::net_bridge::format_origin)
+        else {
+            return;
+        };
+        if let Some(meta) = self.state.lock().await.frames.get_mut(&frame_id) {
+            meta.committed_origins.insert(origin);
+        }
+    }
+
+    pub(super) async fn record_committed_opaque_origin(&self, frame_id: u64) {
+        if let Some(meta) = self.state.lock().await.frames.get_mut(&frame_id) {
+            meta.committed_origins.insert("null".to_owned());
+        }
+    }
+
+    /// Spawn each `Fetch` hint as an independent, cancellable background task enforcing
+    /// per-tab (64) and per-host (6) concurrency and streaming each response immediately.
+    /// Returns a `Notify` signalled once all hints in this batch finish.
+    pub async fn spawn_background_fetches(
+        &self,
+        frame_id: u64,
+        hints: Vec<WireSubresourceHint>,
+    ) -> Arc<tokio::sync::Notify> {
+        let done_notify = Arc::new(tokio::sync::Notify::new());
+        if hints.is_empty() {
+            done_notify.notify_waiters();
+            return done_notify;
+        }
+        let base_url = self.frame_url(frame_id).await.unwrap_or_default();
+        let Ok(client) = self.net_client.clone() else {
+            self.push_failed_fetch_hints(frame_id, &hints).await;
+            done_notify.notify_waiters();
+            return done_notify;
+        };
+        let committed_origins = Arc::new(self.frame_committed_origins(frame_id).await);
+        let max_bytes = self.max_subresource_bytes();
+        let remaining = Arc::new(AtomicUsize::new(hints.len()));
+        for hint in hints {
+            let host_key = host_key_for_url(&base_url, &hint.raw_url);
+            let (host_sem, tab_sem) = self
+                .frame_fetch_limiters
+                .lock()
+                .map(|mut map| map.entry(frame_id).or_default().permits_for_host(&host_key))
+                .unwrap_or_else(|_| TabFetchLimiter::default().permits_for_host(&host_key));
+            let adapter = self.clone();
+            let client_c = client.clone();
+            let base_c = base_url.clone();
+            let origins_c = Arc::clone(&committed_origins);
+            let rem_c = Arc::clone(&remaining);
+            let notify_c = Arc::clone(&done_notify);
+            let req_key = hint.request_id.unwrap_or_else(|| {
+                self.next_stream_id.fetch_add(1, Ordering::Relaxed) | (1u64 << 63)
+            });
+            let handle = tokio::spawn(async move {
+                let _permits = acquire_fetch_permits(host_sem, tab_sem).await;
+                let item = fetch_single_hint(
+                    &client_c,
+                    &base_c,
+                    &origins_c,
+                    hint,
+                    adapter.fetch_https,
+                    &adapter.profile_id,
+                    max_bytes,
+                )
+                .await;
+                if let Some(fetched) = item {
+                    if fetched.status == 0 {
+                        adapter.subresource_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = adapter
+                        .push_fetched_subresource(frame_id, &base_c, &fetched)
+                        .await;
+                }
+                if let Ok(mut map) = adapter.in_flight_fetches.lock() {
+                    map.remove(&(frame_id, req_key));
+                }
+                if rem_c.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    notify_c.notify_waiters();
+                }
+            });
+            if let Ok(mut map) = self.in_flight_fetches.lock() {
+                map.insert((frame_id, req_key), handle.abort_handle());
+            }
+        }
+        done_notify
     }
 }

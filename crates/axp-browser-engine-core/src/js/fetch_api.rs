@@ -2,38 +2,33 @@
 
 use std::any::Any;
 
-use axp_browser_ipc::{WireCredentialsMode, fnv1a_64_hex};
+use axp_browser_ipc::WireCredentialsMode;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
-use url::Url;
 
 use crate::js::backend::JsFetchResponse;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     arg, arg_opt_str, arg_str, get_prop, get_this_data, get_vm_data, make_dom_exception_obj,
     make_pending_promise, make_rejected_promise, make_resolved_promise, make_type_error_obj,
-    range_error, set_vm_data, type_error,
+    pin_internal_gc_root, range_error, set_vm_data, type_error,
 };
 use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, reject_type_error};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
+use crate::js::http_cache::FetchCacheMode;
+
+#[path = "fetch_stream.rs"]
+pub(crate) mod stream;
 
 const MAX_FETCH_HEADERS: usize = 64;
-const MAX_PENDING_FETCHES_PER_TICK: usize = 16;
 const MAX_PENDING_FETCH_PROMISES: usize = 2_048;
-const PENDING_FETCH_GLOBAL: &str = "__axp_pending_fetches";
 
 type HeaderList = Vec<(String, String)>;
 
-struct PendingFetchEntry {
-    url: String,
-    raw_url: String,
+pub(super) struct PendingFetchEntry {
+    request_id: u64,
     method: String,
-    body_hash: String,
-    credentials: WireCredentialsMode,
-    credentials_str: String,
-    headers: HeaderList,
-    body: Option<Vec<u8>>,
-    timeout_ms: Option<u32>,
     doc_id: Option<u32>,
+    signal_id: Option<u64>,
     resolve: JsValue,
     reject: JsValue,
 }
@@ -69,27 +64,101 @@ fn ensure_pending_fetches(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(holder, Box::new(PendingFetchPromises::default()))?;
-    vm.set_global(PENDING_FETCH_GLOBAL, JsValue::from_handle(holder));
+    pin_internal_gc_root(vm, holder);
     set_vm_data(vm, PendingFetchRoot(holder));
     Ok(holder)
 }
 
 /// Drop any pending `fetch()` promises belonging to torn-down child iframe `doc_id`.
 pub(crate) fn cancel_doc_fetches(vm: &mut Vm, doc_id: u32) {
+    let mut cancelled = Vec::new();
     if let Some(root) = get_vm_data::<PendingFetchRoot>(vm).copied()
         && let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root.0)
     {
-        store.entries.retain(|e| e.doc_id != Some(doc_id));
+        store.entries.retain(|e| {
+            if e.doc_id == Some(doc_id) {
+                cancelled.push(e.request_id);
+                false
+            } else {
+                true
+            }
+        });
     }
+    record_cancelled_fetches(vm, &cancelled);
 }
 
-struct ParsedFetchInit {
-    method: String,
-    headers: HeaderList,
-    body: Option<Vec<u8>>,
-    aborted: bool,
-    credentials: WireCredentialsMode,
-    timeout_ms: Option<u32>,
+/// Immediately reject any pending `fetch()` promises bound to `signal_id` and queue
+/// host-side network cancellation for their `request_id`s.
+pub(crate) fn abort_pending_fetches_for_signal(
+    vm: &mut Vm,
+    signal_id: u64,
+    reason: JsValue,
+) -> EcmaResult<()> {
+    let Some(root) = get_vm_data::<PendingFetchRoot>(vm).copied() else {
+        return Ok(());
+    };
+    let mut aborted = Vec::new();
+    if let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root.0) {
+        let mut kept = Vec::with_capacity(store.entries.len());
+        for entry in std::mem::take(&mut store.entries) {
+            if entry.signal_id == Some(signal_id) {
+                aborted.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        store.entries = kept;
+    }
+    if aborted.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<u64> = aborted.iter().map(|e| e.request_id).collect();
+    record_cancelled_fetches(vm, &ids);
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, reason);
+    for entry in &aborted {
+        push_gc_root(vm, entry.reject);
+    }
+    for entry in aborted {
+        let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
+    }
+    restore_gc_roots(vm, mark);
+    Ok(())
+}
+
+pub(super) fn take_pending_fetch_entry(vm: &mut Vm, request_id: u64) -> Option<PendingFetchEntry> {
+    let root = get_vm_data::<PendingFetchRoot>(vm).copied()?;
+    let store = vm.host_data_mut::<PendingFetchPromises>(root.0)?;
+    let pos = store
+        .entries
+        .iter()
+        .position(|e| e.request_id == request_id)?;
+    Some(store.entries.remove(pos))
+}
+
+pub(crate) fn record_cancelled_fetches(vm: &Vm, ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let _ = with_bridge(vm, |state| {
+        for &id in ids {
+            state.pending_fetches.retain(|pf| pf.request_id != id);
+            if !state.cancelled_fetch_ids.contains(&id) {
+                state.cancelled_fetch_ids.push(id);
+            }
+        }
+    });
+}
+
+pub(crate) struct ParsedFetchInit {
+    pub(crate) method: String,
+    pub(crate) headers: HeaderList,
+    pub(crate) body: Option<Vec<u8>>,
+    pub(crate) aborted: bool,
+    pub(crate) signal_id: Option<u64>,
+    pub(crate) credentials: WireCredentialsMode,
+    pub(crate) timeout_ms: Option<u32>,
+    pub(crate) cache_mode: FetchCacheMode,
 }
 
 fn opt_prop_str(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<Option<String>> {
@@ -117,8 +186,10 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         headers: request_headers,
         body: body_bytes,
         aborted,
+        signal_id,
         credentials,
         timeout_ms,
+        cache_mode,
     } = match parse_fetch_init(vm, req_obj, arg(args, 1), max_bytes)? {
         Ok(parsed) => parsed,
         Err(msg) => return reject_type_error(msg, vm),
@@ -133,48 +204,52 @@ pub(crate) fn global_fetch(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         return Ok(promise);
     }
 
-    let (cached, is_bench, resolved_url) = with_bridge(vm, |state| {
-        let is_bench = state.limits.hard_turn_ceiling_ms > 10_000;
-        let resolved_url = state
-            .base_url
-            .as_deref()
-            .and_then(|base| Url::parse(base).ok())
-            .and_then(|base| base.join(&raw_url).ok())
-            .map_or_else(|| raw_url.clone(), |u| u.to_string());
-        let cached = state.lookup_or_record_fetch(
+    let lookup = with_bridge(vm, |state| {
+        if cache_mode == FetchCacheMode::OnlyIfCached {
+            let active_url = state.active_document_url();
+            let req_origin = crate::js::http_cache::origin_key_from_url(active_url);
+            let resolved = active_url
+                .and_then(|base| url::Url::parse(base).ok())
+                .and_then(|base| base.join(&raw_url).ok())
+                .map(|u| u.to_string());
+            return state
+                .fetch_cache
+                .lookup_http_cache(
+                    &req_origin,
+                    &method,
+                    &raw_url,
+                    resolved.as_deref(),
+                    credentials.as_header_str(),
+                    cache_mode,
+                    &request_headers,
+                )
+                .ok_or(0u64);
+        }
+        state.lookup_or_record_fetch(
             &raw_url,
             &method,
-            request_headers.clone(),
-            body_bytes.clone(),
+            request_headers,
+            body_bytes,
             credentials,
             timeout_ms,
-        );
-        (cached, is_bench, resolved_url)
+            cache_mode,
+        )
     })?;
-    match cached {
-        Some(resp) if resp.timed_out => {
+    match lookup {
+        Ok(resp) if resp.timed_out => {
             let reason = make_dom_exception_obj(vm, "TimeoutError", "The operation timed out.")?;
             make_rejected_promise(vm, reason)
         }
-        Some(resp) if resp.status == 0 => reject_type_error("fetch network error", vm),
-        Some(mut resp) => {
+        Ok(resp) if resp.status == 0 => reject_type_error("fetch network error", vm),
+        Ok(mut resp) => {
             if method == "HEAD" {
-                resp.body_bytes.clear();
+                resp.clear_body();
             }
             let obj = build_fetch_response_object(resp, vm)?;
             make_resolved_promise(vm, JsValue::from_handle(obj))
         }
-        None if is_bench => record_pending_fetch_promise(
-            vm,
-            resolved_url,
-            raw_url,
-            method,
-            credentials,
-            request_headers,
-            body_bytes,
-            timeout_ms,
-        ),
-        None => reject_type_error("fetch target not prefetched", vm),
+        Err(0) => reject_type_error("fetch only-if-cached miss", vm),
+        Err(request_id) => record_pending_fetch_promise(vm, request_id, method, signal_id),
     }
 }
 
@@ -194,7 +269,11 @@ fn handle_special_scheme_fetch(
                     status: 200,
                     url: raw_url.to_owned(),
                     headers: vec![("content-type".to_owned(), mime)],
-                    body_bytes: if method == "HEAD" { Vec::new() } else { bytes },
+                    body_bytes: std::sync::Arc::new(if method == "HEAD" {
+                        Vec::new()
+                    } else {
+                        bytes
+                    }),
                     timed_out: false,
                 };
                 let obj = build_fetch_response_object(resp, vm)?;
@@ -208,7 +287,7 @@ fn handle_special_scheme_fetch(
         let result = match decode_data_url(raw_url, max_bytes) {
             Some(mut resp) => {
                 if method == "HEAD" {
-                    resp.body_bytes.clear();
+                    resp.clear_body();
                 }
                 let obj = build_fetch_response_object(resp, vm)?;
                 make_resolved_promise(vm, JsValue::from_handle(obj))?
@@ -220,16 +299,11 @@ fn handle_special_scheme_fetch(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_pending_fetch_promise(
     vm: &mut Vm,
-    url: String,
-    raw_url: String,
+    request_id: u64,
     method: String,
-    credentials: WireCredentialsMode,
-    headers: HeaderList,
-    body: Option<Vec<u8>>,
-    timeout_ms: Option<u32>,
+    signal_id: Option<u64>,
 ) -> EcmaResult<JsValue> {
     let root = ensure_pending_fetches(vm)?;
     if let Some(store) = vm.host_data::<PendingFetchPromises>(root)
@@ -239,20 +313,12 @@ fn record_pending_fetch_promise(
     }
     let doc_id = with_bridge(vm, |state| state.active_doc)?;
     let (promise, resolve, reject) = make_pending_promise(vm)?;
-    let body_hash = body.as_deref().map_or_else(String::new, fnv1a_64_hex);
-    let credentials_str = credentials.as_header_str().to_owned();
     if let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root) {
         store.entries.push(PendingFetchEntry {
-            url,
-            raw_url,
+            request_id,
             method,
-            body_hash,
-            credentials,
-            credentials_str,
-            headers,
-            body,
-            timeout_ms,
             doc_id,
+            signal_id,
             resolve,
             reject,
         });
@@ -260,8 +326,8 @@ fn record_pending_fetch_promise(
     Ok(JsValue::from_handle(promise))
 }
 
-/// Settle any pending bench-mode `fetch()` promises whose responses have arrived
-/// in `state.fetch_cache`, and re-queue unfulfilled entries into `state.pending_fetches`.
+/// Settle any pending `fetch()` promises whose unique `request_id` response has arrived,
+/// consuming and dropping each delivered response once settled.
 pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
     let Some(root) = get_vm_data::<PendingFetchRoot>(vm).copied() else {
         return Ok(0);
@@ -275,43 +341,14 @@ pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
     }
     let mut ready: Vec<(PendingFetchEntry, JsFetchResponse)> = Vec::new();
     let mut still_pending: Vec<PendingFetchEntry> = Vec::new();
-    let mut requeue_budget = MAX_PENDING_FETCHES_PER_TICK;
-    let mut requeued_count = 0usize;
     for entry in drained {
         let lookup = with_bridge(vm, |state| {
-            for candidate in [entry.raw_url.as_str(), entry.url.as_str()] {
-                let key = (
-                    entry.method.clone(),
-                    candidate.to_owned(),
-                    entry.body_hash.clone(),
-                    entry.credentials_str.clone(),
-                );
-                if let Some(resp) = state.fetch_cache.get(&key) {
-                    return Some(resp.clone());
-                }
-            }
-            if requeue_budget > 0 && state.pending_fetches.len() < MAX_PENDING_FETCHES_PER_TICK {
-                let _ = state.lookup_or_record_fetch(
-                    &entry.url,
-                    &entry.method,
-                    entry.headers.clone(),
-                    entry.body.clone(),
-                    entry.credentials,
-                    entry.timeout_ms,
-                );
-                requeue_budget = requeue_budget.saturating_sub(1);
-                requeued_count = requeued_count.saturating_add(1);
-            }
-            None
+            state.take_fetch_response_by_id(entry.request_id)
         })?;
         match lookup {
             Some(resp) => ready.push((entry, resp)),
             None => still_pending.push(entry),
         }
-    }
-    if !still_pending.is_empty() && requeued_count > 0 {
-        let shift = requeued_count % still_pending.len();
-        still_pending.rotate_left(shift);
     }
     if let Some(store) = vm.host_data_mut::<PendingFetchPromises>(root.0) {
         store.entries = still_pending;
@@ -336,7 +373,7 @@ pub(crate) fn resolve_pending_fetch_promises(vm: &mut Vm) -> EcmaResult<usize> {
                         let _ = vm.call_value(entry.reject, JsValue::undefined(), &[reason]);
                     } else {
                         if entry.method == "HEAD" {
-                            resp.body_bytes.clear();
+                            resp.clear_body();
                         }
                         let obj = build_fetch_response_object(resp, vm)?;
                         let _ = vm.call_value(
@@ -373,7 +410,7 @@ fn opt_str_from_init_or_req(
     Ok(None)
 }
 
-fn parse_fetch_init(
+pub(crate) fn parse_fetch_init(
     vm: &mut Vm,
     req_obj: Option<Handle>,
     init_val: JsValue,
@@ -393,12 +430,14 @@ fn parse_fetch_init(
             headers: Vec::new(),
             body: None,
             aborted: false,
+            signal_id: None,
             credentials: WireCredentialsMode::SameOrigin,
             timeout_ms: None,
+            cache_mode: FetchCacheMode::Default,
         }));
     }
 
-    let (aborted, timeout_ms) = parse_fetch_signal_merged(vm, init_obj, req_obj)?;
+    let (aborted, timeout_ms, signal_id) = parse_fetch_signal_merged(vm, init_obj, req_obj)?;
 
     let credentials = match opt_str_from_init_or_req(vm, init_obj, req_obj, "credentials")? {
         None => WireCredentialsMode::SameOrigin,
@@ -407,6 +446,16 @@ fn parse_fetch_init(
             "same-origin" => WireCredentialsMode::SameOrigin,
             "include" => WireCredentialsMode::Include,
             _ => return Ok(Err("invalid fetch credentials mode")),
+        },
+    };
+
+    let cache_mode = match opt_str_from_init_or_req(vm, init_obj, req_obj, "cache")? {
+        None => FetchCacheMode::Default,
+        Some(raw) => match raw.as_str() {
+            "default" | "no-store" | "reload" | "no-cache" | "force-cache" | "only-if-cached" => {
+                FetchCacheMode::parse(&raw)
+            }
+            _ => return Ok(Err("invalid fetch cache mode")),
         },
     };
 
@@ -433,12 +482,14 @@ fn parse_fetch_init(
         headers,
         body,
         aborted,
+        signal_id,
         credentials,
         timeout_ms,
+        cache_mode,
     }))
 }
 
-fn parse_signal_handle(vm: &mut Vm, sig: Handle) -> EcmaResult<(bool, Option<u32>)> {
+fn parse_signal_handle(vm: &mut Vm, sig: Handle) -> EcmaResult<(bool, Option<u32>, Option<u64>)> {
     let aborted_val = get_prop(vm, sig, "aborted")?;
     let aborted = vm.is_truthy(aborted_val);
     let raw_timeout = get_prop(vm, sig, "__axp_timeout_ms")?;
@@ -448,20 +499,21 @@ fn parse_signal_handle(vm: &mut Vm, sig: Handle) -> EcmaResult<(bool, Option<u32
         let ms = vm.to_number(raw_timeout);
         (ms.is_finite() && ms > 0.0).then_some(ms.clamp(1.0, 30_000.0) as u32)
     };
-    Ok((aborted, timeout_ms))
+    let signal_id = crate::js::web_std::read_abort_signal_id(vm, JsValue::from_handle(sig));
+    Ok((aborted, timeout_ms, signal_id))
 }
 
 fn parse_fetch_signal_merged(
     vm: &mut Vm,
     init_obj: Option<Handle>,
     req_obj: Option<Handle>,
-) -> EcmaResult<(bool, Option<u32>)> {
+) -> EcmaResult<(bool, Option<u32>, Option<u64>)> {
     if let Some(init) = init_obj {
         let sig_val = get_prop(vm, init, "signal")?;
         if !sig_val.is_undefined() {
             return match sig_val.as_handle() {
                 Some(sig) => parse_signal_handle(vm, sig),
-                None => Ok((false, None)),
+                None => Ok((false, None, None)),
             };
         }
     }
@@ -470,7 +522,7 @@ fn parse_fetch_signal_merged(
     {
         return parse_signal_handle(vm, sig);
     }
-    Ok((false, None))
+    Ok((false, None, None))
 }
 
 fn parse_fetch_headers_merged(
@@ -626,7 +678,10 @@ fn parse_fetch_header_record(
     Ok(Ok(out))
 }
 
-fn extract_fetch_input(vm: &mut Vm, input: JsValue) -> EcmaResult<(String, Option<Handle>)> {
+pub(crate) fn extract_fetch_input(
+    vm: &mut Vm,
+    input: JsValue,
+) -> EcmaResult<(String, Option<Handle>)> {
     if input.is_undefined() {
         return Err(type_error("fetch requires a URL argument"));
     }

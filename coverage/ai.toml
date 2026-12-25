@@ -1,16 +1,15 @@
 module = "ai"
-expose = [
-  "browser.ai.summarize",
-  "browser.ai.explain",
-  "browser.ai.translate",
-  "browser.ai.compare_tabs",
-  "browser.ai.extract_structured",
-  "browser.ai.activity_log_read",
-  "browser.ai.audit_trail_inspect",
-  "browser.ai.approval_queue_list",
-]
+expose = []
 
 [restricted]
+"browser.ai.summarize" = "Restricted AI capability requiring explicit host authorization."
+"browser.ai.explain" = "Restricted AI capability requiring explicit host authorization."
+"browser.ai.translate" = "Restricted AI capability requiring explicit host authorization."
+"browser.ai.compare_tabs" = "Restricted AI capability requiring explicit host authorization."
+"browser.ai.extract_structured" = "Restricted AI capability requiring explicit host authorization."
+"browser.ai.activity_log_read" = "Restricted AI capability requiring explicit host authorization."
+"browser.ai.audit_trail_inspect" = "Restricted AI capability requiring explicit host authorization."
+"browser.ai.approval_queue_list" = "Restricted AI capability requiring explicit host authorization."
 "browser.ai.configure_providers" = "Configuring AI providers changes external data routing and credentials."
 
 [human_only]
