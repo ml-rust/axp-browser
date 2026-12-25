@@ -101,6 +101,23 @@ pub(crate) fn install_dom_globals(
     install_custom_elements_api(vm, window_obj)?;
     install_window_extras(vm, window_obj)?;
     install_extended_web_apis(vm, window_obj, document_obj)?;
+    if let Some(obj_proto) = vm.object_proto() {
+        for name in [
+            "hasOwnProperty",
+            "isPrototypeOf",
+            "propertyIsEnumerable",
+            "toString",
+            "toLocaleString",
+            "valueOf",
+        ] {
+            if vm.get_global(name).is_none()
+                && let Ok(prop) = vm.get_property(JsValue::from_handle(obj_proto), name)
+                && !prop.is_undefined()
+            {
+                vm.set_global(name, prop);
+            }
+        }
+    }
     vm.set_global("globalThis", JsValue::from_handle(window_obj));
     crate::js::iframe_globals::record_builtin_global_names(vm, window_obj)?;
     let win_proxy = wrap_global_window_proxy(vm, window_obj)?;

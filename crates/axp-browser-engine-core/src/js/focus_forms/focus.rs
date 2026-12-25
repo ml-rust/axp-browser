@@ -39,6 +39,13 @@ pub(crate) fn evict_doc_focus(vm: &mut Vm, doc_id: u32) {
     if let Some(state) = get_vm_data_mut::<FocusState>(vm) {
         state.active.remove(&Some(doc_id));
     }
+    super::editing::evict_doc_input_selection(vm, doc_id);
+    super::interaction::evict_doc_interaction(vm, doc_id);
+}
+
+/// Return the currently focused element handle for `doc_id`, if any.
+pub(super) fn active_element_for_doc(vm: &Vm, doc_id: Option<u32>) -> Option<ElementHandle> {
+    get_vm_data::<FocusState>(vm).and_then(|s| s.active.get(&doc_id).cloned())
 }
 
 #[cfg(test)]

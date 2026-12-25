@@ -123,6 +123,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         ("domain", document_get_domain),
         ("referrer", document_get_referrer),
         ("currentScript", document_get_current_script),
+        ("fullscreenElement", crate::js::focus_forms::doc_get_fullscreen_element),
     ] {
         define_accessor(vm, doc_obj, name, Some(Box::new(getter)), None)?;
     }
@@ -149,7 +150,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 33] = [
+    let methods: [(&str, DocMethod); 39] = [
         ("appendChild", crate::js::element::element_append_child),
         ("insertBefore", dr::element_insert_before_impl),
         ("removeChild", ex::element_remove_child),
@@ -177,6 +178,12 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("createTreeWalker", document_create_tree_walker),
         ("createNodeIterator", ff::document_create_node_iterator),
         ("getSelection", document_get_selection),
+        ("queryCommandSupported", ff::document_query_command_supported),
+        ("queryCommandEnabled", ff::document_query_command_enabled),
+        ("execCommand", ff::document_exec_command),
+        ("exitFullscreen", ff::doc_exit_fullscreen),
+        ("caretRangeFromPoint", ff::doc_caret_range_from_point),
+        ("caretPositionFromPoint", ff::doc_caret_position_from_point),
         ("hasFocus", |_, _, _| Ok(JsValue::from_bool(true))),
         ("elementFromPoint", document_element_from_point),
         ("addEventListener", document_add_event_listener),

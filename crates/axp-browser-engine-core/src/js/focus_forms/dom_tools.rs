@@ -541,7 +541,7 @@ impl HostData for SelectionState {
 #[derive(Clone, Copy)]
 pub(super) struct SelectionRoot(pub(super) Handle);
 
-fn ensure_selection_root(vm: &mut Vm) -> EcmaResult<Handle> {
+pub(super) fn ensure_selection_root(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<SelectionRoot>(vm) {
         return Ok(root.0);
     }

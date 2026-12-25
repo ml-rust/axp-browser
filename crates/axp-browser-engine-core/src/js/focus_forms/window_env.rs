@@ -35,6 +35,9 @@ pub(crate) fn install_section5_apis(
     install_dom_ranges_globals(vm, window, doc)?;
     install_intersection_observer(vm, window)?;
     install_focus_and_invoker_apis(vm, doc, el_proto)?;
+    super::editing::install_editing_apis(vm, doc, el_proto)?;
+    super::interaction::install_interaction_apis(vm, window, doc, el_proto)?;
+    super::geometry_events::install_geometry_and_event_apis(vm, window)?;
     install_forms_media_table_apis(vm, el_proto)?;
     install_html_table_apis(vm, el_proto)?;
     install_html_form_control_apis(vm, el_proto)?;
