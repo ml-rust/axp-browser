@@ -7,7 +7,7 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{build_document_object_for, check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_str, js_undef, range_error,
+    arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_undef, range_error,
     throw_dom_exception, type_error,
 };
 use crate::js::element::{
@@ -266,25 +266,7 @@ pub(crate) fn document_create_document_type(
         }
     })?;
     let dt = make_element_object(handle, vm)?;
-    let (name_val, pub_val, sys_val) = (
-        js_str(vm, &name)?,
-        js_str(vm, &public_id)?,
-        js_str(vm, &system_id)?,
-    );
-    for (k, v) in [
-        ("name", name_val),
-        ("publicId", pub_val),
-        ("systemId", sys_val),
-        ("nodeValue", js_null()),
-    ] {
-        let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, k, v);
-    }
-    let _ = crate::js::ecmar_rt::define_stateless_method(
-        vm,
-        dt,
-        "remove",
-        crate::js::element::element_remove,
-    );
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeValue", js_null());
     Ok(JsValue::from_handle(dt))
 }
 
@@ -404,6 +386,15 @@ fn clone_node_same_dom(
 pub(super) fn el_clone_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let deep = arg_bool(vm, args, 0);
+    let is_doc = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(|n| matches!(n.kind, NodeKind::Document))
+    })?;
+    if is_doc {
+        return super::node_std::clone_document_node(vm, &handle, deep);
+    }
     let cloned = with_doc_dom(vm, handle.doc_id, |state| {
         state.dom.get_checked(handle.slot, handle.generation)?;
         let budget = state

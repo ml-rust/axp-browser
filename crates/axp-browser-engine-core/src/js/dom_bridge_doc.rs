@@ -90,7 +90,10 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         "createDocumentType",
         Box::new(document_create_document_type),
     )?;
-    let doc_obj = install_host_data_object(vm, vm.object_proto(), DocumentHandle { doc_id })?;
+    let doc_proto = crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.document_proto)
+        .or_else(|| vm.object_proto());
+    let doc_obj = install_host_data_object(vm, doc_proto, DocumentHandle { doc_id })?;
     attach_document_methods(vm, doc_obj)?;
     let doc_name = js_str(vm, "#document")?;
     let compat = js_str(vm, "CSS1Compat")?;

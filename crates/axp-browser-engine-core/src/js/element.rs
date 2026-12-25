@@ -73,6 +73,7 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         is_pi,
         is_comment,
         is_doctype,
+        is_fragment,
     ) = with_target_dom(vm, handle.doc_id, |dom, _, _| {
         dom.get_checked(handle.slot, handle.generation).map(|n| {
             let t = n.tag();
@@ -88,12 +89,13 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
                 matches!(n.kind, NodeKind::ProcessingInstruction { .. }),
                 matches!(n.kind, NodeKind::Comment(_)),
                 t == Some("#doctype"),
+                t == Some("#fragment"),
             )
         })
     })
     .unwrap_or(None)
     .unwrap_or((
-        false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false, false, false, false, false,
     ));
     if is_shadow {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
@@ -102,6 +104,8 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
     let proto = if is_doctype {
         iface_protos.and_then(|p| p.doc_type_proto)
+    } else if is_fragment {
+        iface_protos.and_then(|p| p.doc_fragment_proto)
     } else if is_cdata {
         iface_protos.and_then(|p| p.cdata_section_proto.or(p.text_proto))
     } else if is_text {
@@ -244,7 +248,7 @@ fn set_text_content_detached(
             Vec::new()
         });
     }
-    if !matches!(node.kind, NodeKind::Element { .. }) {
+    if !matches!(node.kind, NodeKind::Element { ref tag } if tag != "#doctype") {
         return None;
     }
     let detached = dom.clear_children(handle.slot);
@@ -415,8 +419,15 @@ pub(super) fn element_get_text(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let text = with_live_node(vm, this, |dom, h, _| dom.text_content(h.slot))?;
-    js_str(vm, &text)
+    let text = with_live_node(vm, this, |dom, h, n| match &n.kind {
+        NodeKind::Document => None,
+        NodeKind::Element { tag } if tag == "#doctype" => None,
+        _ => Some(dom.text_content(h.slot)),
+    })?;
+    match text {
+        Some(t) => js_str(vm, &t),
+        None => Ok(JsValue::null()),
+    }
 }
 
 pub(super) fn element_get_inner_text(

@@ -11,6 +11,7 @@ mod media_query;
 mod node_editable;
 mod node_ops;
 mod node_position;
+mod node_std;
 mod outer_html;
 mod style;
 mod traversal;
@@ -35,6 +36,7 @@ pub(crate) use node_ops::{
     element_get_content_editable, element_is_content_editable, element_set_content_editable,
     node_normalize,
 };
+pub(crate) use node_std::install_std_node_protos;
 pub(crate) use style::{camel_to_kebab, evict_doc_style_proxies, set_style_prop};
 pub(crate) use traversal::{
     el_get_child_nodes, el_query_selector, el_query_selector_all, el_replace_child,

@@ -29,14 +29,13 @@ pub(crate) struct DomInterfaceProtos {
 
 /// Store interface prototypes installed during `install_dom_constructors`.
 pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
-    if let Some(text_proto) = protos.text_proto {
-        let _ = crate::js::ecmar_rt::define_stateless_method(
-            vm,
-            text_proto,
-            "splitText",
-            crate::js::events::text_split_text,
-        );
-    }
+    crate::js::dom_extras::install_std_node_protos(
+        vm,
+        protos.document_proto,
+        protos.doc_type_proto,
+        protos.text_proto,
+        protos.doc_fragment_proto,
+    );
     for h in [
         protos.dialog_proto,
         protos.text_proto,

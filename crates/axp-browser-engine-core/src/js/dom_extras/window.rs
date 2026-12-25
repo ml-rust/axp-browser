@@ -275,7 +275,11 @@ pub(crate) fn document_get_document_element(
         }
         doc.children.iter().find_map(|&child| {
             let node = state.dom.get(child)?;
-            matches!(node.kind, NodeKind::Element { .. }).then_some(ElementHandle {
+            matches!(
+                &node.kind,
+                NodeKind::Element { tag } if tag != "#doctype" && tag != "#fragment"
+            )
+            .then_some(ElementHandle {
                 slot: node.slot_index,
                 generation: node.generation,
                 doc_id,

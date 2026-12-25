@@ -658,6 +658,24 @@ impl SlabDom {
         }
         out
     }
+
+    /// Append a parsed `#doctype` node to the document root.
+    pub(crate) fn append_doctype(&mut self, name: &str, public_id: &str, system_id: &str) {
+        let doc_slot = self.document_slot();
+        let attrs = vec![
+            ("name".to_owned(), name.to_owned()),
+            ("publicId".to_owned(), public_id.to_owned()),
+            ("systemId".to_owned(), system_id.to_owned()),
+        ];
+        let slot = self.alloc_slot(
+            NodeKind::Element {
+                tag: "#doctype".to_owned(),
+            },
+            attrs,
+        );
+        self.append_child(doc_slot, slot);
+        self.bump_mutation_epoch();
+    }
 }
 
 #[cfg(test)]

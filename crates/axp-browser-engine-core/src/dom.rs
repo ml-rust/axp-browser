@@ -742,10 +742,15 @@ impl TreeSink for SlabDomSink<'_> {
 
     fn append_doctype_to_document(
         &self,
-        _name: StrTendril,
-        _public_id: StrTendril,
-        _system_id: StrTendril,
+        name: StrTendril,
+        public_id: StrTendril,
+        system_id: StrTendril,
     ) {
+        if !self.is_fragment {
+            self.dom
+                .borrow_mut()
+                .append_doctype(&name, &public_id, &system_id);
+        }
     }
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {

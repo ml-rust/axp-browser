@@ -91,6 +91,12 @@ pub(crate) fn install_dom_globals(
     }
 
     install_dom_constructors(vm, window_obj)?;
+    if let Some(doc_proto) =
+        crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.document_proto)
+        && let Some(mut obj) = vm.heap.obj_mut(document_obj)
+    {
+        obj.set_proto(Some(doc_proto));
+    }
     install_dom_parser_api(vm, window_obj)?;
     install_post_message_queue(vm);
     install_event_constructors(vm, window_obj)?;

@@ -81,6 +81,7 @@ pub(crate) fn attach_extra_node_apis(vm: &mut Vm, proto: Handle) -> EcmaResult<(
     )?;
     define_method(vm, proto, "isSameNode", Box::new(el_is_same_node))?;
     define_method(vm, proto, "isEqualNode", Box::new(el_is_equal_node))?;
+    super::node_std::install_node_std_members(vm, proto)?;
     Ok(())
 }
 

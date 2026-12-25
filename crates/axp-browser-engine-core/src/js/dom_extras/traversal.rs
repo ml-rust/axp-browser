@@ -57,28 +57,7 @@ impl HostData for DatasetProxyCache {
 
 const MAX_DESCENDANT_RESULTS: usize = 4_096;
 const MAX_ANCESTOR_HOPS: usize = 512;
-fn tag_ns(tag: &str) -> Option<&'static str> {
-    if tag.eq_ignore_ascii_case("math") {
-        return Some("http://www.w3.org/1998/Math/MathML");
-    }
-    let mut buf = [0u8; 16];
-    let bytes = tag.as_bytes();
-    if bytes.len() > buf.len() {
-        return None;
-    }
-    for (dst, &src) in buf.iter_mut().zip(bytes) {
-        *dst = src.to_ascii_lowercase();
-    }
-    match &buf[..bytes.len()] {
-        b"svg" | b"g" | b"path" | b"rect" | b"circle" | b"line" | b"polyline" | b"polygon"
-        | b"ellipse" | b"text" | b"tspan" | b"defs" | b"clippath" | b"mask" | b"lineargradient"
-        | b"radialgradient" | b"stop" | b"use" | b"symbol" | b"title" | b"desc"
-        | b"foreignobject" | b"marker" | b"pattern" | b"filter" | b"image" => {
-            Some("http://www.w3.org/2000/svg")
-        }
-        _ => None,
-    }
-}
+use super::node_std::tag_ns;
 
 fn el_child_handles_array(
     vm: &mut Vm,
@@ -384,7 +363,7 @@ fn el_last_child_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaRe
 pub(super) fn el_get_last_child(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
     el_last_child_step(vm, t, false)
 }
-pub(super) fn el_get_last_el_child(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn el_get_last_el_child(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
     el_last_child_step(vm, t, true)
 }
 pub(crate) fn el_get_child_nodes(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
@@ -442,13 +421,22 @@ pub(super) fn el_get_owner_doc(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    if let Ok(handle) = require_live_handle(vm, this)
-        && let Some(doc_id) = handle.doc_id
-    {
-        let frame_gen =
-            with_bridge(vm, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?.unwrap_or(0);
-        let doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
-        return Ok(JsValue::from_handle(doc));
+    if let Ok(handle) = require_live_handle(vm, this) {
+        let is_doc = with_doc_dom(vm, handle.doc_id, |st| {
+            st.dom
+                .get_checked(handle.slot, handle.generation)
+                .is_some_and(|n| matches!(n.kind, NodeKind::Document))
+        })?;
+        if is_doc {
+            return Ok(js_null());
+        }
+        if let Some(doc_id) = handle.doc_id {
+            let frame_gen =
+                with_bridge(vm, |st| st.child_frames.get(&doc_id).map(|c| c.generation))?
+                    .unwrap_or(0);
+            let doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
+            return Ok(JsValue::from_handle(doc));
+        }
     }
     Ok(vm.get_global("document").unwrap_or_else(js_null))
 }
@@ -721,7 +709,7 @@ pub(super) fn el_get_elements_by_class_name(
     handles_to_js_array(vm, handles)
 }
 
-pub(super) fn el_replace_children(
+pub(crate) fn el_replace_children(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
