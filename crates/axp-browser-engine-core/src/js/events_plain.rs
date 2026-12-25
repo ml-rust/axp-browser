@@ -78,6 +78,9 @@ pub(crate) fn plain_add_event_listener(
 ) -> EcmaResult<JsValue> {
     let target =
         plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
+    if crate::js::xhr::is_xhr_handle(vm, target) {
+        return crate::js::xhr::xhr_add_event_listener(vm, this, args);
+    }
     let (max_string, max_per_el) = with_bridge(vm, |state| {
         (
             state.limits.max_string_bytes,
@@ -120,6 +123,9 @@ pub(crate) fn plain_remove_event_listener(
 ) -> EcmaResult<JsValue> {
     let target =
         plain_target_handle(this).ok_or_else(|| type_error("invalid EventTarget object"))?;
+    if crate::js::xhr::is_xhr_handle(vm, target) {
+        return crate::js::xhr::xhr_remove_event_listener(vm, this, args);
+    }
     let callback = arg(args, 1);
     if callback.as_handle().is_none() {
         return Ok(js_undef());

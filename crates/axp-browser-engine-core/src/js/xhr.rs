@@ -287,7 +287,15 @@ fn xhr_override_mime_type(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-fn xhr_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn is_xhr_handle(vm: &Vm, target: Handle) -> bool {
+    vm.host_data::<XhrData>(target).is_some()
+}
+
+pub(crate) fn xhr_add_event_listener(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let (_h, _inner_rc) = require_xhr(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let event_type = arg_str(vm, args, 0);
@@ -312,7 +320,11 @@ fn xhr_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-fn xhr_remove_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn xhr_remove_event_listener(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let (_h, _inner_rc) = require_xhr(vm, this)?;
     let event_type = arg_str(vm, args, 0);
     let callback = arg(args, 1);
@@ -1279,5 +1291,31 @@ mod tests {
             text_by_id(&dom, "out"),
             "true|true|true|true|true|TypeError"
         );
+    }
+
+    #[test]
+    fn event_target_add_event_listener_on_xhr_preserves_xhr_receiver() {
+        let html = r#"<!doctype html><html><body><div id="out">init</div></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            var xhr = new XMLHttpRequest();
+            var fired = false;
+            EventTarget.prototype.addEventListener.call(xhr, "error", function() {
+                fired = true;
+            });
+            xhr.open("GET", "https://example.test/missing");
+            xhr.send();
+            document.getElementById("out").textContent = String(xhr.readyState >= 1) + "|" + String(fired);
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(text_by_id(&dom, "out"), "true|false");
     }
 }
