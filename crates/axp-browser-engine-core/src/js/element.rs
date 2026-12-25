@@ -142,6 +142,13 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
         Some(element_get_text),
         Some(element_set_text),
     )?;
+    define_stateless_accessor(
+        vm,
+        html_element_proto,
+        "innerText",
+        Some(element_get_inner_text),
+        Some(element_set_inner_text),
+    )?;
     attach_element_proto_methods(vm, element_proto)?;
     attach_element_proto_accessors(vm, element_proto)?;
     attach_extra_element_apis(vm, element_proto)?;
@@ -570,6 +577,52 @@ fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 fn element_get_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let text = with_live_node(vm, this, |dom, h, _| dom.text_content(h.slot))?;
     js_str(vm, &text)
+}
+
+fn element_get_inner_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let text = with_live_node(vm, this, |dom, h, _| dom.inner_text(h.slot))?;
+    js_str(vm, &text)
+}
+
+fn element_set_inner_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let text = arg_str(vm, args, 0);
+    let (handle, has_frames) =
+        with_live_node_mut(vm, this, |_, _, limits, has_frames, handle| {
+            check_string_limit(&text, limits.max_string_bytes, "innerText")?;
+            EcmaResult::Ok((handle, has_frames))
+        })??;
+    if has_frames {
+        crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
+    }
+    let doc_id = handle.doc_id;
+    with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        if text.contains('\n') || text.contains('\r') {
+            let detached = dom.clear_children(handle.slot);
+            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let mut parts = normalized.split('\n').peekable();
+            while let Some(part) = parts.next() {
+                if !part.is_empty() {
+                    let txt = dom.alloc_slot(NodeKind::Text(part.to_owned()), Vec::new());
+                    dom.append_child(handle.slot, txt);
+                }
+                if parts.peek().is_some() {
+                    let br = dom.alloc_slot(
+                        NodeKind::Element {
+                            tag: "br".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                    dom.append_child(handle.slot, br);
+                }
+            }
+            *mutated = true;
+        } else if let Some(detached) = set_text_content_detached(dom, handle, text) {
+            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            *mutated = true;
+        }
+    })?;
+    Ok(JsValue::undefined())
 }
 
 fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

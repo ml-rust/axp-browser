@@ -513,31 +513,7 @@ fn is_inert_subtree(slot: &NodeSlot) -> bool {
 }
 
 fn visible_text_content(dom: &SlabDom, slot_index: u32) -> String {
-    let mut out = String::new();
-    let mut stack = vec![slot_index];
-    let mut visited = 0usize;
-    while let Some(idx) = stack.pop() {
-        if visited >= 65_536 {
-            break;
-        }
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        visited = visited.saturating_add(1);
-        if is_inert_subtree(slot) {
-            continue;
-        }
-        match &slot.kind {
-            NodeKind::Text(text) => out.push_str(text),
-            NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
-                for &child in slot.children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            NodeKind::Comment(_) => {}
-        }
-    }
-    out
+    dom.inner_text(slot_index)
 }
 
 fn should_emit_slot(slot: &NodeSlot) -> bool {

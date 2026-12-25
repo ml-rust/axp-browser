@@ -386,6 +386,7 @@ impl CoreRenderer {
         let frame_addr = std::ptr::from_ref(frame) as usize;
         let doc_epoch = frame.document_epoch;
         let root_epoch = frame.dom.mutation_epoch();
+        let styles_dirty = frame.styles_dirty;
         if let Some(hit) = QUERY_TEXT_CACHE.with(|cache| {
             cache
                 .borrow()
@@ -394,6 +395,7 @@ impl CoreRenderer {
                     entry.frame_addr == frame_addr
                         && entry.document_epoch == doc_epoch
                         && entry.root_epoch == root_epoch
+                        && entry.styles_dirty == styles_dirty
                         && entry.url == frame.url
                 })
                 .map(|entry| (entry.found, entry.text.clone()))
@@ -409,7 +411,8 @@ impl CoreRenderer {
                 text: None,
             });
         };
-        let (found, text) = find_selector_text(&frame.dom, &list);
+        let styles = (!styles_dirty).then_some(&frame.styles);
+        let (found, text) = find_selector_text(&frame.dom, styles, &list);
         QUERY_TEXT_CACHE.with(|cache| {
             let mut map = cache.borrow_mut();
             let key = (frame_id, selector.to_owned());
@@ -422,6 +425,7 @@ impl CoreRenderer {
                     frame_addr,
                     document_epoch: doc_epoch,
                     root_epoch,
+                    styles_dirty,
                     url: frame.url.clone(),
                     found,
                     text: text.clone(),
@@ -762,6 +766,7 @@ struct QueryTextCacheEntry {
     frame_addr: usize,
     document_epoch: u64,
     root_epoch: u64,
+    styles_dirty: bool,
     url: String,
     found: bool,
     text: Option<String>,

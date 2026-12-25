@@ -12,6 +12,7 @@ mod font_face;
 mod font_fallback;
 mod fonts;
 mod images;
+mod inner_text;
 mod js;
 mod layout;
 mod line_break;

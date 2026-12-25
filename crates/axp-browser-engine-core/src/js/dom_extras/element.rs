@@ -1056,4 +1056,38 @@ mod tests {
             dom.slot_capacity()
         );
     }
+
+    #[test]
+    fn html_element_inner_text_skips_hidden_and_separates_blocks() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="src"><h1>Title</h1><p>one<br>two</p><script>bad()</script><style>.x{}</style><noscript>nojs</noscript><template><span>tpl</span></template><span hidden>secret</span></div><div id="dst"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var src = document.getElementById("src");
+                var dst = document.getElementById("dst");
+                dst.innerText = src.innerText;
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval innerText");
+        let dst_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("dst"))
+            .expect("dst div");
+        assert_eq!(dom.inner_text(dst_slot.slot_index), "Title\none\ntwo");
+        let br_count = dst_slot
+            .children
+            .iter()
+            .filter(|&&idx| dom.get(idx).and_then(crate::dom::NodeSlot::tag) == Some("br"))
+            .count();
+        assert_eq!(br_count, 2);
+    }
 }
