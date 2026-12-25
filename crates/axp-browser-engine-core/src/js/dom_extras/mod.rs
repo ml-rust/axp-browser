@@ -34,7 +34,7 @@ pub(crate) use node_ops::{
     element_get_content_editable, element_is_content_editable, element_set_content_editable,
     node_normalize,
 };
-pub(crate) use style::evict_doc_style_proxies;
+pub(crate) use style::{camel_to_kebab, evict_doc_style_proxies, set_style_prop};
 pub(crate) use traversal::{el_get_child_nodes, el_replace_child, evict_doc_dataset_proxies};
 pub(crate) use window::{
     document_close, document_create_element_ns, document_element_from_point,

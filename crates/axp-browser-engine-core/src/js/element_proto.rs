@@ -172,6 +172,7 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("getContext", element_get_context),
         ("matches", element_matches),
         ("closest", element_closest),
+        ("animate", crate::js::focus_forms::element_animate),
     ];
     for &(name, func) in methods {
         define_stateless_method(vm, proto, name, func)?;

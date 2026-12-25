@@ -1,5 +1,6 @@
 //! Section 5 DOM Core helpers, Focus Manager, Forms, Media Elements, Windows, and Scheduling.
 
+mod animate;
 mod dialogs;
 mod dom_tools;
 mod editing;
@@ -14,6 +15,7 @@ mod node_iterator;
 mod range_ops;
 mod window_env;
 
+pub(crate) use animate::element_animate;
 pub(crate) use dialogs::{MAX_DIALOG_EVENTS, drain_vm_dialogs};
 pub(crate) use dom_tools::document_create_tree_walker;
 pub(crate) use editing::{

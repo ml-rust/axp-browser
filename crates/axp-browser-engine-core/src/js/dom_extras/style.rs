@@ -293,7 +293,7 @@ fn get_style_prop(vm: &Vm, handle: &ElementHandle, name: &str) -> String {
     .unwrap_or_default()
 }
 
-fn set_style_prop(vm: &Vm, handle: &ElementHandle, name: &str, value: &str) {
+pub(crate) fn set_style_prop(vm: &Vm, handle: &ElementHandle, name: &str, value: &str) {
     let key = name.trim();
     let new_val = value.trim();
     let _ = with_doc_dom(vm, handle.doc_id, |state| {
@@ -339,7 +339,7 @@ fn set_style_prop(vm: &Vm, handle: &ElementHandle, name: &str, value: &str) {
     });
 }
 
-fn camel_to_kebab(name: &str) -> Cow<'_, str> {
+pub(crate) fn camel_to_kebab(name: &str) -> Cow<'_, str> {
     if !name.bytes().any(|b| b.is_ascii_uppercase()) {
         return Cow::Borrowed(name);
     }
