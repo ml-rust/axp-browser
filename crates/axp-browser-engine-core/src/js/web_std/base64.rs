@@ -94,7 +94,7 @@ fn is_ascii_ws(b: u8) -> bool {
 /// WHATWG Infra forgiving-base64 decode.
 fn decode_forgiving_base64(input: &str) -> Option<Vec<u8>> {
     let mut cleaned: Vec<u8> = input.bytes().filter(|b| !is_ascii_ws(*b)).collect();
-    if cleaned.len() % 4 == 0 {
+    if cleaned.len().is_multiple_of(4) {
         if cleaned.ends_with(b"==") {
             cleaned.truncate(cleaned.len() - 2);
         } else if cleaned.ends_with(b"=") {
