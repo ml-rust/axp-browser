@@ -14,7 +14,7 @@ use crate::error::ShellError;
 use crate::gpu::GpuCompositor;
 use crate::interaction::UiInteractionState;
 use crate::model::ShellState;
-use crate::rendr_bridge::RendrShellCompositor;
+use crate::rendr_bridge::{RendrShellCompositor, should_upload_frame};
 use crate::shell::icons::build_browsr_window_icon;
 use crate::shell::layout::ShellLayout;
 use crate::shell::paint::render_browser_frame_scaled;
@@ -170,8 +170,26 @@ fn rasterize_or_blit_frame(
     Ok((layout, frame))
 }
 
+/// Initialize a [`GpuCompositor`] for `window`, returning `None` to fall back to CPU compositing.
+pub(super) fn init_gpu_compositor(window: Arc<Window>) -> Option<GpuCompositor> {
+    match GpuCompositor::new(window) {
+        Ok(comp) => Some(comp),
+        Err(err) => {
+            eprintln!(
+                "axp-browser-shell: GPU compositor unavailable ({err}); continuing with RendrShellCompositor CPU fallback"
+            );
+            None
+        }
+    }
+}
+
 /// Rasterize or blit the active shell frame, sync the `rendr` graph, and upload damage.
-pub(super) fn composite_and_upload_frame(io: &mut FrameCompositeIo<'_>) -> Result<(), ShellError> {
+///
+/// Returns `true` when an upload was performed or `false` when skipped because
+/// `dirty_tiles == 0` and no first-frame/resize upload was required.
+pub(super) fn composite_and_upload_frame(
+    io: &mut FrameCompositeIo<'_>,
+) -> Result<bool, ShellError> {
     let logical_w = io.transform.width.max(1);
     let logical_h = io.transform.height.max(1);
     let scale = clamp_scale_factor(io.transform.scale);
@@ -185,14 +203,20 @@ pub(super) fn composite_and_upload_frame(io: &mut FrameCompositeIo<'_>) -> Resul
     let (layout, rgba) =
         rasterize_or_blit_frame(io, phys_w, phys_h, scale, web_pane, effective_theme)?;
     let tokens = tokens_for_theme(effective_theme);
+    let is_first_frame = io.last_layout.is_none();
+    let surface_resized = io
+        .last_layout
+        .as_ref()
+        .is_some_and(|prev| prev.window_w != layout.window_w || prev.window_h != layout.window_h);
     let rc = match io.rendr_compositor.as_mut() {
         Some(existing) => existing,
         None => io
             .rendr_compositor
             .insert(RendrShellCompositor::new(&layout, &tokens)?),
     };
-    let _stats =
+    let stats =
         rc.sync_frame_with_generation(&layout, &tokens, web_pane, io.web_pane_generation)?;
+    let should_upload = should_upload_frame(is_first_frame, surface_resized, stats.dirty_tiles);
     let damage = if io.web_pane_only {
         content_damage_rect(&layout, phys_w, phys_h, scale)
     } else {
@@ -204,10 +228,10 @@ pub(super) fn composite_and_upload_frame(io: &mut FrameCompositeIo<'_>) -> Resul
         }
     };
     *io.last_layout = Some(layout);
-    if let Some(comp) = io.compositor.as_mut() {
+    if should_upload && let Some(comp) = io.compositor.as_mut() {
         comp.upload_damage(phys_w, phys_h, &rgba, damage)?;
     }
-    Ok(())
+    Ok(should_upload)
 }
 
 /// Resolve the configured sideband endpoint, falling back to the Unix socket path on Linux.

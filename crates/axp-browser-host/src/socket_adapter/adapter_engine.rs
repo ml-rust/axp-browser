@@ -15,12 +15,14 @@ impl EngineAdapter for SocketPairAdapter {
     async fn open_url(&self, tab_id: u64, url: &str) -> Result<NavigatedState, HostError> {
         let (effective_url, html) = self.fetch_html_for_url(url).await?;
         let local_storage_seed = self.load_local_storage_seed(&effective_url);
+        let idb_seed = self.load_idb_seed(&effective_url);
         let reply = self
             .call(HostToRenderer::OpenUrl {
                 tab_id,
                 url: effective_url,
                 html,
                 local_storage_seed,
+                idb_seed,
             })
             .await?;
         self.finish_navigation(reply).await
@@ -34,6 +36,7 @@ impl EngineAdapter for SocketPairAdapter {
     ) -> Result<NavigatedState, HostError> {
         let (effective_url, html) = self.fetch_html_for_url(url).await?;
         let local_storage_seed = self.load_local_storage_seed(&effective_url);
+        let idb_seed = self.load_idb_seed(&effective_url);
         let reply = self
             .call(HostToRenderer::Navigate {
                 tab_id,
@@ -41,6 +44,7 @@ impl EngineAdapter for SocketPairAdapter {
                 url: effective_url,
                 html,
                 local_storage_seed,
+                idb_seed,
             })
             .await?;
         self.finish_navigation(reply).await
@@ -294,5 +298,12 @@ impl EngineAdapter for SocketPairAdapter {
     }
     async fn cancel_all_fetches(&self, frame_id: u64) {
         self.cancel_all_fetches_sync(frame_id);
+    }
+    async fn send_realtime_event(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireRealtimeEvent,
+    ) -> Result<(), HostError> {
+        self.send_realtime_event(frame_id, event).await
     }
 }

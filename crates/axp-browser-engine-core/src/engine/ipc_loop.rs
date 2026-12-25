@@ -87,7 +87,10 @@ impl CoreRenderer {
                 url,
                 html,
                 local_storage_seed,
-            } => self.open_url(tab_id, &url, html.as_deref(), local_storage_seed),
+                idb_seed,
+            } => {
+                self.open_url_with_idb(tab_id, &url, html.as_deref(), local_storage_seed, idb_seed)
+            }
             HostToRenderer::OpenChildFrame {
                 tab_id,
                 child_frame_id,
@@ -100,6 +103,7 @@ impl CoreRenderer {
                 url,
                 html,
                 local_storage_seed,
+                idb_seed,
             } => self.open_child_frame(super::oopif_routing::OpenChildFrameArgs {
                 tab_id,
                 child_frame_id,
@@ -112,6 +116,7 @@ impl CoreRenderer {
                 url,
                 html,
                 local_storage_seed,
+                idb_seed,
             }),
             HostToRenderer::DeliverCrossProcessMessage { frame_id, message } => {
                 self.deliver_cross_process_message(frame_id, message)
@@ -123,7 +128,15 @@ impl CoreRenderer {
                 url,
                 html,
                 local_storage_seed,
-            } => self.navigate(tab_id, frame_id, &url, html.as_deref(), local_storage_seed),
+                idb_seed,
+            } => self.navigate_with_idb(
+                tab_id,
+                frame_id,
+                &url,
+                html.as_deref(),
+                local_storage_seed,
+                idb_seed,
+            ),
             HostToRenderer::Watermark { frame_id } => self.watermark(frame_id),
             HostToRenderer::WaitSettled {
                 frame_id,
@@ -194,15 +207,16 @@ impl CoreRenderer {
                 status,
                 headers,
                 total_len,
-            } => Ok(self
-                .subresources
-                .record_headers(stream_id, status, headers, total_len)),
+            } => Ok(self.handle_subresource_headers(stream_id, status, headers, total_len)),
             HostToRenderer::SubresourceChunk {
                 stream_id,
                 seq,
                 bytes,
                 eof,
             } => Ok(self.handle_subresource_chunk(stream_id, seq, bytes, eof)),
+            HostToRenderer::RealtimeEvent { frame_id, event } => {
+                self.handle_realtime_event(frame_id, event)
+            }
             other => self.handle_tail_command_sync(other),
         }
     }

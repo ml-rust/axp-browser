@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
-use axp_browser_ipc::MAX_LOCAL_STORAGE_WRITES;
-use axp_browser_net::PartitionedStorage;
+use axp_browser_ipc::{
+    MAX_IDB_OPS_PER_REPLY, MAX_IDB_SEED_DBS, MAX_LOCAL_STORAGE_WRITES, WireIdbDbSeed, WireIdbOp,
+};
+use axp_browser_net::{IndexedDbStore, PartitionedStorage};
 
 use super::adapter::{LOCAL_STORAGE_KEY, SocketPairAdapter};
 use super::net_bridge::{format_origin, parse_origin};
@@ -336,6 +338,155 @@ impl SocketPairAdapter {
             self.storage_errors.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    /// Export persisted IndexedDB databases, stores, and records for `url`'s origin.
+    pub(super) fn load_idb_seed(&self, url: &str) -> Vec<WireIdbDbSeed> {
+        let Some((storage, top_site, origin)) = self.storage_target(url) else {
+            return Vec::new();
+        };
+        self.export_idb_seed(storage, &top_site, &origin)
+    }
+
+    /// Export persisted IndexedDB databases for a child frame double-keyed by `top_url`.
+    pub(super) fn load_child_idb_seed(&self, top_url: &str, child_url: &str) -> Vec<WireIdbDbSeed> {
+        let Some(storage) = self.web_storage.as_deref() else {
+            return Vec::new();
+        };
+        let Some(child_origin) = parse_origin(child_url).as_ref().map(format_origin) else {
+            return Vec::new();
+        };
+        if child_origin == "null" {
+            return Vec::new();
+        }
+        let top_site = self.partition_key(top_url);
+        self.export_idb_seed(storage, &top_site, &child_origin)
+    }
+
+    fn export_idb_seed(
+        &self,
+        storage: &PartitionedStorage,
+        top_site: &str,
+        origin: &str,
+    ) -> Vec<WireIdbDbSeed> {
+        let Ok(store) = IndexedDbStore::open(storage) else {
+            self.storage_errors.fetch_add(1, Ordering::Relaxed);
+            return Vec::new();
+        };
+        match store.export_origin(&self.profile_id, top_site, origin) {
+            Ok(dbs) => dbs
+                .into_iter()
+                .take(MAX_IDB_SEED_DBS)
+                .map(|db| WireIdbDbSeed {
+                    name: db.name,
+                    version: db.version,
+                    stores: db.stores,
+                    records: db.records,
+                })
+                .collect(),
+            Err(_) => {
+                self.storage_errors.fetch_add(1, Ordering::Relaxed);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Persist renderer-emitted IndexedDB mutation operations for `url`'s origin.
+    pub(super) fn persist_idb_ops(&self, url: &str, ops: &[WireIdbOp]) {
+        if ops.is_empty() {
+            return;
+        }
+        let Some((storage, top_site, origin)) = self.storage_target(url) else {
+            return;
+        };
+        self.apply_idb_ops(storage, &top_site, &origin, ops);
+    }
+
+    /// Persist renderer-emitted IndexedDB mutation operations for a child frame.
+    pub(super) fn persist_child_idb_ops(&self, top_url: &str, child_url: &str, ops: &[WireIdbOp]) {
+        if ops.is_empty() {
+            return;
+        }
+        let Some(storage) = self.web_storage.as_deref() else {
+            return;
+        };
+        let Some(child_origin) = parse_origin(child_url).as_ref().map(format_origin) else {
+            return;
+        };
+        if child_origin == "null" {
+            return;
+        }
+        let top_site = self.partition_key(top_url);
+        self.apply_idb_ops(storage, &top_site, &child_origin, ops);
+    }
+
+    fn apply_idb_ops(
+        &self,
+        storage: &PartitionedStorage,
+        top_site: &str,
+        origin: &str,
+        ops: &[WireIdbOp],
+    ) {
+        let Ok(store) = IndexedDbStore::open(storage) else {
+            self.storage_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        for op in ops.iter().take(MAX_IDB_OPS_PER_REPLY) {
+            let ok = match op {
+                WireIdbOp::OpenDb { name, version } => store
+                    .open_db(&self.profile_id, top_site, origin, name, *version)
+                    .is_ok(),
+                WireIdbOp::DeleteDb { name } => store
+                    .delete_db(&self.profile_id, top_site, origin, name)
+                    .is_ok(),
+                WireIdbOp::CreateStore {
+                    db,
+                    store: store_name,
+                    schema_json,
+                } => store
+                    .upsert_store_meta(
+                        &self.profile_id,
+                        top_site,
+                        origin,
+                        db,
+                        store_name,
+                        schema_json,
+                    )
+                    .is_ok(),
+                WireIdbOp::Put {
+                    db,
+                    store: store_name,
+                    key,
+                    value,
+                } => store
+                    .put(
+                        &self.profile_id,
+                        top_site,
+                        origin,
+                        db,
+                        store_name,
+                        key,
+                        value,
+                    )
+                    .is_ok(),
+                WireIdbOp::Delete {
+                    db,
+                    store: store_name,
+                    key,
+                } => store
+                    .delete(&self.profile_id, top_site, origin, db, store_name, key)
+                    .is_ok(),
+                WireIdbOp::ClearStore {
+                    db,
+                    store: store_name,
+                } => store
+                    .clear_store(&self.profile_id, top_site, origin, db, store_name)
+                    .is_ok(),
+            };
+            if !ok {
+                self.storage_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -440,5 +591,110 @@ mod tests {
                 )
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn persist_idb_ops_survives_reopen_with_origin_isolation() {
+        use axp_browser_ipc::{WireIdbDbSeed, WireIdbOp};
+
+        let path = std::env::temp_dir().join(format!(
+            "axp-host-idb-persist-{}-{}.redb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let storage = Arc::new(PartitionedStorage::open(&path).expect("open storage"));
+        let (host_transport, _child_transport) = FramedTransport::pair().expect("transport pair");
+        let adapter = SocketPairAdapter::for_loopback(host_transport).with_web_storage(storage);
+
+        adapter.persist_idb_ops(
+            "https://alpha.example/app",
+            &[
+                WireIdbOp::OpenDb {
+                    name: "notes".to_owned(),
+                    version: 2,
+                },
+                WireIdbOp::CreateStore {
+                    db: "notes".to_owned(),
+                    store: "items".to_owned(),
+                    schema_json: br#"{"keyPath":"id"}"#.to_vec(),
+                },
+                WireIdbOp::Put {
+                    db: "notes".to_owned(),
+                    store: "items".to_owned(),
+                    key: "k1".to_owned(),
+                    value: br#"{"text":"hello"}"#.to_vec(),
+                },
+                WireIdbOp::Put {
+                    db: "notes".to_owned(),
+                    store: "items".to_owned(),
+                    key: "k2".to_owned(),
+                    value: br#"{"text":"temp"}"#.to_vec(),
+                },
+                WireIdbOp::Delete {
+                    db: "notes".to_owned(),
+                    store: "items".to_owned(),
+                    key: "k2".to_owned(),
+                },
+            ],
+        );
+        adapter.persist_idb_ops(
+            "https://beta.example/app",
+            &[
+                WireIdbOp::OpenDb {
+                    name: "prefs".to_owned(),
+                    version: 1,
+                },
+                WireIdbOp::CreateStore {
+                    db: "prefs".to_owned(),
+                    store: "kv".to_owned(),
+                    schema_json: br#"{}"#.to_vec(),
+                },
+                WireIdbOp::Put {
+                    db: "prefs".to_owned(),
+                    store: "kv".to_owned(),
+                    key: "theme".to_owned(),
+                    value: b"dark".to_vec(),
+                },
+            ],
+        );
+        drop(adapter);
+
+        let reopened_storage = Arc::new(PartitionedStorage::open(&path).expect("reopen storage"));
+        let (host_transport2, _child_transport2) = FramedTransport::pair().expect("transport pair");
+        let reloaded =
+            SocketPairAdapter::for_loopback(host_transport2).with_web_storage(reopened_storage);
+
+        assert_eq!(
+            reloaded.load_idb_seed("https://alpha.example/other"),
+            vec![WireIdbDbSeed {
+                name: "notes".to_owned(),
+                version: 2,
+                stores: vec![("items".to_owned(), br#"{"keyPath":"id"}"#.to_vec())],
+                records: vec![(
+                    "items".to_owned(),
+                    "k1".to_owned(),
+                    br#"{"text":"hello"}"#.to_vec()
+                )],
+            }]
+        );
+        assert_eq!(
+            reloaded.load_idb_seed("https://beta.example/other"),
+            vec![WireIdbDbSeed {
+                name: "prefs".to_owned(),
+                version: 1,
+                stores: vec![("kv".to_owned(), br#"{}"#.to_vec())],
+                records: vec![("kv".to_owned(), "theme".to_owned(), b"dark".to_vec())],
+            }]
+        );
+        assert!(
+            reloaded
+                .load_idb_seed("https://gamma.example/other")
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

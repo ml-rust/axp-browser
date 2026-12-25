@@ -77,6 +77,9 @@ pub(super) struct FrameState {
     pub(super) pending_cookie_writes: Vec<(String, String)>,
     pub(super) pending_child_storage_writes: Vec<(String, String, Option<String>)>,
     pub(super) pending_cross_process_messages: Vec<axp_browser_ipc::WireCrossProcessMessage>,
+    pub(super) pending_idb_ops: Vec<axp_browser_ipc::WireIdbOp>,
+    pub(super) pending_realtime_commands: Vec<axp_browser_ipc::WireRealtimeCommand>,
+    pub(super) pending_realtime_events: Vec<axp_browser_ipc::WireRealtimeEvent>,
     pub(super) pending_cookie_sync: Option<Vec<String>>,
     pub(super) child_frames: HashMap<u32, ChildFrameDoc>,
     pub(super) frame_tree: EngineFrameTree,
@@ -110,6 +113,9 @@ impl FrameState {
         self.pending_cancelled_fetch_ids.clear();
         self.pending_cookie_writes.clear();
         self.pending_cross_process_messages.clear();
+        self.pending_idb_ops.clear();
+        self.pending_realtime_commands.clear();
+        self.pending_realtime_events.clear();
         self.pending_cookie_sync = None;
         self.focused_frame_id = None;
         self.last_pointer_xy = None;
@@ -184,6 +190,8 @@ pub(super) struct BuiltDocumentState {
     pub(super) frame_tree: EngineFrameTree,
     pub(super) js_actor: Option<JsRealmActor>,
     pub(super) pending_cookie_writes: Vec<(String, String)>,
+    pub(super) pending_idb_ops: Vec<axp_browser_ipc::WireIdbOp>,
+    pub(super) pending_realtime_commands: Vec<axp_browser_ipc::WireRealtimeCommand>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,6 +219,7 @@ pub(super) fn build_document_state(
     local_storage: &mut HashMap<String, String>,
     session_storage: &mut HashMap<String, String>,
     preserved_root_name: Option<&str>,
+    pending_idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
 ) -> BuiltDocumentState {
     let mut viewport = Viewport::default();
     let has_scripts =
@@ -224,6 +233,10 @@ pub(super) fn build_document_state(
     }
     let (outcome, last_script_error, mut child_frames, mut frame_tree, js_actor) = if has_scripts {
         let mut actor = JsRealmActor::new(document_epoch);
+        let idb_seed = pending_idb_seed;
+        if !idb_seed.is_empty() {
+            actor.set_idb_seed(idb_seed);
+        }
         let turn_state = TurnState {
             dom: std::mem::take(&mut dom),
             local_storage: std::mem::take(local_storage),
@@ -299,6 +312,8 @@ pub(super) fn build_document_state(
         frame_tree,
         js_actor,
         pending_cookie_writes: outcome.cookie_writes,
+        pending_idb_ops: outcome.idb_ops,
+        pending_realtime_commands: outcome.realtime_commands,
     }
 }
 

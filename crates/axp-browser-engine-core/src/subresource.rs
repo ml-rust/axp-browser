@@ -77,6 +77,7 @@ impl SubresourceBuffer {
             local_storage_writes: Vec::new(),
             child_storage_writes: Vec::new(),
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         }
     }
 
@@ -149,6 +150,7 @@ impl SubresourceBuffer {
             local_storage_writes: Vec::new(),
             child_storage_writes: Vec::new(),
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         }
     }
 

@@ -127,8 +127,9 @@ impl SocketPairAdapter {
             .push_subresource_with_headers(stream_id, item.status, headers, &item.body)
             .await
         {
-            Ok((writes, child_writes)) => {
+            Ok((writes, child_writes, idb_ops)) => {
                 self.persist_local_storage_writes(base_url, writes);
+                self.persist_idb_ops(base_url, &idb_ops);
                 if !child_writes.is_empty() {
                     let committed = self.frame_committed_origins(frame_id).await;
                     let _ =

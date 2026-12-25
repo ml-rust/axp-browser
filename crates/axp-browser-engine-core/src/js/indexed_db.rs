@@ -2,11 +2,17 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
+use axp_browser_ipc::WireIdbOp;
 use ecmar::heap::CellRef;
+
+#[path = "indexed_db_ext.rs"]
+mod ext;
+
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+pub(crate) use ext::{seed_idb_from_wire, take_pending_idb_ops};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
@@ -25,6 +31,7 @@ const MAX_TOTAL_IDB_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Default)]
 struct ObjectStoreState {
     key_path: Option<String>,
+    indexes: BTreeMap<String, String>,
     records: BTreeMap<String, String>,
 }
 
@@ -39,6 +46,8 @@ struct DatabaseState {
 struct IndexedDbStore {
     dbs: BTreeMap<(String, String), Rc<RefCell<DatabaseState>>>,
     total_bytes: usize,
+    pending_ops: VecDeque<WireIdbOp>,
+    seeding: bool,
 }
 
 fn require_idb_origin(vm: &mut Vm) -> EcmaResult<String> {
@@ -166,6 +175,7 @@ pub(crate) fn install_indexed_db(vm: &mut Vm, window_obj: Handle) -> EcmaResult<
     let val = JsValue::from_handle(factory);
     set_prop(vm, window_obj, "indexedDB", val)?;
     vm.set_global("indexedDB", val);
+    ext::install_idb_key_range(vm, window_obj)?;
     Ok(())
 }
 
@@ -296,11 +306,24 @@ fn build_db_object(vm: &mut Vm, db: Rc<RefCell<DatabaseState>>) -> EcmaResult<Ha
     let obj = install_host_data_object(vm, vm.object_proto(), DbHandle { db })?;
     define_accessor(vm, obj, "name", Some(Box::new(db_get_name)), None)?;
     define_accessor(vm, obj, "version", Some(Box::new(db_get_version)), None)?;
+    define_accessor(
+        vm,
+        obj,
+        "objectStoreNames",
+        Some(Box::new(ext::db_object_store_names)),
+        None,
+    )?;
     define_method(
         vm,
         obj,
         "createObjectStore",
         Box::new(db_create_object_store),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "deleteObjectStore",
+        Box::new(ext::db_delete_object_store),
     )?;
     define_method(vm, obj, "transaction", Box::new(db_transaction))?;
     define_method(vm, obj, "close", Box::new(db_close))?;
@@ -350,6 +373,14 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         }
     };
 
+    if is_upgrade && let Ok(g) = db_rc.try_borrow() {
+        let op = WireIdbOp::OpenDb {
+            name: g.name.clone(),
+            version: g.version,
+        };
+        drop(g);
+        ext::record_idb_op(vm, op);
+    }
     let request = build_request_object(vm)?;
     let db_obj = build_db_object(vm, db_rc)?;
     schedule_request_resolution(
@@ -368,7 +399,7 @@ fn idb_delete_database(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     let name = arg_str(vm, args, 0);
     let mut removed_bytes = 0usize;
     if let Some(store) = get_vm_data_mut::<IndexedDbStore>(vm)
-        && let Some(removed_db) = store.dbs.remove(&(origin, name))
+        && let Some(removed_db) = store.dbs.remove(&(origin, name.clone()))
         && let Ok(guard) = removed_db.try_borrow()
     {
         for os in guard.stores.values() {
@@ -378,6 +409,7 @@ fn idb_delete_database(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
         }
     }
     subtract_total_bytes(vm, removed_bytes);
+    ext::record_idb_op(vm, WireIdbOp::DeleteDb { name });
     let request = build_request_object(vm)?;
     schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
     Ok(JsValue::from_handle(request))
@@ -431,10 +463,21 @@ fn db_create_object_store(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             .stores
             .entry(store_name.clone())
             .or_insert_with(|| ObjectStoreState {
-                key_path,
+                key_path: key_path.clone(),
+                indexes: BTreeMap::new(),
                 records: BTreeMap::new(),
             });
     }
+    let db_name = db.try_borrow().map(|g| g.name.clone()).unwrap_or_default();
+    let schema_json = ext::encode_store_schema(key_path.as_deref(), &BTreeMap::new());
+    ext::record_idb_op(
+        vm,
+        WireIdbOp::CreateStore {
+            db: db_name,
+            store: store_name.clone(),
+            schema_json,
+        },
+    );
     Ok(JsValue::from_handle(build_object_store(
         vm, db, store_name, false,
     )?))
@@ -450,7 +493,12 @@ fn db_transaction(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let tx_obj = install_host_data_object(vm, vm.object_proto(), DbHandle { db })?;
     let mode_val = js_str(vm, &mode)?;
     define_readonly_prop(vm, tx_obj, "mode", mode_val)?;
+    set_prop(vm, tx_obj, "oncomplete", js_null())?;
+    set_prop(vm, tx_obj, "onabort", js_null())?;
+    set_prop(vm, tx_obj, "onerror", js_null())?;
     define_method(vm, tx_obj, "objectStore", Box::new(tx_object_store))?;
+    define_method(vm, tx_obj, "abort", Box::new(ext::tx_abort))?;
+    ext::schedule_tx_complete(vm, tx_obj)?;
     Ok(JsValue::from_handle(tx_obj))
 }
 
@@ -500,11 +548,22 @@ fn build_object_store(
     )?;
     let name_val = js_str(vm, &name_prop)?;
     define_readonly_prop(vm, obj, "name", name_val)?;
+    define_accessor(
+        vm,
+        obj,
+        "indexNames",
+        Some(Box::new(ext::store_index_names)),
+        None,
+    )?;
     define_method(vm, obj, "put", Box::new(store_put))?;
+    define_method(vm, obj, "add", Box::new(ext::store_add))?;
     define_method(vm, obj, "get", Box::new(store_get))?;
+    define_method(vm, obj, "count", Box::new(ext::store_count))?;
     define_method(vm, obj, "delete", Box::new(store_delete))?;
     define_method(vm, obj, "getAll", Box::new(store_get_all))?;
     define_method(vm, obj, "clear", Box::new(store_clear))?;
+    define_method(vm, obj, "createIndex", Box::new(ext::store_create_index))?;
+    define_method(vm, obj, "index", Box::new(ext::store_index))?;
     Ok(obj)
 }
 
@@ -577,7 +636,7 @@ fn store_put(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             "indexedDB storage quota exceeded",
         ));
     }
-    {
+    let db_name = {
         let mut guard = db
             .try_borrow_mut()
             .map_err(|_| type_error("indexedDB re-entrancy error"))?;
@@ -585,11 +644,21 @@ fn store_put(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             .stores
             .get_mut(&store_name)
             .ok_or_else(|| dom_exception("NotFoundError", "object store missing"))?;
-        store.records.insert(key.clone(), json);
-    }
+        store.records.insert(key.clone(), json.clone());
+        guard.name.clone()
+    };
     if let Some(idb_store) = get_vm_data_mut::<IndexedDbStore>(vm) {
         idb_store.total_bytes = next_total;
     }
+    ext::record_idb_op(
+        vm,
+        WireIdbOp::Put {
+            db: db_name,
+            store: store_name,
+            key: key.clone(),
+            value: json.into_bytes(),
+        },
+    );
     let request = build_request_object(vm)?;
     let key_val = js_str(vm, &key)?;
     schedule_request_resolution(vm, request, key_val, js_null(), false, false)?;
@@ -623,17 +692,28 @@ fn store_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         ));
     }
     let key = arg_str(vm, args, 0);
-    let removed_bytes = if let Ok(mut guard) = db.try_borrow_mut()
-        && let Some(store) = guard.stores.get_mut(&store_name)
-    {
-        store
-            .records
-            .remove(&key)
-            .map_or(0, |prev| entry_bytes(&key, &prev))
+    let (db_name, removed_bytes) = if let Ok(mut guard) = db.try_borrow_mut() {
+        let dbn = guard.name.clone();
+        let bytes = guard
+            .stores
+            .get_mut(&store_name)
+            .and_then(|store| store.records.remove(&key))
+            .map_or(0, |prev| entry_bytes(&key, &prev));
+        (dbn, bytes)
     } else {
-        0
+        (String::new(), 0)
     };
     subtract_total_bytes(vm, removed_bytes);
+    if !db_name.is_empty() {
+        ext::record_idb_op(
+            vm,
+            WireIdbOp::Delete {
+                db: db_name,
+                store: store_name,
+                key,
+            },
+        );
+    }
     let request = build_request_object(vm)?;
     schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
     Ok(JsValue::from_handle(request))
@@ -673,16 +753,31 @@ fn store_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
             "Failed to execute 'clear' on 'IDBObjectStore': The transaction is read-only.",
         ));
     }
-    let removed_bytes = if let Ok(mut guard) = db.try_borrow_mut()
-        && let Some(store) = guard.stores.get_mut(&store_name)
-    {
-        let bytes: usize = store.records.iter().map(|(k, v)| entry_bytes(k, v)).sum();
-        store.records.clear();
-        bytes
+    let (db_name, removed_bytes) = if let Ok(mut guard) = db.try_borrow_mut() {
+        let dbn = guard.name.clone();
+        let bytes = guard
+            .stores
+            .get_mut(&store_name)
+            .map(|store| {
+                let b: usize = store.records.iter().map(|(k, v)| entry_bytes(k, v)).sum();
+                store.records.clear();
+                b
+            })
+            .unwrap_or(0);
+        (dbn, bytes)
     } else {
-        0
+        (String::new(), 0)
     };
     subtract_total_bytes(vm, removed_bytes);
+    if !db_name.is_empty() {
+        ext::record_idb_op(
+            vm,
+            WireIdbOp::ClearStore {
+                db: db_name,
+                store: store_name,
+            },
+        );
+    }
     let request = build_request_object(vm)?;
     schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
     Ok(JsValue::from_handle(request))

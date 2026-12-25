@@ -253,6 +253,20 @@ impl CoreRenderer {
         let child_storage_writes = std::mem::take(&mut frame.pending_child_storage_writes);
         let outbound_cross_process_messages =
             std::mem::take(&mut frame.pending_cross_process_messages);
+        let idb_ops = {
+            let n = frame
+                .pending_idb_ops
+                .len()
+                .min(axp_browser_ipc::MAX_IDB_OPS_PER_REPLY);
+            frame.pending_idb_ops.drain(..n).collect()
+        };
+        let realtime_commands = {
+            let n = frame
+                .pending_realtime_commands
+                .len()
+                .min(axp_browser_ipc::MAX_REALTIME_COMMANDS_PER_TICK);
+            frame.pending_realtime_commands.drain(..n).collect()
+        };
         let mutation_seq = frame.mutation_seq;
         let last_script_error = frame.last_script_error.clone();
         let default_origin = normalized_origin(&frame.url);
@@ -271,6 +285,8 @@ impl CoreRenderer {
             cookie_writes,
             child_storage_writes,
             outbound_cross_process_messages,
+            realtime_commands,
+            idb_ops,
         })
     }
 
@@ -689,6 +705,12 @@ fn run_top_agent_tick(
     let raf_mode = frame.js_raf_mode;
     let farbling_seed = frame.js_farbling_seed;
     let module_sources = Arc::clone(&frame.module_sources);
+    let rt_events = std::mem::take(&mut frame.pending_realtime_events);
+    if !rt_events.is_empty()
+        && let Some(actor) = frame.js_actor.as_mut()
+    {
+        actor.queue_realtime_events(rt_events);
+    }
     let (returned, tick, err) = match frame.js_actor.as_mut() {
         Some(actor) => actor.tick_frame(
             turn_state,

@@ -579,6 +579,46 @@ fn execute_control_command(
                 ap.site_overrides.insert(origin, decision);
             }
         }
+        RealmCommand::SetIdbSeed { seeds } => {
+            realm.pending_idb_seed = Some(seeds);
+        }
+        RealmCommand::QueueRealtimeEvents { events } => {
+            for ev in events {
+                realm
+                    .pending_realtime_events
+                    .push(crate::js::realtime::wire_to_realtime_event(ev));
+            }
+        }
+        RealmCommand::BeginStreamingFetch {
+            request_id,
+            status,
+            url,
+            headers,
+        } => {
+            if let Some(r) = realm.realm.as_mut() {
+                let _ = crate::js::fetch_api::stream::begin_streaming_fetch(
+                    r.vm_mut(),
+                    request_id,
+                    status,
+                    url,
+                    headers,
+                );
+            }
+        }
+        RealmCommand::PushStreamingFetchChunk {
+            request_id,
+            bytes,
+            eof,
+        } => {
+            if let Some(r) = realm.realm.as_mut() {
+                let _ = crate::js::fetch_api::stream::push_streaming_fetch_chunk(
+                    r.vm_mut(),
+                    request_id,
+                    bytes,
+                    eof,
+                );
+            }
+        }
         _ => {}
     }
     TurnReply {

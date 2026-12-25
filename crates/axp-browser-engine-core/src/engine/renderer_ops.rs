@@ -134,6 +134,57 @@ impl CoreRenderer {
         )
     }
 
+    pub(super) fn handle_subresource_headers(
+        &mut self,
+        stream_id: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        total_len: Option<u64>,
+    ) -> RendererToHost {
+        let kind = super::frame_state::classify_subresource(&headers);
+        let fid_opt = super::frame_state::target_frame_id(&headers, self.last_active_frame_id);
+        let meta = super::frame_state::parse_fetch_subresource_meta(&headers);
+        if kind == Some(super::frame_state::SubresourceKind::Fetch)
+            && status != 0
+            && let Some(meta) = meta
+            && !meta.timed_out
+            && let Some(request_id) = meta.request_id
+            && let Some(frame_id) = fid_opt
+            && let Some(frame) = self.frames.get_mut(&frame_id)
+            && let Some(actor) = frame.js_actor.as_mut()
+        {
+            let url = meta.url.clone();
+            let clean_headers: Vec<(String, String)> = headers
+                .iter()
+                .filter(|(k, _)| !k.to_ascii_lowercase().starts_with("x-axp-"))
+                .cloned()
+                .collect();
+            actor.begin_streaming_fetch(request_id, status, url, clean_headers);
+            self.active_streaming_fetches
+                .insert(stream_id, (frame_id, request_id));
+        }
+        self.subresources
+            .record_headers(stream_id, status, headers, total_len)
+    }
+
+    pub(super) fn handle_realtime_event(
+        &mut self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireRealtimeEvent,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let frame = self
+            .frames
+            .get_mut(&frame_id)
+            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        const MAX_PENDING_REALTIME_EVENTS: usize = 1024;
+        if frame.pending_realtime_events.len() < MAX_PENDING_REALTIME_EVENTS {
+            frame.pending_realtime_events.push(event);
+        }
+        Ok(RendererToHost::ControlGenAck {
+            control_generation: self.live_control_generation,
+        })
+    }
+
     pub(super) fn handle_subresource_chunk(
         &mut self,
         stream_id: u64,
@@ -141,25 +192,42 @@ impl CoreRenderer {
         bytes: Vec<u8>,
         eof: bool,
     ) -> RendererToHost {
+        let streaming = if eof {
+            self.active_streaming_fetches.remove(&stream_id)
+        } else {
+            self.active_streaming_fetches.get(&stream_id).copied()
+        };
+        if let Some((frame_id, request_id)) = streaming
+            && let Some(frame) = self.frames.get_mut(&frame_id)
+            && let Some(actor) = frame.js_actor.as_mut()
+        {
+            actor.push_streaming_fetch_chunk(request_id, bytes.clone(), eof);
+        }
         let mut reply = self.subresources.append_chunk(stream_id, seq, bytes, eof);
         if eof && let Some(completed) = self.subresources.take_completed(stream_id) {
             let fid_opt =
                 super::frame_state::target_frame_id(&completed.headers, self.last_active_frame_id);
             let (writes, child_writes) = self.ingest_completed_subresource(completed);
-            let xproc = fid_opt
+            let (xproc, ops) = fid_opt
                 .and_then(|fid| self.frames.get_mut(&fid))
-                .map(|f| std::mem::take(&mut f.pending_cross_process_messages))
+                .map(|f| {
+                    let x = std::mem::take(&mut f.pending_cross_process_messages);
+                    let o = std::mem::take(&mut f.pending_idb_ops);
+                    (x, o)
+                })
                 .unwrap_or_default();
             if let RendererToHost::SubresourceAck {
-                ref mut local_storage_writes,
-                ref mut child_storage_writes,
-                ref mut outbound_cross_process_messages,
+                local_storage_writes,
+                child_storage_writes,
+                outbound_cross_process_messages,
+                idb_ops,
                 ..
-            } = reply
+            } = &mut reply
             {
                 *local_storage_writes = writes;
                 *child_storage_writes = child_writes;
                 *outbound_cross_process_messages = xproc;
+                *idb_ops = ops;
             }
         }
         reply

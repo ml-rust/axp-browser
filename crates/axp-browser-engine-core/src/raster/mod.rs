@@ -3,6 +3,7 @@
 mod backend;
 mod glyphs;
 mod scaled;
+mod text_paint;
 
 pub(crate) use backend::render_boxes_rgba;
 pub use backend::{

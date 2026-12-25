@@ -30,6 +30,7 @@ impl SocketPairAdapter {
         html: &str,
     ) -> Result<(NavigatedState, Vec<WireCrossProcessMessage>), HostError> {
         let local_storage_seed = self.load_child_frame_seed(top_url, url);
+        let idb_seed = self.load_child_idb_seed(top_url, url);
         let reply = self
             .call(HostToRenderer::OpenChildFrame {
                 tab_id,
@@ -43,6 +44,7 @@ impl SocketPairAdapter {
                 url: url.to_owned(),
                 html: html.to_owned(),
                 local_storage_seed,
+                idb_seed,
             })
             .await?;
         let outbound = match &reply {
@@ -54,6 +56,7 @@ impl SocketPairAdapter {
         };
         let navigated = expect_navigated(reply)?;
         self.persist_child_frame_local_storage_writes(top_url, url, navigated.local_storage_writes);
+        self.persist_child_idb_ops(top_url, url, &navigated.idb_ops);
         self.record_frame_nav(&navigated.state).await;
         Ok((navigated.state, outbound))
     }
@@ -226,8 +229,9 @@ impl SocketPairAdapter {
             .push_subresource_with_headers_xproc(stream_id, item.status, headers, &item.body)
             .await
         {
-            Ok((writes, child_writes, xproc)) => {
+            Ok((writes, child_writes, xproc, idb_ops)) => {
                 self.persist_local_storage_writes(base_url, writes);
+                self.persist_idb_ops(base_url, &idb_ops);
                 if !child_writes.is_empty() {
                     let committed = self.frame_committed_origins(frame_id).await;
                     let _ =
@@ -250,6 +254,7 @@ impl SocketPairAdapter {
             Vec<(String, Option<String>)>,
             Vec<(String, String, Option<String>)>,
             Vec<WireCrossProcessMessage>,
+            Vec<axp_browser_ipc::WireIdbOp>,
         ),
         HostError,
     > {
@@ -261,8 +266,8 @@ impl SocketPairAdapter {
                 total_len: Some(bytes.len() as u64),
             })
             .await?;
-        let (mut remaining_credits, mut writes, mut child_writes) =
-            super::wire_codec::check_subresource_ack(reply, stream_id)?;
+        let (mut remaining_credits, mut writes, mut child_writes, mut idb_ops) =
+            super::wire_codec::check_subresource_ack_with_idb(reply, stream_id)?;
         let mut xproc = Vec::new();
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
             vec![&[]]
@@ -296,18 +301,20 @@ impl SocketPairAdapter {
                     local_storage_writes,
                     child_storage_writes,
                     outbound_cross_process_messages,
+                    idb_ops: chunk_idb_ops,
                 } if ack_id == stream_id => {
                     remaining_credits = remaining_credits.saturating_add(credits);
                     writes.extend(local_storage_writes);
                     child_writes.extend(child_storage_writes);
                     xproc.extend(outbound_cross_process_messages);
+                    idb_ops.extend(chunk_idb_ops);
                 }
                 other => {
-                    let _ = super::wire_codec::check_subresource_ack(other, stream_id)?;
+                    let _ = super::wire_codec::check_subresource_ack_with_idb(other, stream_id)?;
                 }
             }
         }
-        Ok((writes, child_writes, xproc))
+        Ok((writes, child_writes, xproc, idb_ops))
     }
 
     /// Push only a lightweight OOPIF placeholder document for a cross-site iframe slot.

@@ -26,9 +26,10 @@ The goal is one live browser session that serves fast, verifiable agent actions 
 
 - **Native AXP `1.0` server:** Serves bounded page observation, semantic search, structured queries, idempotent actions with durable receipts, bounded multi-step batches, event-driven waits, controlled file transfers, visual capture, and human takeover over a local Unix socket.
 - **Site-isolated Linux sandboxing:** Runs one supervised child renderer process per site origin with user namespaces, `pivot_root`, Landlock, capability drops, and seccomp-bpf when `--multiprocess --sandbox` is set.
-- **Embedded pure-Rust web engine:** Parses HTML, open and closed Shadow DOM, CSS cascade, and Block/Flexbox/Grid layout; executes scoped JavaScript (`fetch`, `XMLHttpRequest`, `AbortController`, `DOMException`, `localStorage`, `sessionStorage`, `MutationObserver`, `Canvas2D`) with zero JIT `PROT_EXEC` pages.
-- **Deterministic bundled typography:** Renders vector graphics, images, and text with bundled **Orlo Sans** and **Orlo Mono** fonts (regular, bold, italic, bold italic) so containers and headless agents need zero host system fonts.
-- **Hardened networking and persistent profiles:** Enforces HTTPS/HTTP2 with pinned SSRF filtering, schemeful `SameSite`/`Max-Age`/`Expires` cookies, CORS preflight and `Access-Control-Expose-Headers` filtering, and persistent per-profile cookies and `localStorage` via `--data-dir` and `--profile`.
+- **Embedded pure-Rust web engine:** Parses HTML, open and closed Shadow DOM, CSS cascade (including `direction` and HTML `dir`), and Block/Flexbox/Grid layout; executes scoped JavaScript including ES modules, `fetch` with streaming `Response.body` and streaming `TextDecoder`, `XMLHttpRequest`, `AbortController`, `DOMException`, RFC 6455 `WebSocket`, `localStorage`, `sessionStorage`, persistent origin-partitioned `IndexedDB`, `MutationObserver`, and `Canvas2D` with zero JIT `PROT_EXEC` pages.
+- **Webfont and bundled typography:** Renders vector graphics, images, and text with bundled **Orlo Sans** and **Orlo Mono** fonts (regular, bold, italic, bold italic), `@font-face` webfont decoding (SFNT and WOFF1), CSS `direction`/HTML `dir` handling, and system font fallback for international scripts.
+- **GPU compositing with CPU fallback:** Uses GPU-accelerated compositing when available and automatically falls back to deterministic software/CPU rasterization in headless environments.
+- **Hardened networking and persistent profiles:** Enforces HTTPS/HTTP2 with pinned SSRF filtering, schemeful `SameSite`/`Max-Age`/`Expires` cookies, CORS preflight and `Access-Control-Expose-Headers` filtering, and persistent per-profile cookies, `localStorage`, and origin-partitioned `IndexedDB` via `--data-dir` and `--profile`.
 - **On-demand visual presentation:** Captures redacted visual frames on demand and streams sealed frames over an authenticated local sideband (`axp-browser viewer`).
 - **Rust client SDK:** Ships a standalone client crate (`axp-browser-client`) for connecting to a running `axp-browser serve` Unix socket.
 
@@ -49,8 +50,9 @@ All 40 shipped capabilities are grouped below by domain and exposure class:
 
 These capabilities are planned and not shipped yet:
 
-- Broader open-web parity (ES modules, streaming `Response.body`, WebSockets, IndexedDB, `@font-face` webfonts, CJK/RTL shaping, GPU compositing)
-- macOS and Windows support
+- Full WOFF2 glyph reconstruction
+- OpenType GSUB/GPOS shaping
+- macOS and Windows desktop support
 
 ## Install
 

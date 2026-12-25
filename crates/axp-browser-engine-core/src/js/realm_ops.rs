@@ -37,6 +37,27 @@ pub(crate) struct TickOutcome {
 impl FrameJsRealm {
     /// Advance due timers by `advance_ms`, fire one `requestAnimationFrame` wave with
     /// monotonic elapsed timestamp, and drain microtasks and mutation observers.
+    pub(super) fn apply_pending_idb_seed(vm: &mut Vm, seeds: &[axp_browser_ipc::WireIdbDbSeed]) {
+        let origin =
+            with_bridge(vm, |s| s.active_document_origin()).unwrap_or_else(|_| "null".to_owned());
+        crate::js::indexed_db::seed_idb_from_wire(vm, &origin, seeds);
+    }
+
+    pub(super) fn drain_realm_ipc_outputs(
+        vm: &mut Vm,
+    ) -> (
+        Vec<axp_browser_ipc::WireIdbOp>,
+        Vec<axp_browser_ipc::WireRealtimeCommand>,
+    ) {
+        let ops = crate::js::indexed_db::take_pending_idb_ops(vm);
+        let cmds = crate::js::realtime::take_realtime_commands(vm)
+            .into_iter()
+            .filter_map(crate::js::realtime::realtime_command_to_wire)
+            .take(axp_browser_ipc::MAX_REALTIME_COMMANDS_PER_TICK)
+            .collect();
+        (ops, cmds)
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick_frame(
@@ -91,8 +112,13 @@ impl FrameJsRealm {
                 )),
             );
         };
+        let realtime_events = std::mem::take(&mut self.pending_realtime_events);
         let vm = realm.vm_mut();
         let turn_res = (|| -> Result<(), CoreEngineError> {
+            if !realtime_events.is_empty() {
+                crate::js::realtime::deliver_realtime_events(vm, realtime_events)
+                    .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+            }
             let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             let _ = crate::js::xhr_pending::resolve_pending_xhr_requests(vm)

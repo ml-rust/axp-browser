@@ -1535,6 +1535,7 @@ mod tests {
                 local_storage_writes: writes.clone(),
                 child_storage_writes: Vec::new(),
                 outbound_cross_process_messages: Vec::new(),
+                idb_ops: Vec::new(),
             },
             7,
         )
@@ -1550,6 +1551,7 @@ mod tests {
                 local_storage_writes: Vec::new(),
                 child_storage_writes: Vec::new(),
                 outbound_cross_process_messages: Vec::new(),
+                idb_ops: Vec::new(),
             },
             7,
         );

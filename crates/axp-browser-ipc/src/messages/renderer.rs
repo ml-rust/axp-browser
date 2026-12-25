@@ -1,6 +1,7 @@
 //! Renderer-to-host IPC wire patch and response types.
 
 use super::host::{WireDialogEvent, WireSubresourceHint};
+use super::realtime_idb::{WireIdbOp, WireRealtimeCommand};
 use crate::codec::{
     decode_checked_patch, decode_checked_response, encode_checked_patch, encode_checked_response,
 };
@@ -179,6 +180,8 @@ pub enum RendererToHost {
         local_storage_writes: Vec<(String, Option<String>)>,
         /// Outbound cross-process messages emitted during navigation.
         outbound_cross_process_messages: Vec<WireCrossProcessMessage>,
+        /// Bounded list of IndexedDB mutations recorded during navigation.
+        idb_ops: Vec<WireIdbOp>,
     },
     /// Current renderer watermark snapshot.
     Watermark {
@@ -313,6 +316,8 @@ pub enum RendererToHost {
         child_storage_writes: Vec<(String, String, Option<String>)>,
         /// Outbound cross-process messages emitted while ingesting the subresource.
         outbound_cross_process_messages: Vec<WireCrossProcessMessage>,
+        /// Bounded list of IndexedDB mutations emitted while ingesting the subresource.
+        idb_ops: Vec<WireIdbOp>,
     },
     /// Typed renderer-side error reply.
     Error {
@@ -354,6 +359,10 @@ pub enum RendererToHost {
         child_storage_writes: Vec<(String, String, Option<String>)>,
         /// Outbound cross-process messages emitted during this tick.
         outbound_cross_process_messages: Vec<WireCrossProcessMessage>,
+        /// Bounded list of outbound WebSocket/realtime commands emitted during this tick.
+        realtime_commands: Vec<WireRealtimeCommand>,
+        /// Bounded list of IndexedDB mutations emitted during this tick.
+        idb_ops: Vec<WireIdbOp>,
     },
     /// Result of `ClickSelector`.
     ClickSelectorResult {

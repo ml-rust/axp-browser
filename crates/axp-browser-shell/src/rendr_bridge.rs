@@ -323,6 +323,18 @@ fn compute_scene_hash(
     h
 }
 
+/// Return whether a GPU texture upload is needed after syncing the retained compositor.
+///
+/// Uploads are required on the first frame, after a surface resize, or when `dirty_tiles > 0`.
+#[must_use]
+pub fn should_upload_frame(
+    is_first_frame: bool,
+    surface_resized: bool,
+    dirty_tiles: usize,
+) -> bool {
+    is_first_frame || surface_resized || dirty_tiles > 0
+}
+
 fn pixel_to_rect_f(rect: PixelRect) -> RectF {
     RectF::new(
         rect.x as f32,
@@ -330,4 +342,46 @@ fn pixel_to_rect_f(rect: PixelRect) -> RectF {
         rect.width as f32,
         rect.height as f32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ShellState, ThemeMode};
+    use crate::shell::layout::compute_shell_layout;
+    use crate::tokens::tokens_for_theme;
+
+    #[test]
+    fn skips_upload_when_dirty_tiles_zero_and_uploads_on_damage() {
+        let state = ShellState::new("default", Some("about:blank"));
+        let layout = compute_shell_layout(&state, 320, 240);
+        let tokens = tokens_for_theme(ThemeMode::Dark);
+        let mut rc = RendrShellCompositor::new(&layout, &tokens).expect("init compositor");
+
+        let pane_w = layout.content.width.max(1);
+        let pane_h = layout.content.height.max(1);
+        let mut pixels = vec![128u8; (pane_w * pane_h * 4) as usize];
+
+        let first = rc
+            .sync_frame_with_generation(&layout, &tokens, Some((pane_w, pane_h, &pixels)), 1)
+            .expect("first sync");
+        assert!(first.dirty_tiles > 0);
+        assert!(should_upload_frame(true, false, first.dirty_tiles));
+        assert!(should_upload_frame(false, false, first.dirty_tiles));
+
+        let unchanged = rc
+            .sync_frame_with_generation(&layout, &tokens, Some((pane_w, pane_h, &pixels)), 1)
+            .expect("unchanged sync");
+        assert_eq!(unchanged.dirty_tiles, 0);
+        assert!(!should_upload_frame(false, false, unchanged.dirty_tiles));
+        assert!(should_upload_frame(true, false, unchanged.dirty_tiles));
+        assert!(should_upload_frame(false, true, unchanged.dirty_tiles));
+
+        pixels[0] = 255;
+        let damaged = rc
+            .sync_frame_with_generation(&layout, &tokens, Some((pane_w, pane_h, &pixels)), 2)
+            .expect("damaged sync");
+        assert!(damaged.dirty_tiles > 0);
+        assert!(should_upload_frame(false, false, damaged.dirty_tiles));
+    }
 }

@@ -622,6 +622,15 @@ impl EngineAdapter for MultiProcessEngine {
         }
     }
 
+    async fn send_realtime_event(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireRealtimeEvent,
+    ) -> Result<(), HostError> {
+        let (_, route, renderer) = self.route_for_frame(frame_id).await?;
+        EngineAdapter::send_realtime_event(renderer.as_ref(), route.child_frame_id, event).await
+    }
+
     async fn close(&self, tab_id: u64) -> Result<(), HostError> {
         let (targets, idle_renderers) = {
             let mut state = self.state.lock().await;

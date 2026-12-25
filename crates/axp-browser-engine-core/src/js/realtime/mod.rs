@@ -5,8 +5,7 @@ mod event_source;
 mod queue;
 mod websocket;
 
-#[allow(unused_imports)]
 pub(crate) use queue::{
-    RealtimeCommand, RealtimeEvent, deliver_realtime_events, install_realtime_apis,
-    take_realtime_commands,
+    RealtimeEvent, deliver_realtime_events, install_realtime_apis, realtime_command_to_wire,
+    take_realtime_commands, wire_to_realtime_event,
 };

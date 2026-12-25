@@ -22,6 +22,7 @@ use super::frame_state::{
 };
 use super::frame_tree::EngineFrameTree;
 use super::iframe_paint::iframe_content_box;
+pub(super) use super::oopif_wire::{cross_agent_to_wire, maybe_queue_remote_cross_agent_msg};
 use super::renderer::CoreRenderer;
 
 /// Parameters for opening a cross-site child `<iframe>` document inside a dedicated site process.
@@ -37,112 +38,7 @@ pub(super) struct OpenChildFrameArgs {
     pub(super) url: String,
     pub(super) html: String,
     pub(super) local_storage_seed: Vec<(String, String)>,
-}
-
-/// Convert a [`CrossAgentMessage`] targeting a remote frame into a [`WireCrossProcessMessage`].
-pub(super) fn cross_agent_to_wire(msg: &CrossAgentMessage) -> WireCrossProcessMessage {
-    match msg {
-        CrossAgentMessage::PostMessage {
-            target_frame_id,
-            source_frame_id,
-            source_origin,
-            target_origin,
-            payload,
-            port_ids,
-            port_peers,
-            ..
-        } => WireCrossProcessMessage::PostMessage {
-            target_frame_id: *target_frame_id,
-            source_frame_id: *source_frame_id,
-            source_origin: source_origin.clone(),
-            target_origin: target_origin.clone(),
-            payload_json: payload.to_wire_json(),
-            port_ids: port_ids.clone(),
-            port_peers: port_peers.clone(),
-        },
-        CrossAgentMessage::PortMessage {
-            port_id,
-            peer_id,
-            payload,
-            transferred_port_ids,
-            transferred_port_peers,
-        } => WireCrossProcessMessage::PortMessage {
-            port_id: *port_id,
-            peer_id: *peer_id,
-            payload_json: payload.to_wire_json(),
-            transferred_port_ids: transferred_port_ids.clone(),
-            transferred_port_peers: transferred_port_peers.clone(),
-        },
-        CrossAgentMessage::Navigate {
-            target_frame_id,
-            url,
-            replace,
-            source_frame_id,
-            ..
-        } => WireCrossProcessMessage::Navigate {
-            target_frame_id: *target_frame_id,
-            url: url.clone(),
-            replace: *replace,
-            source_frame_id: *source_frame_id,
-        },
-        CrossAgentMessage::Focus { target_frame_id } => WireCrossProcessMessage::Focus {
-            target_frame_id: *target_frame_id,
-        },
-        CrossAgentMessage::Blur { target_frame_id } => WireCrossProcessMessage::Blur {
-            target_frame_id: *target_frame_id,
-        },
-        CrossAgentMessage::Close { target_frame_id } => WireCrossProcessMessage::Close {
-            target_frame_id: *target_frame_id,
-        },
-        CrossAgentMessage::FrameLoaded {
-            parent_frame_id,
-            child_frame_id,
-            iframe_slot,
-            ..
-        } => WireCrossProcessMessage::FrameLoaded {
-            parent_frame_id: *parent_frame_id,
-            child_frame_id: *child_frame_id,
-            iframe_slot: *iframe_slot,
-        },
-    }
-}
-
-/// Queue `msg` for host-routed delivery to another renderer process if its target is remote.
-/// Returns `true` when queued (caller MUST NOT attempt local delivery).
-pub(super) fn maybe_queue_remote_cross_agent_msg(
-    frame: &mut FrameState,
-    msg: &CrossAgentMessage,
-) -> bool {
-    let target_remote = match msg {
-        CrossAgentMessage::PostMessage {
-            target_frame_id, ..
-        }
-        | CrossAgentMessage::Navigate {
-            target_frame_id, ..
-        }
-        | CrossAgentMessage::Focus { target_frame_id }
-        | CrossAgentMessage::Blur { target_frame_id }
-        | CrossAgentMessage::Close { target_frame_id } => {
-            frame.frame_tree.is_remote_frame(*target_frame_id)
-        }
-        CrossAgentMessage::FrameLoaded {
-            parent_frame_id, ..
-        } => frame.frame_tree.is_remote_frame(*parent_frame_id),
-        CrossAgentMessage::PortMessage {
-            port_id, peer_id, ..
-        } => {
-            let resolved_peer = frame.port_table.peer_of(*port_id).unwrap_or(*peer_id);
-            frame.port_table.owner_of(*port_id).is_none()
-                && frame.port_table.owner_of(resolved_peer).is_none()
-        }
-    };
-    if !target_remote {
-        return false;
-    }
-    frame
-        .pending_cross_process_messages
-        .push(cross_agent_to_wire(msg));
-    true
+    pub(super) idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
 }
 
 /// Collect layout-resolved screen rectangles for all remote OOPIF child iframes in `frame`.
@@ -204,6 +100,7 @@ impl CoreRenderer {
             url,
             html,
             local_storage_seed,
+            idb_seed,
         } = args;
         if self.is_same_origin_grandchild(child_frame_id, top_frame_id, &url) {
             return self.open_same_origin_grandchild_in_top(
@@ -255,6 +152,7 @@ impl CoreRenderer {
             limits,
             &self.fetch_cache,
             &mut all_hints,
+            idb_seed,
         );
         let local_storage_writes = diff_local_storage(&before_ls, local_storage);
         let (styles, layout) = compute_child_styles_and_layout(&dom, viewport, vp_w, vp_h);
@@ -316,6 +214,7 @@ impl CoreRenderer {
             subresources,
             local_storage_writes,
             outbound_cross_process_messages: outbound,
+            idb_ops: Vec::new(),
         })
     }
 
@@ -531,6 +430,7 @@ fn run_child_initial_scripts(
     limits: JsLimits,
     fetch_cache: &Arc<super::frame_state::FetchCacheMap>,
     all_hints: &mut Vec<axp_browser_ipc::WireSubresourceHint>,
+    idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
 ) -> ChildInitialScriptsResult {
     if collect_script_items(dom).is_empty() {
         return ChildInitialScriptsResult {
@@ -545,6 +445,9 @@ fn run_child_initial_scripts(
         };
     }
     let mut actor = JsRealmActor::new(1);
+    if !idb_seed.is_empty() {
+        actor.set_idb_seed(idb_seed);
+    }
     let turn_state = TurnState {
         dom: std::mem::take(dom),
         local_storage: std::mem::take(local_storage),
@@ -767,6 +670,9 @@ fn build_child_frame_state(
         pending_cookie_writes: init.pending_cookie_writes,
         pending_child_storage_writes: Vec::new(),
         pending_cross_process_messages: init.pending_cross_process_messages,
+        pending_idb_ops: Vec::new(),
+        pending_realtime_commands: Vec::new(),
+        pending_realtime_events: Vec::new(),
         pending_cookie_sync: None,
         child_frames: init.child_frames,
         frame_tree,
@@ -816,6 +722,7 @@ onmessage = function(e) { parent.postMessage('MID got ' + e.data, '*'); };
                 url: "http://localhost:8862/mid.html".to_owned(),
                 html: mid_html.to_owned(),
                 local_storage_seed: Vec::new(),
+                idb_seed: Vec::new(),
             })
             .expect("open mid");
         let RendererToHost::Navigated {

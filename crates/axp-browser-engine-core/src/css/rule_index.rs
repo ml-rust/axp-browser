@@ -27,6 +27,15 @@ pub(super) struct ParsedSheet {
     pub(super) rules: Vec<StyleRule>,
     pub(super) local_layers: Vec<String>,
     pub(super) properties: PropertyRegistry,
+    pub(crate) font_faces: FontFaceRegistry,
+}
+
+impl ParsedSheet {
+    /// Return parsed `@font-face` rules retained from this stylesheet.
+    #[allow(dead_code)]
+    pub(crate) fn font_faces(&self) -> &FontFaceRegistry {
+        &self.font_faces
+    }
 }
 
 struct SheetCache {
@@ -128,16 +137,19 @@ pub(super) fn parse_stylesheet_cached(css: &str, env: &MediaEnv, env_key: u64) -
         rules,
         local_layers: layers.into_names(),
         properties,
+        font_faces,
     });
     SHEET_CACHE.with(|cache| cache.borrow_mut().insert(key, Arc::clone(&sheet)));
     sheet
 }
 
-/// Merge a cached [`ParsedSheet`] into the document's combined rule list, layers, and properties.
+/// Merge a cached [`ParsedSheet`] into the document's combined rule list, layers, properties,
+/// and optional `@font-face` registry.
 pub(super) fn merge_parsed_sheet(
     sheet: &ParsedSheet,
     layers: &mut LayerRegistry,
     properties: &mut PropertyRegistry,
+    out_font_faces: Option<&mut FontFaceRegistry>,
     out_rules: &mut Vec<StyleRule>,
     next_order: &mut usize,
 ) {
@@ -152,6 +164,11 @@ pub(super) fn merge_parsed_sheet(
     }
 
     properties.merge_from(&sheet.properties);
+    if let Some(target) = out_font_faces {
+        for face in sheet.font_faces.faces() {
+            target.register(face.clone());
+        }
+    }
 
     out_rules.reserve(sheet.rules.len());
     for rule in &sheet.rules {

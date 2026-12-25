@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use axp_browser_ipc::{
-    FramedTransport, FramedWriter, HostToRenderer, MAX_LOCAL_STORAGE_WRITES,
-    MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireObservation, WireRequest,
+    FramedTransport, FramedWriter, HostToRenderer, MAX_IDB_OPS_PER_REPLY, MAX_LOCAL_STORAGE_WRITES,
+    MAX_SUBRESOURCE_CHUNK_BYTES, RendererToHost, WireObservation, WireRealtimeEvent, WireRequest,
 };
 use axp_browser_net::{CookieJar, NetworkClient, PartitionedStorage};
 use tokio::sync::{Mutex, oneshot};
@@ -16,7 +16,9 @@ use super::net_bridge::{
     parse_origin, require_network_client, should_fetch_url,
 };
 pub use super::wire_codec::serve_renderer_loop;
-use super::wire_codec::{check_subresource_ack, expect_navigated, map_ipc, run_mux_reader};
+use super::wire_codec::{
+    check_subresource_ack_with_idb, expect_navigated, map_ipc, run_mux_reader,
+};
 use crate::adapter::NavigatedState;
 use crate::cache::ObservationCache;
 use crate::error::HostError;
@@ -348,9 +350,11 @@ impl SocketPairAdapter {
                 total_len: Some(bytes.len() as u64),
             })
             .await?;
-        let (hdr_credits, mut writes, mut child_writes) = check_subresource_ack(reply, stream_id)?;
+        let (hdr_credits, mut writes, mut child_writes, mut idb_ops) =
+            check_subresource_ack_with_idb(reply, stream_id)?;
         writes.truncate(MAX_LOCAL_STORAGE_WRITES);
         child_writes.truncate(MAX_LOCAL_STORAGE_WRITES);
+        idb_ops.truncate(MAX_IDB_OPS_PER_REPLY);
 
         let mut remaining_credits = hdr_credits;
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
@@ -376,14 +380,29 @@ impl SocketPairAdapter {
                     eof: idx == last_idx,
                 })
                 .await?;
-            let (chunk_credits, ack, child_ack) = check_subresource_ack(reply, stream_id)?;
+            let (chunk_credits, ack, child_ack, chunk_idb_ops) =
+                check_subresource_ack_with_idb(reply, stream_id)?;
             remaining_credits = remaining_credits.saturating_add(chunk_credits);
             let cap = MAX_LOCAL_STORAGE_WRITES.saturating_sub(writes.len());
             writes.extend(ack.into_iter().take(cap));
             let child_cap = MAX_LOCAL_STORAGE_WRITES.saturating_sub(child_writes.len());
             child_writes.extend(child_ack.into_iter().take(child_cap));
+            let idb_cap = MAX_IDB_OPS_PER_REPLY.saturating_sub(idb_ops.len());
+            idb_ops.extend(chunk_idb_ops.into_iter().take(idb_cap));
         }
-        Ok((writes, child_writes))
+        Ok((writes, child_writes, idb_ops))
+    }
+
+    /// Deliver a host-managed realtime/WebSocket event into `frame_id`.
+    pub async fn send_realtime_event(
+        &self,
+        frame_id: u64,
+        event: WireRealtimeEvent,
+    ) -> Result<(), HostError> {
+        let _ = self
+            .call(HostToRenderer::RealtimeEvent { frame_id, event })
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn fetch_html_for_url(
@@ -525,6 +544,7 @@ impl SocketPairAdapter {
         let mut subresources = navigated.subresources;
         self.record_frame_nav(&nav).await;
         self.persist_local_storage_writes(&nav.url, navigated.local_storage_writes);
+        self.persist_idb_ops(&nav.url, &navigated.idb_ops);
         if subresources.is_empty() {
             return Ok(nav);
         }
@@ -605,6 +625,7 @@ mod tests {
                         subresources,
                         local_storage_writes: Vec::new(),
                         outbound_cross_process_messages: Vec::new(),
+                        idb_ops: Vec::new(),
                     }
                 }
                 HostToRenderer::SubresourceHeaders { stream_id, .. } => {
@@ -616,6 +637,7 @@ mod tests {
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
                             outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     } else {
                         RendererToHost::SubresourceCancel { stream_id }
@@ -629,6 +651,7 @@ mod tests {
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
                             outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     } else {
                         RendererToHost::SubresourceCancel { stream_id }
@@ -819,6 +842,7 @@ mod tests {
                         subresources: Vec::new(),
                         local_storage_writes: scripted_writes.pop_front().unwrap_or_default(),
                         outbound_cross_process_messages: Vec::new(),
+                        idb_ops: Vec::new(),
                     }
                 }
                 HostToRenderer::Navigate {
@@ -838,6 +862,7 @@ mod tests {
                         subresources: Vec::new(),
                         local_storage_writes: scripted_writes.pop_front().unwrap_or_default(),
                         outbound_cross_process_messages: Vec::new(),
+                        idb_ops: Vec::new(),
                     }
                 }
                 _ => RendererToHost::Error {
@@ -1192,6 +1217,7 @@ mod tests {
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
                             outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1296,6 +1322,7 @@ mod tests {
                             subresources,
                             local_storage_writes,
                             outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceHeaders { stream_id, .. } => {
@@ -1305,6 +1332,7 @@ mod tests {
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
                             outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceChunk { stream_id, eof, .. } => {
@@ -1322,6 +1350,7 @@ mod tests {
                             local_storage_writes: writes,
                             child_storage_writes: Vec::new(),
                             outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {
@@ -1460,6 +1489,7 @@ mod tests {
                         subresources: Vec::new(),
                         local_storage_writes: Vec::new(),
                         outbound_cross_process_messages: Vec::new(),
+                        idb_ops: Vec::new(),
                     },
                     HostToRenderer::SubresourceHeaders {
                         stream_id,
@@ -1478,6 +1508,7 @@ mod tests {
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
                             outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     HostToRenderer::SubresourceChunk { stream_id, .. } => {
@@ -1487,6 +1518,7 @@ mod tests {
                             local_storage_writes: Vec::new(),
                             child_storage_writes: Vec::new(),
                             outbound_cross_process_messages: Vec::new(),
+                            idb_ops: Vec::new(),
                         }
                     }
                     _ => RendererToHost::Error {

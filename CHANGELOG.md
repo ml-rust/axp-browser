@@ -16,6 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Scoped JavaScript runtime supporting `DOMContentLoaded`, `fetch()` (with binary `ArrayBuffer`, `credentials` modes, `AbortSignal.timeout()`, `Response.clone()`, `Response.bytes()`, and `Response.bodyUsed`), `XMLHttpRequest` (`arraybuffer`, `json`, `text`, `timeout`, `withCredentials`, `overrideMimeType`, response headers), `DOMException`, `MutationObserver`, and origin-scoped `localStorage` and `sessionStorage`.
 - Hardened HTTP/1.1 and HTTP/2 client with TLS, pinned SSRF IP filtering, schemeful `SameSite`/`Max-Age`/`Expires` cookies, CORS `Access-Control-Expose-Headers` and `OPTIONS` preflight enforcement, and bounded parallel subresource streaming.
 - Deterministic loopback fixture runner (`axp-browser bench-core --portal <url> --fixture <id>`) covering `B01` through `B15`.
+- ES module support for static and dynamic `import()` resolution and execution.
+- Streaming `Response.body` readable streams and streaming `TextDecoder` decoding.
+- RFC 6455 `WebSocket` transport wired end-to-end across in-process and multi-process sessions.
+- Persistent origin-partitioned `IndexedDB` storage seeded and synced across renderer processes.
+- `@font-face` webfont decoding (SFNT and WOFF1), CSS `direction` and HTML `dir` inheritance, and system font fallback.
+- GPU compositing with automatic software/CPU rasterization fallback.
 
 ### Changed
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axp_browser_ipc::WireDialogEvent;
+use axp_browser_ipc::{WireDialogEvent, WireIdbOp, WireRealtimeCommand};
 use ecmar::Vm;
 
 use crate::engine::CrossAgentMessage;
@@ -197,6 +197,10 @@ pub struct JsRunOutcome {
     pub(crate) outbound_agent_messages: Vec<CrossAgentMessage>,
     /// Child `frame_id`s removed from the frame tree during this turn.
     pub(crate) removed_frame_ids: Vec<u64>,
+    /// Outbound IndexedDB persistence ops emitted during this turn.
+    pub(crate) idb_ops: Vec<WireIdbOp>,
+    /// Outbound WebSocket/realtime commands emitted during this turn.
+    pub(crate) realtime_commands: Vec<WireRealtimeCommand>,
 }
 
 /// Scheduling mode for draining `requestAnimationFrame` callbacks.

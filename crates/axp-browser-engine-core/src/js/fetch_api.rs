@@ -16,12 +16,15 @@ use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object, r
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::http_cache::FetchCacheMode;
 
+#[path = "fetch_stream.rs"]
+pub(crate) mod stream;
+
 const MAX_FETCH_HEADERS: usize = 64;
 const MAX_PENDING_FETCH_PROMISES: usize = 2_048;
 
 type HeaderList = Vec<(String, String)>;
 
-struct PendingFetchEntry {
+pub(super) struct PendingFetchEntry {
     request_id: u64,
     method: String,
     doc_id: Option<u32>,
@@ -121,6 +124,16 @@ pub(crate) fn abort_pending_fetches_for_signal(
     }
     restore_gc_roots(vm, mark);
     Ok(())
+}
+
+pub(super) fn take_pending_fetch_entry(vm: &mut Vm, request_id: u64) -> Option<PendingFetchEntry> {
+    let root = get_vm_data::<PendingFetchRoot>(vm).copied()?;
+    let store = vm.host_data_mut::<PendingFetchPromises>(root.0)?;
+    let pos = store
+        .entries
+        .iter()
+        .position(|e| e.request_id == request_id)?;
+    Some(store.entries.remove(pos))
 }
 
 pub(crate) fn record_cancelled_fetches(vm: &Vm, ids: &[u64]) {

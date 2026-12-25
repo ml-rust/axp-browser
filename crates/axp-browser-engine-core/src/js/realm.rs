@@ -51,6 +51,10 @@ pub struct FrameJsRealm {
     origin_url: Option<String>,
     /// URL updated by same-document `history.pushState` / `replaceState` / hash changes within this epoch.
     pushed_url: Option<String>,
+    /// Deferred IndexedDB seed snapshot applied before the first script runs in this epoch.
+    pub(super) pending_idb_seed: Option<Vec<axp_browser_ipc::WireIdbDbSeed>>,
+    /// Inbound WebSocket/realtime events queued to deliver on the next `tick_frame_with_raf`.
+    pub(super) pending_realtime_events: Vec<crate::js::realtime::RealtimeEvent>,
 }
 
 impl fmt::Debug for FrameJsRealm {
@@ -90,6 +94,8 @@ impl FrameJsRealm {
             farbling_seed: None,
             origin_url: None,
             pushed_url: None,
+            pending_idb_seed: None,
+            pending_realtime_events: Vec::new(),
         }
     }
 
@@ -574,6 +580,9 @@ impl FrameJsRealm {
         if let Some(realm) = self.realm.as_mut() {
             configure_realm_limits(realm.vm_mut(), limits);
             let _ = crate::js::remote_window::sync_root_window_frame_bindings(realm.vm_mut());
+            if let Some(seeds) = self.pending_idb_seed.take() {
+                Self::apply_pending_idb_seed(realm.vm_mut(), &seeds);
+            }
         }
         Ok(())
     }
@@ -628,6 +637,11 @@ impl FrameJsRealm {
             .realm
             .as_mut()
             .map(|r| crate::js::focus_forms::drain_vm_dialogs(r.vm_mut()))
+            .unwrap_or_default();
+        let (idb_ops, realtime_commands) = self
+            .realm
+            .as_mut()
+            .map(|r| Self::drain_realm_ipc_outputs(r.vm_mut()))
             .unwrap_or_default();
         let pending_navigation = self
             .realm
@@ -687,6 +701,8 @@ impl FrameJsRealm {
             default_prevented,
             canvas_frames,
             dialogs,
+            idb_ops,
+            realtime_commands,
         })
     }
 }

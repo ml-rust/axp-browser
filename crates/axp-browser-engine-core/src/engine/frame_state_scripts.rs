@@ -310,6 +310,16 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
     frame
         .pending_cookie_writes
         .extend(outcome.cookie_writes.iter().cloned());
+    extend_capped(
+        &mut frame.pending_idb_ops,
+        &outcome.idb_ops,
+        axp_browser_ipc::MAX_IDB_OPS_PER_REPLY,
+    );
+    extend_capped(
+        &mut frame.pending_realtime_commands,
+        &outcome.realtime_commands,
+        axp_browser_ipc::MAX_REALTIME_COMMANDS_PER_TICK,
+    );
     for &id in &outcome.cancelled_fetch_ids {
         if !frame.pending_cancelled_fetch_ids.contains(&id) {
             frame.pending_cancelled_fetch_ids.push(id);

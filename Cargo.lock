@@ -336,8 +336,10 @@ version = "0.1.0"
 dependencies = [
  "axp-browser-ipc",
  "axp-browser-proto",
+ "brotli",
  "cssparser",
  "ecmar",
+ "flate2",
  "getrandom 0.3.4",
  "html5ever",
  "image",

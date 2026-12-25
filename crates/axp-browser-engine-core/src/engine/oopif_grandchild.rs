@@ -177,6 +177,7 @@ impl CoreRenderer {
             subresources,
             local_storage_writes,
             outbound_cross_process_messages: wire_outbound,
+            idb_ops: std::mem::take(&mut frame.pending_idb_ops),
         })
     }
 }

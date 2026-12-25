@@ -526,10 +526,12 @@ impl ModuleLoader for ImportMapModuleLoader {
 }
 
 /// Parse, load, link, and evaluate an ES module source string (supporting cyclic graphs).
+///
+/// The caller installs `loader` on the `Realm`/`Vm` before calling this function.
 pub(crate) fn evaluate_module_source_with_loader(
     source: &str,
     path: Option<&str>,
-    _loader: Option<&Rc<ImportMapModuleLoader>>,
+    loader: Option<&Rc<ImportMapModuleLoader>>,
     state: &Rc<RefCell<DomBridgeState>>,
     vm: &mut Vm,
     watchdog: Option<&WatchdogTimer>,
@@ -537,6 +539,7 @@ pub(crate) fn evaluate_module_source_with_loader(
     if let Some(wd) = watchdog {
         wd.check()?;
     }
+    let _ = loader;
     let entry_url = path.unwrap_or("inline://module.js");
     let eval_res = vm
         .eval_module(entry_url, source)

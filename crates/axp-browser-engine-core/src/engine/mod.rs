@@ -28,6 +28,7 @@ mod media_frames;
 mod navigation;
 mod oopif_grandchild;
 mod oopif_routing;
+mod oopif_wire;
 mod port_table;
 mod renderer;
 mod renderer_ops;
@@ -40,6 +41,7 @@ pub(crate) use agent_pool::{
     AgentKey, AgentPool, CrossAgentMessage, HostedAgentDoc, MAX_AGENTS_PER_PAGE, OriginAgent,
 };
 pub use find_in_page::FindInPageResult;
+pub(crate) use frame_font::resolve_system_fallback_for_char;
 pub use frame_tree::{EngineFrameTree, FrameTreeNode, FrameTreeSnapshot};
 pub use ime::ImeTraceEvent;
 #[allow(unused_imports)]

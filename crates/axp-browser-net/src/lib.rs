@@ -71,7 +71,7 @@ pub use http_cache::{
 pub use http3::{
     AltSvcStore, DEFAULT_H3_FALLBACK_DELAY, H3Client, MAX_ALT_SVC_MAX_AGE_SECS, race_h3_and_tcp,
 };
-pub use indexed_db::IndexedDbStore;
+pub use indexed_db::{IdbExportedDb, IndexedDbStore};
 pub use loopback::{HttpResponse, LoopbackHttpClient, MAX_HTTP_BODY_BYTES};
 pub use singleflight::{SingleFlight, SingleFlightKey};
 pub use sse::{SseEvent, SseParser};
@@ -92,8 +92,8 @@ pub use transport_hints::{
     validate_pna_preflight,
 };
 pub use websocket::{
-    WebSocketBroker, WsConnectionId, WsConnectionTicket, WsFrame, WsOpcode, base64_decode,
-    base64_encode, build_upgrade_request, compute_accept_key, decode_server_frame,
+    WebSocketBroker, WsClientStream, WsConnectionId, WsConnectionTicket, WsFrame, WsOpcode,
+    base64_decode, base64_encode, build_upgrade_request, compute_accept_key, decode_server_frame,
     encode_client_frame, encode_client_frame_random, generate_client_key, generate_mask_key, sha1,
     validate_upgrade_response,
 };

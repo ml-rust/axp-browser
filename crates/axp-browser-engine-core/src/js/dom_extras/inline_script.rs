@@ -95,7 +95,9 @@ pub(crate) fn maybe_exec_inline_script(vm: &mut Vm, handle: &ElementHandle) {
                 ),
                 None => format!("inline://module-{}-{}.js", handle.slot, handle.generation),
             };
-            vm.eval_module(&entry_url, &source).map(|_| ())
+            let res = vm.eval_module(&entry_url, &source).map(|_| ());
+            let _ = vm.drain_microtasks();
+            res
         } else {
             vm.eval_source(&source).map(|_| ())
         }

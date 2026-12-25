@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
@@ -298,6 +299,7 @@ struct TextDecoderData {
     encoding: String,
     fatal: bool,
     ignore_bom: bool,
+    pending: RefCell<Vec<u8>>,
 }
 
 impl HostData for TextDecoderData {
@@ -397,6 +399,7 @@ pub(super) fn text_decoder_ctor(
             encoding: encoding.to_owned(),
             fatal,
             ignore_bom,
+            pending: RefCell::new(Vec::new()),
         },
     )?;
     define_readonly_prop(vm, obj, "encoding", enc_v)?;
@@ -412,60 +415,193 @@ fn td_decode(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             .ok_or_else(|| type_error("invalid TextDecoder"))?;
         (d.encoding.clone(), d.fatal, d.ignore_bom)
     };
+    let stream = arg(args, 1)
+        .as_handle()
+        .and_then(|o| get_prop(vm, o, "stream").ok())
+        .is_some_and(|v| vm.is_truthy(v));
     let bytes = if arg(args, 0).is_undefined() {
         Vec::new()
     } else {
         extract_bytes_from_val(vm, arg(args, 0))
             .ok_or_else(|| type_error("decode expects BufferSource"))?
     };
-    let text = match enc.as_str() {
-        "utf-8" => {
-            let s = if !ignore_bom && bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-                &bytes[3..]
-            } else {
-                &bytes
-            };
-            if fatal {
-                std::str::from_utf8(s)
-                    .map(str::to_owned)
-                    .map_err(|_| type_error("Invalid utf-8"))?
-            } else {
-                String::from_utf8_lossy(s).into_owned()
-            }
+    let mut combined = {
+        let d = get_this_data::<TextDecoderData>(vm, this)
+            .ok_or_else(|| type_error("invalid TextDecoder"))?;
+        d.pending.take()
+    };
+    if !bytes.is_empty() {
+        combined.extend_from_slice(&bytes);
+    }
+    let (text, new_pending) = match enc.as_str() {
+        "utf-8" => decode_utf8_chunk(&combined, fatal, ignore_bom, stream).map_err(type_error)?,
+        "windows-1252" | "iso-8859-1" => {
+            (combined.iter().map(|&b| b as char).collect(), Vec::new())
         }
-        "windows-1252" | "iso-8859-1" => bytes.iter().map(|&b| b as char).collect(),
         "utf-16le" | "utf-16be" => {
-            let le = enc == "utf-16le";
-            let s = if !ignore_bom
-                && ((le && bytes.starts_with(&[0xff, 0xfe]))
-                    || (!le && bytes.starts_with(&[0xfe, 0xff])))
-            {
-                &bytes[2..]
-            } else {
-                &bytes
-            };
-            if fatal && s.len() % 2 != 0 {
-                return Err(type_error("Invalid UTF-16 byte length"));
-            }
-            let u: Vec<u16> = s
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| {
-                    if le {
-                        u16::from_le_bytes(*c)
-                    } else {
-                        u16::from_be_bytes(*c)
-                    }
-                })
-                .collect();
-            if fatal {
-                String::from_utf16(&u).map_err(|_| type_error("Invalid UTF-16"))?
-            } else {
-                String::from_utf16_lossy(&u)
-            }
+            decode_utf16_chunk(&combined, enc == "utf-16le", fatal, ignore_bom, stream)
+                .map_err(type_error)?
         }
         _ => return Err(range_error("unsupported encoding")),
     };
+    if !new_pending.is_empty()
+        && let Some(d) = get_this_data::<TextDecoderData>(vm, this)
+    {
+        *d.pending.borrow_mut() = new_pending;
+    }
     js_str(vm, &text)
+}
+
+fn decode_utf8_chunk(
+    bytes: &[u8],
+    fatal: bool,
+    ignore_bom: bool,
+    stream: bool,
+) -> Result<(String, Vec<u8>), &'static str> {
+    let mut s = if !ignore_bom && bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    if !stream {
+        return if fatal {
+            std::str::from_utf8(s)
+                .map(|t| (t.to_owned(), Vec::new()))
+                .map_err(|_| "Invalid utf-8")
+        } else {
+            Ok((String::from_utf8_lossy(s).into_owned(), Vec::new()))
+        };
+    }
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(s) {
+            Ok(valid) => {
+                out.push_str(valid);
+                return Ok((out, Vec::new()));
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if let Ok(valid) = std::str::from_utf8(&s[..valid_up_to]) {
+                    out.push_str(valid);
+                }
+                match err.error_len() {
+                    None => return Ok((out, s[valid_up_to..].to_vec())),
+                    Some(bad_len) => {
+                        if fatal {
+                            return Err("Invalid utf-8");
+                        }
+                        out.push('\u{FFFD}');
+                        s = &s[valid_up_to + bad_len..];
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_utf16_chunk(
+    bytes: &[u8],
+    le: bool,
+    fatal: bool,
+    ignore_bom: bool,
+    stream: bool,
+) -> Result<(String, Vec<u8>), &'static str> {
+    let s = if !ignore_bom
+        && ((le && bytes.starts_with(&[0xff, 0xfe])) || (!le && bytes.starts_with(&[0xfe, 0xff])))
+    {
+        &bytes[2..]
+    } else {
+        bytes
+    };
+    let (complete, tail) = if stream && s.len() % 2 != 0 {
+        (&s[..s.len() - 1], s[s.len() - 1..].to_vec())
+    } else {
+        if fatal && s.len() % 2 != 0 {
+            return Err("Invalid UTF-16 byte length");
+        }
+        (s, Vec::new())
+    };
+    let u: Vec<u16> = complete
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| {
+            if le {
+                u16::from_le_bytes(*c)
+            } else {
+                u16::from_be_bytes(*c)
+            }
+        })
+        .collect();
+    let mut text = if fatal {
+        String::from_utf16(&u).map_err(|_| "Invalid UTF-16")?
+    } else {
+        String::from_utf16_lossy(&u)
+    };
+    if !stream && !fatal && s.len() % 2 != 0 {
+        text.push('\u{FFFD}');
+    }
+    Ok((text, tail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_utf8_chunk, decode_utf16_chunk};
+
+    #[test]
+    fn utf8_stream_decodes_split_2_3_and_4_byte_sequences() {
+        // 2-byte 'é' (C3 A9), 3-byte '中' (E4 B8 AD), 4-byte '😀' (F0 9F 98 80)
+        let (p1, pend) = decode_utf8_chunk(&[0xC3], false, false, true).expect("2b part 1");
+        assert_eq!(p1, "");
+        assert_eq!(pend, vec![0xC3]);
+
+        let mut c2 = pend;
+        c2.extend_from_slice(&[0xA9, 0xE4, 0xB8]);
+        let (p2, pend) = decode_utf8_chunk(&c2, false, false, true).expect("3b part 1");
+        assert_eq!(p2, "é");
+        assert_eq!(pend, vec![0xE4, 0xB8]);
+
+        let mut c3 = pend;
+        c3.extend_from_slice(&[0xAD, 0xF0, 0x9F]);
+        let (p3, pend) = decode_utf8_chunk(&c3, false, false, true).expect("4b part 1");
+        assert_eq!(p3, "中");
+        assert_eq!(pend, vec![0xF0, 0x9F]);
+
+        let mut c4 = pend;
+        c4.extend_from_slice(&[0x98, 0x80]);
+        let (p4, pend) = decode_utf8_chunk(&c4, false, false, true).expect("4b part 2");
+        assert_eq!(p4, "😀");
+        assert!(pend.is_empty());
+    }
+
+    #[test]
+    fn utf8_stream_flush_emits_replacement_or_errors_when_fatal() {
+        let (flushed, pend) = decode_utf8_chunk(&[0xF0, 0x9F], false, false, false).expect("flush");
+        assert_eq!(flushed, "\u{FFFD}");
+        assert!(pend.is_empty());
+
+        let err = decode_utf8_chunk(&[0xF0, 0x9F], true, false, false);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn utf16_stream_carries_odd_byte_and_flushes_replacement() {
+        // 'A' (0x41, 0x00), 'B' (0x42, 0x00) in UTF-16LE
+        let (p1, pend) =
+            decode_utf16_chunk(&[0x41, 0x00, 0x42], true, false, false, true).expect("p1");
+        assert_eq!(p1, "A");
+        assert_eq!(pend, vec![0x42]);
+
+        let mut c2 = pend;
+        c2.push(0x00);
+        let (p2, pend) = decode_utf16_chunk(&c2, true, false, false, true).expect("p2");
+        assert_eq!(p2, "B");
+        assert!(pend.is_empty());
+
+        let (flushed, pend) =
+            decode_utf16_chunk(&[0x42], true, false, false, false).expect("flush");
+        assert_eq!(flushed, "\u{FFFD}");
+        assert!(pend.is_empty());
+        assert!(decode_utf16_chunk(&[0x42], true, true, false, false).is_err());
+    }
 }

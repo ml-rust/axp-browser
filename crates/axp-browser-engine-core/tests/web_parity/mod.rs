@@ -368,6 +368,7 @@ fn open_renderer_frame(renderer: &mut CoreRenderer, url: &str, html: &str) -> u6
         url: url.to_owned(),
         html: Some(html.to_owned()),
         local_storage_seed: Vec::new(),
+        idb_seed: Vec::new(),
     }) {
         RendererToHost::Navigated { frame_id, .. } => frame_id,
         other => panic!("unexpected reply: {other:?}"),
@@ -381,6 +382,7 @@ fn navigate_renderer_frame(renderer: &mut CoreRenderer, frame_id: u64, url: &str
         url: url.to_owned(),
         html: Some(html.to_owned()),
         local_storage_seed: Vec::new(),
+        idb_seed: Vec::new(),
     }) {
         RendererToHost::Navigated { .. } => {}
         other => panic!("unexpected reply: {other:?}"),

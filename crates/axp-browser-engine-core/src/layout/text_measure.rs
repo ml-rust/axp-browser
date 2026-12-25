@@ -6,8 +6,8 @@ use skrifa::{FontRef, MetadataProvider};
 use crate::line_break::{WhiteSpaceMode, wrap_with_uax14};
 use crate::shaping_metrics::{VariableAxisConfig, measure_shaped_width};
 use crate::text_shaping::{
-    ScriptKind, ShapedRun, detect_base_direction, estimate_char_advance, needs_shaping,
-    shape_paragraph,
+    ScriptKind, ShapedRun, TextDirection, detect_base_direction, estimate_char_advance,
+    needs_shaping, shape_paragraph,
 };
 
 /// Fallback horizontal advance multiplier when a glyph metric is unavailable.
@@ -60,11 +60,23 @@ pub(crate) fn line_height_px(font: Option<&FontRef<'_>>, font_px: f32) -> f32 {
 /// Devanagari, or Emoji so shaped and full-width runs report accurate widths.
 #[must_use]
 fn measure_line_width(font: Option<&FontRef<'_>>, line: &str, font_px: f32) -> f32 {
+    measure_line_width_with_direction(font, line, font_px, None)
+}
+
+/// Measure a single line's horizontal advance width using an optional explicit base direction.
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn measure_line_width_with_direction(
+    font: Option<&FontRef<'_>>,
+    line: &str,
+    font_px: f32,
+    explicit_dir: Option<TextDirection>,
+) -> f32 {
     if !font_px.is_finite() || font_px <= 0.0 || line.is_empty() {
         return 0.0;
     }
-    if needs_shaping(line) {
-        let base_dir = detect_base_direction(line);
+    if needs_shaping(line) || explicit_dir == Some(TextDirection::Rtl) {
+        let base_dir = explicit_dir.unwrap_or_else(|| detect_base_direction(line));
         let runs = shape_paragraph(line, base_dir, font_px);
         return runs
             .iter()

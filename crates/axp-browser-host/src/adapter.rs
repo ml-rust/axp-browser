@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use axp_browser_ipc::{
     NO_PARENT_SLOT, WireActionOp, WireDialogEvent, WireInputEvent, WireNodeEntry, WireNodeRef,
-    WireObservation, WireProjectionPatch, WireRect,
+    WireObservation, WireProjectionPatch, WireRealtimeCommand, WireRealtimeEvent, WireRect,
 };
 use axp_browser_proto::DevToolsSnapshot;
 
@@ -125,6 +125,8 @@ pub struct FrameTickResult {
     pub navigate_replace: bool,
     /// Unique request IDs of in-flight fetches or XHRs aborted during this tick.
     pub cancelled_fetch_ids: Vec<u64>,
+    /// Outbound realtime/WebSocket commands emitted by the frame during this tick.
+    pub realtime_commands: Vec<WireRealtimeCommand>,
 }
 
 /// Captured RGBA8 frame pixels returned by `EngineAdapter::capture`.
@@ -317,6 +319,15 @@ pub trait EngineAdapter: Send + Sync {
     /// Abort all in-flight host network tasks for `frame_id` (on navigation or tab close).
     fn cancel_all_fetches(&self, _frame_id: u64) -> impl Future<Output = ()> + Send {
         async {}
+    }
+
+    /// Deliver a host-managed realtime/WebSocket event into `frame_id`.
+    fn send_realtime_event(
+        &self,
+        _frame_id: u64,
+        _event: WireRealtimeEvent,
+    ) -> impl Future<Output = Result<(), HostError>> + Send {
+        async { Ok(()) }
     }
 }
 

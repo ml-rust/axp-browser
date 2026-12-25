@@ -164,8 +164,39 @@ pub struct GpuCompositor {
     bind_group: wgpu::BindGroup,
     tex_width: u32,
     tex_height: u32,
+    hardware_accelerated: bool,
     video_plane: GpuVideoPlane,
     webgl2_pipeline: WebGl2WgpuPipeline,
+}
+
+fn request_adapter_with_fallback(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'_>,
+) -> Result<wgpu::Adapter, ShellError> {
+    match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: Some(surface),
+        force_fallback_adapter: false,
+        ..Default::default()
+    })) {
+        Ok(adapter) => Ok(adapter),
+        Err(hw_err) => {
+            eprintln!(
+                "axp-browser-shell: hardware wgpu adapter unavailable ({hw_err}); retrying with software fallback adapter"
+            );
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(surface),
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .map_err(|sw_err| {
+                ShellError::GpuInit(format!(
+                    "hardware adapter failed ({hw_err}); software fallback failed ({sw_err})"
+                ))
+            })
+        }
+    }
 }
 
 impl GpuCompositor {
@@ -181,13 +212,8 @@ impl GpuCompositor {
             .create_surface(Arc::clone(&window))
             .map_err(|err| ShellError::Surface(err.to_string()))?;
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .map_err(|err| ShellError::GpuInit(err.to_string()))?;
+        let adapter = request_adapter_with_fallback(&instance, &surface)?;
+        let hardware_accelerated = !matches!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
 
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
@@ -237,9 +263,16 @@ impl GpuCompositor {
             bind_group,
             tex_width: width,
             tex_height: height,
+            hardware_accelerated,
             video_plane,
             webgl2_pipeline,
         })
+    }
+
+    /// Return `true` when the active `wgpu` adapter is hardware-accelerated rather than CPU rasterization.
+    #[must_use]
+    pub fn is_hardware_accelerated(&self) -> bool {
+        self.hardware_accelerated
     }
 
     /// Resize the presentation surface configuration.

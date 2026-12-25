@@ -1,0 +1,142 @@
+//! Shaped paragraph and RTL text painting helpers for the `vello_cpu` backend.
+
+use skrifa::FontRef;
+use vello_cpu::RenderContext;
+use vello_cpu::kurbo::{BezPath, Rect as KRect};
+
+use crate::layout::{LayoutBox, line_height_px, wrap_text_lines};
+use crate::text_shaping::{
+    ScriptKind, ShapedRun, TextDirection, detect_base_direction, is_combining_mark,
+    shape_paragraph, unshape_arabic_to_base,
+};
+
+use super::backend::{DEFAULT_TEXT_COLOR, color_with_opacity};
+use super::glyphs::{append_text_run_advancing_with_fallback, scaled_ascent};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_text_with_font(
+    ctx: &mut RenderContext,
+    font: &FontRef<'_>,
+    text: &str,
+    b: &LayoutBox,
+    rect: KRect,
+    scale_min: f32,
+    explicit_dir: Option<TextDirection>,
+    weight: u16,
+    italic: bool,
+) {
+    let fg = b.color.unwrap_or(DEFAULT_TEXT_COLOR);
+    let Some(paint) = color_with_opacity(fg, b.opacity) else {
+        return;
+    };
+    let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
+    let ascent = scaled_ascent(font, font_px).min(rect.height());
+    let line_h = f64::from(line_height_px(Some(font), font_px)).max(1.0);
+    let base_dir = explicit_dir.unwrap_or_else(|| detect_base_direction(text));
+    let lines = wrap_text_lines(Some(font), text, font_px, rect.width());
+    let mut path = BezPath::new();
+    let mut emitted = false;
+    for (line_idx, line_text) in lines.iter().enumerate() {
+        let baseline_y = rect.y0 + ascent + (line_idx as f64) * line_h;
+        if baseline_y - ascent > rect.y1 + line_h {
+            break;
+        }
+        let runs = shape_paragraph(line_text, base_dir, font_px);
+        let line_width: f64 = runs.iter().map(|r| f64::from(r.advance_px)).sum();
+        let mut pen_x = if base_dir == TextDirection::Rtl {
+            (rect.x1 - line_width).max(rect.x0)
+        } else {
+            rect.x0
+        };
+        for run in runs {
+            if pen_x > rect.x1 {
+                break;
+            }
+            let (run_emitted, next_x) = paint_shaped_run(
+                font, &run, font_px, pen_x, baseline_y, rect.x1, weight, italic, &mut path,
+            );
+            emitted |= run_emitted;
+            pen_x = if run_emitted {
+                next_x
+            } else {
+                pen_x.max(next_x).max(pen_x + f64::from(run.advance_px))
+            };
+        }
+    }
+    if emitted {
+        ctx.set_paint(paint);
+        ctx.fill_path(&path);
+    }
+}
+
+fn reverse_rtl_graphemes(text: &str) -> String {
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
+    for (idx, ch) in text.char_indices() {
+        let end = idx + ch.len_utf8();
+        if is_combining_mark(ch)
+            && let Some(last) = clusters.last_mut()
+        {
+            last.1 = end;
+        } else {
+            clusters.push((idx, end));
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    for (start, end) in clusters.into_iter().rev() {
+        out.push_str(&text[start..end]);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_shaped_run(
+    font: &FontRef<'_>,
+    run: &ShapedRun,
+    font_px: f32,
+    pen_x: f64,
+    baseline_y: f64,
+    max_x: f64,
+    weight: u16,
+    italic: bool,
+    path: &mut BezPath,
+) -> (bool, f64) {
+    let mut resolve_fb =
+        |ch: char| crate::engine::resolve_system_fallback_for_char(ch, weight, italic);
+    let visual: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
+        std::borrow::Cow::Owned(reverse_rtl_graphemes(&run.text))
+    } else {
+        std::borrow::Cow::Borrowed(&run.text)
+    };
+    let (emitted, next_x) = append_text_run_advancing_with_fallback(
+        font,
+        &visual,
+        font_px,
+        pen_x,
+        baseline_y,
+        max_x,
+        path,
+        &mut resolve_fb,
+    );
+    if emitted || run.script != ScriptKind::Arabic {
+        return (emitted, next_x);
+    }
+    let base = unshape_arabic_to_base(&run.text);
+    if base == run.text {
+        return (false, next_x);
+    }
+    let fallback: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
+        std::borrow::Cow::Owned(reverse_rtl_graphemes(&base))
+    } else {
+        std::borrow::Cow::Owned(base)
+    };
+    append_text_run_advancing_with_fallback(
+        font,
+        &fallback,
+        font_px,
+        pen_x,
+        baseline_y,
+        max_x,
+        path,
+        &mut resolve_fb,
+    )
+}

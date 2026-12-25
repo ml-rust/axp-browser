@@ -7,6 +7,7 @@ mod dom_offsets;
 mod dom_ops;
 mod engine;
 mod error;
+mod font_decode;
 mod font_face;
 mod font_fallback;
 mod fonts;
@@ -53,6 +54,7 @@ pub use engine::{
     FrameTreeSnapshot, ImeTraceEvent, MAX_REPL_EXPR_BYTES, MAX_REPL_RESULT_BYTES,
 };
 pub use error::CoreEngineError;
+pub use font_decode::{FontDecodeError, decode_web_font};
 pub use font_face::{
     FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc, UnicodeRange,
     parse_font_face_rule, parse_unicode_range,

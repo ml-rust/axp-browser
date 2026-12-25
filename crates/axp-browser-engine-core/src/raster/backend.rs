@@ -18,14 +18,10 @@ use crate::css::{BorderRadii, BoxShadow, Color, LinearGradient, StyleMap, Transf
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
-use crate::layout::{LayoutBox, LayoutTree, Viewport, line_height_px, wrap_text_lines};
-use crate::text_shaping::{
-    ScriptKind, ShapedRun, TextDirection, detect_base_direction, is_combining_mark,
-    shape_paragraph, unshape_arabic_to_base,
-};
+use crate::layout::{LayoutBox, LayoutTree, Viewport};
 
-use super::glyphs::{append_text_run_advancing, scaled_ascent};
 use super::scaled::{FontResolver, SceneResources, checked_byte_len, checked_target_dims};
+use super::text_paint::paint_text_with_font;
 
 /// Maximum pixel width or height permitted for a software capture buffer.
 pub const MAX_CAPTURE_DIM: u32 = 4_096;
@@ -35,7 +31,7 @@ pub const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
 const REDACT_RGBA: [u8; 4] = [0x18, 0x18, 0x18, 0xFF];
 const VIDEO_POSTER_RGBA: [u8; 4] = [0x18, 0x1A, 0x20, 0xFF];
-const DEFAULT_TEXT_COLOR: Color = Color {
+pub(super) const DEFAULT_TEXT_COLOR: Color = Color {
     r: 0,
     g: 0,
     b: 0,
@@ -349,12 +345,36 @@ fn paint_single_box(
         && let NodeKind::Text(ref text) = slot.kind
         && !text.trim().is_empty()
     {
+        let text_style = resources.styles.and_then(|s| s.get(&b.slot_index));
+        let explicit_dir = text_style.and_then(|st| st.direction);
+        let weight = text_style.map_or(400, |st| st.font_weight);
+        let italic = text_style.is_some_and(|st| st.font_italic);
         if let Some(ref elem_font) =
             resolve_element_font(b.slot_index, resources.styles, resources.resolve_font)
         {
-            paint_text_with_font(ctx, elem_font, text, b, rect, scale_min);
+            paint_text_with_font(
+                ctx,
+                elem_font,
+                text,
+                b,
+                rect,
+                scale_min,
+                explicit_dir,
+                weight,
+                italic,
+            );
         } else if let Some(default_font) = resources.font {
-            paint_text_with_font(ctx, default_font, text, b, rect, scale_min);
+            paint_text_with_font(
+                ctx,
+                default_font,
+                text,
+                b,
+                rect,
+                scale_min,
+                explicit_dir,
+                weight,
+                italic,
+            );
         }
     }
 
@@ -498,107 +518,6 @@ fn paint_linear_gradient(
     gradient.stops.extend(stops);
     ctx.set_paint(gradient);
     fill_rect_or_rounded(ctx, rect, radii);
-}
-
-fn paint_text_with_font(
-    ctx: &mut RenderContext,
-    font: &FontRef<'_>,
-    text: &str,
-    b: &LayoutBox,
-    rect: KRect,
-    scale_min: f32,
-) {
-    let fg = b.color.unwrap_or(DEFAULT_TEXT_COLOR);
-    let Some(paint) = color_with_opacity(fg, b.opacity) else {
-        return;
-    };
-    let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
-    let ascent = scaled_ascent(font, font_px).min(rect.height());
-    let line_h = f64::from(line_height_px(Some(font), font_px)).max(1.0);
-    let base_dir = detect_base_direction(text);
-    let lines = wrap_text_lines(Some(font), text, font_px, rect.width());
-    let mut path = BezPath::new();
-    let mut emitted = false;
-    for (line_idx, line_text) in lines.iter().enumerate() {
-        let baseline_y = rect.y0 + ascent + (line_idx as f64) * line_h;
-        if baseline_y - ascent > rect.y1 + line_h {
-            break;
-        }
-        let runs = shape_paragraph(line_text, base_dir, font_px);
-        let line_width: f64 = runs.iter().map(|r| f64::from(r.advance_px)).sum();
-        let mut pen_x = if base_dir == TextDirection::Rtl {
-            (rect.x1 - line_width).max(rect.x0)
-        } else {
-            rect.x0
-        };
-        for run in runs {
-            if pen_x > rect.x1 {
-                break;
-            }
-            let (run_emitted, next_x) =
-                paint_shaped_run(font, &run, font_px, pen_x, baseline_y, rect.x1, &mut path);
-            emitted |= run_emitted;
-            pen_x = if run_emitted {
-                next_x
-            } else {
-                pen_x.max(next_x).max(pen_x + f64::from(run.advance_px))
-            };
-        }
-    }
-    if emitted {
-        ctx.set_paint(paint);
-        ctx.fill_path(&path);
-    }
-}
-
-fn reverse_rtl_graphemes(text: &str) -> String {
-    let mut clusters: Vec<(usize, usize)> = Vec::new();
-    for (idx, ch) in text.char_indices() {
-        let end = idx + ch.len_utf8();
-        if is_combining_mark(ch)
-            && let Some(last) = clusters.last_mut()
-        {
-            last.1 = end;
-        } else {
-            clusters.push((idx, end));
-        }
-    }
-    let mut out = String::with_capacity(text.len());
-    for (start, end) in clusters.into_iter().rev() {
-        out.push_str(&text[start..end]);
-    }
-    out
-}
-
-fn paint_shaped_run(
-    font: &FontRef<'_>,
-    run: &ShapedRun,
-    font_px: f32,
-    pen_x: f64,
-    baseline_y: f64,
-    max_x: f64,
-    path: &mut BezPath,
-) -> (bool, f64) {
-    let visual: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
-        std::borrow::Cow::Owned(reverse_rtl_graphemes(&run.text))
-    } else {
-        std::borrow::Cow::Borrowed(&run.text)
-    };
-    let (emitted, next_x) =
-        append_text_run_advancing(font, &visual, font_px, pen_x, baseline_y, max_x, path);
-    if emitted || run.script != ScriptKind::Arabic {
-        return (emitted, next_x);
-    }
-    let base = unshape_arabic_to_base(&run.text);
-    if base == run.text {
-        return (false, next_x);
-    }
-    let fallback: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
-        std::borrow::Cow::Owned(reverse_rtl_graphemes(&base))
-    } else {
-        std::borrow::Cow::Owned(base)
-    };
-    append_text_run_advancing(font, &fallback, font_px, pen_x, baseline_y, max_x, path)
 }
 
 fn resolve_element_font<'f>(
@@ -759,7 +678,7 @@ fn draw_decoded_image(ctx: &mut RenderContext, img: &DecodedImage, dst: KRect, o
     ctx.reset_paint_transform();
 }
 
-fn color_with_opacity(color: Color, opacity: f32) -> Option<AlphaColor<Srgb>> {
+pub(super) fn color_with_opacity(color: Color, opacity: f32) -> Option<AlphaColor<Srgb>> {
     if !opacity.is_finite() {
         return None;
     }

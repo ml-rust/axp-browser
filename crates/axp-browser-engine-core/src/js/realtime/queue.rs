@@ -29,7 +29,6 @@ const MAX_REALTIME_COMMANDS: usize = 1024;
 const DEFAULT_MAX_URL_BYTES: usize = 64 * 1024;
 
 /// Outbound command emitted by JS `WebSocket` or `EventSource` operations.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RealtimeCommand {
     WsOpen {
@@ -61,7 +60,6 @@ pub(crate) enum RealtimeCommand {
 }
 
 /// Inbound transport event delivered from the host into the VM.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RealtimeEvent {
     WsOpened {
@@ -86,15 +84,18 @@ pub(crate) enum RealtimeEvent {
         id: u64,
         message: String,
     },
+    #[allow(dead_code)]
     SseOpened {
         id: u64,
     },
+    #[allow(dead_code)]
     SseEvent {
         id: u64,
         event_type: String,
         data: String,
         last_event_id: Option<String>,
     },
+    #[allow(dead_code)]
     SseError {
         id: u64,
         message: String,
@@ -196,7 +197,6 @@ pub(super) fn remove_handle(vm: &mut Vm, id: u64, is_ws: bool) {
 }
 
 /// Drain all queued outbound `WebSocket` and `EventSource` commands.
-#[allow(dead_code)]
 pub(crate) fn take_realtime_commands(vm: &mut Vm) -> Vec<RealtimeCommand> {
     let Some(root) = get_vm_data::<RealtimeQueueRoot>(vm).copied() else {
         return Vec::new();
@@ -206,8 +206,74 @@ pub(crate) fn take_realtime_commands(vm: &mut Vm) -> Vec<RealtimeCommand> {
         .unwrap_or_default()
 }
 
+/// Convert an internal [`RealtimeCommand`] to its IPC wire representation, if host-bound.
+pub(crate) fn realtime_command_to_wire(
+    cmd: RealtimeCommand,
+) -> Option<axp_browser_ipc::WireRealtimeCommand> {
+    match cmd {
+        RealtimeCommand::WsOpen { id, url, protocols } => {
+            Some(axp_browser_ipc::WireRealtimeCommand::WsOpen {
+                ws_id: id,
+                url,
+                protocols,
+            })
+        }
+        RealtimeCommand::WsSendText { id, data } => {
+            Some(axp_browser_ipc::WireRealtimeCommand::WsSendText {
+                ws_id: id,
+                text: data,
+            })
+        }
+        RealtimeCommand::WsSendBinary { id, data } => {
+            Some(axp_browser_ipc::WireRealtimeCommand::WsSendBinary { ws_id: id, data })
+        }
+        RealtimeCommand::WsClose { id, code, reason } => {
+            Some(axp_browser_ipc::WireRealtimeCommand::WsClose {
+                ws_id: id,
+                code: (code != 0).then_some(code),
+                reason,
+            })
+        }
+        RealtimeCommand::SseOpen { .. } | RealtimeCommand::SseClose { .. } => None,
+    }
+}
+
+/// Convert an inbound IPC [`axp_browser_ipc::WireRealtimeEvent`] into a VM [`RealtimeEvent`].
+pub(crate) fn wire_to_realtime_event(event: axp_browser_ipc::WireRealtimeEvent) -> RealtimeEvent {
+    match event {
+        axp_browser_ipc::WireRealtimeEvent::WsOpened { ws_id, protocol } => {
+            RealtimeEvent::WsOpened {
+                id: ws_id,
+                protocol,
+            }
+        }
+        axp_browser_ipc::WireRealtimeEvent::WsMessageText { ws_id, text } => {
+            RealtimeEvent::WsMessageText {
+                id: ws_id,
+                data: text,
+            }
+        }
+        axp_browser_ipc::WireRealtimeEvent::WsMessageBinary { ws_id, data } => {
+            RealtimeEvent::WsMessageBinary { id: ws_id, data }
+        }
+        axp_browser_ipc::WireRealtimeEvent::WsClosed {
+            ws_id,
+            code,
+            reason,
+            was_clean,
+        } => RealtimeEvent::WsClosed {
+            id: ws_id,
+            code,
+            reason,
+            was_clean,
+        },
+        axp_browser_ipc::WireRealtimeEvent::WsError { ws_id, message } => {
+            RealtimeEvent::WsError { id: ws_id, message }
+        }
+    }
+}
+
 /// Deliver host transport events to live `WebSocket` and `EventSource` instances.
-#[allow(dead_code)]
 pub(crate) fn deliver_realtime_events(vm: &mut Vm, events: Vec<RealtimeEvent>) -> EcmaResult<()> {
     for event in events {
         match event {

@@ -28,9 +28,9 @@ pub use crate::app_windows::ShellLaunchConfig;
 use crate::app_windows::{
     FrameCompositeIo, ImeCommitOutcome, MAX_SECONDARY_WINDOWS, apply_ime_commit, apply_ime_preedit,
     build_browsr_window_attributes, close_secondary_window, composite_and_upload_frame,
-    create_secondary_window, dispatch_content_pane_button, persist_shell_settings,
-    resolved_control_endpoint, resolved_sideband_endpoint, sync_ime_allowed_flag,
-    update_a11y_snapshot,
+    create_secondary_window, dispatch_content_pane_button, init_gpu_compositor,
+    persist_shell_settings, resolved_control_endpoint, resolved_sideband_endpoint,
+    sync_ime_allowed_flag, update_a11y_snapshot,
 };
 use crate::control::ControlSender;
 use crate::error::ShellError;
@@ -211,10 +211,10 @@ impl ShellApp {
             web_pane_generation: self.web_pane_generation,
             web_pane_only,
         };
-        composite_and_upload_frame(&mut frame_io)?;
+        let uploaded = composite_and_upload_frame(&mut frame_io)?;
         self.chrome_dirty = false;
         self.last_uploaded_generation = Some(self.web_pane_generation);
-        self.last_upload_skipped = false;
+        self.last_upload_skipped = !uploaded;
         Ok(())
     }
 
@@ -606,25 +606,17 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             self.transform.scale = scale;
         }
         self.system_dark = window.theme() != Some(Theme::Light);
-        match GpuCompositor::new(Arc::clone(&window)) {
-            Ok(comp) => {
-                self.compositor = Some(comp);
-                if let Err(err) = self.composite_and_upload() {
-                    self.init_error = Some(err);
-                    event_loop.exit();
-                    return;
-                }
-                window.request_redraw();
-                self.window = Some(window);
-                self.spawn_sideband_if_configured();
-                if self.init_error.is_some() {
-                    event_loop.exit();
-                }
-            }
-            Err(err) => {
-                self.init_error = Some(err);
-                event_loop.exit();
-            }
+        self.compositor = init_gpu_compositor(Arc::clone(&window));
+        if let Err(err) = self.composite_and_upload() {
+            self.init_error = Some(err);
+            event_loop.exit();
+            return;
+        }
+        window.request_redraw();
+        self.window = Some(window);
+        self.spawn_sideband_if_configured();
+        if self.init_error.is_some() {
+            event_loop.exit();
         }
     }
 

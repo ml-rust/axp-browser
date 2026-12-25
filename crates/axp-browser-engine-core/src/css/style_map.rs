@@ -288,6 +288,7 @@ fn hash_paint_and_text_fields<H: Hasher>(s: &ComputedStyle, h: &mut H) {
     s.font_weight.hash(h);
     s.font_italic.hash(h);
     s.white_space.hash(h);
+    s.direction.hash(h);
     s.float.hash(h);
     s.text_transform.hash(h);
     s.cursor.hash(h);
@@ -455,6 +456,7 @@ fn paint_and_text_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && a.font_weight == b.font_weight
         && a.font_italic == b.font_italic
         && a.white_space == b.white_space
+        && a.direction == b.direction
         && a.float == b.float
         && a.text_transform == b.text_transform
         && a.cursor == b.cursor

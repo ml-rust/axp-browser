@@ -396,6 +396,8 @@ fn extract_script_outcome(
                 cookie_writes: std::mem::take(&mut guard.pending_cookie_writes),
                 outbound_agent_messages: std::mem::take(&mut guard.outbound_agent_messages),
                 removed_frame_ids: std::mem::take(&mut guard.removed_frame_ids),
+                idb_ops: Vec::new(),
+                realtime_commands: Vec::new(),
             };
             let err = eval_res.err().or_else(|| watchdog.check().err());
             (outcome, err)

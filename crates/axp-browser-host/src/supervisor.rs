@@ -424,6 +424,16 @@ impl EngineAdapter for SupervisedRenderer {
                 .await;
         self.record_if_transport_error(call_gen, result).await
     }
+
+    async fn send_realtime_event(
+        &self,
+        frame_id: u64,
+        event: axp_browser_ipc::WireRealtimeEvent,
+    ) -> Result<(), HostError> {
+        let (call_gen, adapter) = self.current_adapter().await?;
+        let result = EngineAdapter::send_realtime_event(adapter.as_ref(), frame_id, event).await;
+        self.record_if_transport_error(call_gen, result).await
+    }
 }
 
 fn record_crash(state: &mut SupervisedState) {

@@ -8,17 +8,16 @@ use std::time::{Duration, Instant};
 use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
 use tokio::sync::{mpsc, watch};
 
+use axp_browser_net::IpFilterPolicy;
+
 use crate::adapter::{EngineAdapter, FrameTickResult};
 use crate::commands::{ActorContext, ExecOptions, NavCommandResult};
+use crate::realtime_bridge::TabWsRegistry;
 use crate::server::BrowserServerState;
 
-/// Maximum consecutive script-initiated redirects allowed per tab without user input.
 const MAX_SCRIPT_REDIRECTS: usize = 20;
-/// Retry delay after a failed `tick_frame` call.
 const FAILED_TICK_RETRY_MS: u64 = 1_000;
-/// Stop automatic retries after this many consecutive tick failures.
 const MAX_CONSECUTIVE_TICK_FAILURES: u32 = 5;
-
 /// Minimum foreground interval for `requestAnimationFrame` waves (~60 Hz).
 pub const FOREGROUND_RAF_INTERVAL_MS: u64 = 16;
 /// Minimum interval for background tab event-loop turns (1 Hz).
@@ -106,8 +105,6 @@ impl TabClockEntry {
         *self = Self::new_document(frame_id, document_epoch, now);
     }
 
-    /// Compute real elapsed milliseconds since `last_turn_started`, preserving the sub-ms
-    /// nanosecond remainder for the next turn so short turns never lose page time.
     fn take_elapsed_ms(&mut self, turn_started: Instant) -> u64 {
         if self.needs_initial_probe {
             self.needs_initial_probe = false;
@@ -139,6 +136,7 @@ pub struct LiveTabScheduler<A: EngineAdapter + 'static> {
     tab_fetch_limits: HashMap<u64, crate::socket_adapter::TabFetchLimiter>,
     in_flight_fetches: InFlightFetchMap,
     next_synth_fetch_key: u64,
+    ws_registry: TabWsRegistry,
     bg_tx: mpsc::UnboundedSender<LiveBgEvent>,
     bg_rx: mpsc::UnboundedReceiver<LiveBgEvent>,
 }
@@ -159,13 +157,13 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             tab_fetch_limits: HashMap::new(),
             in_flight_fetches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_synth_fetch_key: 1u64 << 63,
+            ws_registry: TabWsRegistry::new(IpFilterPolicy::PublicOnly),
             bg_tx,
             bg_rx,
         }
     }
 
-    /// Synchronize tracked tabs with `state`, adding new tabs, pruning closed ones
-    /// (aborting their in-flight navigations), and making a newly foregrounded tab due at once.
+    /// Synchronize tracked tabs with `state`, adding new tabs, pruning closed ones, and waking foreground tabs.
     pub async fn sync_tabs(&mut self) {
         let open = self.state.commands().list_tabs(None).await;
         let now = Instant::now();
@@ -180,6 +178,7 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
                     let old_fid = entry.frame_id;
                     entry.reset_for_new_document(tab.frame_id, tab.document_epoch, now);
                     self.abort_tab_fetches(tab.tab_id);
+                    self.ws_registry.abort_tab(tab.tab_id).await;
                     self.state.adapter().cancel_all_fetches(old_fid).await;
                 }
                 None => {
@@ -199,6 +198,7 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             self.tabs.remove(&id);
             self.cancel_tab_navigation(id);
             self.abort_tab_fetches(id);
+            self.ws_registry.abort_tab(id).await;
             self.state.adapter().cancel_all_fetches(fid).await;
         }
         self.refresh_active_tab(now);
@@ -412,16 +412,45 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
             false
         };
 
+        let mutation_seq = tick.mutation_seq;
+        self.apply_tick_effects(&tab, tick).await;
+
+        changed.then_some(TabFrameUpdate {
+            tab_id,
+            frame_id: tab.root_frame_id,
+            url: tab.url,
+            mutation_seq,
+            navigated: false,
+        })
+    }
+
+    async fn apply_tick_effects(
+        &mut self,
+        tab: &crate::server::TabRecord,
+        tick: crate::adapter::FrameTickResult,
+    ) {
         if !tick.cancelled_fetch_ids.is_empty() {
-            self.abort_tab_fetch_ids(tab_id, &tick.cancelled_fetch_ids);
+            self.abort_tab_fetch_ids(tab.tab_id, &tick.cancelled_fetch_ids);
             self.state
                 .adapter()
                 .cancel_fetches(tab.root_frame_id, &tick.cancelled_fetch_ids)
                 .await;
         }
+        if !tick.realtime_commands.is_empty() {
+            self.ws_registry
+                .handle_commands(
+                    &self.state,
+                    tab.tab_id,
+                    tab.root_frame_id,
+                    self.state.default_profile_id(),
+                    &tab.url,
+                    tick.realtime_commands,
+                )
+                .await;
+        }
         if !tick.pending_subresources.is_empty() {
             self.spawn_subresources(
-                tab_id,
+                tab.tab_id,
                 tab.root_frame_id,
                 tab.document_epoch,
                 &tab.url,
@@ -430,21 +459,13 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
         }
         if let Some(url) = tick.navigate_url {
             self.spawn_script_navigation(
-                tab_id,
+                tab.tab_id,
                 tab.root_frame_id,
                 tab.document_epoch,
                 url,
                 tick.navigate_replace,
             );
         }
-
-        changed.then_some(TabFrameUpdate {
-            tab_id,
-            frame_id: tab.root_frame_id,
-            url: tab.url,
-            mutation_seq: tick.mutation_seq,
-            navigated: false,
-        })
     }
 
     fn abort_tab_fetch_ids(&mut self, tab_id: u64, request_ids: &[u64]) {
@@ -620,53 +641,35 @@ impl<A: EngineAdapter + 'static> LiveTabScheduler<A> {
     pub fn spawn_user_navigation(&mut self, tab_id: u64, url: String, replace: bool) {
         let state = Arc::clone(&self.state);
         self.spawn_navigation_future(tab_id, move |cancel| async move {
-            match state
+            let opts = ExecOptions::default();
+            state
                 .commands()
-                .navigate_cancellable(
-                    &ActorContext::Human,
-                    tab_id,
-                    &url,
-                    replace,
-                    &ExecOptions::default(),
-                    cancel,
-                )
+                .navigate_cancellable(&ActorContext::Human, tab_id, &url, replace, &opts, cancel)
                 .await
-            {
-                Ok(nav) => nav,
-                Err(err) => {
+                .unwrap_or_else(|err| {
                     eprintln!(
                         "axp-browser live loop: navigate(tab={tab_id}, url={url}) failed: {err}"
                     );
                     None
-                }
-            }
+                })
         });
     }
 
     /// Spawn a non-blocking history navigation (`Back`, `Forward`, `Reload`) for `tab_id`.
-    /// Cancels only the network phase of any older navigation on the same tab.
     pub fn spawn_history_navigation(&mut self, tab_id: u64, kind: HistoryNavKind) {
         let state = Arc::clone(&self.state);
         self.spawn_navigation_future(tab_id, move |cancel| async move {
-            match state
+            let opts = ExecOptions::default();
+            state
                 .commands()
-                .history_navigate_cancellable(
-                    &ActorContext::Human,
-                    tab_id,
-                    kind,
-                    &ExecOptions::default(),
-                    cancel,
-                )
+                .history_navigate_cancellable(&ActorContext::Human, tab_id, kind, &opts, cancel)
                 .await
-            {
-                Ok(nav) => nav,
-                Err(err) => {
+                .unwrap_or_else(|err| {
                     eprintln!(
                         "axp-browser live loop: history nav({kind:?}, tab={tab_id}) failed: {err}"
                     );
                     None
-                }
-            }
+                })
         });
     }
 

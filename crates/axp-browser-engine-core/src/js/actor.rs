@@ -191,6 +191,23 @@ pub(super) enum RealmCommand {
         request_id: u64,
         result: axp_browser_ipc::WireGeolocationResult,
     },
+    SetIdbSeed {
+        seeds: Vec<axp_browser_ipc::WireIdbDbSeed>,
+    },
+    QueueRealtimeEvents {
+        events: Vec<axp_browser_ipc::WireRealtimeEvent>,
+    },
+    BeginStreamingFetch {
+        request_id: u64,
+        status: u16,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    PushStreamingFetchChunk {
+        request_id: u64,
+        bytes: Vec<u8>,
+        eof: bool,
+    },
     ResetEpoch {
         new_epoch: u64,
     },
@@ -218,6 +235,10 @@ impl RealmCommand {
             Self::RecordUserActivation { .. }
             | Self::SetAutoplayOverride { .. }
             | Self::ResolveGeolocation { .. }
+            | Self::SetIdbSeed { .. }
+            | Self::QueueRealtimeEvents { .. }
+            | Self::BeginStreamingFetch { .. }
+            | Self::PushStreamingFetchChunk { .. }
             | Self::ResetEpoch { .. } => None,
         }
     }
@@ -700,13 +721,17 @@ impl JsRealmActor {
         let _ = self.send_or_run(RealmCommand::SetAutoplayOverride { origin, decision });
     }
 
+    pub(super) fn has_realm(&self) -> bool {
+        self.use_thread_local || self.tx.is_some()
+    }
+
     /// Resolve a pending geolocation callback in the realm with a host IPC result.
     pub(crate) fn resolve_geolocation(
         &mut self,
         request_id: u64,
         result: axp_browser_ipc::WireGeolocationResult,
     ) {
-        if !self.use_thread_local && self.tx.is_none() {
+        if !self.has_realm() {
             return;
         }
         let _ = self.send_or_run(RealmCommand::ResolveGeolocation { request_id, result });

@@ -18,13 +18,15 @@ use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use super::helpers::{extract_bytes_opt, make_read_result, read_hwm, read_opt_fn};
 use super::writable::{WritableData, close_writable, write_into_writable};
 
+/// Shared internal state backing a `ReadableStream`.
 #[derive(Default)]
-pub(super) struct ReadableInner {
+pub(crate) struct ReadableInner {
     doc_id: Option<u32>,
     queue: VecDeque<JsValue>,
     closed: bool,
     errored: Option<JsValue>,
     locked: bool,
+    disturbed: bool,
     pending_reads: VecDeque<(JsValue, JsValue)>,
     pull_fn: Option<JsValue>,
     cancel_fn: Option<JsValue>,
@@ -34,6 +36,13 @@ pub(super) struct ReadableInner {
     closed_reject: Option<JsValue>,
     high_water_mark: f64,
     tee_branches: Vec<Rc<RefCell<ReadableInner>>>,
+}
+
+impl ReadableInner {
+    /// Returns `true` once a reader has locked or disturbed this stream.
+    pub(crate) fn is_used(&self) -> bool {
+        self.locked || self.disturbed
+    }
 }
 
 #[derive(Clone)]
@@ -93,7 +102,8 @@ impl HostData for ReadableReaderData {
     }
 }
 
-pub(super) fn enqueue_into_inner(
+/// Push `chunk` into a `ReadableStream` backing state, resolving any pending read immediately.
+pub(crate) fn enqueue_into_inner(
     vm: &mut Vm,
     state: &Rc<RefCell<ReadableInner>>,
     chunk: JsValue,
@@ -121,7 +131,8 @@ pub(super) fn enqueue_into_inner(
     Ok(())
 }
 
-pub(super) fn close_readable_inner(
+/// Close a `ReadableStream` backing state and settle pending reads and the `closed` promise.
+pub(crate) fn close_readable_inner(
     vm: &mut Vm,
     state: &Rc<RefCell<ReadableInner>>,
 ) -> EcmaResult<()> {
@@ -204,7 +215,8 @@ pub(super) fn build_readable_controller(
     Ok(ctrl)
 }
 
-pub(super) fn build_readable_stream_obj(
+/// Construct a JS `ReadableStream` object backed by `state`.
+pub(crate) fn build_readable_stream_obj(
     vm: &mut Vm,
     state: Rc<RefCell<ReadableInner>>,
 ) -> EcmaResult<Handle> {
@@ -235,6 +247,13 @@ pub(super) fn build_readable_stream_obj(
     define_method(vm, obj, "pipeThrough", Box::new(readable_pipe_through))?;
     define_method(vm, obj, "tee", Box::new(readable_tee))?;
     Ok(obj)
+}
+
+/// Return whether `stream` is currently locked by a reader or has been read/disturbed.
+pub(crate) fn is_readable_stream_used(vm: &Vm, stream: Handle) -> bool {
+    vm.host_data::<ReadableData>(stream)
+        .and_then(|d| d.0.try_borrow().ok())
+        .is_some_and(|s| s.locked || s.disturbed)
 }
 
 /// Construct a `ReadableStream` that yields `bytes` as one `Uint8Array` chunk and closes.
@@ -348,6 +367,7 @@ fn readable_get_reader(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             return Err(type_error("ReadableStream is already locked"));
         }
         inner.locked = true;
+        inner.disturbed = true;
         inner.closed_promise
     };
     let reader = install_host_data_object(

@@ -1,5 +1,6 @@
 //! Host-to-renderer IPC wire constants and request types.
 
+use super::realtime_idb::{WireIdbDbSeed, WireRealtimeEvent};
 use crate::codec::{decode_checked_request, encode_checked_request};
 use crate::error::IpcError;
 use crate::input_wire::WireInputEvent;
@@ -210,6 +211,8 @@ pub enum HostToRenderer {
         html: Option<String>,
         /// Initial `localStorage` key/value pairs seeded for the target origin.
         local_storage_seed: Vec<(String, String)>,
+        /// Initial IndexedDB snapshots seeded for the target origin.
+        idb_seed: Vec<WireIdbDbSeed>,
     },
     /// Open a cross-site child `<iframe>` document in a dedicated site renderer process.
     OpenChildFrame {
@@ -235,6 +238,8 @@ pub enum HostToRenderer {
         html: String,
         /// Initial `localStorage` key/value pairs seeded for the child origin.
         local_storage_seed: Vec<(String, String)>,
+        /// Initial IndexedDB snapshots seeded for the child origin.
+        idb_seed: Vec<WireIdbDbSeed>,
     },
     /// Deliver a host-routed cross-process message to a frame in this renderer.
     DeliverCrossProcessMessage {
@@ -260,6 +265,8 @@ pub enum HostToRenderer {
         html: Option<String>,
         /// Initial `localStorage` key/value pairs seeded for the target origin.
         local_storage_seed: Vec<(String, String)>,
+        /// Initial IndexedDB snapshots seeded for the target origin.
+        idb_seed: Vec<WireIdbDbSeed>,
     },
     /// Query the renderer's current document epoch, mutation sequence, and cursor.
     Watermark {
@@ -413,6 +420,13 @@ pub enum HostToRenderer {
         kind: WirePermissionKind,
         /// New permission decision.
         decision: WirePermissionDecision,
+    },
+    /// Deliver a host-managed WebSocket or realtime event to a frame.
+    RealtimeEvent {
+        /// Target frame identifier.
+        frame_id: u64,
+        /// Realtime event payload.
+        event: WireRealtimeEvent,
     },
 }
 

@@ -1,6 +1,7 @@
 //! Embedded pure-Rust JavaScript runtime (`ecmar`) with bounded DOM bridge.
 
 mod actor;
+mod actor_events;
 mod actor_ops;
 mod autoplay;
 mod backend;

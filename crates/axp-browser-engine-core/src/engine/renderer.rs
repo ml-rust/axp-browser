@@ -49,6 +49,7 @@ pub struct CoreRenderer {
     pub(super) allow_jit: bool,
     pub(super) autoplay_overrides: HashMap<String, PermissionDecision>,
     pub(super) geolocation_responses: std::collections::VecDeque<(u64, WireGeolocationResult)>,
+    pub(super) active_streaming_fetches: HashMap<u64, (u64, u64)>,
 }
 
 impl Default for CoreRenderer {
@@ -79,6 +80,7 @@ impl CoreRenderer {
             allow_jit: true,
             autoplay_overrides: HashMap::new(),
             geolocation_responses: std::collections::VecDeque::new(),
+            active_streaming_fetches: HashMap::new(),
         }
     }
 
@@ -317,6 +319,7 @@ impl CoreRenderer {
         super::frame_state::apply_isolated_scripts_to_frame(frame, scripts)
     }
 
+    #[cfg(test)]
     pub(super) fn open_url(
         &mut self,
         tab_id: u64,
@@ -324,12 +327,24 @@ impl CoreRenderer {
         html: Option<&str>,
         local_storage_seed: Vec<(String, String)>,
     ) -> Result<RendererToHost, CoreEngineError> {
+        self.open_url_with_idb(tab_id, url, html, local_storage_seed, Vec::new())
+    }
+
+    pub(super) fn open_url_with_idb(
+        &mut self,
+        tab_id: u64,
+        url: &str,
+        html: Option<&str>,
+        local_storage_seed: Vec<(String, String)>,
+        idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
+    ) -> Result<RendererToHost, CoreEngineError> {
         let mut session_storage = HashMap::new();
         let prep = self.prepare_navigation(
             url,
             html,
             1,
             local_storage_seed,
+            idb_seed,
             &mut session_storage,
             HashMap::new(),
             None,
@@ -383,6 +398,9 @@ impl CoreRenderer {
             pending_cookie_writes: Vec::new(),
             pending_child_storage_writes: Vec::new(),
             pending_cross_process_messages: Vec::new(),
+            pending_idb_ops: Vec::new(),
+            pending_realtime_commands: prep.built.pending_realtime_commands,
+            pending_realtime_events: Vec::new(),
             pending_cookie_sync: None,
             child_frames: prep.built.child_frames,
             frame_tree: prep.built.frame_tree,
@@ -413,9 +431,11 @@ impl CoreRenderer {
             subresources: prep.subresources,
             local_storage_writes: prep.local_storage_writes,
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: prep.built.pending_idb_ops,
         })
     }
 
+    #[cfg(test)]
     pub(super) fn navigate(
         &mut self,
         tab_id: u64,
@@ -423,6 +443,18 @@ impl CoreRenderer {
         url: &str,
         html: Option<&str>,
         local_storage_seed: Vec<(String, String)>,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        self.navigate_with_idb(tab_id, frame_id, url, html, local_storage_seed, Vec::new())
+    }
+
+    pub(super) fn navigate_with_idb(
+        &mut self,
+        tab_id: u64,
+        frame_id: u64,
+        url: &str,
+        html: Option<&str>,
+        local_storage_seed: Vec<(String, String)>,
+        idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
     ) -> Result<RendererToHost, CoreEngineError> {
         let (old_url, old_origin, old_root_name, next_epoch) = {
             let f = self
@@ -456,11 +488,12 @@ impl CoreRenderer {
         };
         let before_session_storage = session_storage.clone();
         let preserved_name = same_site.then_some(old_root_name.as_str());
-        let prep = self.prepare_navigation(
+        let mut prep = self.prepare_navigation(
             url,
             html,
             next_epoch,
             local_storage_seed,
+            idb_seed,
             &mut session_storage,
             before_session_storage,
             preserved_name,
@@ -471,6 +504,7 @@ impl CoreRenderer {
             .frames
             .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        let idb_ops = std::mem::take(&mut prep.built.pending_idb_ops);
         commit_navigation_frame(
             frame,
             NavigationCommit {
@@ -507,9 +541,9 @@ impl CoreRenderer {
             subresources: prep.subresources,
             local_storage_writes: prep.local_storage_writes,
             outbound_cross_process_messages: Vec::new(),
+            idb_ops,
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     fn prepare_navigation(
         &mut self,
@@ -517,6 +551,7 @@ impl CoreRenderer {
         html: Option<&str>,
         epoch: u64,
         local_storage_seed: Vec<(String, String)>,
+        idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
         session_storage: &mut HashMap<String, String>,
         before_session_storage: HashMap<String, String>,
         preserved_root_name: Option<&str>,
@@ -554,6 +589,7 @@ impl CoreRenderer {
             local_storage,
             session_storage,
             preserved_root_name,
+            idb_seed,
         );
         for missing_url in &built.missing_module_urls {
             if manifest.module_urls.len() >= super::bench::MAX_MODULE_GRAPH_SCRIPTS {
@@ -2326,6 +2362,7 @@ mod tests {
                 local_storage_writes: vec![("async_token".to_owned(), Some("TOK-W15".to_owned()))],
                 child_storage_writes: Vec::new(),
                 outbound_cross_process_messages: Vec::new(),
+                idb_ops: Vec::new(),
             }
         );
 

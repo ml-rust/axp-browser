@@ -1,6 +1,6 @@
 //! IPC wire codec and command dispatch helpers for `SocketPairAdapter`.
 
-use axp_browser_ipc::{HostToRenderer, IpcError, RendererToHost, WireSubresourceHint};
+use axp_browser_ipc::{HostToRenderer, IpcError, RendererToHost, WireIdbOp, WireSubresourceHint};
 
 use crate::adapter::{ActRequest, EngineAdapter, NavigatedState};
 use crate::error::HostError;
@@ -11,6 +11,7 @@ pub(crate) struct NavigatedReply {
     pub(crate) state: NavigatedState,
     pub(crate) subresources: Vec<WireSubresourceHint>,
     pub(crate) local_storage_writes: Vec<(String, Option<String>)>,
+    pub(crate) idb_ops: Vec<WireIdbOp>,
 }
 
 pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
@@ -23,6 +24,7 @@ pub(crate) fn nav_to_wire(nav: NavigatedState) -> RendererToHost {
         subresources: Vec::new(),
         local_storage_writes: Vec::new(),
         outbound_cross_process_messages: Vec::new(),
+        idb_ops: Vec::new(),
     }
 }
 
@@ -36,6 +38,7 @@ pub(crate) fn expect_navigated(reply: RendererToHost) -> Result<NavigatedReply, 
             url,
             subresources,
             local_storage_writes,
+            idb_ops,
             ..
         } => Ok(NavigatedReply {
             state: NavigatedState {
@@ -47,6 +50,7 @@ pub(crate) fn expect_navigated(reply: RendererToHost) -> Result<NavigatedReply, 
             },
             subresources,
             local_storage_writes,
+            idb_ops,
         }),
         other => Err(unexpected_or_error(other, "Navigated")),
     }
@@ -75,26 +79,47 @@ pub(crate) fn host_error_to_wire(err: HostError) -> RendererToHost {
 pub(crate) type SubresourceWrites = (
     Vec<(String, Option<String>)>,
     Vec<(String, String, Option<String>)>,
+    Vec<WireIdbOp>,
 );
 
+#[cfg(test)]
 pub(crate) type SubresourceAckData = (
     u32,
     Vec<(String, Option<String>)>,
     Vec<(String, String, Option<String>)>,
 );
 
+pub(crate) type SubresourceAckDataWithIdb = (
+    u32,
+    Vec<(String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+    Vec<WireIdbOp>,
+);
+
+#[cfg(test)]
 pub(crate) fn check_subresource_ack(
     reply: RendererToHost,
     stream_id: u64,
 ) -> Result<SubresourceAckData, HostError> {
+    let (credits, writes, child_writes, _) = check_subresource_ack_with_idb(reply, stream_id)?;
+    Ok((credits, writes, child_writes))
+}
+
+pub(crate) fn check_subresource_ack_with_idb(
+    reply: RendererToHost,
+    stream_id: u64,
+) -> Result<SubresourceAckDataWithIdb, HostError> {
     match reply {
         RendererToHost::SubresourceAck {
             stream_id: ack_id,
             credits,
             local_storage_writes,
             child_storage_writes,
+            idb_ops,
             ..
-        } if ack_id == stream_id => Ok((credits, local_storage_writes, child_storage_writes)),
+        } if ack_id == stream_id => {
+            Ok((credits, local_storage_writes, child_storage_writes, idb_ops))
+        }
         RendererToHost::SubresourceAck {
             stream_id: ack_id, ..
         } => Err(HostError::RendererError {
@@ -272,6 +297,8 @@ fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, H
             cookie_writes: Vec::new(),
             child_storage_writes: Vec::new(),
             outbound_cross_process_messages: Vec::new(),
+            realtime_commands: Vec::new(),
+            idb_ops: Vec::new(),
         }),
         HostToRenderer::ClickSelector { .. } => Ok(RendererToHost::ClickSelectorResult {
             clicked: false,

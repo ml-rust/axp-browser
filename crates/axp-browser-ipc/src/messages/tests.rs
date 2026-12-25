@@ -27,6 +27,7 @@ fn navigated_with_subresource_hints_round_trips() {
             ],
             local_storage_writes: Vec::new(),
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         },
     };
 
@@ -51,6 +52,7 @@ fn navigated_without_subresource_hints_round_trips() {
             subresources: Vec::new(),
             local_storage_writes: Vec::new(),
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         },
     };
 
@@ -78,6 +80,7 @@ fn navigated_with_fetch_subresource_hint_round_trips() {
             )],
             local_storage_writes: Vec::new(),
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         },
     };
 
@@ -118,6 +121,7 @@ fn navigated_with_post_fetch_subresource_hint_round_trips() {
             }],
             local_storage_writes: Vec::new(),
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         },
     };
 
@@ -185,6 +189,7 @@ fn navigated_with_fetch_credentials_and_timeout_round_trips() {
             ],
             local_storage_writes: Vec::new(),
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         },
     };
 
@@ -239,6 +244,7 @@ fn open_url_and_navigate_local_storage_seed_round_trip() {
                 ("theme".to_owned(), "dark".to_owned()),
                 ("token".to_owned(), "abc".to_owned()),
             ],
+            idb_seed: Vec::new(),
         },
     };
     let encoded_open = open_req.encode_checked().expect("encode open_url");
@@ -253,6 +259,7 @@ fn open_url_and_navigate_local_storage_seed_round_trip() {
             url: "https://example.test/next".to_owned(),
             html: None,
             local_storage_seed: vec![("draft".to_owned(), "hello".to_owned())],
+            idb_seed: Vec::new(),
         },
     };
     let encoded_nav = nav_req.encode_checked().expect("encode navigate");
@@ -276,6 +283,7 @@ fn navigated_with_local_storage_writes_round_trips() {
                 ("obsolete".to_owned(), None),
             ],
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         },
     };
 
@@ -304,6 +312,7 @@ fn subresource_ack_with_local_storage_writes_round_trips() {
                 Some("v".to_owned()),
             )],
             outbound_cross_process_messages: Vec::new(),
+            idb_ops: Vec::new(),
         },
     };
 
@@ -383,5 +392,179 @@ fn geolocation_and_permission_policy_messages_round_trip() {
     assert_eq!(
         WireRequest::decode_checked(&enc).expect("decode policy update"),
         policy
+    );
+}
+
+#[test]
+fn realtime_event_and_command_round_trip() {
+    assert_eq!(MAX_REALTIME_COMMANDS_PER_TICK, 64);
+    assert_eq!(MAX_IDB_OPS_PER_REPLY, 128);
+    assert_eq!(MAX_IDB_SEED_DBS, 32);
+
+    let events = vec![
+        WireRealtimeEvent::WsOpened {
+            ws_id: 1,
+            protocol: "chat.v1".to_owned(),
+        },
+        WireRealtimeEvent::WsMessageText {
+            ws_id: 1,
+            text: "hello".to_owned(),
+        },
+        WireRealtimeEvent::WsMessageBinary {
+            ws_id: 1,
+            data: vec![0, 1, 2, 255],
+        },
+        WireRealtimeEvent::WsClosed {
+            ws_id: 1,
+            code: 1000,
+            reason: "normal".to_owned(),
+            was_clean: true,
+        },
+        WireRealtimeEvent::WsError {
+            ws_id: 1,
+            message: "reset".to_owned(),
+        },
+    ];
+    for (i, event) in events.into_iter().enumerate() {
+        let req = WireRequest {
+            request_id: 300 + i as u64,
+            command: HostToRenderer::RealtimeEvent { frame_id: 9, event },
+        };
+        let enc = req.encode_checked().expect("encode realtime event");
+        assert_eq!(
+            WireRequest::decode_checked(&enc).expect("decode realtime event"),
+            req
+        );
+    }
+
+    let commands = vec![
+        WireRealtimeCommand::WsOpen {
+            ws_id: 2,
+            url: "wss://example.test/ws".to_owned(),
+            protocols: vec!["chat.v1".to_owned(), "json".to_owned()],
+        },
+        WireRealtimeCommand::WsSendText {
+            ws_id: 2,
+            text: "ping".to_owned(),
+        },
+        WireRealtimeCommand::WsSendBinary {
+            ws_id: 2,
+            data: vec![9, 8, 7],
+        },
+        WireRealtimeCommand::WsClose {
+            ws_id: 2,
+            code: Some(1001),
+            reason: "leaving".to_owned(),
+        },
+    ];
+    let resp = WireResponse {
+        request_id: 350,
+        reply: RendererToHost::TickFrameResult {
+            frame_id: 9,
+            pending_subresources: Vec::new(),
+            pending_timers: 1,
+            pending_raf: 0,
+            mutation_seq: 42,
+            next_due_ms: Some(16),
+            last_script_error: None,
+            navigate_url: None,
+            navigate_replace: false,
+            cancelled_fetch_ids: Vec::new(),
+            cookie_writes: Vec::new(),
+            child_storage_writes: Vec::new(),
+            outbound_cross_process_messages: Vec::new(),
+            realtime_commands: commands,
+            idb_ops: Vec::new(),
+        },
+    };
+    let enc = resp.encode_checked().expect("encode tick frame result");
+    assert_eq!(
+        WireResponse::decode_checked(&enc).expect("decode tick frame result"),
+        resp
+    );
+}
+
+#[test]
+fn idb_seed_and_ops_round_trip() {
+    let seed = WireIdbDbSeed {
+        name: "app-db".to_owned(),
+        version: 3,
+        stores: vec![("items".to_owned(), br#"{"keyPath":"id"}"#.to_vec())],
+        records: vec![(
+            "items".to_owned(),
+            "\"k1\"".to_owned(),
+            br#"{"id":"k1","v":1}"#.to_vec(),
+        )],
+    };
+    let open_child = WireRequest {
+        request_id: 400,
+        command: HostToRenderer::OpenChildFrame {
+            tab_id: 1,
+            child_frame_id: 2,
+            parent_frame_id: 1,
+            top_frame_id: 1,
+            parent_length: 1,
+            viewport_width: 320,
+            viewport_height: 240,
+            referrer: "https://example.test/".to_owned(),
+            url: "https://child.example.test/".to_owned(),
+            html: "<p>child</p>".to_owned(),
+            local_storage_seed: Vec::new(),
+            idb_seed: vec![seed],
+        },
+    };
+    let enc = open_child.encode_checked().expect("encode open child");
+    assert_eq!(
+        WireRequest::decode_checked(&enc).expect("decode open child"),
+        open_child
+    );
+
+    let ops = vec![
+        WireIdbOp::OpenDb {
+            name: "app-db".to_owned(),
+            version: 3,
+        },
+        WireIdbOp::CreateStore {
+            db: "app-db".to_owned(),
+            store: "items".to_owned(),
+            schema_json: br#"{"keyPath":"id"}"#.to_vec(),
+        },
+        WireIdbOp::Put {
+            db: "app-db".to_owned(),
+            store: "items".to_owned(),
+            key: "\"k2\"".to_owned(),
+            value: br#"{"id":"k2"}"#.to_vec(),
+        },
+        WireIdbOp::Delete {
+            db: "app-db".to_owned(),
+            store: "items".to_owned(),
+            key: "\"k1\"".to_owned(),
+        },
+        WireIdbOp::ClearStore {
+            db: "app-db".to_owned(),
+            store: "items".to_owned(),
+        },
+        WireIdbOp::DeleteDb {
+            name: "old-db".to_owned(),
+        },
+    ];
+    let nav_resp = WireResponse {
+        request_id: 401,
+        reply: RendererToHost::Navigated {
+            tab_id: 1,
+            frame_id: 2,
+            origin_id: 3,
+            document_epoch: 1,
+            url: "https://child.example.test/".to_owned(),
+            subresources: Vec::new(),
+            local_storage_writes: Vec::new(),
+            outbound_cross_process_messages: Vec::new(),
+            idb_ops: ops,
+        },
+    };
+    let enc = nav_resp.encode_checked().expect("encode navigated idb ops");
+    assert_eq!(
+        WireResponse::decode_checked(&enc).expect("decode navigated idb ops"),
+        nav_resp
     );
 }

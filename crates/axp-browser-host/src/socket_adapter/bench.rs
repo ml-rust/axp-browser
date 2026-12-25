@@ -49,6 +49,8 @@ pub struct TickFrameOutcome {
     pub child_storage_writes: Vec<(String, String, Option<String>)>,
     /// Outbound cross-process messages emitted during this tick.
     pub outbound_cross_process_messages: Vec<axp_browser_ipc::WireCrossProcessMessage>,
+    /// Outbound realtime/WebSocket commands emitted during this tick.
+    pub realtime_commands: Vec<axp_browser_ipc::WireRealtimeCommand>,
 }
 
 /// Result returned by [`SocketPairAdapter::click_selector`].
@@ -151,16 +153,21 @@ impl SocketPairAdapter {
                 cookie_writes,
                 child_storage_writes,
                 outbound_cross_process_messages,
+                realtime_commands,
+                idb_ops,
             } => {
                 self.apply_script_cookie_writes(&cookie_writes);
-                if !child_storage_writes.is_empty() {
+                if !child_storage_writes.is_empty() || !idb_ops.is_empty() {
                     let base_url = self.frame_url(frame_id).await.unwrap_or_default();
-                    let committed = self.frame_committed_origins(frame_id).await;
-                    let _ = self.persist_child_local_storage_writes(
-                        &base_url,
-                        &committed,
-                        child_storage_writes.clone(),
-                    );
+                    if !child_storage_writes.is_empty() {
+                        let committed = self.frame_committed_origins(frame_id).await;
+                        let _ = self.persist_child_local_storage_writes(
+                            &base_url,
+                            &committed,
+                            child_storage_writes.clone(),
+                        );
+                    }
+                    self.persist_idb_ops(&base_url, &idb_ops);
                 }
                 Ok(TickFrameOutcome {
                     frame_id,
@@ -176,6 +183,7 @@ impl SocketPairAdapter {
                     cookie_writes,
                     child_storage_writes,
                     outbound_cross_process_messages,
+                    realtime_commands,
                 })
             }
             other => Err(unexpected_or_error(other, "TickFrameResult")),
@@ -266,12 +274,14 @@ impl SocketPairAdapter {
         html: &str,
     ) -> Result<crate::adapter::NavigatedState, HostError> {
         let local_storage_seed = self.load_local_storage_seed(url);
+        let idb_seed = self.load_idb_seed(url);
         let reply = self
             .call(HostToRenderer::OpenUrl {
                 tab_id,
                 url: url.to_owned(),
                 html: Some(html.to_owned()),
                 local_storage_seed,
+                idb_seed,
             })
             .await?;
         self.finish_navigation(reply).await
@@ -302,6 +312,7 @@ impl SocketPairAdapter {
             return Ok(None);
         }
         let local_storage_seed = self.load_local_storage_seed(&effective_url);
+        let idb_seed = self.load_idb_seed(&effective_url);
         let reply = self
             .call(HostToRenderer::Navigate {
                 tab_id,
@@ -309,6 +320,7 @@ impl SocketPairAdapter {
                 url: effective_url,
                 html,
                 local_storage_seed,
+                idb_seed,
             })
             .await?;
         self.finish_navigation(reply).await.map(Some)
@@ -334,6 +346,7 @@ impl SocketPairAdapter {
             navigate_url: out.navigate_url,
             navigate_replace: out.navigate_replace,
             cancelled_fetch_ids: out.cancelled_fetch_ids,
+            realtime_commands: out.realtime_commands,
         })
     }
 

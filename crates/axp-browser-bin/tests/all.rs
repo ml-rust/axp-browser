@@ -2357,6 +2357,7 @@ fn assert_bundled_orlo_html_renders_glyphs(
             url: url.to_owned(),
             html: Some(html.to_owned()),
             local_storage_seed: Vec::new(),
+            idb_seed: Vec::new(),
         })
     else {
         return Err(format!("expected Navigated reply for {url}").into());
