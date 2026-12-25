@@ -11,7 +11,12 @@ use ecmar::value::HeapKind;
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Realm, Vm};
 use url::Url;
 
+use super::stdlib::{
+    build_url_object, worker_atob, worker_btoa, worker_text_decoder_ctor, worker_text_encoder_ctor,
+    worker_url_ctor,
+};
 use crate::js::backend::{JsFetchResponse, JsLimits};
+use crate::js::blob::install_blob_api;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, define_readonly_prop, get_vm_data, js_null, js_num,
     js_str, js_undef, make_dom_exception_obj, make_pending_promise, make_rejected_promise,
@@ -32,6 +37,8 @@ const MAX_WORKER_MESSAGES: usize = 256;
 const MAX_WORKER_OUTBOX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WORKER_IMPORTS: usize = 16;
 const MAX_WORKER_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WORKER_TIMERS: usize = 256;
+const MAX_WORKER_TIMER_WAVE: usize = 64;
 
 #[derive(Clone, Debug)]
 pub(super) enum WorkerEventPayload {
@@ -119,6 +126,38 @@ impl HostData for WorkerListenerList {
     }
 }
 
+struct WorkerTimerEntry {
+    id: u32,
+    callback: JsValue,
+    args: Vec<JsValue>,
+    interval: bool,
+}
+
+#[derive(Default)]
+struct WorkerTimers {
+    next_id: u32,
+    entries: Vec<WorkerTimerEntry>,
+}
+
+impl HostData for WorkerTimers {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for entry in &self.entries {
+            visitor(entry.callback);
+            for &a in &entry.args {
+                visitor(a);
+            }
+        }
+    }
+}
+
 struct WorkerEnv {
     outbox: Rc<RefCell<WorkerOutbox>>,
     base_url: Option<String>,
@@ -128,6 +167,8 @@ struct WorkerEnv {
     import_bytes_used: Cell<usize>,
     scripts: Rc<HashMap<String, String>>,
     listeners_holder: Handle,
+    err_listeners_holder: Handle,
+    timers_holder: Handle,
     fetches_holder: Handle,
 }
 
@@ -156,10 +197,22 @@ pub(super) fn build_worker_realm(
     vm.set_host_data(listeners_holder, Box::new(WorkerListenerList::default()))?;
     pin_internal_gc_root(vm, listeners_holder);
 
+    let err_listeners_holder = alloc_object(vm)?;
+    vm.set_host_data(
+        err_listeners_holder,
+        Box::new(WorkerListenerList::default()),
+    )?;
+    pin_internal_gc_root(vm, err_listeners_holder);
+
+    let timers_holder = alloc_object(vm)?;
+    vm.set_host_data(timers_holder, Box::new(WorkerTimers::default()))?;
+    pin_internal_gc_root(vm, timers_holder);
+
     let fetches_holder = alloc_object(vm)?;
     vm.set_host_data(fetches_holder, Box::new(WorkerPendingPromises::default()))?;
     pin_internal_gc_root(vm, fetches_holder);
 
+    let base_url_for_loc = base_url.clone();
     set_vm_data(
         vm,
         WorkerEnv {
@@ -171,10 +224,17 @@ pub(super) fn build_worker_realm(
             import_bytes_used: Cell::new(0),
             scripts,
             listeners_holder,
+            err_listeners_holder,
+            timers_holder,
             fetches_holder,
         },
     );
 
+    install_worker_globals(vm, base_url_for_loc.as_deref())?;
+    Ok(realm)
+}
+
+fn install_worker_globals(vm: &mut Vm, base_url: Option<&str>) -> EcmaResult<()> {
     let global = match vm.get_global("globalThis").and_then(|v| v.as_handle()) {
         Some(h) => h,
         None => alloc_object(vm)?,
@@ -196,6 +256,30 @@ pub(super) fn build_worker_realm(
         "removeEventListener",
         Box::new(worker_self_remove_event_listener),
     )?;
+    vm.register_host_fn(
+        "setTimeout",
+        Box::new(|vm, args| worker_set_timer(vm, args, false)),
+    )?;
+    vm.register_host_fn(
+        "setInterval",
+        Box::new(|vm, args| worker_set_timer(vm, args, true)),
+    )?;
+    vm.register_host_fn("clearTimeout", Box::new(worker_clear_timer))?;
+    vm.register_host_fn("clearInterval", Box::new(worker_clear_timer))?;
+    vm.register_host_fn("atob", Box::new(worker_atob))?;
+    vm.register_host_fn("btoa", Box::new(worker_btoa))?;
+
+    install_blob_api(vm, global)?;
+    for (name, ctor) in [
+        ("URL", Box::new(worker_url_ctor) as ecmar::HostMethodFn),
+        ("TextEncoder", Box::new(worker_text_encoder_ctor)),
+        ("TextDecoder", Box::new(worker_text_decoder_ctor)),
+    ] {
+        let (h, _proto) = vm.create_constructor(ctor)?;
+        let val = JsValue::from_handle(h);
+        set_prop(vm, global, name, val)?;
+        vm.set_global(name, val);
+    }
 
     let perf = alloc_object(vm)?;
     define_method(vm, perf, "now", Box::new(worker_perf_now))?;
@@ -207,7 +291,23 @@ pub(super) fn build_worker_realm(
     define_method(vm, console, "error", Box::new(worker_console_noop))?;
     vm.set_global("console", JsValue::from_handle(console));
 
-    Ok(realm)
+    let nav = alloc_object(vm)?;
+    for (k, v) in [
+        ("userAgent", "Mozilla/5.0 AXP-Browser"),
+        ("language", "en-US"),
+    ] {
+        let s = js_str(vm, v)?;
+        define_readonly_prop(vm, nav, k, s)?;
+    }
+    define_readonly_prop(vm, nav, "hardwareConcurrency", js_num(4.0))?;
+    set_prop(vm, global, "navigator", JsValue::from_handle(nav))?;
+    vm.set_global("navigator", JsValue::from_handle(nav));
+
+    let loc = build_url_object(vm, base_url.unwrap_or("about:blank"))?;
+    set_prop(vm, global, "location", loc)?;
+    vm.set_global("location", loc);
+
+    Ok(())
 }
 
 pub(super) fn extract_transfer_arg(vm: &mut Vm, raw: JsValue) -> EcmaResult<JsValue> {
@@ -270,6 +370,66 @@ pub(super) fn update_listener_vec(list: &mut Vec<JsValue>, cb: JsValue, add: boo
     }
 }
 
+pub(super) fn dispatch_worker_error(vm: &mut Vm, message: &str) {
+    let Ok(ev) = make_error_event(vm, message) else {
+        return;
+    };
+    let ev_val = JsValue::from_handle(ev);
+    let global_val = vm.get_global("globalThis").unwrap_or_else(js_undef);
+    if let Some(handler) = vm.get_global("onerror")
+        && is_callable(handler)
+    {
+        let _ = vm.call_value(handler, global_val, &[ev_val]);
+    }
+    let listeners = get_vm_data::<WorkerEnv>(vm)
+        .and_then(|env| vm.host_data::<WorkerListenerList>(env.err_listeners_holder))
+        .and_then(|l| l.0.try_borrow().ok().map(|v| v.clone()))
+        .unwrap_or_default();
+    for listener in listeners {
+        let _ = vm.call_value(listener, global_val, &[ev_val]);
+    }
+}
+
+pub(super) fn drain_worker_timers(realm: &mut Realm, outbox: &Rc<RefCell<WorkerOutbox>>) {
+    let vm = realm.vm_mut();
+    let Some(holder) = get_vm_data::<WorkerEnv>(vm).map(|env| env.timers_holder) else {
+        return;
+    };
+    let mut fired = 0usize;
+    while fired < MAX_WORKER_TIMER_WAVE {
+        let next = vm.host_data_mut::<WorkerTimers>(holder).and_then(|t| {
+            if t.entries.is_empty() {
+                return None;
+            }
+            let entry = t.entries.remove(0);
+            let cb = entry.callback;
+            let args = entry.args.clone();
+            if entry.interval {
+                t.entries.push(entry);
+            }
+            Some((cb, args))
+        });
+        let Some((cb, args)) = next else {
+            break;
+        };
+        fired += 1;
+        let global_val = vm.get_global("globalThis").unwrap_or_else(js_undef);
+        if let Err(err) = vm.call_value(cb, global_val, &args) {
+            let msg = err.to_string();
+            dispatch_worker_error(vm, &msg);
+            push_outbox_event(outbox, WorkerEventPayload::Error(msg));
+        }
+        if let Err(err) = vm.drain_microtasks() {
+            let msg = err.to_string();
+            dispatch_worker_error(vm, &msg);
+            push_outbox_event(outbox, WorkerEventPayload::Error(msg));
+        }
+        if outbox.try_borrow().is_ok_and(|b| b.closed) {
+            break;
+        }
+    }
+}
+
 pub(super) fn dispatch_to_worker_realm(
     realm: &mut Realm,
     msg: &SerializedValue,
@@ -279,7 +439,9 @@ pub(super) fn dispatch_to_worker_realm(
     let payload = match deserialize_value(vm, msg) {
         Ok(val) => val,
         Err(err) => {
-            push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+            let em = err.to_string();
+            dispatch_worker_error(vm, &em);
+            push_outbox_event(outbox, WorkerEventPayload::Error(em));
             return;
         }
     };
@@ -292,7 +454,9 @@ pub(super) fn dispatch_to_worker_realm(
         && is_callable(handler)
         && let Err(err) = vm.call_value(handler, global_val, &[ev_val])
     {
-        push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+        let em = err.to_string();
+        dispatch_worker_error(vm, &em);
+        push_outbox_event(outbox, WorkerEventPayload::Error(em));
     }
     let listeners = get_vm_data::<WorkerEnv>(vm)
         .and_then(|env| vm.host_data::<WorkerListenerList>(env.listeners_holder))
@@ -300,12 +464,17 @@ pub(super) fn dispatch_to_worker_realm(
         .unwrap_or_default();
     for listener in listeners {
         if let Err(err) = vm.call_value(listener, global_val, &[ev_val]) {
-            push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+            let em = err.to_string();
+            dispatch_worker_error(vm, &em);
+            push_outbox_event(outbox, WorkerEventPayload::Error(em));
         }
     }
     if let Err(err) = vm.drain_microtasks() {
-        push_outbox_event(outbox, WorkerEventPayload::Error(err.to_string()));
+        let em = err.to_string();
+        dispatch_worker_error(vm, &em);
+        push_outbox_event(outbox, WorkerEventPayload::Error(em));
     }
+    drain_worker_timers(realm, outbox);
 }
 
 fn worker_self_post_message(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -383,18 +552,58 @@ fn lookup_worker_import_script(env: &WorkerEnv, raw_url: &str) -> Option<String>
 }
 
 fn update_self_listener(vm: &mut Vm, args: &[JsValue], add: bool) -> EcmaResult<JsValue> {
-    if arg_str(vm, args, 0) != "message" {
-        return Ok(js_undef());
-    }
+    let holder = match (arg_str(vm, args, 0).as_str(), get_vm_data::<WorkerEnv>(vm)) {
+        ("message", Some(env)) => env.listeners_holder,
+        ("error", Some(env)) => env.err_listeners_holder,
+        _ => return Ok(js_undef()),
+    };
     let cb = arg(args, 1);
-    if !is_callable(cb) {
-        return Ok(js_undef());
-    }
-    if let Some(holder) = get_vm_data::<WorkerEnv>(vm).map(|env| env.listeners_holder)
+    if is_callable(cb)
         && let Some(data) = vm.host_data::<WorkerListenerList>(holder)
         && let Ok(mut list) = data.0.try_borrow_mut()
     {
         update_listener_vec(&mut list, cb, add);
+    }
+    Ok(js_undef())
+}
+
+fn worker_set_timer(vm: &mut Vm, args: &[JsValue], interval: bool) -> EcmaResult<JsValue> {
+    let callback = arg(args, 0);
+    if !is_callable(callback) {
+        return Ok(js_num(0.0));
+    }
+    let extra = if args.len() > 2 {
+        args[2..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let Some(holder) = get_vm_data::<WorkerEnv>(vm).map(|e| e.timers_holder) else {
+        return Ok(js_num(0.0));
+    };
+    let id = vm.host_data_mut::<WorkerTimers>(holder).map_or(0, |t| {
+        if t.entries.len() >= MAX_WORKER_TIMERS {
+            return 0;
+        }
+        t.next_id = t.next_id.saturating_add(1);
+        let id = t.next_id;
+        t.entries.push(WorkerTimerEntry {
+            id,
+            callback,
+            args: extra,
+            interval,
+        });
+        id
+    });
+    Ok(js_num(f64::from(id)))
+}
+
+fn worker_clear_timer(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let id = vm.to_number(arg(args, 0)) as u32;
+    if id != 0
+        && let Some(holder) = get_vm_data::<WorkerEnv>(vm).map(|e| e.timers_holder)
+        && let Some(t) = vm.host_data_mut::<WorkerTimers>(holder)
+    {
+        t.entries.retain(|e| e.id != id);
     }
     Ok(js_undef())
 }

@@ -164,7 +164,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 33] = [
+    let methods: [(&str, DocMethod); 38] = [
         ("appendChild", crate::js::element::element_append_child),
         ("insertBefore", dr::element_insert_before_impl),
         ("removeChild", ex::element_remove_child),
@@ -203,6 +203,26 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("writeln", document_writeln),
         ("open", document_open),
         ("close", document_close),
+        (
+            "execCommand",
+            crate::js::exec_command::document_exec_command,
+        ),
+        (
+            "queryCommandSupported",
+            crate::js::exec_command::document_query_command_supported,
+        ),
+        (
+            "queryCommandState",
+            crate::js::exec_command::document_query_command_state,
+        ),
+        (
+            "queryCommandEnabled",
+            crate::js::exec_command::document_query_command_enabled,
+        ),
+        (
+            "queryCommandValue",
+            crate::js::exec_command::document_query_command_value,
+        ),
     ];
     for (name, f) in methods {
         define_stateless_method(vm, doc_obj, name, f)?;

@@ -2,34 +2,34 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Realm, Vm};
 use url::Url;
 
-use crate::js::blob::lookup_blob;
+use crate::js::backend::JsLimits;
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
     alloc_object_with_proto, arg, arg_str, define_accessor, define_method, dom_exception,
     get_this_data, get_vm_data, js_null, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
     type_error,
 };
-use crate::js::fetch_api::decode_data_url;
 use crate::js::http_cache::FetchCacheMode;
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::web_apis::{TimerEntry, push_host_timer};
-use crate::js::web_std::{deserialize_value, serialize_for_transfer_with_ports};
+use crate::js::web_std::{SerializedValue, deserialize_value, serialize_for_transfer_with_ports};
 
 use super::runtime::{
     MAX_WORKER_SCRIPT_BYTES, WorkerEventPayload, WorkerOutbox, build_worker_realm,
-    dispatch_to_worker_realm, drain_outbox, drain_worker_pending_fetches, extract_transfer_arg,
-    is_callable, make_error_event, make_message_event, push_outbox_event, settle_worker_fetch,
-    update_listener_vec, worker_pending_fetch_ids,
+    dispatch_to_worker_realm, dispatch_worker_error, drain_outbox, drain_worker_pending_fetches,
+    drain_worker_timers, extract_transfer_arg, is_callable, make_error_event, make_message_event,
+    push_outbox_event, settle_worker_fetch, update_listener_vec, worker_pending_fetch_ids,
+};
+use super::stdlib::{
+    ScriptResolveError, bytes_to_script, resolve_script_source, snapshot_import_scripts,
 };
 
 const MAX_WORKERS: usize = 32;
-const MAX_WORKER_IMPORT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct WorkerRegistry {
@@ -62,6 +62,8 @@ struct WorkerStore {
 struct WorkerInner {
     realm: Option<Realm>,
     outbox: Rc<RefCell<WorkerOutbox>>,
+    pending_script: Option<(u64, String, JsLimits)>,
+    pending_messages: Vec<SerializedValue>,
     self_closed: bool,
     terminated: bool,
     active_count: Rc<Cell<usize>>,
@@ -82,11 +84,6 @@ impl Drop for WorkerInner {
     fn drop(&mut self) {
         self.release_slot();
     }
-}
-
-enum ScriptResolveError {
-    NotFound,
-    TooLarge,
 }
 
 struct WorkerData {
@@ -161,15 +158,28 @@ pub(crate) fn resolve_pending_worker_fetches(vm: &mut Vm) -> EcmaResult<usize> {
         .host_data_mut::<WorkerRegistry>(holder)
         .map(|reg| {
             reg.entries.retain(|(_, inner)| {
-                inner
-                    .try_borrow()
-                    .is_ok_and(|g| !g.terminated && !g.self_closed && g.realm.is_some())
+                inner.try_borrow().is_ok_and(|g| {
+                    !g.terminated
+                        && !g.self_closed
+                        && (g.realm.is_some() || g.pending_script.is_some())
+                })
             });
             reg.entries.clone()
         })
         .unwrap_or_default();
     let mut settled = 0usize;
     for (worker_obj, inner_rc) in active {
+        let pending_script = inner_rc
+            .try_borrow()
+            .ok()
+            .and_then(|g| g.pending_script.clone());
+        if let Some((req_id, base_url, limits)) = pending_script {
+            if let Some(resp) = with_bridge(vm, |state| state.take_fetch_response_by_id(req_id))? {
+                settled += 1;
+                finish_pending_script(vm, worker_obj, &inner_rc, base_url, limits, resp)?;
+            }
+            continue;
+        }
         flush_worker_pending_fetches(vm, worker_obj, &inner_rc)?;
         let pending_ids: Vec<u64> = inner_rc
             .try_borrow()
@@ -198,6 +208,7 @@ pub(crate) fn resolve_pending_worker_fetches(vm: &mut Vm) -> EcmaResult<usize> {
                 for (req_id, resp) in arrived {
                     settle_worker_fetch(realm, req_id, resp, &outbox);
                 }
+                drain_worker_timers(realm, &outbox);
             }
             if outbox.try_borrow().is_ok_and(|b| b.closed) {
                 inner.self_closed = true;
@@ -300,8 +311,31 @@ fn worker_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let limits = with_bridge(vm, |state| state.limits)?;
     let active_count = reserve_worker_slot(vm)?;
 
+    let outbox = Rc::new(RefCell::new(WorkerOutbox::default()));
     let (source, base_url) = match resolve_script_source(vm, &raw_url) {
         Ok(res) => res,
+        Err(ScriptResolveError::Pending {
+            request_id,
+            resolved_url,
+        }) => {
+            let inner = Rc::new(RefCell::new(WorkerInner {
+                realm: None,
+                outbox,
+                pending_script: Some((request_id, resolved_url, limits)),
+                pending_messages: Vec::new(),
+                self_closed: false,
+                terminated: false,
+                active_count,
+                slot_released: false,
+            }));
+            let worker_obj = build_worker_object(vm, Rc::clone(&inner))?;
+            if let Some(holder) = get_vm_data::<WorkerStore>(vm).and_then(|s| s.registry_holder)
+                && let Some(reg) = vm.host_data_mut::<WorkerRegistry>(holder)
+            {
+                reg.entries.push((worker_obj, Rc::clone(&inner)));
+            }
+            return Ok(JsValue::from_handle(worker_obj));
+        }
         Err(ScriptResolveError::NotFound) => {
             release_worker_slot(&active_count);
             return Err(dom_exception(
@@ -326,7 +360,6 @@ fn worker_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     }
 
     let import_scripts = snapshot_import_scripts(vm);
-    let outbox = Rc::new(RefCell::new(WorkerOutbox::default()));
     let mut worker_realm =
         match build_worker_realm(limits, base_url, import_scripts, Rc::clone(&outbox)) {
             Ok(realm) => realm,
@@ -335,17 +368,14 @@ fn worker_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                 return Err(err);
             }
         };
-
-    if let Err(err) = worker_realm.vm_mut().eval_source(&source) {
-        push_outbox_event(&outbox, WorkerEventPayload::Error(err.to_string()));
-    } else if let Err(err) = worker_realm.vm_mut().drain_microtasks() {
-        push_outbox_event(&outbox, WorkerEventPayload::Error(err.to_string()));
-    }
+    eval_worker_source(&mut worker_realm, &source, &outbox);
 
     let self_closed = outbox.try_borrow().is_ok_and(|b| b.closed);
     let mut inner_state = WorkerInner {
         realm: (!self_closed).then_some(worker_realm),
         outbox: Rc::clone(&outbox),
+        pending_script: None,
+        pending_messages: Vec::new(),
         self_closed,
         terminated: false,
         active_count,
@@ -385,93 +415,61 @@ fn release_worker_slot(active_count: &Cell<usize>) {
     active_count.set(active_count.get().saturating_sub(1));
 }
 
-fn bytes_to_script(bytes: &[u8]) -> Result<String, ScriptResolveError> {
-    if bytes.len() > MAX_WORKER_SCRIPT_BYTES {
-        return Err(ScriptResolveError::TooLarge);
+fn eval_worker_source(realm: &mut Realm, source: &str, outbox: &Rc<RefCell<WorkerOutbox>>) {
+    let err = realm
+        .vm_mut()
+        .eval_source(source)
+        .and_then(|_| realm.vm_mut().drain_microtasks())
+        .err();
+    if let Some(err) = err {
+        let msg = err.to_string();
+        dispatch_worker_error(realm.vm_mut(), &msg);
+        push_outbox_event(outbox, WorkerEventPayload::Error(msg));
     }
-    Ok(String::from_utf8_lossy(bytes).into_owned())
+    drain_worker_timers(realm, outbox);
 }
 
-fn resolve_script_source(
-    vm: &Vm,
-    raw_url: &str,
-) -> Result<(String, Option<String>), ScriptResolveError> {
-    if raw_url
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
-    {
-        let (bytes, _) = lookup_blob(vm, raw_url).ok_or(ScriptResolveError::NotFound)?;
-        let base = with_bridge(vm, |state| state.base_url.clone())
-            .ok()
-            .flatten();
-        return Ok((bytes_to_script(&bytes)?, base));
-    }
-    if raw_url
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-    {
-        let resp = decode_data_url(raw_url, MAX_WORKER_SCRIPT_BYTES)
-            .ok_or(ScriptResolveError::NotFound)?;
-        let base = with_bridge(vm, |state| state.base_url.clone())
-            .ok()
-            .flatten();
-        return Ok((bytes_to_script(&resp.body_bytes)?, base));
-    }
-    with_bridge(vm, |state| {
-        let resolved = state
-            .base_url
-            .as_deref()
-            .and_then(|b| Url::parse(b).ok())
-            .and_then(|b| b.join(raw_url).ok())
-            .map(|u| u.to_string());
-        if let Some(resp) = state
-            .fetch_cache
-            .lookup_prefetched(raw_url, resolved.as_deref())
+fn finish_pending_script(
+    vm: &mut Vm,
+    worker_obj: Handle,
+    inner_rc: &Rc<RefCell<WorkerInner>>,
+    base_url: String,
+    limits: JsLimits,
+    resp: crate::js::backend::JsFetchResponse,
+) -> EcmaResult<()> {
+    let import_scripts = snapshot_import_scripts(vm);
+    let events = {
+        let Ok(mut inner) = inner_rc.try_borrow_mut() else {
+            return Ok(());
+        };
+        inner.pending_script = None;
+        let outbox = Rc::clone(&inner.outbox);
+        if resp.status == 0 || resp.status >= 400 {
+            push_outbox_event(
+                &outbox,
+                WorkerEventPayload::Error(format!("Worker script fetch failed: {}", resp.status)),
+            );
+            inner.release_slot();
+        } else if let Ok(source) = bytes_to_script(&resp.body_bytes)
+            && let Ok(mut realm) =
+                build_worker_realm(limits, Some(base_url), import_scripts, Rc::clone(&outbox))
         {
-            return bytes_to_script(&resp.body_bytes)
-                .map(|text| (text, resolved.or_else(|| Some(raw_url.to_owned()))));
+            eval_worker_source(&mut realm, &source, &outbox);
+            let queued = std::mem::take(&mut inner.pending_messages);
+            for msg in queued {
+                dispatch_to_worker_realm(&mut realm, &msg, &outbox);
+            }
+            if outbox.try_borrow().is_ok_and(|b| b.closed) {
+                inner.self_closed = true;
+                inner.release_slot();
+            } else {
+                inner.realm = Some(realm);
+            }
         }
-        Err(ScriptResolveError::NotFound)
-    })
-    .unwrap_or(Err(ScriptResolveError::NotFound))
-}
-
-fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
-    let map = with_bridge(vm, |state| {
-        let mut map = HashMap::new();
-        let mut used = 0usize;
-        for (url, resp) in state.fetch_cache.prefetched.as_ref() {
-            if resp.status == 0 || map.contains_key(url) {
-                continue;
-            }
-            let next = used.saturating_add(resp.body_bytes.len());
-            if next > MAX_WORKER_IMPORT_CACHE_BYTES {
-                break;
-            }
-            used = next;
-            map.insert(
-                url.clone(),
-                String::from_utf8_lossy(&resp.body_bytes).into_owned(),
-            );
-        }
-        for ((_, url, _), entry) in &state.fetch_cache.http_cache.entries {
-            if entry.response.status == 0 || map.contains_key(url) {
-                continue;
-            }
-            let next = used.saturating_add(entry.response.body_bytes.len());
-            if next > MAX_WORKER_IMPORT_CACHE_BYTES {
-                break;
-            }
-            used = next;
-            map.insert(
-                url.clone(),
-                String::from_utf8_lossy(&entry.response.body_bytes).into_owned(),
-            );
-        }
-        map
-    })
-    .unwrap_or_default();
-    Rc::new(map)
+        drain_outbox(&outbox)
+    };
+    flush_worker_pending_fetches(vm, worker_obj, inner_rc)?;
+    schedule_deliveries(vm, worker_obj, events)
 }
 
 fn build_worker_object(vm: &mut Vm, inner: Rc<RefCell<WorkerInner>>) -> EcmaResult<Handle> {
@@ -625,6 +623,12 @@ fn worker_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
             return Err(type_error("Worker re-entrancy error"));
         };
         if inner.terminated || inner.self_closed {
+            return Ok(js_undef());
+        }
+        if inner.pending_script.is_some() {
+            if inner.pending_messages.len() < 256 {
+                inner.pending_messages.push(msg);
+            }
             return Ok(js_undef());
         }
         let outbox = Rc::clone(&inner.outbox);

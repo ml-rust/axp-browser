@@ -36,7 +36,7 @@ use crate::js::observer::{
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
 use crate::js::web_apis::{arg_str_cow, element_get_class_list, element_remove_attribute};
-use crate::js::web_std::element_get_context;
+use crate::js::web_std::{element_get_context, element_to_blob, element_to_data_url};
 
 pub(super) const MAX_PARENT_HOPS: usize = 512;
 
@@ -193,6 +193,8 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("submit", element_submit),
         ("attachShadow", element_attach_shadow),
         ("getContext", element_get_context),
+        ("toDataURL", element_to_data_url),
+        ("toBlob", element_to_blob),
         ("matches", element_matches),
         ("closest", element_closest),
     ];

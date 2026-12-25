@@ -24,6 +24,7 @@ mod iframe_input;
 mod iframe_paint;
 mod ime;
 mod input;
+mod input_helpers;
 mod ipc_loop;
 mod media_frames;
 mod navigation;

@@ -184,6 +184,7 @@ struct DataTransferState {
     data: RefCell<HashMap<String, String>>,
     drop_effect: RefCell<String>,
     effect_allowed: RefCell<String>,
+    files: RefCell<Vec<Handle>>,
 }
 
 impl HostData for DataTransferState {
@@ -193,6 +194,22 @@ impl HostData for DataTransferState {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(files) = self.files.try_borrow() {
+            for &h in files.iter() {
+                visitor(JsValue::from_handle(h));
+            }
+        }
+    }
+}
+
+/// Attach `File` handles to a `DataTransfer` object so `.files` exposes them as a `FileList`.
+#[allow(dead_code)]
+pub(crate) fn set_data_transfer_files(vm: &mut Vm, dt_obj: Handle, files: Vec<Handle>) {
+    if let Some(state) = vm.host_data::<DataTransferState>(dt_obj) {
+        *state.files.borrow_mut() = files;
     }
 }
 
@@ -209,6 +226,7 @@ fn data_transfer_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRes
         data: RefCell::new(HashMap::new()),
         drop_effect: RefCell::new("none".to_owned()),
         effect_allowed: RefCell::new("uninitialized".to_owned()),
+        files: RefCell::new(Vec::new()),
     };
     let obj = install_host_data_object(vm, vm.object_proto(), state)?;
     attach_data_transfer_accessors(vm, obj)?;
@@ -298,8 +316,19 @@ fn attach_data_transfer_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
 }
 
 fn attach_data_transfer_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    let files = alloc_array(vm, Vec::new())?;
-    define_readonly_prop(vm, obj, "files", JsValue::from_handle(files))?;
+    define_accessor(
+        vm,
+        obj,
+        "files",
+        Some(Box::new(|vm, this, _args| {
+            let files: Vec<Handle> = get_this_data::<DataTransferState>(vm, this)
+                .map(|d| d.files.borrow().clone())
+                .unwrap_or_default();
+            let list = crate::js::web_modern::build_file_list(vm, files)?;
+            Ok(JsValue::from_handle(list))
+        })),
+        None,
+    )?;
     define_method(
         vm,
         obj,

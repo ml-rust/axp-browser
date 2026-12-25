@@ -3,16 +3,23 @@
 use std::sync::Arc;
 
 use axp_browser_ipc::{RendererToHost, WireInputEvent, WireInputOutcome};
-use url::Url;
 
 use crate::css::{MediaEnv, compute_styles_with_state};
-use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
+use crate::dom::NodeSlot;
 use crate::error::CoreEngineError;
 use crate::layout::{HitTestOutcome, compute_layout};
 
 use super::frame_state::{
     FetchCacheMap, FrameState, apply_script_to_frame, dispatch_dom_event_to_frame,
     normalized_origin, record_ime_sequence,
+};
+use super::ime::{
+    commit_ime_to_contenteditable, dispatch_beforeinput_prevented, insert_br_in_contenteditable,
+    pop_char_from_contenteditable, try_exec_command_on_selection,
+};
+use super::input_helpers::{
+    EditableKind, editable_kind, find_attr_ancestor, find_editable_ancestor, is_interactive_slot,
+    resolve_get_form_action, resolve_navigation_url, shared_interactive_ancestor,
 };
 use super::renderer::CoreRenderer;
 
@@ -64,6 +71,16 @@ impl CoreRenderer {
 fn unchanged_outcome(frame: &FrameState) -> WireInputOutcome {
     WireInputOutcome {
         applied: false,
+        navigate_url: None,
+        navigate_replace: false,
+        mutation_seq: frame.mutation_seq,
+        cursor: frame.cursor,
+    }
+}
+
+fn applied_outcome(frame: &FrameState) -> WireInputOutcome {
+    WireInputOutcome {
+        applied: true,
         navigate_url: None,
         navigate_replace: false,
         mutation_seq: frame.mutation_seq,
@@ -347,7 +364,16 @@ fn handle_text_input(
             bump_version(frame);
         }
         EditableKind::ContentEditable => {
-            append_text_to_contenteditable(&mut frame.dom, slot_index, &filtered);
+            if dispatch_beforeinput_prevented(
+                frame,
+                slot_index,
+                slot_gen,
+                fetch_cache,
+                local_storage,
+            ) {
+                return applied_outcome(frame);
+            }
+            commit_ime_to_contenteditable(frame, slot_index, &filtered, fetch_cache, local_storage);
             restyle_for_interaction(frame);
         }
     }
@@ -410,6 +436,7 @@ fn handle_key_down(
     }
     match key {
         "Backspace" => handle_backspace(frame, fetch_cache, local_storage),
+        "Delete" => handle_delete(frame, fetch_cache, local_storage),
         "Enter" => handle_enter(frame, fetch_cache, local_storage),
         "Tab" => handle_tab(frame),
         _ => unchanged_outcome(frame),
@@ -449,12 +476,22 @@ fn handle_backspace(
             }
         }
         EditableKind::ContentEditable => {
-            if pop_char_from_contenteditable(&mut frame.dom, slot_index) {
-                restyle_for_interaction(frame);
-                true
-            } else {
-                false
+            if dispatch_beforeinput_prevented(
+                frame,
+                slot_index,
+                slot_gen,
+                fetch_cache,
+                local_storage,
+            ) {
+                return applied_outcome(frame);
             }
+            let mutated =
+                try_exec_command_on_selection(frame, "delete", "", fetch_cache, local_storage)
+                    || pop_char_from_contenteditable(&mut frame.dom, slot_index);
+            if mutated {
+                restyle_for_interaction(frame);
+            }
+            mutated
         }
     };
 
@@ -484,6 +521,54 @@ fn handle_backspace(
     }
 }
 
+fn handle_delete(
+    frame: &mut FrameState,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut std::collections::HashMap<String, String>,
+) -> WireInputOutcome {
+    let Some((slot_index, slot_gen)) = frame.focused_slot else {
+        return unchanged_outcome(frame);
+    };
+    let Some(EditableKind::ContentEditable) = editable_kind(&frame.dom, slot_index, slot_gen)
+    else {
+        return unchanged_outcome(frame);
+    };
+    if dispatch_beforeinput_prevented(frame, slot_index, slot_gen, fetch_cache, local_storage) {
+        return applied_outcome(frame);
+    }
+    let changed =
+        try_exec_command_on_selection(frame, "forwardDelete", "", fetch_cache, local_storage);
+    if changed {
+        let oninput = frame
+            .dom
+            .get(slot_index)
+            .and_then(|slot| slot.attr("oninput"))
+            .map(str::to_owned);
+        restyle_for_interaction(frame);
+        if let Some(script) = oninput {
+            let _ = apply_script_to_frame(frame, &script, fetch_cache, local_storage);
+        }
+        let _ = dispatch_dom_event_to_frame(
+            frame,
+            slot_index,
+            slot_gen,
+            "input",
+            true,
+            false,
+            None,
+            fetch_cache,
+            local_storage,
+        );
+    }
+    WireInputOutcome {
+        applied: changed,
+        navigate_url: None,
+        navigate_replace: false,
+        mutation_seq: frame.mutation_seq,
+        cursor: frame.cursor,
+    }
+}
+
 fn handle_enter(
     frame: &mut FrameState,
     fetch_cache: &Arc<FetchCacheMap>,
@@ -497,16 +582,44 @@ fn handle_enter(
     };
     match kind {
         EditableKind::ContentEditable => {
+            if dispatch_beforeinput_prevented(
+                frame,
+                slot_index,
+                slot_gen,
+                fetch_cache,
+                local_storage,
+            ) {
+                return applied_outcome(frame);
+            }
             let oninput = frame
                 .dom
                 .get(slot_index)
                 .and_then(|slot| slot.attr("oninput"))
                 .map(str::to_owned);
-            append_text_to_contenteditable(&mut frame.dom, slot_index, "\n");
+            if !try_exec_command_on_selection(
+                frame,
+                "insertLineBreak",
+                "",
+                fetch_cache,
+                local_storage,
+            ) {
+                insert_br_in_contenteditable(&mut frame.dom, slot_index);
+            }
             restyle_for_interaction(frame);
             if let Some(script) = oninput {
                 let _ = apply_script_to_frame(frame, &script, fetch_cache, local_storage);
             }
+            let _ = dispatch_dom_event_to_frame(
+                frame,
+                slot_index,
+                slot_gen,
+                "input",
+                true,
+                false,
+                None,
+                fetch_cache,
+                local_storage,
+            );
             WireInputOutcome {
                 applied: true,
                 navigate_url: None,
@@ -584,196 +697,6 @@ fn handle_tab(frame: &mut FrameState) -> WireInputOutcome {
         mutation_seq: frame.mutation_seq,
         cursor: frame.cursor,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditableKind {
-    FormControl,
-    ContentEditable,
-}
-
-fn is_contenteditable_attr(slot: &NodeSlot) -> bool {
-    slot.attr("contenteditable").is_some_and(|val| {
-        let trimmed = val.trim();
-        trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("true")
-            || trimmed.eq_ignore_ascii_case("plaintext-only")
-    })
-}
-
-fn is_interactive_slot(slot: &NodeSlot) -> bool {
-    if is_contenteditable_attr(slot) || slot.attr("onclick").is_some() {
-        return true;
-    }
-    slot.tag().is_some_and(|tag| {
-        tag.eq_ignore_ascii_case("a")
-            || tag.eq_ignore_ascii_case("button")
-            || tag.eq_ignore_ascii_case("input")
-            || tag.eq_ignore_ascii_case("textarea")
-    })
-}
-
-fn editable_kind(dom: &SlabDom, slot_index: u32, slot_gen: u32) -> Option<EditableKind> {
-    let slot = dom.get_checked(slot_index, slot_gen)?;
-    if slot.disabled {
-        return None;
-    }
-    if slot.tag().is_some_and(|tag| {
-        tag.eq_ignore_ascii_case("input") || tag.eq_ignore_ascii_case("textarea")
-    }) {
-        return Some(EditableKind::FormControl);
-    }
-    if is_contenteditable_attr(slot) {
-        return Some(EditableKind::ContentEditable);
-    }
-    None
-}
-
-fn find_editable_ancestor(dom: &SlabDom, start: u32) -> Option<u32> {
-    let mut current = start;
-    let mut hops = 0usize;
-    while current != NO_NODE && hops < 512 {
-        let slot = dom.get(current)?;
-        if editable_kind(dom, current, slot.generation).is_some() {
-            return Some(current);
-        }
-        current = slot.parent;
-        hops = hops.saturating_add(1);
-    }
-    None
-}
-
-fn find_attr_ancestor(dom: &SlabDom, start: u32, name: &str) -> Option<String> {
-    let idx = dom.ancestor_with_attr(start, name)?;
-    dom.attr(idx, name)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn interactive_ancestors(dom: &SlabDom, start: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut current = start;
-    let mut hops = 0usize;
-    while current != NO_NODE && hops < 512 {
-        let Some(slot) = dom.get(current) else {
-            break;
-        };
-        if is_interactive_slot(slot) {
-            out.push(current);
-        }
-        current = slot.parent;
-        hops = hops.saturating_add(1);
-    }
-    out
-}
-
-fn shared_interactive_ancestor(dom: &SlabDom, a: u32, b: u32) -> Option<u32> {
-    let a_anc = interactive_ancestors(dom, a);
-    let b_anc = interactive_ancestors(dom, b);
-    a_anc.into_iter().find(|idx| b_anc.contains(idx))
-}
-
-fn append_text_to_contenteditable(dom: &mut SlabDom, slot_index: u32, text: &str) {
-    let last_child = dom
-        .get(slot_index)
-        .and_then(|slot| slot.children.last().copied());
-    if let Some(child_idx) = last_child
-        && let Some(child) = dom.get_mut(child_idx)
-        && let NodeKind::Text(ref mut existing) = child.kind
-    {
-        existing.push_str(text);
-        return;
-    }
-    let text_slot = dom.alloc_slot(NodeKind::Text(text.to_owned()), Vec::new());
-    dom.append_child(slot_index, text_slot);
-}
-
-const MAX_WALK_DEPTH: usize = 512;
-
-fn pop_char_from_contenteditable(dom: &mut SlabDom, slot_index: u32) -> bool {
-    let Some(root_children) = dom.get(slot_index).map(|slot| slot.children.clone()) else {
-        return false;
-    };
-    let mut stack: Vec<(u32, usize)> = root_children.into_iter().map(|c| (c, 1)).collect();
-    while let Some((child_idx, depth)) = stack.pop() {
-        let Some(child) = dom.get_mut(child_idx) else {
-            continue;
-        };
-        match &mut child.kind {
-            NodeKind::Text(existing) => {
-                if existing.pop().is_some() {
-                    return true;
-                }
-            }
-            NodeKind::Element { .. } if depth < MAX_WALK_DEPTH => {
-                let nested: Vec<u32> = child.children.clone();
-                for nested_idx in nested {
-                    stack.push((nested_idx, depth + 1));
-                }
-            }
-            NodeKind::Element { .. }
-            | NodeKind::Document
-            | NodeKind::ShadowRoot { .. }
-            | NodeKind::Comment(_) => {}
-        }
-    }
-    false
-}
-
-fn resolve_navigation_url(base_url: &str, raw_href: &str) -> Option<String> {
-    let trimmed = raw_href.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let resolved = Url::parse(base_url).ok()?.join(trimmed).ok()?;
-    matches!(resolved.scheme(), "http" | "https" | "about").then(|| resolved.to_string())
-}
-
-fn resolve_get_form_action(frame: &FrameState, input_slot: u32) -> Option<String> {
-    let form_slot = frame.dom.ancestor_with_tag(input_slot, "form")?;
-    let method = frame
-        .dom
-        .attr(form_slot, "method")
-        .unwrap_or("get")
-        .trim()
-        .to_ascii_lowercase();
-    if method != "get" {
-        return None;
-    }
-    let raw_action = frame.dom.attr(form_slot, "action").unwrap_or(&frame.url);
-    let mut target = Url::parse(&frame.url).ok()?.join(raw_action.trim()).ok()?;
-    if !matches!(target.scheme(), "http" | "https") {
-        return None;
-    }
-    let pairs = collect_get_form_pairs(&frame.dom, form_slot);
-    if !pairs.is_empty() {
-        target.query_pairs_mut().clear().extend_pairs(pairs);
-    }
-    Some(target.to_string())
-}
-
-fn collect_get_form_pairs(dom: &SlabDom, form_slot: u32) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut stack = vec![form_slot];
-    while let Some(idx) = stack.pop() {
-        let Some(slot) = dom.get(idx) else {
-            continue;
-        };
-        if slot
-            .tag()
-            .is_some_and(|t| t.eq_ignore_ascii_case("input") || t.eq_ignore_ascii_case("textarea"))
-            && let Some(name) = slot.attr("name")
-            && !name.is_empty()
-        {
-            let value = slot.value.clone().unwrap_or_default();
-            out.push((name.to_owned(), value));
-        }
-        for &child in slot.children.iter().rev() {
-            stack.push(child);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1076,5 +999,60 @@ mod tests {
             .find(|s| s.tag() == Some("div"))
             .map(|s| renderer.dom(fid).expect("dom").text_content(s.slot_index));
         assert_eq!(text.as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn contenteditable_enter_inserts_br_and_dispatches_input_event() {
+        let (mut renderer, fid) = open_test_frame(
+            r#"<!doctype html><html><body><div id="ed" contenteditable="true" oninput="var o=document.getElementById('log');o.textContent=o.textContent+'I'" style="width:200px;height:60px">hi</div><p id="log"></p></body></html>"#,
+        );
+        let (x, y) = center_of_tag(&renderer, fid, "div");
+        send_input(
+            &mut renderer,
+            fid,
+            WireInputEvent::PointerDown { x, y, button: 0 },
+        );
+        send_input(
+            &mut renderer,
+            fid,
+            WireInputEvent::PointerUp { x, y, button: 0 },
+        );
+        let enter = send_input(
+            &mut renderer,
+            fid,
+            WireInputEvent::KeyDown {
+                key: "Enter".to_owned(),
+            },
+        );
+        assert!(enter.applied);
+
+        let dom = renderer.dom(fid).expect("dom");
+        let has_br = dom.iter_slots().any(|s| s.tag() == Some("br"));
+        assert!(has_br, "Enter in contenteditable should insert a <br>");
+        let log = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("log"))
+            .map(|s| dom.text_content(s.slot_index));
+        assert_eq!(log.as_deref(), Some("I"));
+
+        let back = send_input(
+            &mut renderer,
+            fid,
+            WireInputEvent::KeyDown {
+                key: "Backspace".to_owned(),
+            },
+        );
+        assert!(back.applied);
+        let dom_after = renderer.dom(fid).expect("dom");
+        let log_after = dom_after
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("log"))
+            .map(|s| dom_after.text_content(s.slot_index));
+        assert_eq!(log_after.as_deref(), Some("II"));
+        let ed_text = dom_after
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("ed"))
+            .map(|s| dom_after.text_content(s.slot_index));
+        assert_eq!(ed_text.as_deref(), Some("hi"));
     }
 }
