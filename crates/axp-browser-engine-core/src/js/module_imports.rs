@@ -163,12 +163,12 @@ pub(crate) fn parse_dynamic_module_imports(source: &str) -> Vec<String> {
                 i += 1;
             }
             if &source[start..i] == "import" {
-                let open = skip_ws(bytes, i);
+                let open = skip_ws_and_comments(bytes, i);
                 if bytes.get(open) == Some(&b'(') {
-                    let arg = skip_ws(bytes, open + 1);
+                    let arg = skip_ws_and_comments(bytes, open + 1);
                     if matches!(bytes.get(arg), Some(b'\'' | b'"')) {
                         let (lit, after) = read_string_literal(bytes, arg);
-                        let close = skip_ws(bytes, after);
+                        let close = skip_ws_and_comments(bytes, after);
                         if matches!(bytes.get(close), Some(b')' | b','))
                             && !lit.is_empty()
                             && !out.contains(&lit)
@@ -228,6 +228,21 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_ws(bytes, i);
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment(bytes, i);
+            continue;
+        }
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        return i;
+    }
 }
 
 fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
@@ -439,6 +454,18 @@ mod tests {
         assert_eq!(
             parse_dynamic_module_imports(src),
             vec!["three", "three/addons/controls/OrbitControls.js"]
+        );
+    }
+
+    #[test]
+    fn extracts_single_quoted_dynamic_import_with_comment() {
+        let src = r#"
+            const a = () => import(/* webpackChunkName: "chunk" */ './chunk-B42_2Dpx.js');
+            const b = () => import('./chunk-other.js' /* note */);
+        "#;
+        assert_eq!(
+            parse_dynamic_module_imports(src),
+            vec!["./chunk-B42_2Dpx.js", "./chunk-other.js"]
         );
     }
 

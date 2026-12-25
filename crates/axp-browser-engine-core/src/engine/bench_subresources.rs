@@ -1032,4 +1032,77 @@ mod tests {
         };
         assert_eq!(after_text.as_deref(), Some("ok:42"));
     }
+
+    #[test]
+    fn external_module_awaits_single_quoted_dynamic_import_chunk() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <script type="module" src="/assets/main.js"></script>
+        </head><body><div id="out">pending</div></body></html>"#;
+        let reply = renderer
+            .open_url(1, "https://example.test/index.html", Some(html), Vec::new())
+            .expect("open page");
+        let frame_id = match reply {
+            RendererToHost::Navigated { frame_id, .. } => frame_id,
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        let main_js = r#"
+            import(/* lazy */ './chunk-abc.js').then(
+                (mod) => { document.getElementById("out").textContent = "chunk:" + mod.label; },
+                (err) => { document.getElementById("out").textContent = "err:" + err; }
+            );
+        "#;
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/assets/main.js".to_owned(),
+                ),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: main_js.as_bytes().to_vec(),
+        });
+        assert!(
+            renderer
+                .frames
+                .get(&frame_id)
+                .expect("frame")
+                .pending_script_urls
+                .contains("https://example.test/assets/chunk-abc.js"),
+            "single-quoted dynamic import must be queued in pending_script_urls"
+        );
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/assets/chunk-abc.js".to_owned(),
+                ),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: br#"export const label = "loaded";"#.to_vec(),
+        });
+        let _ = renderer.tick_frame(frame_id, 16).expect("tick frame");
+        let after = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query after chunk");
+        let after_text = match after {
+            RendererToHost::QuerySelectorTextResult { text, .. } => text,
+            other => panic!("expected QuerySelectorTextResult, got {other:?}"),
+        };
+        assert_eq!(after_text.as_deref(), Some("chunk:loaded"));
+    }
 }

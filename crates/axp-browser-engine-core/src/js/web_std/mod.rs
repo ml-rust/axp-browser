@@ -3,6 +3,7 @@
 //! and lazy `<canvas>.getContext('2d')`) for `ecmar`.
 
 mod abort_sched;
+mod base64;
 mod canvas;
 mod canvas_image;
 mod channel;

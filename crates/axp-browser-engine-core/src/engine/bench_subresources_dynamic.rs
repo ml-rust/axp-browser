@@ -62,6 +62,60 @@ pub(super) fn dispatch_dynamic_image_event_on_frame(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_dynamic_stylesheet_event_on_frame(
+    frame: &mut FrameState,
+    raw_url: &str,
+    event_type: &str,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+    origin: &str,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) {
+    let link_slots = find_matching_stylesheet_link_slots(frame, raw_url);
+    dispatch_slots_event_on_frame(
+        frame,
+        link_slots,
+        event_type,
+        limits,
+        fetch_cache,
+        local_storage,
+        origin,
+        pending_fetch_meta,
+    );
+}
+
+fn find_matching_stylesheet_link_slots(frame: &FrameState, raw_url: &str) -> Vec<(u32, u32)> {
+    let resolved = super::subresource_ingest::resolve_url_against_base(&frame.url, raw_url);
+    frame
+        .dom
+        .iter_slots()
+        .filter_map(|slot| {
+            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("link"))
+                || !frame.dom.is_connected(slot.slot_index)
+                || frame
+                    .completed_script_slots
+                    .contains(&(slot.slot_index, slot.generation))
+            {
+                return None;
+            }
+            let is_sheet = slot.attr("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("stylesheet"))
+            });
+            if !is_sheet {
+                return None;
+            }
+            let href = slot.attr("href")?.trim();
+            let slot_resolved =
+                super::subresource_ingest::resolve_url_against_base(&frame.url, href);
+            (slot_resolved == resolved || href == raw_url)
+                .then_some((slot.slot_index, slot.generation))
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_dynamic_element_event_on_frame(
     frame: &mut FrameState,
     tag_name: &str,
@@ -74,6 +128,29 @@ fn dispatch_dynamic_element_event_on_frame(
     pending_fetch_meta: &mut PendingFetchMetaMap,
 ) {
     let script_slots = find_matching_dynamic_tag_slots(frame, tag_name, raw_url);
+    dispatch_slots_event_on_frame(
+        frame,
+        script_slots,
+        event_type,
+        limits,
+        fetch_cache,
+        local_storage,
+        origin,
+        pending_fetch_meta,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_slots_event_on_frame(
+    frame: &mut FrameState,
+    script_slots: Vec<(u32, u32)>,
+    event_type: &str,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+    origin: &str,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) {
     if script_slots.is_empty() || frame.js_actor.is_none() {
         return;
     }

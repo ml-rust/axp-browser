@@ -11,6 +11,7 @@ use crate::js::media_mse::install_media_source_api;
 use crate::js::realtime::install_realtime_apis;
 
 use super::abort_sched::install_abort_and_sched;
+use super::base64::install_base64_apis;
 use super::canvas::install_canvas_store;
 use super::collections::install_collections;
 use super::eme::install_eme_apis;
@@ -27,6 +28,7 @@ pub(crate) fn install_web_std_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()
     install_eme_apis(vm, window)?;
     install_collections(vm, window)?;
     install_abort_and_sched(vm, window)?;
+    install_base64_apis(vm, window)?;
     install_indexed_db(vm, window)?;
     install_realtime_apis(vm, window)?;
     Ok(())
@@ -54,6 +56,26 @@ pub(super) fn register_fn(
     define_method(vm, window, name, f)?;
     let val = get_prop(vm, window, name)?;
     vm.set_global(name, val);
+    Ok(())
+}
+
+pub(super) fn schedule_zero_delay_macrotask(vm: &mut Vm, cb: JsValue) -> EcmaResult<()> {
+    let (id, max_timers) = with_bridge(vm, |state| {
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (state.next_timer_id, state.limits.max_timers)
+    })?;
+    let _ = crate::js::web_apis::push_host_timer(
+        vm,
+        crate::js::web_apis::TimerEntry {
+            id,
+            delay_ms: 0,
+            interval_ms: None,
+            nesting_level: 0,
+            callback: cb,
+            doc_id: None,
+        },
+        max_timers,
+    );
     Ok(())
 }
 

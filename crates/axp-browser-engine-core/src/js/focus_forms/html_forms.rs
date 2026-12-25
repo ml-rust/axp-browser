@@ -57,6 +57,13 @@ pub(crate) fn install_html_form_control_apis(vm: &mut Vm, el_proto: Handle) -> E
         Some(element_get_http_equiv),
         Some(element_set_http_equiv),
     )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "hidden",
+        Some(element_get_hidden),
+        Some(element_set_hidden),
+    )?;
     define_stateless_method(vm, el_proto, "add", select_add)?;
     define_stateless_method(vm, el_proto, "remove", select_or_element_remove)?;
     define_stateless_accessor(vm, el_proto, "elements", Some(form_get_elements), None)?;
@@ -400,6 +407,58 @@ fn control_get_form(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     }
 }
 
+fn element_get_hidden(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let attr = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| node.attr("hidden"))
+            .map(str::to_owned)
+    })?;
+    match attr {
+        None => Ok(JsValue::from_bool(false)),
+        Some(val) if val.eq_ignore_ascii_case("until-found") => js_str(vm, "until-found"),
+        Some(_) => Ok(JsValue::from_bool(true)),
+    }
+}
+
+fn element_set_hidden(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let val = arg(args, 0);
+    let next_attr: Option<&'static str> = if val.is_undefined() || val.is_null() {
+        None
+    } else if let Some(b) = val.as_bool() {
+        b.then_some("")
+    } else if let Some(n) = val.as_number() {
+        (n != 0.0 && !n.is_nan()).then_some("")
+    } else {
+        let s = arg_str(vm, args, 0);
+        if s.is_empty() {
+            None
+        } else if s.eq_ignore_ascii_case("until-found") {
+            Some("until-found")
+        } else {
+            Some("")
+        }
+    };
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            match next_attr {
+                Some(v) => node.set_attr("hidden", v.to_owned()),
+                None => {
+                    let _ = node.remove_attr("hidden");
+                }
+            }
+            state.dom.bump_mutation_epoch();
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -477,5 +536,29 @@ mod tests {
             "#,
         );
         assert_eq!(out, "hidden|text|submit|secret|t1|u|2|b|1|4|true|true");
+    }
+
+    #[test]
+    fn html_element_hidden_reflects_attribute_and_until_found() {
+        let out = run_form_test(
+            r#"<!doctype html><html><body><div id="d"></div><div id="out"></div></body></html>"#,
+            r#"
+            var d = document.getElementById("d");
+            var r0 = d.hidden;
+            d.hidden = true;
+            var r1 = d.hidden + ":" + d.hasAttribute("hidden");
+            d.hidden = false;
+            var r2 = d.hidden + ":" + d.hasAttribute("hidden");
+            d.hidden = "until-found";
+            var r3 = d.hidden + ":" + d.getAttribute("hidden");
+            d.hidden = "";
+            var r4 = d.hidden + ":" + d.hasAttribute("hidden");
+            [r0, r1, r2, r3, r4].join("|");
+            "#,
+        );
+        assert_eq!(
+            out,
+            "false|true:true|false:false|until-found:until-found|false:false"
+        );
     }
 }

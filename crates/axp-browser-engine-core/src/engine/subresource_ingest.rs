@@ -55,11 +55,11 @@ impl CoreRenderer {
                 self.ingest_image_subresource(&completed);
                 Vec::new()
             }
-            _ if !(200..300).contains(&completed.status) => Vec::new(),
             Some(SubresourceKind::Stylesheet) => {
                 self.ingest_stylesheet_subresource(&completed);
                 Vec::new()
             }
+            _ if !(200..300).contains(&completed.status) => Vec::new(),
             Some(SubresourceKind::Document) => self.ingest_document_subresource(&completed),
             None => Vec::new(),
         };
@@ -252,37 +252,77 @@ impl CoreRenderer {
     }
 
     fn ingest_stylesheet_subresource(&mut self, completed: &CompletedSubresource) {
-        let Ok(raw) = std::str::from_utf8(&completed.body) else {
-            return;
-        };
-        let css = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-        if css.trim().is_empty() {
-            return;
-        }
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
             return;
         };
+        let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
+        let limits = self.active_js_limits();
+        if !(200..300).contains(&completed.status) {
+            if let Some(ref raw_url) = url_opt {
+                self.dispatch_dynamic_stylesheet_event(frame_id, raw_url, "error", limits);
+            }
+            return;
+        }
+        let Ok(raw) = std::str::from_utf8(&completed.body) else {
+            if let Some(ref raw_url) = url_opt {
+                self.dispatch_dynamic_stylesheet_event(frame_id, raw_url, "error", limits);
+            }
+            return;
+        };
+        let css = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        if !css.trim().is_empty() {
+            let Some(frame) = self.frames.get_mut(&frame_id) else {
+                return;
+            };
+            let wrapped_css = url_opt.as_deref().and_then(|raw_url| {
+                wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css)
+            });
+            let effective_css = wrapped_css.as_deref().unwrap_or(css);
+            append_external_stylesheet(&mut frame.dom, effective_css);
+            let interaction = frame.interaction_state();
+            frame.styles = compute_styles_with_state(
+                &frame.dom,
+                &MediaEnv::default(),
+                &frame.cosmetic_selectors,
+                &interaction,
+            );
+            frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+            frame.styles_dirty = false;
+            frame.layout_dirty = false;
+            frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+            frame.cursor = frame.cursor.saturating_add(1);
+        }
+        if let Some(ref raw_url) = url_opt {
+            self.dispatch_dynamic_stylesheet_event(frame_id, raw_url, "load", limits);
+        }
+    }
+
+    fn dispatch_dynamic_stylesheet_event(
+        &mut self,
+        frame_id: u64,
+        raw_url: &str,
+        event_type: &str,
+        limits: crate::js::JsLimits,
+    ) {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return;
         };
-        let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
-        let wrapped_css = url_opt
-            .as_deref()
-            .and_then(|raw_url| wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css));
-        let effective_css = wrapped_css.as_deref().unwrap_or(css);
-        append_external_stylesheet(&mut frame.dom, effective_css);
-        let interaction = frame.interaction_state();
-        frame.styles = compute_styles_with_state(
-            &frame.dom,
-            &MediaEnv::default(),
-            &frame.cosmetic_selectors,
-            &interaction,
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
         );
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-        frame.styles_dirty = false;
-        frame.layout_dirty = false;
-        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-        frame.cursor = frame.cursor.saturating_add(1);
+        let origin = ls_key.1.clone();
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
+        super::bench_subresources_dynamic::dispatch_dynamic_stylesheet_event_on_frame(
+            frame,
+            raw_url,
+            event_type,
+            limits,
+            &self.fetch_cache,
+            local_storage,
+            &origin,
+            &mut self.pending_fetch_meta,
+        );
     }
 
     fn ingest_failed_script_subresource(
@@ -1416,5 +1456,64 @@ document.body.appendChild(s);
             text.as_deref().unwrap_or("").contains("Access Paper PDF"),
             "print-only stylesheet must not hide screen text, got: {text:?}"
         );
+    }
+
+    #[test]
+    fn stylesheet_link_dispatches_load_and_error_events() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <link id="ok-css" rel="stylesheet" href="/a.css">
+            <link id="bad-css" rel="stylesheet" href="/missing.css">
+        </head><body><div id="out"></div><script>
+            var log = [];
+            document.getElementById("ok-css").addEventListener("load", function() {
+                log.push("load:/a.css");
+                document.getElementById("out").textContent = log.join("|");
+            });
+            document.getElementById("bad-css").addEventListener("error", function() {
+                log.push("error:/missing.css");
+                document.getElementById("out").textContent = log.join("|");
+            });
+        </script></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "stylesheet".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/a.css".to_owned(),
+                ),
+            ],
+            body: br#"body { color: black; }"#.to_vec(),
+        });
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 404,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "stylesheet".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/missing.css".to_owned(),
+                ),
+            ],
+            body: Vec::new(),
+        });
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("load:/a.css|error:/missing.css"));
     }
 }

@@ -18,8 +18,7 @@ use crate::js::ecmar_rt::{
 use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::with_child_frame_globals;
 
-use super::abort_sched::enqueue_microtask;
-use super::helpers::{is_callable, read_str_arg, register_ctor};
+use super::helpers::{is_callable, read_str_arg, register_ctor, schedule_zero_delay_macrotask};
 use super::structured_clone::SerializedValue;
 use super::structured_clone_de::deserialize_value;
 pub(super) use super::structured_clone_direct::structured_clone_with_ports;
@@ -459,8 +458,7 @@ fn schedule_remote_inbox_drain(vm: &mut Vm, port_handle: Handle) -> EcmaResult<(
     let cb = vm.alloc_host_method(Box::new(move |vm, _this, _args| {
         drain_remote_inbox_for_port(vm, port_handle)
     }))?;
-    enqueue_microtask(vm, cb)?;
-    Ok(())
+    schedule_zero_delay_macrotask(vm, cb)
 }
 
 fn drain_remote_inbox_for_port(vm: &mut Vm, port_handle: Handle) -> EcmaResult<JsValue> {
@@ -717,7 +715,7 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         ports,
     });
     let cb = vm.alloc_host_method(Box::new(deliver_port_msg))?;
-    enqueue_microtask(vm, cb)?;
+    schedule_zero_delay_macrotask(vm, cb)?;
     Ok(js_undef())
 }
 
@@ -789,4 +787,76 @@ fn deliver_port_msg_inner(
         }
     }
     Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn message_port_delivers_as_macrotask_after_microtasks() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let limits = JsLimits::default();
+        let script = r#"
+            var log = [];
+            var ch = new MessageChannel();
+            var sentSecond = false;
+            ch.port1.onmessage = function(e) {
+                log.push("port:" + e.data);
+                if (!sentSecond) {
+                    sentSecond = true;
+                    ch.port2.postMessage("second");
+                    Promise.resolve().then(function() {
+                        log.push("micro2");
+                        document.getElementById("out").textContent = log.join(",");
+                    });
+                }
+                document.getElementById("out").textContent = log.join(",");
+            };
+            ch.port2.postMessage("first");
+            Promise.resolve().then(function() {
+                log.push("micro");
+                document.getElementById("out").textContent = log.join(",");
+            });
+            log.push("sync");
+            document.getElementById("out").textContent = log.join(",");
+        "#;
+        realm
+            .eval_script(
+                &mut dom,
+                script,
+                limits,
+                Some("https://app.example/"),
+                None,
+                &cache,
+            )
+            .expect("eval script");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out")
+            .slot_index;
+        let before_tick = dom.text_content(out_slot);
+        assert!(
+            before_tick.starts_with("sync,micro,port:first"),
+            "expected microtask before port delivery, got: {before_tick}"
+        );
+        let (_, tick_err) = realm.tick_frame(
+            &mut dom,
+            0,
+            limits,
+            Some("https://app.example/"),
+            None,
+            &cache,
+        );
+        assert!(tick_err.is_none(), "tick error: {tick_err:?}");
+        assert_eq!(
+            dom.text_content(out_slot),
+            "sync,micro,port:first,micro2,port:second"
+        );
+    }
 }

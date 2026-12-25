@@ -266,12 +266,25 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 fn element_get_src(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let val = with_doc_dom(vm, handle.doc_id, |state| {
-        state
+        let raw = state
             .dom
             .get_checked(handle.slot, handle.generation)
             .and_then(|node| node.attr("src"))
-            .unwrap_or("")
-            .to_owned()
+            .unwrap_or("");
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            return parsed.to_string();
+        }
+        if let Some(base) = state.document_base_url_for(handle.doc_id)
+            && let Ok(base_url) = url::Url::parse(base)
+            && let Ok(resolved) = base_url.join(trimmed)
+        {
+            return resolved.to_string();
+        }
+        raw.to_owned()
     })?;
     js_str(vm, &val)
 }
@@ -1191,5 +1204,42 @@ mod tests {
             .filter(|&&idx| dom.get(idx).and_then(crate::dom::NodeSlot::tag) == Some("br"))
             .count();
         assert_eq!(br_count, 3);
+    }
+
+    #[test]
+    fn script_src_resolves_against_base_url_preserving_raw_attribute() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><head><script id="s" src="runtime.js"></script><script id="empty" src=""></script><script id="missing"></script></head><body><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var s = document.getElementById("s");
+                var e = document.getElementById("empty");
+                var m = document.getElementById("missing");
+                document.getElementById("out").textContent = [
+                    s.src,
+                    s.getAttribute("src"),
+                    e.src,
+                    m.src
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://microsoft.github.io/monaco-editor/"),
+                None,
+                &cache,
+            )
+            .expect("eval script.src");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "https://microsoft.github.io/monaco-editor/runtime.js|runtime.js||"
+        );
     }
 }
