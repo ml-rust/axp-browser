@@ -71,7 +71,7 @@ enum CacheUpdate {
     InsertElement {
         mutation_epoch: u64,
         slot: u32,
-        entry: CachedElementStyle,
+        entry: Box<CachedElementStyle>,
     },
     ReplaceCache(ComputedStyleCache),
 }
@@ -270,10 +270,10 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
                 CacheUpdate::InsertElement {
                     mutation_epoch,
                     slot: handle.slot,
-                    entry: CachedElementStyle {
+                    entry: Box::new(CachedElementStyle {
                         style,
                         custom_props,
-                    },
+                    }),
                 },
             ));
         }
@@ -331,7 +331,7 @@ fn apply_cache_update(vm: &mut Vm, update: CacheUpdate) {
                     cache.element_styles.clear();
                     cache.mutation_epoch = mutation_epoch;
                 }
-                cache.element_styles.insert(slot, entry);
+                cache.element_styles.insert(slot, *entry);
             }
         }
         CacheUpdate::ReplaceCache(cache) => set_vm_data(vm, cache),

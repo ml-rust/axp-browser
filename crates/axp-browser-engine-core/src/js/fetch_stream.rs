@@ -396,4 +396,65 @@ mod tests {
         let vm = realm.realm.as_ref().expect("realm").vm();
         assert!(!has_active_streaming_fetch(vm, req_id));
     }
+
+    #[test]
+    fn streaming_fetch_clone_retains_bytes_after_original_text_consumes() {
+        let mut dom = parse_html_chunked(
+            "<!doctype html><html><body>\
+             <div id=\"text\">pending</div>\
+             <div id=\"meta\">pending</div>\
+             </body></html>",
+        );
+        let limits = JsLimits::default();
+        let cache = FetchCacheMap::default();
+        let base = Some("https://example.test/");
+        let mut realm = FrameJsRealm::new(1);
+        let script = r#"
+            fetch('/echo-cookie', { credentials: 'omit' }).then(function(r) {
+              var c = r.clone();
+              var c2 = r.clone();
+              return r.text().then(function(t) {
+                var used = r.bodyUsed;
+                return c.bytes().then(function(b) {
+                  return c2.text().then(function(t2) {
+                    document.getElementById('text').textContent = t;
+                    document.getElementById('meta').textContent =
+                      'used:' + used + ':bytes:' + b.length + ':c2:' + t2;
+                  });
+                });
+              });
+            });
+        "#;
+        let out = realm
+            .eval_script(&mut dom, script, limits, base, None, &cache)
+            .expect("eval_script");
+        assert_eq!(out.pending_fetches.len(), 1);
+        let req_id = out.pending_fetches[0].request_id;
+
+        {
+            let vm = realm.realm.as_mut().expect("realm").vm_mut();
+            let began = begin_streaming_fetch(
+                vm,
+                req_id,
+                200,
+                "https://example.test/echo-cookie".to_owned(),
+                vec![("content-type".to_owned(), "text/plain".to_owned())],
+            )
+            .expect("begin_streaming_fetch");
+            assert!(began);
+            let pushed = push_streaming_fetch_chunk(vm, req_id, b"ck:none".to_vec(), true)
+                .expect("push_streaming_fetch_chunk");
+            assert!(pushed);
+        }
+
+        let (_tick, err) =
+            realm.tick_frame_with_raf(&mut dom, 0, false, limits, base, None, &cache);
+        assert!(err.is_none(), "unexpected tick error: {err:?}");
+
+        assert_eq!(text_of_id(&dom, "text").as_deref(), Some("ck:none"));
+        assert_eq!(
+            text_of_id(&dom, "meta").as_deref(),
+            Some("used:true:bytes:7:c2:ck:none")
+        );
+    }
 }

@@ -74,14 +74,20 @@ pub(crate) struct StreamingBodyState {
     bytes: Vec<u8>,
     eof: bool,
     consumed: bool,
+    cloned: bool,
     overflowed: bool,
     pending: Vec<PendingBodyConsumer>,
 }
 
 impl StreamingBodyState {
+    /// Record that a clone shares this streaming body so bytes are retained for all clones.
+    pub(crate) fn mark_cloned(&mut self) {
+        self.cloned = true;
+    }
+
     /// Append an inbound chunk unless already disturbed or over the buffering cap.
     pub(crate) fn push_chunk(&mut self, chunk: &[u8], stream_used: bool) {
-        if chunk.is_empty() || self.overflowed || (stream_used && !self.consumed) {
+        if chunk.is_empty() || self.overflowed || (stream_used && !self.consumed && !self.cloned) {
             return;
         }
         if self.bytes.len().saturating_add(chunk.len()) > MAX_STREAMING_BUFFER_BYTES {
@@ -105,7 +111,13 @@ impl StreamingBodyState {
         if pending.is_empty() {
             return Ok(());
         }
-        let bytes = std::mem::take(&mut self.bytes);
+        let owned;
+        let bytes: &[u8] = if self.cloned {
+            &self.bytes
+        } else {
+            owned = std::mem::take(&mut self.bytes);
+            &owned
+        };
         let overflowed = self.overflowed;
         for consumer in pending {
             if overflowed {
@@ -113,7 +125,7 @@ impl StreamingBodyState {
                 let _ = vm.call_value(consumer.reject, JsValue::undefined(), &[reason]);
                 continue;
             }
-            match build_body_value(vm, &consumer.kind, &bytes) {
+            match build_body_value(vm, &consumer.kind, bytes) {
                 Ok(Ok(val)) => {
                     let _ = vm.call_value(consumer.resolve, JsValue::undefined(), &[val]);
                 }
@@ -470,7 +482,12 @@ fn consume_response_as(vm: &mut Vm, this: JsValue, kind: BodyConsumerKind) -> Ec
                 if inner.overflowed {
                     Action::Overflowed
                 } else if inner.eof {
-                    Action::Ready(std::mem::take(&mut inner.bytes))
+                    let bytes = if inner.cloned {
+                        inner.bytes.clone()
+                    } else {
+                        std::mem::take(&mut inner.bytes)
+                    };
+                    Action::Ready(bytes)
                 } else {
                     Action::Pending(Rc::clone(st))
                 }
@@ -507,6 +524,11 @@ fn fetch_response_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             .ok_or_else(|| type_error("invalid Response receiver"))?;
         if let Some(stream) = data.body_stream.try_borrow().ok().and_then(|s| *s) {
             Ok(stream)
+        } else if let Some(st) = &data.streaming_state
+            && let Ok(inner) = st.try_borrow()
+            && inner.eof
+        {
+            Err(inner.bytes.clone())
         } else {
             Err((*data.body_bytes).clone())
         }
@@ -666,6 +688,9 @@ fn resp_clone(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     if let Some(st) = streaming_state
         && !st.try_borrow().is_ok_and(|inner| inner.eof)
     {
+        if let Ok(mut inner) = st.try_borrow_mut() {
+            inner.mark_cloned();
+        }
         let headers_obj = build_fetch_headers_object(vm, headers.clone())?;
         let ok = (200..300).contains(&status);
         let url_str = url.clone();

@@ -265,6 +265,17 @@ fn pseudo_matches_indexed(
                 remaining_steps,
             )
         }),
+        other => simple_pseudo_matches(dom, slot, other, state),
+    }
+}
+
+fn simple_pseudo_matches(
+    dom: &SlabDom,
+    slot: &NodeSlot,
+    pseudo: &InternedPseudoClass,
+    state: &InteractionState,
+) -> bool {
+    match pseudo {
         InternedPseudoClass::Root => {
             matches!(slot.kind, NodeKind::Element { .. })
                 && slot.parent != NO_NODE
@@ -328,6 +339,10 @@ fn pseudo_matches_indexed(
         InternedPseudoClass::Focus => state.focused_slot == Some(slot.slot_index),
         InternedPseudoClass::Active => is_same_or_ancestor(dom, state.active_slot, slot.slot_index),
         InternedPseudoClass::Checked => is_checked_element(slot),
+        InternedPseudoClass::Is(_)
+        | InternedPseudoClass::Where(_)
+        | InternedPseudoClass::Not(_)
+        | InternedPseudoClass::Has(_) => false,
     }
 }
 
