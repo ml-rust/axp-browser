@@ -15,6 +15,7 @@ const SITE_COVERAGE_ROOT = "/data/Projects/axp-browser/.agents/site-coverage";
 const SITES_TSV = path.join(SITE_COVERAGE_ROOT, "sites.tsv");
 const SCREENSHOTS_ROOT = path.join(SITE_COVERAGE_ROOT, "screenshots");
 const RESULTS_ROOT = path.join(SITE_COVERAGE_ROOT, "results");
+const CHROME_CACHE_SEED = path.join(RESULTS_ROOT, "db9c841-compare.json");
 
 const CLOCK_START_MS = 1700000000000;
 const RANDOM_SEED = 424242;
@@ -41,6 +42,7 @@ Options:
   --snapshot <name>      Snapshot name under ${SITE_COVERAGE_ROOT}/ (default: ${FALLBACK_SNAPSHOT}; falls back to ${FALLBACK_SNAPSHOT} per missing site).
   --out <path>           Output JSON path (default: ${RESULTS_ROOT}/<sha>-<timestamp>.json).
   --timeout-secs <n>     Per-page timeout in seconds (default: 20).
+  --refresh-chrome       Ignore cached Chrome results and re-run Chrome for selected sites.
   --help, -h             Show this help message.
 `);
 }
@@ -81,6 +83,7 @@ function parseArgs(argv) {
     snapshot: "snapshot-1",
     out: null,
     timeoutSecs: 20,
+    refreshChrome: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -120,6 +123,8 @@ function parseArgs(argv) {
         throw new Error(`Invalid --timeout-secs value: ${val}`);
       }
       opts.timeoutSecs = Math.ceil(n);
+    } else if (arg === "--refresh-chrome") {
+      opts.refreshChrome = true;
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -869,6 +874,76 @@ function getChromeVersion(executablePath) {
   return "unknown";
 }
 
+function sanitizeChromeVersion(rawVersion) {
+  const raw = String(rawVersion || "").trim();
+  const match = raw.match(/(\d+(?:\.\d+)+)/);
+  if (match) return match[1];
+  const sanitized = raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return sanitized || "unknown";
+}
+
+function getChromeCachePath(snapshot, chromeVer) {
+  return path.join(SITE_COVERAGE_ROOT, `chrome-cache-${snapshot}-${chromeVer}.json`);
+}
+
+function writeChromeCache(cachePath, cache) {
+  fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+  const tmpPath = `${cachePath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(cache, null, 2)}\n`, "utf8");
+  fs.renameSync(tmpPath, cachePath);
+}
+
+function loadOrSeedChromeCache(snapshot, chromeVer, generatedAt) {
+  const cachePath = getChromeCachePath(snapshot, chromeVer);
+  if (fs.existsSync(cachePath)) {
+    const existing = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    return {
+      cachePath,
+      cache: {
+        snapshot: existing?.snapshot ?? snapshot,
+        chrome_version: existing?.chrome_version ?? chromeVer,
+        generated_at: existing?.generated_at ?? generatedAt,
+        sites: existing?.sites && typeof existing.sites === "object" ? existing.sites : {},
+      },
+      seeded: false,
+    };
+  }
+
+  const cache = {
+    snapshot,
+    chrome_version: chromeVer,
+    generated_at: generatedAt,
+    sites: {},
+  };
+  let seeded = false;
+
+  if (fs.existsSync(CHROME_CACHE_SEED)) {
+    try {
+      const seedData = JSON.parse(fs.readFileSync(CHROME_CACHE_SEED, "utf8"));
+      const seedChromeVer = sanitizeChromeVersion(seedData?.browsers?.chrome);
+      if (seedData?.snapshot === snapshot && seedChromeVer === chromeVer) {
+        for (const item of seedData?.results ?? []) {
+          if (!item?.id || !item?.snapshot || !item?.chrome) continue;
+          cache.sites[item.id] = {
+            har_snapshot: item.snapshot,
+            chrome: item.chrome,
+          };
+        }
+        seeded = Object.keys(cache.sites).length > 0;
+        if (seeded) {
+          writeChromeCache(cachePath, cache);
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `Warning: failed to seed Chrome cache from ${CHROME_CACHE_SEED}: ${err?.message ?? err}`
+      );
+    }
+  }
+
+  return { cachePath, cache, seeded };
+}
+
 function getBrowsrBuildId(binaryPath) {
   const res = spawnSync(binaryPath, ["--version"], { encoding: "utf8" });
   if (res.status === 0 && res.stdout.trim()) {
@@ -994,6 +1069,18 @@ async function main() {
 
   const outPath = opts.out ?? path.join(RESULTS_ROOT, `${sha}-${stamp}.json`);
   const chromeExecutable = findChromeExecutable();
+  const chromeVersionRaw = getChromeVersion(chromeExecutable);
+  const chromeVer = sanitizeChromeVersion(chromeVersionRaw);
+  const {
+    cachePath: chromeCachePath,
+    cache: chromeCache,
+    seeded: chromeCacheSeeded,
+  } = loadOrSeedChromeCache(opts.snapshot, chromeVer, runAt);
+  if (chromeCacheSeeded) {
+    console.log(
+      `Seeded Chrome cache (${Object.keys(chromeCache.sites).length} sites) from ${CHROME_CACHE_SEED} -> ${chromeCachePath}`
+    );
+  }
 
   let rows = parseSitesTsv(SITES_TSV);
   if (opts.only) {
@@ -1050,13 +1137,32 @@ async function main() {
     const chromePng = path.join(shotDir, `${row.id}-chrome.png`);
     const browsrPng = path.join(shotDir, `${row.id}-browsr.png`);
 
-    const chrome = await runChromeSite(
-      row,
-      harPath,
-      chromePng,
-      opts.timeoutSecs,
-      chromeExecutable
-    );
+    const cachedEntry = chromeCache.sites[row.id];
+    const cacheHit =
+      !opts.refreshChrome &&
+      chromeCache.chrome_version === chromeVer &&
+      cachedEntry &&
+      cachedEntry.har_snapshot === har.snapshot &&
+      cachedEntry.chrome;
+
+    let chrome;
+    if (cacheHit) {
+      chrome = cachedEntry.chrome;
+    } else {
+      chrome = await runChromeSite(
+        row,
+        harPath,
+        chromePng,
+        opts.timeoutSecs,
+        chromeExecutable
+      );
+      chromeCache.sites[row.id] = {
+        har_snapshot: har.snapshot,
+        chrome,
+      };
+      chromeCache.generated_at = new Date().toISOString();
+      writeChromeCache(chromeCachePath, chromeCache);
+    }
     const browsr = await runAxpBrowserSite(
       binaryPath,
       row,
@@ -1082,8 +1188,9 @@ async function main() {
 
     const chromePss = chrome.peak_pss_mib !== null ? `${chrome.peak_pss_mib.toFixed(1)}MiB` : "n/a";
     const browsrPss = browsr.peak_pss_mib !== null ? `${browsr.peak_pss_mib.toFixed(1)}MiB` : "n/a";
+    const chromeSource = cacheHit ? "cached" : "fresh";
     console.log(
-      `${row.id}: ${grade.result} | overlap=${(grade.word_overlap * 100).toFixed(1)}% | pss(chrome=${chromePss}, browsr=${browsrPss}) | cause=${grade.first_cause}`
+      `${row.id}: ${grade.result} | overlap=${(grade.word_overlap * 100).toFixed(1)}% | pss(chrome=${chromePss} [${chromeSource}], browsr=${browsrPss}) | cause=${grade.first_cause}`
     );
   }
 
@@ -1097,7 +1204,7 @@ async function main() {
     run_at: runAt,
     memory_metric: "pss_smaps_rollup",
     browsers: {
-      chrome: getChromeVersion(chromeExecutable),
+      chrome: chromeVersionRaw,
       browsr_binary: binaryPath,
       browsr_build_id: getBrowsrBuildId(binaryPath),
     },

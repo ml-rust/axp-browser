@@ -61,7 +61,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: nextest@0.9.152
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
@@ -93,7 +93,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: nextest@0.9.152
       - name: Clippy sandbox crate
         run: cargo clippy -p axp-browser-sandbox --all-targets -- -D warnings
       - name: Test sandbox crate

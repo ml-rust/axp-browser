@@ -120,7 +120,7 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: nextest
+          tool: nextest@0.9.152
 
       - name: Run UI, shell, and compositor tests
         run: cargo nextest run -p axp-browser-ui -p axp-browser-shell -p axp-browser-compositor --all-targets
