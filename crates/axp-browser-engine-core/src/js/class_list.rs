@@ -599,8 +599,8 @@ pub(crate) fn alloc_dom_collection(vm: &mut Vm, vals: Vec<JsValue>) -> EcmaResul
 
 /// Allocate an `HTMLCollection` object inheriting from `HTMLCollection.prototype` when installed.
 pub(crate) fn alloc_html_collection(vm: &mut Vm, vals: Vec<JsValue>) -> EcmaResult<Handle> {
-    let Some(proto) = crate::js::dom_constructors::dom_interface_protos(vm)
-        .and_then(|p| p.html_collection_proto)
+    let Some(proto) =
+        crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.html_collection_proto)
     else {
         return alloc_dom_collection(vm, vals);
     };

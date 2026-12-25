@@ -24,7 +24,9 @@ thread_local! {
 
 pub(crate) use super::actor_cmds::TurnState;
 pub(super) use super::actor_cmds::{RealmCommand, TurnReply, WorkerMessage, empty_turn_state};
-use super::actor_ops::{execute_command_on_realm, run_actor_loop};
+use super::actor_ops::{
+    apply_turn_config, execute_command_on_realm, run_actor_loop, run_guarded_turn,
+};
 use crate::error::CoreEngineError;
 use crate::js::backend::{FarblingSeed, JsLimits, JsRunOutcome, RafMode};
 use crate::js::dom_bridge::FetchCacheMap;
@@ -602,6 +604,52 @@ impl JsRealmActor {
             }
         }
     }
+}
+
+pub(super) fn execute_finish_module_load(
+    realm: &mut FrameJsRealm,
+    epoch: u64,
+    cmd: RealmCommand,
+) -> TurnReply {
+    let RealmCommand::FinishModuleLoad {
+        state,
+        resolved_url,
+        result,
+        allow_origin,
+        limits,
+        base_url,
+        fetch_cache,
+        module_sources,
+        raf_mode,
+        farbling_seed,
+    } = cmd
+    else {
+        return TurnReply {
+            state: empty_turn_state(),
+            outcome: JsRunOutcome::default(),
+            eval_value: None,
+            pending_timers: 0,
+            pending_raf: 0,
+            next_due_ms: None,
+            clicked: false,
+            error: None,
+        };
+    };
+    run_guarded_turn(realm, epoch, state, |r, s| {
+        apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+        let st = Some((&mut s.local_storage, &mut s.session_storage));
+        let (out, err) = r.finish_module_load(
+            &mut s.dom,
+            &resolved_url,
+            result,
+            allow_origin,
+            limits,
+            base_url.as_deref(),
+            st,
+            &fetch_cache,
+        );
+        (out, None, err)
+    })
 }
 
 #[cfg(test)]

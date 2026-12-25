@@ -893,7 +893,10 @@ mod tests {
             .iter_slots()
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
-        assert_eq!(opaque_dom.text_content(out_slot.slot_index), "SecurityError");
+        assert_eq!(
+            opaque_dom.text_content(out_slot.slot_index),
+            "SecurityError"
+        );
     }
 
     #[test]

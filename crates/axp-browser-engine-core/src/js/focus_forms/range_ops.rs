@@ -91,9 +91,7 @@ fn collect_range_text(
         if !end_is_text && end_stop == Some(cur) {
             break;
         }
-        if let Some(NodeKind::Text(t) | NodeKind::CDataSection(t)) =
-            dom.get(cur).map(|n| &n.kind)
-        {
+        if let Some(NodeKind::Text(t) | NodeKind::CDataSection(t)) = dom.get(cur).map(|n| &n.kind) {
             let a = if cur == start_slot {
                 utf16_offset_to_byte(t, start_off)
             } else {
@@ -208,74 +206,73 @@ fn clone_slot_subtree(dom: &mut SlabDom, slot: u32, depth: usize) -> Option<u32>
 fn range_extract_or_clone(vm: &mut Vm, this: JsValue, delete_source: bool) -> EcmaResult<JsValue> {
     let r = read_range(vm, this)?;
     let doc_id = r.doc_id;
-    let frag_handle = with_doc_dom(vm, doc_id, |state| {
-        let frag = state.dom.alloc_slot(
-            NodeKind::Element {
-                tag: "#fragment".to_owned(),
-            },
-            Vec::new(),
-        );
-        if let (Some(start), Some(end)) = (&r.start_container, &r.end_container)
-            && start == end
-        {
-            if state
-                .dom
-                .get(start.slot)
-                .is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::CDataSection(_)))
+    let frag_handle =
+        with_doc_dom(vm, doc_id, |state| {
+            let frag = state.dom.alloc_slot(
+                NodeKind::Element {
+                    tag: "#fragment".to_owned(),
+                },
+                Vec::new(),
+            );
+            if let (Some(start), Some(end)) = (&r.start_container, &r.end_container)
+                && start == end
             {
-                let slice = state.dom.get(start.slot).and_then(|n| match &n.kind {
-                    NodeKind::Text(t) | NodeKind::CDataSection(t) => {
-                        let a = utf16_offset_to_byte(t, r.start_offset);
-                        let b = utf16_offset_to_byte(t, r.end_offset).max(a);
-                        let is_cdata = matches!(n.kind, NodeKind::CDataSection(_));
-                        Some((t[a..b].to_owned(), a, b, is_cdata))
+                if state.dom.get(start.slot).is_some_and(|n| {
+                    matches!(n.kind, NodeKind::Text(_) | NodeKind::CDataSection(_))
+                }) {
+                    let slice = state.dom.get(start.slot).and_then(|n| match &n.kind {
+                        NodeKind::Text(t) | NodeKind::CDataSection(t) => {
+                            let a = utf16_offset_to_byte(t, r.start_offset);
+                            let b = utf16_offset_to_byte(t, r.end_offset).max(a);
+                            let is_cdata = matches!(n.kind, NodeKind::CDataSection(_));
+                            Some((t[a..b].to_owned(), a, b, is_cdata))
+                        }
+                        _ => None,
+                    });
+                    if let Some((part, a, b, is_cdata)) = slice {
+                        if !part.is_empty() {
+                            let kind = if is_cdata {
+                                NodeKind::CDataSection(part)
+                            } else {
+                                NodeKind::Text(part)
+                            };
+                            let tslot = state.dom.alloc_slot(kind, Vec::new());
+                            state.dom.append_child(frag, tslot);
+                        }
+                        if delete_source
+                            && let Some(node) = state.dom.get_mut(start.slot)
+                            && let NodeKind::Text(ref mut text)
+                            | NodeKind::CDataSection(ref mut text) = node.kind
+                        {
+                            text.drain(a..b);
+                        }
                     }
-                    _ => None,
-                });
-                if let Some((part, a, b, is_cdata)) = slice {
-                    if !part.is_empty() {
-                        let kind = if is_cdata {
-                            NodeKind::CDataSection(part)
-                        } else {
-                            NodeKind::Text(part)
-                        };
-                        let tslot = state.dom.alloc_slot(kind, Vec::new());
-                        state.dom.append_child(frag, tslot);
-                    }
-                    if delete_source
-                        && let Some(node) = state.dom.get_mut(start.slot)
-                        && let NodeKind::Text(ref mut text) | NodeKind::CDataSection(ref mut text) =
-                            node.kind
-                    {
-                        text.drain(a..b);
-                    }
-                }
-            } else {
-                let children: Vec<u32> = state
-                    .dom
-                    .get(start.slot)
-                    .map(|n| {
-                        let e = r.end_offset.min(n.children.len());
-                        n.children[r.start_offset.min(e)..e].to_vec()
-                    })
-                    .unwrap_or_default();
-                for child in children {
-                    if delete_source {
-                        state.dom.append_child(frag, child);
-                    } else if let Some(cloned) = clone_slot_subtree(&mut state.dom, child, 0) {
-                        state.dom.append_child(frag, cloned);
+                } else {
+                    let children: Vec<u32> = state
+                        .dom
+                        .get(start.slot)
+                        .map(|n| {
+                            let e = r.end_offset.min(n.children.len());
+                            n.children[r.start_offset.min(e)..e].to_vec()
+                        })
+                        .unwrap_or_default();
+                    for child in children {
+                        if delete_source {
+                            state.dom.append_child(frag, child);
+                        } else if let Some(cloned) = clone_slot_subtree(&mut state.dom, child, 0) {
+                            state.dom.append_child(frag, cloned);
+                        }
                     }
                 }
             }
-        }
-        state.dom_mutated = true;
-        let generation = state.dom.get(frag).map_or(0, |n| n.generation);
-        ElementHandle {
-            slot: frag,
-            generation,
-            doc_id,
-        }
-    })?;
+            state.dom_mutated = true;
+            let generation = state.dom.get(frag).map_or(0, |n| n.generation);
+            ElementHandle {
+                slot: frag,
+                generation,
+                doc_id,
+            }
+        })?;
     if delete_source {
         update_range(vm, this, |inner| {
             inner.end_container = inner.start_container.clone();

@@ -371,8 +371,7 @@ impl FrameJsRealm {
                 let ecma_res = effective_result
                     .clone()
                     .map_err(ecmar::EcmaError::TypeError);
-                if let Err(err) =
-                    vm.finish_module_load(&full_key, import_type.as_deref(), ecma_res)
+                if let Err(err) = vm.finish_module_load(&full_key, import_type.as_deref(), ecma_res)
                     && first_err.is_none()
                 {
                     first_err = Some(CoreEngineError::Script(err.to_string()));

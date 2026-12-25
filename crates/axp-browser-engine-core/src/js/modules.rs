@@ -311,6 +311,8 @@ fn resolve_target_url(target: &str, referrer_url: Option<&str>) -> String {
     target.to_owned()
 }
 
+type PendingModuleRequests = Rc<RefCell<Vec<(String, Option<String>)>>>;
+
 /// Custom `ecmar` [`ModuleLoader`] backed by an [`ImportMap`] and in-memory module cache.
 #[derive(Clone)]
 pub(crate) struct ImportMapModuleLoader {
@@ -318,7 +320,7 @@ pub(crate) struct ImportMapModuleLoader {
     sources: Rc<RefCell<HashMap<String, ModuleFetchResponse>>>,
     fetched_count: Rc<RefCell<usize>>,
     missing_module_urls: Rc<RefCell<Vec<String>>>,
-    pending_requests: Rc<RefCell<Vec<(String, Option<String>)>>>,
+    pending_requests: PendingModuleRequests,
     async_mode: Rc<Cell<bool>>,
     fetcher: Option<Rc<dyn ModuleFetcher>>,
     base_url: Option<String>,

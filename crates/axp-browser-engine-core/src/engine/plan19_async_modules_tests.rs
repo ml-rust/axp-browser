@@ -215,7 +215,10 @@ fn failed_dynamic_import_retries_and_succeeds_on_second_call() {
         200,
         "export const v = 42;",
     ));
-    assert_eq!(frame_text(&renderer, frame_id, "out"), "1:TypeError,2:ok:42");
+    assert_eq!(
+        frame_text(&renderer, frame_id, "out"),
+        "1:TypeError,2:ok:42"
+    );
 }
 
 #[test]

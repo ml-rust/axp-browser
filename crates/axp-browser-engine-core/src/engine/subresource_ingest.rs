@@ -448,21 +448,40 @@ impl CoreRenderer {
         {
             return Vec::new();
         }
+        self.execute_ingested_script(
+            frame_id,
+            url_opt.as_deref(),
+            source,
+            is_dom_module_script,
+            limits,
+        )
+    }
+
+    fn execute_ingested_script(
+        &mut self,
+        frame_id: u64,
+        url_opt: Option<&str>,
+        source: &str,
+        is_dom_module_script: bool,
+        limits: crate::js::JsLimits,
+    ) -> Vec<(String, Option<String>)> {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
         let ls_key = (
             super::frame_state::schemeful_site(&frame.url),
             normalized_origin(&frame.url),
         );
-        let (already_executed, current_script) =
-            url_opt.as_deref().map_or((false, None), |raw_url| {
-                mark_script_slots_executed(frame, raw_url)
-            });
+        let (already_executed, current_script) = url_opt.map_or((false, None), |raw_url| {
+            mark_script_slots_executed(frame, raw_url)
+        });
         let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let before_local_storage = local_storage.clone();
         if !already_executed && !source.trim().is_empty() {
             let res = if is_dom_module_script {
                 super::iframe_ingest::eval_dynamic_module_script(
                     frame,
-                    url_opt.as_deref(),
+                    url_opt,
                     source,
                     limits,
                     &self.fetch_cache,
@@ -483,7 +502,7 @@ impl CoreRenderer {
                 frame.last_script_error = Some(err.to_string());
             }
         }
-        if let Some(ref raw_url) = url_opt {
+        if let Some(raw_url) = url_opt {
             self.dispatch_dynamic_script_event(frame_id, raw_url, "load", limits);
         }
         let Some(frame) = self.frames.get(&frame_id) else {

@@ -512,7 +512,8 @@ pub(super) fn el_get_local_name(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let tag: Option<String> = with_live_handle(vm, this, |_, _, node| node.tag().map(str::to_owned))?;
+    let tag: Option<String> =
+        with_live_handle(vm, this, |_, _, node| node.tag().map(str::to_owned))?;
     match tag {
         Some(t) => js_str(vm, &t),
         None => Ok(js_null()),

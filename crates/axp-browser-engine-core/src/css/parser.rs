@@ -712,7 +712,10 @@ fn parse_margin_side(value: &str) -> (f32, bool) {
 }
 
 fn parse_margin_edges(value: &str) -> (BoxEdges, MarginAuto) {
-    let parts: Vec<(f32, bool)> = value.split_ascii_whitespace().map(parse_margin_side).collect();
+    let parts: Vec<(f32, bool)> = value
+        .split_ascii_whitespace()
+        .map(parse_margin_side)
+        .collect();
     let (t, r, b, l) = match parts.as_slice() {
         [a] => (*a, *a, *a, *a),
         [v, h] => (*v, *h, *v, *h),

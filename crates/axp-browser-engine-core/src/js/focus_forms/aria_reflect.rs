@@ -250,11 +250,7 @@ fn get_aria_enum_attr(vm: &mut Vm, this: JsValue, spec: &AriaEnumSpec) -> EcmaRe
         else {
             return spec.default_val;
         };
-        if let Some(&kw) = spec
-            .keywords
-            .iter()
-            .find(|kw| kw.eq_ignore_ascii_case(raw))
-        {
+        if let Some(&kw) = spec.keywords.iter().find(|kw| kw.eq_ignore_ascii_case(raw)) {
             return Some(kw);
         }
         if raw.is_empty()
