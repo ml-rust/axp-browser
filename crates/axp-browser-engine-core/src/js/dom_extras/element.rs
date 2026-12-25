@@ -11,7 +11,7 @@ use crate::js::dom_ranges::element_append_child_impl;
 use crate::js::ecmar_rt::{
     StatelessMethodFn, alloc_array, alloc_object, arg, arg_str, define_method,
     define_readonly_prop, define_stateless_accessor, define_stateless_method, dom_exception,
-    get_prop, js_null, js_num, js_str, js_undef, type_error,
+    get_prop, js_null, js_num, js_str, js_undef, set_prop, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, reclaim_unwrapped_subtrees,
@@ -393,6 +393,7 @@ pub(crate) fn element_remove_attribute_node(
             "attribute node is not owned by this element",
         ));
     };
+    set_prop(vm, attr_obj, "ownerElement", js_null())?;
     record_attribute_mutation(vm, handle, &name);
     Ok(attr_val)
 }
@@ -1056,6 +1057,68 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "2|class|true|auto|auto|dir|0|false"
+        );
+    }
+
+    #[test]
+    fn live_named_node_map_updates_on_mutations_and_remove_attribute_node() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var el = document.createElement("div");
+                el.setAttribute("class", "a");
+                el.setAttribute("dir", "auto");
+                var attrs = el.attributes;
+                var len0 = attrs.length;
+                el.setAttribute("data-k", "v");
+                var len1 = attrs.length;
+                var first = attrs[0];
+                var detached = el.removeAttributeNode(first);
+                var detachedOwnerNull = detached.ownerElement === null;
+                var len2 = attrs.length;
+                var newFirstName = attrs[0].name;
+                el.removeAttribute("dir");
+                var len3 = attrs.length;
+                while (attrs.length > 0) {
+                    el.removeAttributeNode(attrs[0]);
+                }
+                var len4 = attrs.length;
+                var threwMissing = false;
+                try {
+                    el.removeAttributeNode(detached);
+                } catch (e) {
+                    threwMissing = String(e).indexOf("NotFoundError") !== -1;
+                }
+                document.getElementById("out").textContent = [
+                    len0,
+                    len1,
+                    detachedOwnerNull,
+                    len2,
+                    newFirstName,
+                    len3,
+                    len4,
+                    threwMissing,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval live NamedNodeMap");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "2|3|true|2|dir|1|0|true"
         );
     }
 
