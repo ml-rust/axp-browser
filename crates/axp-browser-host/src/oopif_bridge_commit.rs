@@ -18,6 +18,7 @@ use super::oopif_bridge::{
 struct PreparedChildSlot {
     slot_id: ProcessSlotId,
     child_frame_id: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     need_spawn: bool,
     parent_pid: u32,
     parent_length: u32,

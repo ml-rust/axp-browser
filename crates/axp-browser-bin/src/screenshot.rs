@@ -18,7 +18,7 @@ const SCREENSHOT_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSIO
 pub enum ScreenshotFormat {
     /// PNG encoded via [`axp_browser_present::encode_rgba_png`].
     Png,
-    /// Binary `P6` PPM encoded via [`encode_rgba_to_ppm`].
+    /// Binary `P6` PPM encoded via [`crate::viewer::encode_rgba_to_ppm`].
     Ppm,
 }
 
