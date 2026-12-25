@@ -7,12 +7,10 @@ use std::collections::HashMap;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::css::MediaEnv;
 use crate::dom::SlabDom;
 use crate::font_face::{FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc};
 use crate::js::doc_layout_cache::{compute_doc_layout, invalidate_doc_layout_cache};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
-use crate::js::dom_extras::current_media_env;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
     dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data,
@@ -436,16 +434,11 @@ fn install_geometry_apis(vm: &mut Vm, doc: Handle, el_proto: Handle) -> EcmaResu
 
 fn el_get_bcr(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let env = current_media_env(vm);
     let (sx, sy) = with_bridge(vm, |s| s.scroll_to.unwrap_or((0.0, 0.0))).unwrap_or((0.0, 0.0));
-    let (x, y, w, h) = compute_doc_layout(vm, handle.doc_id, |dom, tree| {
-        let (rx, ry, mut rw, mut rh) = tree
+    let (x, y, w, h) = compute_doc_layout(vm, handle.doc_id, |_dom, tree| {
+        let (rx, ry, rw, rh) = tree
             .bounding_client_rect(handle.slot, sx, sy)
             .map_or((0.0, 0.0, 0.0, 0.0), |r| (r.x, r.y, r.width, r.height));
-        if let Some(node) = dom.get(handle.slot) {
-            rw = rw.max(fallback_dim(node, true, &env));
-            rh = rh.max(fallback_dim(node, false, &env));
-        }
         (f64::from(rx), f64::from(ry), f64::from(rw), f64::from(rh))
     })?;
     let obj = alloc_object(vm)?;
@@ -464,32 +457,10 @@ fn el_get_bcr(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     Ok(JsValue::from_handle(obj))
 }
 
-fn fallback_dim(node: &crate::dom::NodeSlot, is_width: bool, env: &MediaEnv) -> f32 {
-    let attr = if is_width { "width" } else { "height" };
-    if let Some(px) = node
-        .attr(attr)
-        .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
-        .filter(|&v| v > 0.0)
-    {
-        return px;
-    }
-    let root = node
-        .tag()
-        .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"));
-    if !root {
-        0.0
-    } else if is_width {
-        env.viewport_width
-    } else {
-        env.viewport_height
-    }
-}
-
 fn el_metric(vm: &mut Vm, this: JsValue, kind: u8) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let env = current_media_env(vm);
-    let val = compute_doc_layout(vm, handle.doc_id, |dom, tree| {
-        let raw = match kind {
+    let val = compute_doc_layout(vm, handle.doc_id, |_dom, tree| {
+        match kind {
             0 => tree.offset_metrics(handle.slot).map(|m| m.offset_top),
             1 => tree.offset_metrics(handle.slot).map(|m| m.offset_left),
             2 => tree.offset_metrics(handle.slot).map(|m| m.offset_width),
@@ -501,13 +472,7 @@ fn el_metric(vm: &mut Vm, this: JsValue, kind: u8) -> EcmaResult<JsValue> {
             8 => tree.scroll_metrics(handle.slot).map(|m| m.scroll_width),
             _ => tree.scroll_metrics(handle.slot).map(|m| m.scroll_height),
         }
-        .unwrap_or(0.0);
-        if !matches!(kind, 2 | 3 | 6 | 7 | 8 | 9) {
-            return raw;
-        }
-        let is_width = matches!(kind, 2 | 6 | 8);
-        dom.get(handle.slot)
-            .map_or(raw, |node| raw.max(fallback_dim(node, is_width, &env)))
+        .unwrap_or(0.0)
     })?;
     Ok(js_num(f64::from(val)))
 }
@@ -839,6 +804,34 @@ mod tests {
             realm.format_value(out),
             "200|100|192|92|4|4|true|true|true|true"
         );
+    }
+
+    #[test]
+    fn flex_column_full_height_map_client_height() {
+        let (mut realm, _state) = setup_realm(
+            r#"<!doctype html><html><head><style>
+                html, body { height: 100%; margin: 0; }
+                body { display: flex; flex-direction: column; }
+                #header { height: 55px; }
+                #map { flex-grow: 1; }
+            </style></head><body>
+                <div id="header"></div>
+                <div id="map"></div>
+            </body></html>"#,
+        );
+        let out = realm
+            .eval(
+                r#"
+                var map = document.getElementById("map");
+                var detached = document.createElement("div");
+                detached.setAttribute("width", "500");
+                detached.setAttribute("height", "400");
+                var dr = detached.getBoundingClientRect();
+                [map.clientHeight > 600, dr.width, dr.height].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(realm.format_value(out), "true|0|0");
     }
 
     #[test]

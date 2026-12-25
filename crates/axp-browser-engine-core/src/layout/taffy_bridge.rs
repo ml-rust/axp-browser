@@ -26,7 +26,6 @@ use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewpo
 pub(super) const MAX_LAYOUT_DEPTH: usize = 256;
 pub(super) const DEFAULT_CONTROL_WIDTH: f32 = 120.0;
 pub(super) const DEFAULT_CONTROL_HEIGHT: f32 = 24.0;
-pub(super) const DEFAULT_TEXT_HEIGHT: f32 = 20.0;
 pub(super) const DEFAULT_VIDEO_WIDTH: f32 = 300.0;
 pub(super) const DEFAULT_VIDEO_HEIGHT: f32 = 150.0;
 pub(super) const DEFAULT_IFRAME_WIDTH: f32 = 300.0;
@@ -60,11 +59,19 @@ struct Bridge<'a> {
     next_paint_order: u32,
 }
 
-fn cached_default_font() -> Option<&'static FontRef<'static>> {
+pub(super) fn cached_default_font() -> Option<&'static FontRef<'static>> {
     static DEFAULT_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
     DEFAULT_FONT
         .get_or_init(|| FontRef::new(resolve_bundled_orlo_font(None, 400, false)).ok())
         .as_ref()
+}
+
+pub(super) fn sanitize_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() && font_size >= 0.0 {
+        font_size
+    } else {
+        16.0
+    }
 }
 
 /// Compute a paint-ordered `LayoutTree` over `dom` using `taffy` for Block, Flexbox, and Grid.
@@ -123,7 +130,9 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
             if text.trim().is_empty() {
                 return taffy::LayoutOutput::from_outer_size(fallback);
             }
-            let font_px = styles.get(&slot_idx).map_or(16.0, |s| s.font_size.max(6.0));
+            let font_px = styles
+                .get(&slot_idx)
+                .map_or(16.0, |s| sanitize_font_size(s.font_size));
             let max_w = inputs
                 .known_dimensions
                 .width
@@ -543,6 +552,7 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpo
             }
         }
         Length::Auto => match &slot.kind {
+            NodeKind::Document => Dimension::length(viewport.height.max(1.0)),
             NodeKind::Text(_) | NodeKind::CDataSection(_) => Dimension::auto(),
             NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
                 Dimension::length(intrinsic_media_size(slot).map_or(0.0, |(_, h)| h))
@@ -872,5 +882,66 @@ mod tests {
             .get(find_slot_by_id(&dom, "centered"))
             .expect("centered box");
         assert_eq!(centered.bounds.x, 150.0);
+    }
+
+    #[test]
+    fn flex_column_full_height_gives_map_viewport_height() {
+        let html = r#"<!doctype html><html style="height: 100%;"><head><style>
+            html, body { height: 100%; margin: 0; }
+            body { display: flex; flex-direction: column; }
+            #header { height: 55px; }
+            #map { flex-grow: 1; }
+        </style></head><body>
+            <div id="header"></div>
+            <div id="map"></div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(
+            &dom,
+            &styles,
+            Viewport {
+                width: 1280.0,
+                height: 720.0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+            },
+        );
+        let map = layout.get(find_slot_by_id(&dom, "map")).expect("map box");
+        assert!(
+            map.bounds.height > 600.0,
+            "expected #map height > 600, got {}",
+            map.bounds.height
+        );
+    }
+
+    #[test]
+    fn small_font_size_text_not_clamped_to_6px_or_20px() {
+        for wrapper in ["", "display: flex; flex-direction: column;"] {
+            let html = format!(
+                r#"<!doctype html><html><body style="margin:0;">
+                    <div style="{wrapper}">
+                        <span id="tiny" style="font-size: 4px;">hi</span>
+                    </div>
+                </body></html>"#
+            );
+            let dom = parse_html_chunked(&html);
+            let styles = compute_styles(&dom);
+            let layout = compute_layout(&dom, &styles, Viewport::default());
+            let tiny_slot = find_slot_by_id(&dom, "tiny");
+            let text_slot = dom
+                .get(tiny_slot)
+                .expect("tiny slot")
+                .children
+                .first()
+                .copied()
+                .expect("text child");
+            let text_box = layout.get(text_slot).expect("text box");
+            assert!(
+                text_box.bounds.height > 0.0 && text_box.bounds.height < 6.0,
+                "expected 4px text height < 6px, got {} (wrapper: {wrapper:?})",
+                text_box.bounds.height
+            );
+        }
     }
 }

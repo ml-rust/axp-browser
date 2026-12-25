@@ -23,7 +23,7 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{ElementHandle, read_handle_from_value};
 use crate::js::iframe::with_doc_dom;
 
-use super::media_query::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, current_media_env};
+use super::media_query::current_media_env;
 
 const MAX_TOPOLOGY_HOPS: usize = 256;
 
@@ -229,7 +229,7 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
     let adopted_hash = hash_adopted_styles(&adopted);
     let resolved = with_doc_dom(vm, handle.doc_id, |state| {
         let dom = &state.dom;
-        let node = dom.get_checked(handle.slot, handle.generation)?;
+        let _node = dom.get_checked(handle.slot, handle.generation)?;
         let mutation_epoch = dom.mutation_epoch();
         let key = StylesheetCacheKey {
             doc_id: handle.doc_id,
@@ -248,28 +248,15 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             if c.mutation_epoch == mutation_epoch
                 && let Some(cached) = c.element_styles.get(&handle.slot)
             {
-                let data = serialize_for_node(
-                    &cached.style,
-                    node.attr("width"),
-                    node.attr("height"),
-                    cached.custom_props.as_deref(),
-                );
-                let positioned = (cached.style.display != Display::None
-                    && cached.style.position != Position::Static)
-                    .then(|| cached.style.clone());
-                return Some((data, CacheUpdate::None, positioned));
+                let data = serialize_for_node(&cached.style, cached.custom_props.as_deref());
+                let layout_style = layout_style_if_needed(&cached.style);
+                return Some((data, CacheUpdate::None, layout_style));
             }
             let (style, custom_props) =
                 c.compiled
                     .resolve_element_with_custom_props(dom, handle.slot, &state_ref)?;
-            let data = serialize_for_node(
-                &style,
-                node.attr("width"),
-                node.attr("height"),
-                custom_props.as_deref(),
-            );
-            let positioned = (style.display != Display::None && style.position != Position::Static)
-                .then(|| style.clone());
+            let data = serialize_for_node(&style, custom_props.as_deref());
+            let layout_style = layout_style_if_needed(&style);
             return Some((
                 data,
                 CacheUpdate::InsertElement {
@@ -280,7 +267,7 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
                         custom_props,
                     }),
                 },
-                positioned,
+                layout_style,
             ));
         }
 
@@ -288,14 +275,8 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
         let compiled = CompiledStylesheet::compile(dom, &env, &extra);
         let (style, custom_props) =
             compiled.resolve_element_with_custom_props(dom, handle.slot, &state_ref)?;
-        let data = serialize_for_node(
-            &style,
-            node.attr("width"),
-            node.attr("height"),
-            custom_props.as_deref(),
-        );
-        let positioned = (style.display != Display::None && style.position != Position::Static)
-            .then(|| style.clone());
+        let data = serialize_for_node(&style, custom_props.as_deref());
+        let layout_style = layout_style_if_needed(&style);
         let cache = make_fresh_style_cache(
             key,
             compiled,
@@ -304,14 +285,14 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             style,
             custom_props,
         );
-        Some((data, CacheUpdate::ReplaceCache(cache), positioned))
+        Some((data, CacheUpdate::ReplaceCache(cache), layout_style))
     });
 
     match resolved.ok().flatten() {
-        Some((mut data, update, positioned)) => {
+        Some((mut data, update, layout_style)) => {
             apply_cache_update(vm, update);
-            if let Some(style) = positioned {
-                resolve_positioned_insets(vm, handle, &style, &env, &mut data);
+            if let Some(style) = layout_style {
+                resolve_layout_values(vm, handle, &style, &env, &mut data);
             }
             data
         }
@@ -347,7 +328,15 @@ fn make_fresh_style_cache(
     }
 }
 
-fn resolve_positioned_insets(
+fn layout_style_if_needed(style: &ComputedStyle) -> Option<ComputedStyle> {
+    let needs_layout = style.display != Display::None
+        && (style.position != Position::Static
+            || style.width == Length::Auto
+            || style.height == Length::Auto);
+    needs_layout.then(|| style.clone())
+}
+
+fn resolve_layout_values(
     vm: &mut Vm,
     handle: &ElementHandle,
     style: &ComputedStyle,
@@ -357,44 +346,64 @@ fn resolve_positioned_insets(
     let resolved =
         crate::js::doc_layout_cache::compute_doc_layout(vm, handle.doc_id, |_dom, tree| {
             let b = tree.get(handle.slot)?;
-            let (cb_x, cb_y, cb_w, cb_h) = if style.position == Position::Fixed {
-                (0.0, 0.0, env.viewport_width, env.viewport_height)
-            } else if let Some(op_slot) = b.offset_parent_slot
-                && let Some(op) = tree.get(op_slot)
-            {
-                let bw = op.border_width.max(0.0);
-                (
-                    op.bounds.x + bw,
-                    op.bounds.y + bw,
-                    (op.bounds.width - 2.0 * bw).max(0.0),
-                    (op.bounds.height - 2.0 * bw).max(0.0),
-                )
-            } else {
-                (0.0, 0.0, env.viewport_width, env.viewport_height)
-            };
-            let resolve_auto = matches!(style.position, Position::Absolute | Position::Fixed);
-            Some([
-                resolve_inset_side(style.top, cb_h, b.bounds.y - cb_y, resolve_auto),
-                resolve_inset_side(
-                    style.right,
-                    cb_w,
-                    (cb_x + cb_w) - (b.bounds.x + b.bounds.width),
-                    resolve_auto,
-                ),
-                resolve_inset_side(
-                    style.bottom,
-                    cb_h,
-                    (cb_y + cb_h) - (b.bounds.y + b.bounds.height),
-                    resolve_auto,
-                ),
-                resolve_inset_side(style.left, cb_w, b.bounds.x - cb_x, resolve_auto),
-            ])
+            let bw = style.border_width.max(0.0);
+            let width = (style.width == Length::Auto).then(|| {
+                let pad_x = style.padding.left.max(0.0) + style.padding.right.max(0.0);
+                format_px((b.bounds.width - pad_x - 2.0 * bw).max(0.0))
+            });
+            let height = (style.height == Length::Auto).then(|| {
+                let pad_y = style.padding.top.max(0.0) + style.padding.bottom.max(0.0);
+                format_px((b.bounds.height - pad_y - 2.0 * bw).max(0.0))
+            });
+            let insets = (style.position != Position::Static).then(|| {
+                let (cb_x, cb_y, cb_w, cb_h) = if style.position == Position::Fixed {
+                    (0.0, 0.0, env.viewport_width, env.viewport_height)
+                } else if let Some(op_slot) = b.offset_parent_slot
+                    && let Some(op) = tree.get(op_slot)
+                {
+                    let op_bw = op.border_width.max(0.0);
+                    (
+                        op.bounds.x + op_bw,
+                        op.bounds.y + op_bw,
+                        (op.bounds.width - 2.0 * op_bw).max(0.0),
+                        (op.bounds.height - 2.0 * op_bw).max(0.0),
+                    )
+                } else {
+                    (0.0, 0.0, env.viewport_width, env.viewport_height)
+                };
+                let resolve_auto = matches!(style.position, Position::Absolute | Position::Fixed);
+                [
+                    resolve_inset_side(style.top, cb_h, b.bounds.y - cb_y, resolve_auto),
+                    resolve_inset_side(
+                        style.right,
+                        cb_w,
+                        (cb_x + cb_w) - (b.bounds.x + b.bounds.width),
+                        resolve_auto,
+                    ),
+                    resolve_inset_side(
+                        style.bottom,
+                        cb_h,
+                        (cb_y + cb_h) - (b.bounds.y + b.bounds.height),
+                        resolve_auto,
+                    ),
+                    resolve_inset_side(style.left, cb_w, b.bounds.x - cb_x, resolve_auto),
+                ]
+            });
+            Some((width, height, insets))
         });
-    if let Ok(Some([top, right, bottom, left])) = resolved {
-        data.props.insert("top".to_owned(), top);
-        data.props.insert("right".to_owned(), right);
-        data.props.insert("bottom".to_owned(), bottom);
-        data.props.insert("left".to_owned(), left);
+    if let Ok(Some((width, height, insets))) = resolved {
+        if let Some(w) = width {
+            data.props.insert("width".to_owned(), w);
+        }
+        if let Some(h) = height {
+            data.props.insert("height".to_owned(), h);
+        }
+        if let Some([top, right, bottom, left]) = insets {
+            data.props.insert("top".to_owned(), top);
+            data.props.insert("right".to_owned(), right);
+            data.props.insert("bottom".to_owned(), bottom);
+            data.props.insert("left".to_owned(), left);
+        }
     }
 }
 
@@ -430,13 +439,14 @@ fn apply_cache_update(vm: &mut Vm, update: CacheUpdate) {
 
 fn serialize_for_node(
     style: &ComputedStyle,
-    width_attr: Option<&str>,
-    height_attr: Option<&str>,
     custom_props: Option<&CustomPropScope>,
 ) -> ComputedStyleData {
-    let rw = resolve_axis_length(style.width, width_attr, DEFAULT_VIEWPORT_WIDTH);
-    let rh = resolve_axis_length(style.height, height_attr, DEFAULT_VIEWPORT_HEIGHT);
-    serialize_computed_style(style, rw, rh, custom_props)
+    serialize_computed_style(
+        style,
+        format_length(style.width),
+        format_length(style.height),
+        custom_props,
+    )
 }
 
 fn serialize_computed_style(
@@ -639,19 +649,6 @@ fn format_color(c: Color) -> String {
             c.b,
             format_num(f32::from(c.a) / 255.0)
         )
-    }
-}
-
-fn resolve_axis_length(len: Length, attr_val: Option<&str>, default_px: f64) -> String {
-    match len {
-        Length::Auto => {
-            let px = attr_val
-                .and_then(|raw| raw.trim().trim_end_matches("px").trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(default_px as f32);
-            format_px(px)
-        }
-        other => format_length(other),
     }
 }
 
@@ -897,5 +894,30 @@ mod tests {
             realm.format_value(out),
             "50%|3px|auto|auto|50%|auto|auto|10px|10px|50px|true|true"
         );
+    }
+
+    #[test]
+    fn get_computed_style_width_auto_flex_item_uses_laid_out_width() {
+        let html = r#"<!doctype html><html><head><style>
+            #nav { display: flex; width: 400px; }
+            #a { flex: 0 0 60px; padding: 0 5px; }
+            #b { flex: 1; }
+            #hidden { display: none; }
+        </style></head><body>
+            <div id="nav"><div id="a">one</div><div id="b">two</div></div>
+            <div id="hidden"></div>
+        </body></html>"#;
+        let (mut realm, _state) = setup_realm(html);
+        let out = realm
+            .eval(
+                r#"
+                var a = window.getComputedStyle(document.getElementById("a"));
+                var b = window.getComputedStyle(document.getElementById("b"));
+                var h = window.getComputedStyle(document.getElementById("hidden"));
+                [a.width, b.width, h.width, h.height].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(realm.format_value(out), "50px|340px|auto|auto");
     }
 }
