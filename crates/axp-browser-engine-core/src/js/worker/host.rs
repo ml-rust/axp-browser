@@ -136,6 +136,7 @@ pub(crate) fn install_worker_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> 
     let (ctor, proto) = vm.create_constructor(Box::new(worker_ctor))?;
     let registry_holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(registry_holder, Box::new(WorkerRegistry::default()))?;
+    pin_internal_gc_root(vm, proto);
     pin_internal_gc_root(vm, registry_holder);
     set_vm_data(
         vm,

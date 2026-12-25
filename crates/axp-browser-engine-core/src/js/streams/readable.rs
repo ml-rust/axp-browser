@@ -13,6 +13,7 @@ use crate::js::ecmar_rt::{
     type_error,
 };
 use crate::js::fetch_response::alloc_uint8_array;
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 use super::helpers::{extract_bytes_opt, make_read_result, read_hwm, read_opt_fn};
@@ -31,6 +32,7 @@ pub(crate) struct ReadableInner {
     pull_fn: Option<JsValue>,
     cancel_fn: Option<JsValue>,
     controller_handle: Option<Handle>,
+    stream_handle: Option<Handle>,
     closed_promise: Option<Handle>,
     closed_resolve: Option<JsValue>,
     closed_reject: Option<JsValue>,
@@ -42,6 +44,43 @@ impl ReadableInner {
     /// Returns `true` once a reader has locked or disturbed this stream.
     pub(crate) fn is_used(&self) -> bool {
         self.locked || self.disturbed
+    }
+
+    /// Trace all JS values and handles retained by this stream state.
+    pub(crate) fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for v in &self.queue {
+            visitor(*v);
+        }
+        for (res, rej) in &self.pending_reads {
+            visitor(*res);
+            visitor(*rej);
+        }
+        for v in [
+            self.errored,
+            self.pull_fn,
+            self.cancel_fn,
+            self.closed_resolve,
+            self.closed_reject,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visitor(v);
+        }
+        if let Some(h) = self.controller_handle {
+            visitor(JsValue::from_handle(h));
+        }
+        if let Some(h) = self.stream_handle {
+            visitor(JsValue::from_handle(h));
+        }
+        if let Some(h) = self.closed_promise {
+            visitor(JsValue::from_handle(h));
+        }
+        for branch in &self.tee_branches {
+            if let Ok(inner) = branch.try_borrow() {
+                inner.trace(visitor);
+            }
+        }
     }
 }
 
@@ -57,31 +96,7 @@ impl HostData for ReadableData {
     }
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         if let Ok(inner) = self.0.try_borrow() {
-            for v in &inner.queue {
-                visitor(*v);
-            }
-            for (res, rej) in &inner.pending_reads {
-                visitor(*res);
-                visitor(*rej);
-            }
-            for v in [
-                inner.errored,
-                inner.pull_fn,
-                inner.cancel_fn,
-                inner.closed_resolve,
-                inner.closed_reject,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                visitor(v);
-            }
-            if let Some(h) = inner.controller_handle {
-                visitor(JsValue::from_handle(h));
-            }
-            if let Some(h) = inner.closed_promise {
-                visitor(JsValue::from_handle(h));
-            }
+            inner.trace(visitor);
         }
     }
 }
@@ -99,6 +114,28 @@ impl HostData for ReadableReaderData {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(inner) = self.stream.try_borrow() {
+            inner.trace(visitor);
+        }
+    }
+}
+
+/// Record a GC write barrier on the `ReadableStream` / controller objects owning `state`
+/// so `ecmar`'s sticky-mark minor GC re-traces `ReadableInner` after `RefCell` mutation.
+fn barrier_readable_inner(vm: &mut Vm, state: &Rc<RefCell<ReadableInner>>) {
+    let handles = state
+        .try_borrow()
+        .ok()
+        .map(|s| (s.controller_handle, s.stream_handle));
+    if let Some((ctrl, stream)) = handles {
+        if let Some(h) = ctrl {
+            let _ = vm.host_data_mut::<ReadableData>(h);
+        }
+        if let Some(h) = stream {
+            let _ = vm.host_data_mut::<ReadableData>(h);
+        }
     }
 }
 
@@ -121,13 +158,31 @@ pub(crate) fn enqueue_into_inner(
         }
         (pending, inner.tee_branches.clone())
     };
-    if let Some((resolve, _)) = pending {
-        let res = make_read_result(vm, chunk, false)?;
-        let _ = vm.call_value(resolve, js_undef(), &[res])?;
+    if pending.is_none() {
+        barrier_readable_inner(vm, state);
     }
-    for branch in branches {
-        let _ = enqueue_into_inner(vm, &branch, chunk);
+    let mark = save_gc_roots(vm);
+    if let Some((resolve, reject)) = pending {
+        push_gc_root(vm, resolve);
+        push_gc_root(vm, reject);
+        push_gc_root(vm, chunk);
+        let call_res = (|| {
+            let res = make_read_result(vm, chunk, false)?;
+            let _ = vm.call_value(resolve, js_undef(), &[res])?;
+            Ok(())
+        })();
+        if let Err(err) = call_res {
+            restore_gc_roots(vm, mark);
+            return Err(err);
+        }
     }
+    if !branches.is_empty() {
+        push_gc_root(vm, chunk);
+        for branch in branches {
+            let _ = enqueue_into_inner(vm, &branch, chunk);
+        }
+    }
+    restore_gc_roots(vm, mark);
     Ok(())
 }
 
@@ -151,13 +206,26 @@ pub(crate) fn close_readable_inner(
             inner.tee_branches.clone(),
         )
     };
-    for (resolve, _) in pending {
-        let res = make_read_result(vm, js_undef(), true)?;
-        let _ = vm.call_value(resolve, js_undef(), &[res])?;
+    let mark = save_gc_roots(vm);
+    for &(resolve, reject) in &pending {
+        push_gc_root(vm, resolve);
+        push_gc_root(vm, reject);
     }
     if let Some(resolve) = closed_res {
-        let _ = vm.call_value(resolve, js_undef(), &[js_undef()])?;
+        push_gc_root(vm, resolve);
     }
+    let call_res = (|| -> EcmaResult<()> {
+        for (resolve, _) in pending {
+            let res = make_read_result(vm, js_undef(), true)?;
+            let _ = vm.call_value(resolve, js_undef(), &[res])?;
+        }
+        if let Some(resolve) = closed_res {
+            let _ = vm.call_value(resolve, js_undef(), &[js_undef()])?;
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    call_res?;
     for branch in branches {
         let _ = close_readable_inner(vm, &branch);
     }
@@ -185,12 +253,27 @@ fn error_readable_inner(
             inner.tee_branches.clone(),
         )
     };
-    for (_, reject) in pending {
-        let _ = vm.call_value(reject, js_undef(), &[reason])?;
+    barrier_readable_inner(vm, state);
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, reason);
+    for &(resolve, reject) in &pending {
+        push_gc_root(vm, resolve);
+        push_gc_root(vm, reject);
     }
     if let Some(reject) = closed_rej {
-        let _ = vm.call_value(reject, js_undef(), &[reason])?;
+        push_gc_root(vm, reject);
     }
+    let call_res = (|| -> EcmaResult<()> {
+        for (_, reject) in pending {
+            let _ = vm.call_value(reject, js_undef(), &[reason])?;
+        }
+        if let Some(reject) = closed_rej {
+            let _ = vm.call_value(reject, js_undef(), &[reason])?;
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    call_res?;
     for branch in branches {
         let _ = error_readable_inner(vm, &branch, reason);
     }
@@ -226,7 +309,10 @@ pub(crate) fn build_readable_stream_obj(
         inner.closed_resolve = Some(closed_res);
         inner.closed_reject = Some(closed_rej);
     }
-    let obj = install_host_data_object(vm, vm.object_proto(), ReadableData(state))?;
+    let obj = install_host_data_object(vm, vm.object_proto(), ReadableData(Rc::clone(&state)))?;
+    if let Ok(mut inner) = state.try_borrow_mut() {
+        inner.stream_handle = Some(obj);
+    }
     define_accessor(
         vm,
         obj,
@@ -441,6 +527,10 @@ fn reader_read(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     if let Ok(mut s) = state.try_borrow_mut() {
         s.pending_reads.push_back((resolve, reject));
     }
+    if let Some(reader_h) = this.as_handle() {
+        let _ = vm.host_data_mut::<ReadableReaderData>(reader_h);
+    }
+    barrier_readable_inner(vm, &state);
     Ok(JsValue::from_handle(promise))
 }
 
@@ -578,6 +668,7 @@ fn readable_tee(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
         s.tee_branches.push(Rc::clone(&b2));
         (s.queue.iter().copied().collect::<Vec<_>>(), s.closed)
     };
+    barrier_readable_inner(vm, &state);
     let s1 = build_readable_stream_obj(vm, Rc::clone(&b1))?;
     let s2 = build_readable_stream_obj(vm, Rc::clone(&b2))?;
     for c in snapshot {

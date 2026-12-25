@@ -72,13 +72,17 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
             obj.set_proto(Some(parent));
         }
     }
-    for proto in [
+    for handle in [
+        event_target_ctor,
+        node_ctor,
+        element_ctor,
+        html_element_ctor,
         event_target_proto,
         node_proto,
         element_proto,
         html_element_proto,
     ] {
-        pin_internal_gc_root(vm, proto);
+        pin_internal_gc_root(vm, handle);
     }
     type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     for (name, f) in [

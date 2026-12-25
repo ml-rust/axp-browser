@@ -15,7 +15,7 @@ use crate::js::dom_constructors::{
 use crate::js::dom_extras::{install_console_extras, install_window_extras};
 use crate::js::ecmar_rt::{
     alloc_object, arg_str, define_method, define_stateless_method, js_bool, js_num, js_undef,
-    range_error, set_prop, set_vm_data,
+    pin_internal_gc_root, range_error, set_prop, set_vm_data,
 };
 use crate::js::element::install_dom_prototypes;
 use crate::js::events::{ListenerStore, install_event_constructors};
@@ -57,6 +57,7 @@ pub(crate) fn install_dom_globals(
     install_console_extras(vm, console_obj)?;
     vm.set_global("console", JsValue::from_handle(console_obj));
     let document_obj = build_document_object_for(vm, None)?;
+    pin_internal_gc_root(vm, document_obj);
     set_vm_data(
         vm,
         crate::js::dom_bridge_doc::MainDocumentHandle(document_obj),
@@ -124,6 +125,7 @@ fn install_window_global_bindings(
     win_val: JsValue,
     doc_val: JsValue,
 ) -> EcmaResult<()> {
+    pin_internal_gc_root(vm, window_obj);
     set_vm_data(vm, RootWindowRef(window_obj));
     for name in ["window", "parent", "top", "self", "globalThis", "frames"] {
         set_prop(vm, window_obj, name, win_val)?;

@@ -57,10 +57,13 @@ impl HostData for StreamingFetchMap {
                 visitor(staged.resolve);
                 visitor(staged.reject);
             }
-            if let Some(live) = &entry.live
-                && let Ok(body) = live.body.try_borrow()
-            {
-                body.trace(visitor);
+            if let Some(live) = &entry.live {
+                if let Ok(inner) = live.inner.try_borrow() {
+                    inner.trace(visitor);
+                }
+                if let Ok(body) = live.body.try_borrow() {
+                    body.trace(visitor);
+                }
             }
         }
     }

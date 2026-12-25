@@ -15,7 +15,8 @@ use wasmtime::{
 use crate::js::ecmar_rt::{
     alloc_object, alloc_object_with_proto, arg, define_accessor, define_method, get_this_data,
     get_vm_data, js_null, js_num, js_str, js_undef, make_dom_exception_obj, make_rejected_promise,
-    make_resolved_promise, range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
+    make_resolved_promise, pin_internal_gc_root, range_error, set_prop, set_vm_data,
+    throw_dom_exception, type_error,
 };
 
 use super::instance::{build_wasm_func_object, instantiate_module, js_to_wasm_val, wasm_val_to_js};
@@ -225,6 +226,15 @@ pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle, allow_jit: bool) -> 
     let (inst_ctor, instance_proto) = vm.create_constructor(Box::new(wasm_instance_ctor))?;
     let (glb_ctor, global_proto) = vm.create_constructor(Box::new(wasm_global_ctor))?;
 
+    for proto in [
+        memory_proto,
+        table_proto,
+        global_proto,
+        module_proto,
+        instance_proto,
+    ] {
+        pin_internal_gc_root(vm, proto);
+    }
     set_vm_data(
         vm,
         WasmRuntimeData {

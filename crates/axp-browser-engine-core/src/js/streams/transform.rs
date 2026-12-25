@@ -36,6 +36,18 @@ impl HostData for TransformSinkData {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.ctrl));
+        if let Some(v) = self.transform_fn {
+            visitor(v);
+        }
+        if let Some(v) = self.flush_fn {
+            visitor(v);
+        }
+        if let Ok(inner) = self.readable.try_borrow() {
+            inner.trace(visitor);
+        }
+    }
 }
 
 pub(super) fn transform_stream_ctor(
@@ -160,6 +172,11 @@ impl HostData for CodecSinkData {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(inner) = self.readable.try_borrow() {
+            inner.trace(visitor);
+        }
     }
 }
 

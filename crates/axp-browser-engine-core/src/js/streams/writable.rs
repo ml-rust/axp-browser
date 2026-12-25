@@ -10,6 +10,7 @@ use crate::js::ecmar_rt::{
     make_resolved_promise, type_error,
 };
 
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 
 use super::helpers::{read_hwm, read_opt_fn};
@@ -30,6 +31,33 @@ pub(super) struct WritableInner {
     pub(super) high_water_mark: f64,
 }
 
+impl WritableInner {
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(self.sink);
+        for v in [
+            self.write_fn,
+            self.close_fn,
+            self.abort_fn,
+            self.closed_resolve,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visitor(v);
+        }
+        for h in [
+            self.controller_handle,
+            self.ready_promise,
+            self.closed_promise,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visitor(JsValue::from_handle(h));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct WritableData(pub(super) Rc<RefCell<WritableInner>>);
 
@@ -42,19 +70,7 @@ impl HostData for WritableData {
     }
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         if let Ok(s) = self.0.try_borrow() {
-            visitor(s.sink);
-            if let Some(v) = s.write_fn {
-                visitor(v);
-            }
-            if let Some(v) = s.close_fn {
-                visitor(v);
-            }
-            if let Some(v) = s.abort_fn {
-                visitor(v);
-            }
-            if let Some(v) = s.closed_resolve {
-                visitor(v);
-            }
+            s.trace(visitor);
         }
     }
 }
@@ -71,6 +87,11 @@ impl HostData for WriterData {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(s) = self.stream.try_borrow() {
+            s.trace(visitor);
+        }
     }
 }
 
@@ -220,13 +241,25 @@ pub(super) fn close_writable(vm: &mut Vm, state: &Rc<RefCell<WritableInner>>) ->
     if already {
         return Ok(());
     }
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, sink);
     if let Some(f) = close_fn {
-        let _ = call_in_doc(vm, doc_id, f, sink, &[])?;
+        push_gc_root(vm, f);
     }
     if let Some(res) = closed_res {
-        let _ = vm.call_value(res, js_undef(), &[js_undef()])?;
+        push_gc_root(vm, res);
     }
-    Ok(())
+    let call_res = (|| -> EcmaResult<()> {
+        if let Some(f) = close_fn {
+            let _ = call_in_doc(vm, doc_id, f, sink, &[])?;
+        }
+        if let Some(res) = closed_res {
+            let _ = vm.call_value(res, js_undef(), &[js_undef()])?;
+        }
+        Ok(())
+    })();
+    restore_gc_roots(vm, mark);
+    call_res
 }
 
 fn abort_writable(

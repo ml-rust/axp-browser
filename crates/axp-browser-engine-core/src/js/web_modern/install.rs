@@ -11,7 +11,7 @@ use crate::storage_engine::{DEFAULT_OPFS_QUOTA_BYTES, OpfsRoot};
 use super::files_codec::{file_ctor, file_reader_ctor, text_decoder_ctor, text_encoder_ctor};
 use super::geolocation::install_navigator_geolocation;
 use super::platform::{
-    BroadcastRegistry, CookieStoreState, OpfsStateHolder, broadcast_channel_ctor,
+    CookieStoreState, OpfsStateHolder, broadcast_channel_ctor, install_broadcast_registry,
     install_cookie_store, install_navigator_storage, reporting_observer_ctor,
 };
 use super::request::request_ctor;
@@ -20,7 +20,7 @@ use super::url_pattern::url_pattern_ctor;
 /// Register modern Web APIs on `window`, `doc`, `navigator`, and global scope.
 pub(crate) fn install_modern_web_apis(vm: &mut Vm, window: Handle, doc: Handle) -> EcmaResult<()> {
     set_vm_data(vm, CookieStoreState::default());
-    set_vm_data(vm, BroadcastRegistry::default());
+    install_broadcast_registry(vm)?;
     set_vm_data(
         vm,
         OpfsStateHolder(OpfsRoot::new_in_memory(DEFAULT_OPFS_QUOTA_BYTES)),
@@ -217,6 +217,83 @@ mod tests {
         assert_eq!(
             realm.format_value(res),
             "true|201|true|true|application/json|301|https://example.com/next|0|false"
+        );
+    }
+
+    #[test]
+    fn browser_gc_roots_survive_repeated_collections() {
+        let mut realm = setup();
+        let protos = crate::js::element::install_dom_prototypes(realm.vm_mut()).unwrap();
+        let _ = realm
+            .eval(
+                r#"
+            globalThis.out = [];
+            delete globalThis.Response;
+            {
+                const src = new ReadableStream({
+                    start(c) { c.enqueue('t1'); c.close(); }
+                });
+                const [, branch2] = src.tee();
+                globalThis.teeReader = branch2.getReader();
+
+                const sinkChunks = [];
+                globalThis.sinkChunks = sinkChunks;
+                const ws = new WritableStream({
+                    write(c) { sinkChunks.push(c); }
+                });
+                globalThis.writer = ws.getWriter();
+
+                const ts = new TransformStream({
+                    transform(c, ctrl) { ctrl.enqueue(c + '!'); },
+                    flush(ctrl) { ctrl.enqueue('flush'); }
+                });
+                globalThis.tsWriter = ts.writable.getWriter();
+                globalThis.tsReader = ts.readable.getReader();
+
+                globalThis.bcA = new BroadcastChannel('gc-test');
+                const b = new BroadcastChannel('gc-test');
+                b.onmessage = e => out.push('bc:' + e.data);
+            }
+        "#,
+            )
+            .unwrap();
+        for _ in 0..3 {
+            let _ = realm.collect_garbage();
+        }
+        let vm = realm.vm();
+        for ctor in [
+            protos.event_target_ctor,
+            protos.node_ctor,
+            protos.element_ctor,
+            protos.html_element_ctor,
+        ] {
+            assert!(
+                vm.heap.native_fn(ctor).is_some(),
+                "DomPrototypes ctor reclaimed by GC"
+            );
+        }
+        let resp_proto = crate::js::web_modern::response_proto(vm).unwrap();
+        assert!(
+            vm.heap.obj(resp_proto).is_some(),
+            "Response.prototype reclaimed by GC"
+        );
+        let _ = realm
+            .eval(
+                r#"
+            teeReader.read().then(r => out.push('tee:' + r.value));
+            writer.write('w1').then(() => out.push('w:' + sinkChunks.join(',')));
+            tsWriter.write('x').then(() => tsWriter.close());
+            tsReader.read().then(r => out.push('ts1:' + r.value));
+            tsReader.read().then(r => out.push('ts2:' + r.value));
+            bcA.postMessage('alive');
+        "#,
+            )
+            .unwrap();
+        let _ = realm.drain_microtasks();
+        let res = realm.eval("out.join('|')").unwrap();
+        assert_eq!(
+            realm.format_value(res),
+            "tee:t1|w:w1|bc:alive|ts1:x!|ts2:flush"
         );
     }
 }

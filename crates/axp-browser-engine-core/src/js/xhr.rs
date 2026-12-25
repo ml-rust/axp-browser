@@ -13,8 +13,8 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_bool, arg_f64, arg_str, define_readonly_prop, define_stateless_accessor,
     define_stateless_method, get_prop, get_this_data, get_vm_data, install_host_data_object,
-    js_bool, js_null, js_num, js_str, js_undef, set_prop, set_vm_data, throw_dom_exception,
-    type_error,
+    js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
+    throw_dom_exception, type_error,
 };
 use crate::js::fetch_api::{decode_data_url, parse_fetch_method, validate_fetch_header_name};
 use crate::js::fetch_response::{alloc_array_buffer, json_value_to_js};
@@ -78,6 +78,7 @@ struct XhrProto(Handle);
 /// Install the host-brokered `XMLHttpRequest` constructor onto `window` and globalThis.
 pub(crate) fn install_xml_http_request(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     let (ctor_handle, proto) = vm.create_constructor(Box::new(xhr_ctor))?;
+    pin_internal_gc_root(vm, proto);
     set_vm_data(vm, XhrProto(proto));
     define_stateless_accessor(vm, proto, "responseText", Some(xhr_get_response_text), None)?;
     define_stateless_accessor(

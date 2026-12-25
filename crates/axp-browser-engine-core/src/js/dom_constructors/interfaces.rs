@@ -6,7 +6,7 @@ use crate::dom::{NO_NODE, NodeKind};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     arg_bool, arg_str, define_accessor, define_method, get_prop, get_vm_data, js_bool, js_num,
-    js_str, js_undef, set_prop, set_vm_data,
+    js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, read_element_handle, require_live_handle};
 use crate::js::events::dispatch_event_on_handle;
@@ -22,6 +22,12 @@ pub(crate) struct DomInterfaceProtos {
 
 /// Store interface prototypes installed during `install_dom_constructors`.
 pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
+    for h in [protos.dialog_proto, protos.text_proto, protos.comment_proto]
+        .into_iter()
+        .flatten()
+    {
+        pin_internal_gc_root(vm, h);
+    }
     set_vm_data(vm, protos);
 }
 

@@ -498,6 +498,7 @@ pub(crate) fn install_message_channel(vm: &mut Vm, window: Handle) -> EcmaResult
         "MessagePort",
         Box::new(|_vm, _this, _args| Err(type_error("Illegal constructor"))),
     )?;
+    pin_internal_gc_root(vm, port_proto);
     set_vm_data(vm, MessagePortProto(port_proto));
     let _ = register_ctor(vm, window, "MessageChannel", Box::new(message_channel_ctor))?;
     // Pre-capture pristine builtins before any page script executes.

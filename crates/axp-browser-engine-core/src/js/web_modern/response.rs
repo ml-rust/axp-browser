@@ -7,7 +7,8 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::backend::JsFetchResponse;
 use crate::js::ecmar_rt::{
-    arg, arg_str, define_method, get_prop, get_vm_data, set_prop, set_vm_data,
+    arg, arg_str, define_method, get_prop, get_vm_data, pin_internal_gc_root, set_prop,
+    set_vm_data,
 };
 use crate::js::fetch_response::{FetchHeadersData, build_fetch_response_object};
 
@@ -37,6 +38,7 @@ pub(crate) fn response_proto(vm: &Vm) -> Option<Handle> {
 /// Register the global `Response` constructor and static helpers (`json`, `error`, `redirect`).
 pub(crate) fn install_response_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, proto) = vm.create_constructor(Box::new(response_ctor))?;
+    pin_internal_gc_root(vm, proto);
     set_vm_data(vm, ResponseCtorProto { proto });
     define_method(vm, ctor, "json", Box::new(response_static_json))?;
     define_method(vm, ctor, "error", Box::new(response_static_error))?;

@@ -7,7 +7,7 @@ use crate::dom::{NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg_str, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_vm_data, get_vm_data_mut, js_str, js_undef, set_prop, set_vm_data,
+    get_vm_data, get_vm_data_mut, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::iframe::{child_window_store, read_doc_id, with_doc_dom};
@@ -67,6 +67,7 @@ pub(crate) fn install_location_api(vm: &mut Vm, window_obj: Handle) -> EcmaResul
     define_method(vm, loc, "reload", Box::new(location_reload))?;
 
     let val = JsValue::from_handle(loc);
+    pin_internal_gc_root(vm, loc);
     set_vm_data(vm, MainLocationObj(loc));
     define_accessor(
         vm,
