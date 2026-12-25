@@ -748,7 +748,7 @@ pub(crate) fn parse_fetch_method(raw: &str) -> Result<String, &'static str> {
     }
     let upper = trimmed.to_ascii_uppercase();
     match upper.as_str() {
-        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH" => Ok(upper),
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH" | "QUERY" => Ok(upper),
         _ => Err("unsupported or forbidden fetch method"),
     }
 }
@@ -840,5 +840,13 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index).trim(), "2:AbortError");
+    }
+
+    #[test]
+    fn parse_fetch_method_accepts_query() {
+        assert_eq!(super::parse_fetch_method("query"), Ok("QUERY".to_owned()));
+        assert_eq!(super::parse_fetch_method("QUERY"), Ok("QUERY".to_owned()));
+        assert!(super::parse_fetch_method("CONNECT").is_err());
+        assert!(super::parse_fetch_method("TRACE").is_err());
     }
 }
