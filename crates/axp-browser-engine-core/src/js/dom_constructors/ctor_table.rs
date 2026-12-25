@@ -101,7 +101,9 @@ pub(super) const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("DOMTokenList", None),
     ("CSSStyleDeclaration", None),
     ("NamedNodeMap", None),
-    ("Range", None),
+    ("AbstractRange", None),
+    ("Range", Some("AbstractRange")),
+    ("StaticRange", Some("AbstractRange")),
 ];
 
 #[cfg(test)]

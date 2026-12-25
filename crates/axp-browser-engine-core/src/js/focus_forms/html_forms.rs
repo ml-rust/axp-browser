@@ -32,30 +32,9 @@ pub(crate) fn install_html_form_control_apis(vm: &mut Vm, el_proto: Handle) -> E
     define_stateless_accessor(
         vm,
         el_proto,
-        "name",
-        Some(element_get_name),
-        Some(element_set_name),
-    )?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "title",
-        Some(element_get_title),
-        Some(element_set_title),
-    )?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
         "htmlFor",
         Some(label_get_html_for),
         Some(label_set_html_for),
-    )?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "httpEquiv",
-        Some(element_get_http_equiv),
-        Some(element_set_http_equiv),
     )?;
     define_stateless_accessor(
         vm,
@@ -189,18 +168,6 @@ fn set_reflected_attr(
     Ok(js_undef())
 }
 
-fn element_get_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    get_reflected_attr(vm, this, "name")
-}
-fn element_set_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    set_reflected_attr(vm, this, args, "name")
-}
-fn element_get_title(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    get_reflected_attr(vm, this, "title")
-}
-fn element_set_title(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    set_reflected_attr(vm, this, args, "title")
-}
 fn label_get_html_for(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let is_output = with_doc_dom(vm, handle.doc_id, |state| {
@@ -213,12 +180,6 @@ fn label_get_html_for(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 }
 fn label_set_html_for(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     set_reflected_attr(vm, this, args, "for")
-}
-fn element_get_http_equiv(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    get_reflected_attr(vm, this, "http-equiv")
-}
-fn element_set_http_equiv(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    set_reflected_attr(vm, this, args, "http-equiv")
 }
 
 fn collect_select_options(dom: &SlabDom, root: u32, doc_id: Option<u32>) -> Vec<ElementHandle> {

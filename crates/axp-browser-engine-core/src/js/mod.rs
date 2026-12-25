@@ -22,6 +22,7 @@ mod dom_bridge_install;
 mod dom_constructors;
 mod dom_exception;
 mod dom_extras;
+mod dom_html_insert;
 mod dom_index;
 mod dom_ranges;
 mod ecmar_backend;

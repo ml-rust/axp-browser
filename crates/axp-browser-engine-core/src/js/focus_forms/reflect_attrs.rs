@@ -1,16 +1,20 @@
-//! Reflected HTML URL, boolean, enumerated, numeric, and `DOMTokenList` attributes.
+//! Reflected HTML attributes wired from the declarative `REFLECT_TABLE` plus stateful/dual-role accessors.
 
 use std::collections::{HashMap, HashSet};
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
+use super::reflect_table::{
+    REFLECT_TABLE, ReflectKind, ReflectSpec, lookup_reflect_spec, normalize_enum,
+    parse_html_double, parse_html_int, parse_html_nonneg,
+};
 use crate::dom::NodeKind;
 use crate::js::class_list::element_get_token_list;
 use crate::js::dom_bridge::{DomBridgeState, check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_str, define_accessor, define_stateless_accessor, get_vm_data_mut, js_bool,
-    js_null, js_num, js_str, js_undef, set_vm_data,
+    arg, arg_bool, define_accessor, define_stateless_accessor, get_vm_data_mut, js_bool, js_null,
+    js_num, js_str, js_undef, set_vm_data, throw_dom_exception, to_dom_string,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -79,94 +83,49 @@ pub(crate) fn resolve_url_attr(
     raw.to_owned()
 }
 
-/// Install reflected URL, boolean, enumerated, numeric, and `DOMTokenList` accessors.
+/// Install table-driven HTML reflected attributes and stateful/dual-role accessors onto `el_proto`.
 pub(crate) fn install_reflected_attrs(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
     set_vm_data(vm, ReflectState::default());
-    install_url_attrs(vm, el_proto)?;
-    install_bool_attrs(vm, el_proto)?;
-    install_enum_attrs(vm, el_proto)?;
-    install_numeric_attrs(vm, el_proto)?;
-    define_stateless_accessor(vm, el_proto, "rel", Some(el_get_rel), Some(el_set_rel))?;
-    define_stateless_accessor(vm, el_proto, "relList", Some(el_get_rel_list), None)?;
-    define_stateless_accessor(vm, el_proto, "sandbox", Some(el_get_sandbox), None)?;
-    for (prop, attr) in [("lang", "lang"), ("accessKey", "accesskey")] {
-        define_accessor(
-            vm,
-            el_proto,
-            prop,
-            Some(Box::new(move |vm, this, _| {
-                get_plain_string_attr(vm, this, attr)
-            })),
-            Some(Box::new(move |vm, this, args| {
-                set_string_attr(vm, this, args, attr)
-            })),
-        )?;
-    }
-    Ok(())
-}
-
-fn install_url_attrs(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    for (prop, attr, missing_base) in [
-        ("action", "action", true),
-        ("formAction", "formaction", true),
-        ("poster", "poster", false),
-        ("cite", "cite", false),
-    ] {
-        define_accessor(
-            vm,
-            proto,
-            prop,
-            Some(Box::new(move |vm, this, _| {
-                get_url_attr(vm, this, attr, missing_base)
-            })),
-            Some(Box::new(move |vm, this, args| {
-                set_string_attr(vm, this, args, attr)
-            })),
-        )?;
-    }
+    install_all_table_accessors(vm, el_proto, &["data", "rows"])?;
     define_stateless_accessor(
         vm,
-        proto,
+        el_proto,
         "data",
         Some(el_get_data_or_node_value),
         Some(el_set_data_or_node_value),
     )?;
+    define_stateless_accessor(vm, el_proto, "rows", Some(el_get_rows), Some(el_set_rows))?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "checked",
+        Some(el_get_dirty_checked),
+        Some(el_set_dirty_checked),
+    )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "selected",
+        Some(el_get_dirty_selected),
+        Some(el_set_dirty_selected),
+    )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "async",
+        Some(el_get_script_async),
+        Some(el_set_script_async),
+    )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
+        "tabIndex",
+        Some(el_get_tab_index),
+        Some(el_set_tab_index),
+    )?;
+    define_stateless_accessor(vm, el_proto, "relList", Some(el_get_rel_list), None)?;
+    define_stateless_accessor(vm, el_proto, "sandbox", Some(el_get_sandbox), None)?;
     Ok(())
-}
-
-fn get_url_attr(
-    vm: &mut Vm,
-    this: JsValue,
-    attr: &str,
-    missing_resolves_to_base: bool,
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let out = with_doc_dom(vm, handle.doc_id, |state| {
-        resolve_url_attr(state, &handle, attr, missing_resolves_to_base)
-    })?;
-    js_str(vm, &out)
-}
-
-fn set_string_attr(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-    attr: &str,
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let value = crate::js::ecmar_rt::to_dom_string(vm, arg(args, 0))?;
-    check_string_limit(&value, max_bytes, attr)?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            node.set_attr(attr, value);
-            state.dom.bump_mutation_epoch();
-            state.dom_mutated = true;
-        }
-    })?;
-    Ok(js_undef())
 }
 
 fn is_object_el(state: &DomBridgeState, handle: &ElementHandle) -> bool {
@@ -201,7 +160,7 @@ fn el_get_data_or_node_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
 fn el_set_data_or_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let val = arg_str(vm, args, 0);
+    let val = to_dom_string(vm, arg(args, 0))?;
     check_string_limit(&val, max_bytes, "data")?;
     with_doc_dom(vm, handle.doc_id, |state| {
         if is_object_el(state, &handle) {
@@ -232,62 +191,46 @@ fn el_set_data_or_node_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     Ok(js_undef())
 }
 
-fn install_bool_attrs(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    for (prop, attr) in [
-        ("readOnly", "readonly"),
-        ("required", "required"),
-        ("multiple", "multiple"),
-        ("open", "open"),
-        ("autofocus", "autofocus"),
-        ("autoplay", "autoplay"),
-        ("controls", "controls"),
-        ("loop", "loop"),
-        ("noValidate", "novalidate"),
-        ("formNoValidate", "formnovalidate"),
-        ("defer", "defer"),
-        ("noModule", "nomodule"),
-        ("reversed", "reversed"),
-        ("isMap", "ismap"),
-        ("inert", "inert"),
-        ("allowFullscreen", "allowfullscreen"),
-        ("defaultChecked", "checked"),
-        ("defaultSelected", "selected"),
-        ("defaultMuted", "muted"),
-    ] {
-        define_accessor(
-            vm,
-            proto,
-            prop,
-            Some(Box::new(move |vm, this, _| {
-                get_bool_attr_any(vm, this, attr)
-            })),
-            Some(Box::new(move |vm, this, args| {
-                set_bool_attr_any(vm, this, args, attr)
-            })),
-        )?;
+fn el_get_rows(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let tag = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| match &n.kind {
+                NodeKind::Element { tag } => Some(tag.clone()),
+                _ => None,
+            })
+    })?;
+    if tag.as_deref().is_some_and(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "table" | "thead" | "tbody" | "tfoot"
+        )
+    }) {
+        return super::html_tables::table_get_rows(vm, this, args);
     }
-    define_stateless_accessor(
-        vm,
-        proto,
-        "checked",
-        Some(el_get_dirty_checked),
-        Some(el_set_dirty_checked),
-    )?;
-    define_stateless_accessor(
-        vm,
-        proto,
-        "selected",
-        Some(el_get_dirty_selected),
-        Some(el_set_dirty_selected),
-    )?;
-    define_stateless_accessor(
-        vm,
-        proto,
-        "async",
-        Some(el_get_script_async),
-        Some(el_set_script_async),
-    )?;
-    Ok(())
+    let Some(spec) = lookup_reflect_spec("rows", tag.as_deref()) else {
+        return Ok(js_undef());
+    };
+    get_by_spec(vm, &handle, spec)
+}
+
+fn el_set_rows(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let tag = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| match &n.kind {
+                NodeKind::Element { tag } => Some(tag.clone()),
+                _ => None,
+            })
+    })?;
+    let Some(spec) = lookup_reflect_spec("rows", tag.as_deref()) else {
+        return Ok(js_undef());
+    };
+    set_by_spec(vm, &handle, args, spec)
 }
 
 fn get_bool_attr_any(vm: &mut Vm, this: JsValue, attr: &str) -> EcmaResult<JsValue> {
@@ -384,311 +327,6 @@ fn el_set_script_async(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     set_bool_attr_any(vm, this, &[JsValue::from_bool(on)], "async")
 }
 
-fn install_enum_attrs(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    for (prop, attr, norm) in [
-        (
-            "method",
-            "method",
-            norm_form_method as fn(Option<&str>) -> &'static str,
-        ),
-        ("formMethod", "formmethod", norm_form_method_btn),
-        ("enctype", "enctype", norm_enctype),
-        ("loading", "loading", norm_loading),
-        ("decoding", "decoding", norm_decoding),
-        ("dir", "dir", norm_dir),
-        ("autocapitalize", "autocapitalize", norm_autocapitalize),
-    ] {
-        define_accessor(
-            vm,
-            proto,
-            prop,
-            Some(Box::new(move |vm, this, _| {
-                get_enum_attr(vm, this, attr, norm)
-            })),
-            Some(Box::new(move |vm, this, args| {
-                set_string_attr(vm, this, args, attr)
-            })),
-        )?;
-    }
-    define_stateless_accessor(
-        vm,
-        proto,
-        "crossOrigin",
-        Some(el_get_cross_origin),
-        Some(el_set_cross_origin),
-    )?;
-    Ok(())
-}
-
-fn get_enum_attr(
-    vm: &mut Vm,
-    this: JsValue,
-    attr: &str,
-    norm: fn(Option<&str>) -> &'static str,
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        let raw = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.attr(attr));
-        norm(raw)
-    })?;
-    js_str(vm, val)
-}
-
-fn norm_form_method(raw: Option<&str>) -> &'static str {
-    let Some(v) = raw else {
-        return "get";
-    };
-    match v.to_ascii_lowercase().as_str() {
-        "post" => "post",
-        "dialog" => "dialog",
-        _ => "get",
-    }
-}
-
-fn norm_form_method_btn(raw: Option<&str>) -> &'static str {
-    let Some(v) = raw else {
-        return "";
-    };
-    match v.to_ascii_lowercase().as_str() {
-        "post" => "post",
-        "dialog" => "dialog",
-        _ => "get",
-    }
-}
-
-fn norm_enctype(raw: Option<&str>) -> &'static str {
-    let Some(v) = raw else {
-        return "application/x-www-form-urlencoded";
-    };
-    match v.to_ascii_lowercase().as_str() {
-        "multipart/form-data" => "multipart/form-data",
-        "text/plain" => "text/plain",
-        _ => "application/x-www-form-urlencoded",
-    }
-}
-
-fn norm_loading(raw: Option<&str>) -> &'static str {
-    let Some(v) = raw else {
-        return "auto";
-    };
-    match v.to_ascii_lowercase().as_str() {
-        "lazy" => "lazy",
-        "eager" => "eager",
-        _ => "auto",
-    }
-}
-
-fn norm_decoding(raw: Option<&str>) -> &'static str {
-    let Some(v) = raw else {
-        return "auto";
-    };
-    match v.to_ascii_lowercase().as_str() {
-        "sync" => "sync",
-        "async" => "async",
-        _ => "auto",
-    }
-}
-
-fn norm_dir(raw: Option<&str>) -> &'static str {
-    let Some(v) = raw else {
-        return "";
-    };
-    match v.to_ascii_lowercase().as_str() {
-        "ltr" => "ltr",
-        "rtl" => "rtl",
-        "auto" => "auto",
-        _ => "",
-    }
-}
-
-fn norm_autocapitalize(raw: Option<&str>) -> &'static str {
-    let Some(v) = raw else {
-        return "";
-    };
-    if v.is_empty() {
-        return "";
-    }
-    match v.to_ascii_lowercase().as_str() {
-        "none" | "off" => "none",
-        "sentences" | "on" => "sentences",
-        "words" => "words",
-        "characters" => "characters",
-        _ => "sentences",
-    }
-}
-
-fn el_get_cross_origin(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        let raw = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.attr("crossorigin"))?;
-        if raw.eq_ignore_ascii_case("use-credentials") {
-            Some("use-credentials")
-        } else {
-            Some("anonymous")
-        }
-    })?;
-    match val {
-        Some(s) => js_str(vm, s),
-        None => Ok(js_null()),
-    }
-}
-
-fn el_set_cross_origin(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let val = arg(args, 0);
-    if val.is_null() || val.is_undefined() {
-        let handle = require_live_handle(vm, this)?;
-        with_doc_dom(vm, handle.doc_id, |state| {
-            if let Some(node) = state.dom.get_mut(handle.slot)
-                && node.generation == handle.generation
-            {
-                let _ = node.remove_attr("crossorigin");
-                state.dom.bump_mutation_epoch();
-                state.dom_mutated = true;
-            }
-        })?;
-        return Ok(js_undef());
-    }
-    set_string_attr(vm, this, args, "crossorigin")
-}
-
-fn install_numeric_attrs(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    define_stateless_accessor(
-        vm,
-        proto,
-        "tabIndex",
-        Some(el_get_tab_index),
-        Some(|vm, this, args| set_signed_int_attr(vm, this, args, "tabindex")),
-    )?;
-    define_accessor(
-        vm,
-        proto,
-        "rows",
-        Some(Box::new(|vm, this, args| {
-            let handle = require_live_handle(vm, this)?;
-            let is_table = with_doc_dom(vm, handle.doc_id, |state| {
-                state
-                    .dom
-                    .get_checked(handle.slot, handle.generation)
-                    .is_some_and(|n| {
-                        matches!(
-                            &n.kind,
-                            NodeKind::Element { tag }
-                                if matches!(tag.as_str(), "table" | "thead" | "tbody" | "tfoot")
-                        )
-                    })
-            })?;
-            if is_table {
-                return super::html_tables::table_get_rows(vm, this, args);
-            }
-            get_clamped_int_attr(vm, this, "rows", 2, 1, i64::MAX)
-        })),
-        Some(Box::new(|vm, this, args| {
-            set_signed_int_attr(vm, this, args, "rows")
-        })),
-    )?;
-    for (prop, attr, default, min, max) in [
-        ("maxLength", "maxlength", -1i64, 0i64, i64::MAX),
-        ("minLength", "minlength", -1, 0, i64::MAX),
-        ("size", "size", 20, 1, i64::MAX),
-        ("cols", "cols", 20, 1, i64::MAX),
-        ("colSpan", "colspan", 1, 1, 1000),
-        ("rowSpan", "rowspan", 1, 0, 65534),
-        ("start", "start", 1, i64::MIN, i64::MAX),
-    ] {
-        define_accessor(
-            vm,
-            proto,
-            prop,
-            Some(Box::new(move |vm, this, _| {
-                get_clamped_int_attr(vm, this, attr, default, min, max)
-            })),
-            Some(Box::new(move |vm, this, args| {
-                set_signed_int_attr(vm, this, args, attr)
-            })),
-        )?;
-    }
-    Ok(())
-}
-
-fn parse_html_int(raw: &str) -> Option<i64> {
-    let s = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = s.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, s)
-    };
-    let digits_end = rest
-        .bytes()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(rest.len());
-    if digits_end == 0 {
-        return None;
-    }
-    let abs = rest[..digits_end].parse::<i64>().ok()?;
-    Some(if neg { -abs } else { abs })
-}
-
-fn get_clamped_int_attr(
-    vm: &mut Vm,
-    this: JsValue,
-    attr: &str,
-    default: i64,
-    min: i64,
-    max: i64,
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        let Some(raw) = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.attr(attr))
-        else {
-            return default;
-        };
-        let Some(parsed) = parse_html_int(raw) else {
-            return default;
-        };
-        if parsed < min {
-            return default;
-        }
-        parsed.min(max)
-    })?;
-    Ok(js_num(val as f64))
-}
-
-fn set_signed_int_attr(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-    attr: &str,
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let num = vm.to_number(arg(args, 0));
-    let n = if num.is_finite() {
-        num.trunc() as i64
-    } else {
-        0
-    };
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            node.set_attr(attr, n.to_string());
-            state.dom.bump_mutation_epoch();
-            state.dom_mutated = true;
-        }
-    })?;
-    Ok(js_undef())
-}
-
 fn el_get_tab_index(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let val = with_doc_dom(vm, handle.doc_id, |state| {
@@ -711,25 +349,24 @@ fn el_get_tab_index(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     Ok(js_num(val as f64))
 }
 
-fn get_plain_string_attr(vm: &mut Vm, this: JsValue, attr: &str) -> EcmaResult<JsValue> {
+fn el_set_tab_index(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let out = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.attr(attr))
-            .unwrap_or("")
-            .to_owned()
+    let num = vm.to_number(arg(args, 0));
+    let n = if num.is_finite() {
+        num.trunc() as i32
+    } else {
+        0
+    };
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            node.set_attr("tabindex", n.to_string());
+            state.dom.bump_mutation_epoch();
+            state.dom_mutated = true;
+        }
     })?;
-    js_str(vm, &out)
-}
-
-fn el_get_rel(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    get_plain_string_attr(vm, this, "rel")
-}
-
-fn el_set_rel(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    set_string_attr(vm, this, args, "rel")
+    Ok(js_undef())
 }
 
 fn el_get_rel_list(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -738,4 +375,249 @@ fn el_get_rel_list(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
 
 fn el_get_sandbox(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     element_get_token_list(vm, this, "sandbox")
+}
+
+fn js_to_i32(vm: &Vm, val: JsValue) -> i32 {
+    let n = vm.to_number(val);
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let trunc = n.trunc().rem_euclid(4_294_967_296.0);
+    if trunc >= 2_147_483_648.0 {
+        (trunc - 4_294_967_296.0) as i32
+    } else {
+        trunc as i32
+    }
+}
+
+fn js_to_u32(vm: &Vm, val: JsValue) -> u32 {
+    let n = vm.to_number(val);
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    n.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+fn get_by_spec(vm: &mut Vm, handle: &ElementHandle, spec: &ReflectSpec) -> EcmaResult<JsValue> {
+    let (raw, resolved_url) = with_doc_dom(vm, handle.doc_id, |state| {
+        if let ReflectKind::Url { missing_is_base } = spec.kind {
+            return (
+                None,
+                Some(resolve_url_attr(state, handle, spec.attr, missing_is_base)),
+            );
+        }
+        let r = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.attr(spec.attr))
+            .map(str::to_owned);
+        (r, None)
+    })?;
+    let raw_ref = raw.as_deref();
+    match spec.kind {
+        ReflectKind::Url { .. } => js_str(vm, resolved_url.as_deref().unwrap_or("")),
+        ReflectKind::String | ReflectKind::StringTreatNullAsEmpty => {
+            js_str(vm, raw_ref.unwrap_or(""))
+        }
+        ReflectKind::Boolean => Ok(js_bool(raw_ref.is_some())),
+        ReflectKind::Enum {
+            keywords,
+            invalid_default,
+            missing_default,
+            nullable,
+            non_canon,
+        } => match normalize_enum(
+            keywords,
+            invalid_default,
+            missing_default,
+            nullable,
+            non_canon,
+            raw_ref,
+        ) {
+            Some(s) => js_str(vm, s),
+            None => Ok(js_null()),
+        },
+        ReflectKind::Long { default } => Ok(js_num(
+            raw_ref
+                .and_then(parse_html_int)
+                .filter(|&n| n >= i64::from(i32::MIN) && n <= i64::from(i32::MAX))
+                .map_or(f64::from(default), |n| n as f64),
+        )),
+        ReflectKind::NonNegativeLong { default } => Ok(js_num(
+            raw_ref
+                .and_then(parse_html_nonneg)
+                .filter(|&n| n <= i64::from(i32::MAX))
+                .map_or(f64::from(default), |n| n as f64),
+        )),
+        ReflectKind::UnsignedLong { default } => Ok(js_num(
+            raw_ref
+                .and_then(parse_html_nonneg)
+                .filter(|&n| n <= i64::from(i32::MAX))
+                .map_or(f64::from(default), |n| n as f64),
+        )),
+        ReflectKind::LimitedUnsignedLong { default }
+        | ReflectKind::LimitedUnsignedLongFallback { default } => Ok(js_num(
+            raw_ref
+                .and_then(parse_html_nonneg)
+                .filter(|&n| (1..=i64::from(i32::MAX)).contains(&n))
+                .map_or(f64::from(default), |n| n as f64),
+        )),
+        ReflectKind::ClampedUnsignedLong { default, min, max } => Ok(js_num(f64::from(
+            raw_ref
+                .and_then(parse_html_nonneg)
+                .map_or(default, |n| n.clamp(i64::from(min), i64::from(max)) as u32),
+        ))),
+        ReflectKind::Double { default } => Ok(js_num(
+            raw_ref.and_then(parse_html_double).unwrap_or(default),
+        )),
+        ReflectKind::PositiveDouble { default } => Ok(js_num(
+            raw_ref
+                .and_then(parse_html_double)
+                .filter(|&n| n > 0.0)
+                .unwrap_or(default),
+        )),
+    }
+}
+
+fn set_by_spec(
+    vm: &mut Vm,
+    handle: &ElementHandle,
+    args: &[JsValue],
+    spec: &ReflectSpec,
+) -> EcmaResult<JsValue> {
+    let val = arg(args, 0);
+    let next: Option<String> = match spec.kind {
+        ReflectKind::String | ReflectKind::Url { .. } => Some(to_dom_string(vm, val)?),
+        ReflectKind::StringTreatNullAsEmpty => {
+            if val.is_null() {
+                Some(String::new())
+            } else {
+                Some(to_dom_string(vm, val)?)
+            }
+        }
+        ReflectKind::Boolean => arg_bool(vm, args, 0).then(String::new),
+        ReflectKind::Enum { nullable, .. } => {
+            if nullable && (val.is_null() || val.is_undefined()) {
+                None
+            } else {
+                Some(to_dom_string(vm, val)?)
+            }
+        }
+        ReflectKind::Long { .. } => Some(js_to_i32(vm, val).to_string()),
+        ReflectKind::NonNegativeLong { .. } => {
+            let n = js_to_i32(vm, val);
+            if n < 0 {
+                return Err(throw_dom_exception(
+                    vm,
+                    "IndexSizeError",
+                    "The value provided is negative.",
+                ));
+            }
+            Some(n.to_string())
+        }
+        ReflectKind::UnsignedLong { .. } | ReflectKind::ClampedUnsignedLong { .. } => {
+            Some(js_to_u32(vm, val).to_string())
+        }
+        ReflectKind::LimitedUnsignedLong { .. } => {
+            let n = js_to_u32(vm, val);
+            if n == 0 {
+                return Err(throw_dom_exception(
+                    vm,
+                    "IndexSizeError",
+                    "The value provided is 0, which is an invalid value.",
+                ));
+            }
+            Some(n.to_string())
+        }
+        ReflectKind::LimitedUnsignedLongFallback { default } => {
+            let n = js_to_u32(vm, val);
+            let out = if (1..=i32::MAX as u32).contains(&n) {
+                n
+            } else {
+                default
+            };
+            Some(out.to_string())
+        }
+        ReflectKind::Double { .. } => {
+            let n = vm.to_number(val);
+            if !n.is_finite() {
+                return Ok(js_undef());
+            }
+            Some(format!("{}", if n == 0.0 { 0.0 } else { n }))
+        }
+        ReflectKind::PositiveDouble { .. } => {
+            let n = vm.to_number(val);
+            if !n.is_finite() || n <= 0.0 {
+                return Ok(js_undef());
+            }
+            Some(format!("{n}"))
+        }
+    };
+    if let Some(ref s) = next {
+        let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+        check_string_limit(s, max_bytes, spec.attr)?;
+    }
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            match next {
+                Some(v) => node.set_attr(spec.attr, v),
+                None => {
+                    let _ = node.remove_attr(spec.attr);
+                }
+            }
+            state.dom.bump_mutation_epoch();
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+fn read_element_tag(vm: &Vm, handle: &ElementHandle) -> EcmaResult<Option<String>> {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| match &n.kind {
+                NodeKind::Element { tag } => Some(tag.clone()),
+                _ => None,
+            })
+    })
+}
+
+fn install_table_accessor(vm: &mut Vm, proto: Handle, prop: &'static str) -> EcmaResult<()> {
+    define_accessor(
+        vm,
+        proto,
+        prop,
+        Some(Box::new(move |vm, this, _| {
+            let handle = require_live_handle(vm, this)?;
+            let tag = read_element_tag(vm, &handle)?;
+            let Some(spec) = lookup_reflect_spec(prop, tag.as_deref()) else {
+                return Ok(js_undef());
+            };
+            get_by_spec(vm, &handle, spec)
+        })),
+        Some(Box::new(move |vm, this, args| {
+            let handle = require_live_handle(vm, this)?;
+            let tag = read_element_tag(vm, &handle)?;
+            let Some(spec) = lookup_reflect_spec(prop, tag.as_deref()) else {
+                return Ok(js_undef());
+            };
+            set_by_spec(vm, &handle, args, spec)
+        })),
+    )
+}
+
+fn install_all_table_accessors(vm: &mut Vm, proto: Handle, skip: &[&str]) -> EcmaResult<()> {
+    let mut installed: Vec<&'static str> = Vec::with_capacity(REFLECT_TABLE.len());
+    for spec in REFLECT_TABLE {
+        if skip.contains(&spec.prop) || installed.contains(&spec.prop) {
+            continue;
+        }
+        installed.push(spec.prop);
+        install_table_accessor(vm, proto, spec.prop)?;
+    }
+    Ok(())
 }

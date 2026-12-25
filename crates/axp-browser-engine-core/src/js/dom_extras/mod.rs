@@ -10,6 +10,7 @@ mod inline_script;
 mod media_query;
 mod node_editable;
 mod node_ops;
+mod node_position;
 mod outer_html;
 mod style;
 mod traversal;
@@ -30,8 +31,9 @@ pub(crate) use media_query::{notify_media_query_changes, set_viewport_media};
 pub(crate) use node_ops::{
     document_create_document, document_create_document_type, document_create_html_document,
     document_get_elements_by_class_name, document_get_elements_by_name,
-    document_get_elements_by_tag_name, document_get_head, element_get_content_editable,
-    element_is_content_editable, element_set_content_editable, node_normalize,
+    document_get_elements_by_tag_name, document_get_head, el_compare_document_position,
+    element_get_content_editable, element_is_content_editable, element_set_content_editable,
+    node_normalize,
 };
 pub(crate) use style::{camel_to_kebab, evict_doc_style_proxies, set_style_prop};
 pub(crate) use traversal::{el_get_child_nodes, el_replace_child, evict_doc_dataset_proxies};

@@ -23,11 +23,7 @@ const MAX_CLONE_DEPTH: usize = 64;
 const MAX_ANCESTOR_STEPS: usize = 65_536;
 const SYNTHETIC_DOC_ID_BASE: u32 = 0xC000_0000;
 
-const DOCUMENT_POSITION_DISCONNECTED: f64 = 1.0;
-const DOCUMENT_POSITION_PRECEDING: f64 = 2.0;
-const DOCUMENT_POSITION_FOLLOWING: f64 = 4.0;
-const DOCUMENT_POSITION_CONTAINS: f64 = 8.0;
-const DOCUMENT_POSITION_CONTAINED_BY: f64 = 16.0;
+pub(crate) use super::node_position::el_compare_document_position;
 
 fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<JsValue> {
     let mut vals = Vec::with_capacity(handles.len());
@@ -249,16 +245,38 @@ pub(crate) fn document_create_document_type(
         ));
     }
     let dt = crate::js::ecmar_rt::alloc_object(vm)?;
-    let name_val = js_str(vm, &name)?;
-    let pub_val = js_str(vm, &public_id)?;
-    let sys_val = js_str(vm, &system_id)?;
-    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "name", name_val);
-    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeName", name_val);
-    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "publicId", pub_val);
-    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "systemId", sys_val);
-    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeType", js_num(10.0));
-    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, "nodeValue", js_null());
+    let (name_val, pub_val, sys_val) = (
+        js_str(vm, &name)?,
+        js_str(vm, &public_id)?,
+        js_str(vm, &system_id)?,
+    );
+    for (k, v) in [
+        ("name", name_val),
+        ("nodeName", name_val),
+        ("publicId", pub_val),
+        ("systemId", sys_val),
+        ("nodeType", js_num(10.0)),
+        ("nodeValue", js_null()),
+        ("parentNode", js_null()),
+        ("parentElement", js_null()),
+        ("firstChild", js_null()),
+        ("lastChild", js_null()),
+    ] {
+        let _ = crate::js::ecmar_rt::define_readonly_prop(vm, dt, k, v);
+    }
     let _ = crate::js::ecmar_rt::set_prop(vm, dt, "ownerDocument", js_null());
+    let _ = crate::js::ecmar_rt::define_stateless_method(
+        vm,
+        dt,
+        "compareDocumentPosition",
+        el_compare_document_position,
+    );
+    if let Some(proto_h) =
+        crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.doc_type_proto)
+        && let Some(mut obj) = vm.heap.obj_mut(dt)
+    {
+        obj.set_proto(Some(proto_h));
+    }
     Ok(JsValue::from_handle(dt))
 }
 
@@ -442,7 +460,7 @@ pub(super) fn el_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_bool(contains))
 }
 
-fn root_to_node_chain(dom: &SlabDom, slot: u32) -> Vec<u32> {
+pub(super) fn root_to_node_chain(dom: &SlabDom, slot: u32) -> Vec<u32> {
     let mut chain = Vec::new();
     let mut cur = slot;
     for _ in 0..MAX_ANCESTOR_STEPS {
@@ -532,67 +550,6 @@ pub(super) fn el_is_equal_node(
         nodes_equal_same_dom(&state.dom, handle.slot, other.slot, 0)
     })?;
     Ok(js_bool(eq))
-}
-
-/// Implementation of `node.compareDocumentPosition(other)`.
-pub(super) fn el_compare_document_position(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let Some(other) = read_handle_from_value(vm, arg(args, 0)) else {
-        return Ok(js_num(DOCUMENT_POSITION_DISCONNECTED));
-    };
-    if handle.doc_id != other.doc_id {
-        return Ok(js_num(DOCUMENT_POSITION_DISCONNECTED));
-    }
-    if handle.slot == other.slot && handle.generation == other.generation {
-        return Ok(js_num(0.0));
-    }
-    let mask = with_doc_dom(vm, handle.doc_id, |state| {
-        if state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .is_none()
-            || state
-                .dom
-                .get_checked(other.slot, other.generation)
-                .is_none()
-        {
-            return DOCUMENT_POSITION_DISCONNECTED;
-        }
-        let a_chain = root_to_node_chain(&state.dom, handle.slot);
-        let b_chain = root_to_node_chain(&state.dom, other.slot);
-        if a_chain.first() != b_chain.first() {
-            return DOCUMENT_POSITION_DISCONNECTED;
-        }
-        let min_len = a_chain.len().min(b_chain.len());
-        let mut diverge = min_len;
-        for i in 0..min_len {
-            if a_chain[i] != b_chain[i] {
-                diverge = i;
-                break;
-            }
-        }
-        if diverge == a_chain.len() {
-            return DOCUMENT_POSITION_CONTAINED_BY + DOCUMENT_POSITION_FOLLOWING;
-        }
-        if diverge == b_chain.len() {
-            return DOCUMENT_POSITION_CONTAINS + DOCUMENT_POSITION_PRECEDING;
-        }
-        let Some(parent) = state.dom.get(a_chain[diverge - 1]) else {
-            return DOCUMENT_POSITION_DISCONNECTED;
-        };
-        let pos_a = parent.children.iter().position(|&c| c == a_chain[diverge]);
-        let pos_b = parent.children.iter().position(|&c| c == b_chain[diverge]);
-        match (pos_a, pos_b) {
-            (Some(pa), Some(pb)) if pa < pb => DOCUMENT_POSITION_FOLLOWING,
-            (Some(pa), Some(pb)) if pb < pa => DOCUMENT_POSITION_PRECEDING,
-            _ => DOCUMENT_POSITION_DISCONNECTED,
-        }
-    })?;
-    Ok(js_num(mask))
 }
 
 fn adjacent_insert_target(
@@ -816,7 +773,7 @@ mod tests {
             .expect("out div");
         assert_eq!(
             dom.text_content(out_slot.slot_index),
-            "9,#document,CSS1Compat,true,true|1|true|2|1|true|true|true|0,20,10,4,2,1"
+            "9,#document,CSS1Compat,true,true|1|true|2|1|true|true|true|0,20,10,4,2,37"
         );
     }
 

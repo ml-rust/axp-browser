@@ -398,6 +398,7 @@ pub(super) fn el_get_node_type(
 ) -> EcmaResult<JsValue> {
     let nt = with_live_handle(vm, this, |_st, _h, n| match &n.kind {
         NodeKind::Element { tag } if tag == "#fragment" => 11.0,
+        NodeKind::Element { tag } if tag == "#doctype" => 10.0,
         NodeKind::Element { .. } => 1.0,
         NodeKind::Text(_) => 3.0,
         NodeKind::CDataSection(_) => 4.0,
@@ -416,6 +417,9 @@ pub(super) fn el_get_node_name(
 ) -> EcmaResult<JsValue> {
     let name = with_live_handle(vm, this, |_st, _h, n| match &n.kind {
         NodeKind::Element { tag } if tag == "#fragment" => Cow::Borrowed("#document-fragment"),
+        NodeKind::Element { tag } if tag == "#doctype" => {
+            Cow::Owned(n.attr("name").unwrap_or("").to_owned())
+        }
         NodeKind::Element { tag } if tag.contains(':') => Cow::Owned(tag.clone()),
         NodeKind::Element { tag } => static_upper_tag(tag)
             .map(Cow::Borrowed)

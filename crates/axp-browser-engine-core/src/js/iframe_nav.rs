@@ -602,11 +602,22 @@ const BUILTIN_CTOR_KEYS: &[&str] = &[
     "ShadowRoot",
     "Text",
     "Comment",
+    "CDATASection",
+    "ProcessingInstruction",
+    "DocumentType",
     "Element",
     "HTMLElement",
     "HTMLDialogElement",
     "SVGElement",
     "XMLHttpRequest",
+    "Range",
+    "StaticRange",
+    "AbstractRange",
+    "Selection",
+    "NodeIterator",
+    "TreeWalker",
+    "NodeFilter",
+    "XMLSerializer",
 ];
 
 fn is_builtin_ctor_key(key: &str) -> bool {

@@ -199,6 +199,26 @@ pub(super) fn element_set_outer_text(
     Ok(js_undef())
 }
 
+pub(super) fn element_is_hidden_or_detached(vm: &Vm, handle: &ElementHandle) -> bool {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return true;
+        };
+        if node.parent == NO_NODE && !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("html")) {
+            return true;
+        }
+        node.attr("style").is_some_and(|style| {
+            style.split(';').any(|decl| {
+                decl.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("display")
+                        && v.trim().eq_ignore_ascii_case("none")
+                })
+            })
+        })
+    })
+    .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::dom::parse_html_chunked;

@@ -191,6 +191,7 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
                 "Text" => Box::new(super::interfaces::text_ctor),
                 "Comment" => Box::new(super::interfaces::comment_ctor),
                 "Range" => Box::new(super::interfaces::range_ctor),
+                "StaticRange" => Box::new(crate::js::focus_forms::static_range_ctor),
                 _ => Box::new(illegal_dom_ctor),
             };
             vm.create_constructor(ctor_fn)?
@@ -231,6 +232,7 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             comment_proto: protos.get("Comment").copied(),
             document_proto: protos.get("Document").copied(),
             doc_fragment_proto: protos.get("DocumentFragment").copied(),
+            doc_type_proto: protos.get("DocumentType").copied(),
             html_collection_proto: protos.get("HTMLCollection").copied(),
         },
     );
@@ -306,6 +308,16 @@ pub(crate) const NODE_TYPE_CONSTANTS: &[(&str, f64)] = &[
     ("NOTATION_NODE", 12.0),
 ];
 
+/// All 6 standard DOM `Node.compareDocumentPosition` bitmask constants.
+pub(crate) const DOCUMENT_POSITION_CONSTANTS: &[(&str, f64)] = &[
+    ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
+    ("DOCUMENT_POSITION_PRECEDING", 2.0),
+    ("DOCUMENT_POSITION_FOLLOWING", 4.0),
+    ("DOCUMENT_POSITION_CONTAINS", 8.0),
+    ("DOCUMENT_POSITION_CONTAINED_BY", 16.0),
+    ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
+];
+
 fn install_ctor_extras(vm: &mut Vm, name: &str, ctor: Handle, proto: Handle) -> EcmaResult<()> {
     match name {
         "Node" => {
@@ -313,6 +325,16 @@ fn install_ctor_extras(vm: &mut Vm, name: &str, ctor: Handle, proto: Handle) -> 
                 define_readonly_prop(vm, ctor, k, js_num(v))?;
                 define_readonly_prop(vm, proto, k, js_num(v))?;
             }
+            for &(k, v) in DOCUMENT_POSITION_CONSTANTS {
+                define_readonly_prop(vm, ctor, k, js_num(v))?;
+                define_readonly_prop(vm, proto, k, js_num(v))?;
+            }
+        }
+        "AbstractRange" => {
+            crate::js::focus_forms::install_abstract_range_proto(vm, proto)?;
+        }
+        "StaticRange" => {
+            crate::js::focus_forms::store_static_range_proto(vm, proto);
         }
         "HTMLInputElement" => {
             define_accessor(

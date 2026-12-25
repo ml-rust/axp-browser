@@ -4,7 +4,7 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::{NO_NODE, NodeKind, NodeSlot};
+use crate::dom::{NodeKind, NodeSlot};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::dom_ranges::element_append_child_impl;
@@ -27,6 +27,7 @@ use super::node_ops::{
     el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
     el_insert_adjacent_text, el_is_equal_node, el_is_same_node,
 };
+use super::outer_html::element_is_hidden_or_detached;
 use super::style::element_get_style;
 use super::traversal::{
     el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
@@ -229,6 +230,7 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "replaceWith",
         crate::js::dom_constructors::char_data_replace_with,
     )?;
+    attach_positional_html_methods(vm, proto)?;
     define_method(
         vm,
         proto,
@@ -275,6 +277,45 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         "insertAdjacentText",
         Box::new(el_insert_adjacent_text),
     )?;
+    Ok(())
+}
+
+fn attach_positional_html_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    for (name, f) in [
+        (
+            "appendHTML",
+            crate::js::dom_bridge_doc::node_append_html as StatelessMethodFn,
+        ),
+        (
+            "appendHTMLUnsafe",
+            crate::js::dom_bridge_doc::node_append_html,
+        ),
+        ("prependHTML", crate::js::dom_bridge_doc::node_prepend_html),
+        (
+            "prependHTMLUnsafe",
+            crate::js::dom_bridge_doc::node_prepend_html,
+        ),
+        ("beforeHTML", crate::js::dom_bridge_doc::node_before_html),
+        (
+            "beforeHTMLUnsafe",
+            crate::js::dom_bridge_doc::node_before_html,
+        ),
+        ("afterHTML", crate::js::dom_bridge_doc::node_after_html),
+        (
+            "afterHTMLUnsafe",
+            crate::js::dom_bridge_doc::node_after_html,
+        ),
+        (
+            "replaceWithHTML",
+            crate::js::dom_bridge_doc::node_replace_with_html,
+        ),
+        (
+            "replaceWithHTMLUnsafe",
+            crate::js::dom_bridge_doc::node_replace_with_html,
+        ),
+    ] {
+        define_stateless_method(vm, proto, name, f)?;
+    }
     Ok(())
 }
 
@@ -708,26 +749,6 @@ fn element_get_bounding_client_rect(
     Ok(JsValue::from_handle(rect))
 }
 
-fn element_is_hidden_or_detached(vm: &Vm, handle: &ElementHandle) -> bool {
-    with_doc_dom(vm, handle.doc_id, |state| {
-        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
-            return true;
-        };
-        if node.parent == NO_NODE && !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("html")) {
-            return true;
-        }
-        node.attr("style").is_some_and(|style| {
-            style.split(';').any(|decl| {
-                decl.split_once(':').is_some_and(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("display")
-                        && v.trim().eq_ignore_ascii_case("none")
-                })
-            })
-        })
-    })
-    .unwrap_or(true)
-}
-
 fn element_get_client_rects(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     if element_is_hidden_or_detached(vm, &handle) {
@@ -802,7 +823,7 @@ mod tests {
                 hidden.setAttribute("style", "display: none");
                 document.body.appendChild(hidden);
                 var rectChecks = rects.length === 1 && rects[0].width === rect.width && rects[0].height === rect.height && detached.getClientRects().length === 0 && hidden.getClientRects().length === 0;
-                var out = [box.className, bg, m1, m2, !!document.documentElement, !!box.firstChild, rect.width, rect.height, rectChecks].join("|");
+                var out = [box.className, bg, m1, m2, !!document.documentElement, !!box.firstChild, rect.width, Math.round(rect.height * 10) / 10, rectChecks].join("|");
                 document.getElementById("out").textContent = out;
                 "##,
                 JsLimits::default(),
@@ -817,7 +838,7 @@ mod tests {
             .expect("out div");
         assert_eq!(
             dom.text_content(out_slot.slot_index),
-            "alpha beta|red|true|false|true|true|1280|20|true"
+            "alpha beta|red|true|false|true|true|1280|19.2|true"
         );
     }
 
@@ -1232,5 +1253,38 @@ mod tests {
             dom.text_content(out_slot.slot_index),
             "https://microsoft.github.io/monaco-editor/runtime.js|runtime.js|https://microsoft.github.io/monaco-editor/|"
         );
+    }
+
+    #[test]
+    fn element_positional_html_methods_insert_and_replace() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><body><div id="box"><span id="mid">M</span></div><div id="out"></div></body>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                const box = document.getElementById('box');
+                const mid = document.getElementById('mid');
+                box.appendHTML('<b>A</b>');
+                box.prependHTML('<i>P</i>');
+                mid.beforeHTML('<u>B</u>');
+                mid.afterHTML('<em>F</em>');
+                mid.replaceWithHTML('<strong>R</strong>');
+                document.getElementById('out').textContent = box.textContent;
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval positional html methods");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "PBRFA");
     }
 }

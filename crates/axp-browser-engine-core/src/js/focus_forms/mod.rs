@@ -14,10 +14,15 @@ mod input_selection;
 mod interaction;
 mod intersection;
 mod node_iterator;
+mod range_live;
 mod range_ops;
+mod range_spec;
+mod range_static;
 mod reflect_attrs;
 #[cfg(test)]
 mod reflect_attrs_tests;
+mod reflect_parse;
+mod reflect_table;
 mod window_env;
 
 pub(crate) use animate::element_animate;
@@ -37,10 +42,22 @@ pub(crate) use interaction::{
     doc_get_fullscreen_element,
 };
 pub(crate) use node_iterator::document_create_node_iterator;
+pub(crate) use range_live::{
+    notify_ranges_insert, notify_ranges_remove, notify_ranges_replace_data, register_live_range,
+};
 pub(crate) use range_ops::{
     install_range_constants, range_clone_contents, range_clone_range, range_collapse,
     range_compare_boundary_points, range_delete_contents, range_extract_contents,
     range_insert_node, range_to_string,
+};
+pub(crate) use range_spec::{
+    range_compare_point, range_detach, range_intersects_node, range_is_point_in_range,
+    range_select_node_contents_spec, range_select_node_spec, range_set_end_after,
+    range_set_end_before, range_set_end_spec, range_set_start_after, range_set_start_before,
+    range_set_start_spec, range_surround_contents, resolve_node_handle,
+};
+pub(crate) use range_static::{
+    install_abstract_range_proto, static_range_ctor, store_static_range_proto,
 };
 pub(crate) use reflect_attrs::{mark_script_force_async, resolve_url_attr};
 pub(crate) use window_env::{cancel_doc_idle_callbacks, install_section5_apis};

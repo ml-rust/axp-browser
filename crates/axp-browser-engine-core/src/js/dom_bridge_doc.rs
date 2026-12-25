@@ -4,8 +4,8 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::dom_constructors::{
-    NODE_TYPE_CONSTANTS, document_add_event_listener, document_dispatch_event,
-    document_remove_event_listener, node_prepend,
+    DOCUMENT_POSITION_CONSTANTS, NODE_TYPE_CONSTANTS, document_add_event_listener,
+    document_dispatch_event, document_remove_event_listener, node_prepend,
 };
 use crate::js::dom_extras::{
     document_close, document_create_document, document_create_document_type,
@@ -43,6 +43,10 @@ pub(crate) use super::dom_bridge_cookie::{
     COOKIE_IN_PREFIX, COOKIE_SYNC_KEY, DocCookie, sync_cookies_from_local_storage_map,
 };
 use super::dom_bridge_cookie::{document_get_cookie, document_set_cookie};
+use super::dom_html_insert::attach_doc_fragment_html_methods;
+pub(crate) use super::dom_html_insert::{
+    node_after_html, node_append_html, node_before_html, node_prepend_html, node_replace_with_html,
+};
 
 const MAX_ANCESTOR_STEPS: usize = 65_536;
 
@@ -95,6 +99,9 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
     define_readonly_prop(vm, doc_obj, "nodeType", js_num(9.0))?;
     define_readonly_prop(vm, doc_obj, "nodeName", doc_name)?;
     define_readonly_prop(vm, doc_obj, "compatMode", compat)?;
+    define_readonly_prop(vm, doc_obj, "parentNode", js_null())?;
+    define_readonly_prop(vm, doc_obj, "parentElement", js_null())?;
+    define_readonly_prop(vm, doc_obj, "ownerDocument", js_null())?;
     define_readonly_prop(
         vm,
         doc_obj,
@@ -102,6 +109,9 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         JsValue::from_handle(impl_obj),
     )?;
     for &(k, v) in NODE_TYPE_CONSTANTS {
+        define_readonly_prop(vm, doc_obj, k, js_num(v))?;
+    }
+    for &(k, v) in DOCUMENT_POSITION_CONSTANTS {
         define_readonly_prop(vm, doc_obj, k, js_num(v))?;
     }
     for name in STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
@@ -151,19 +161,21 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
             Some(Box::new(setter)),
         )?;
     }
+    attach_doc_fragment_html_methods(vm);
     Ok(doc_obj)
 }
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 42] = [
+    let methods: [(&str, DocMethod); 47] = [
         ("appendChild", crate::js::element::element_append_child),
         ("insertBefore", dr::element_insert_before_impl),
         ("removeChild", ex::element_remove_child),
         ("replaceChild", ex::el_replace_child),
         ("hasChildNodes", ex::node_has_child_nodes),
         ("getRootNode", node_get_root_node),
+        ("compareDocumentPosition", ex::el_compare_document_position),
         ("getElementById", document_get_element_by_id),
         ("getElementsByTagName", document_get_elements_by_tag_name),
         (
@@ -207,6 +219,10 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("dispatchEvent", document_dispatch_event),
         ("prepend", node_prepend),
         ("append", crate::js::dom_extras::element_append),
+        ("appendHTML", node_append_html),
+        ("appendHTMLUnsafe", node_append_html),
+        ("prependHTML", node_prepend_html),
+        ("prependHTMLUnsafe", node_prepend_html),
         ("write", document_write),
         ("writeln", document_writeln),
         ("open", document_open),

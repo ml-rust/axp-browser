@@ -23,6 +23,7 @@ pub(crate) struct DomInterfaceProtos {
     pub(crate) comment_proto: Option<Handle>,
     pub(crate) document_proto: Option<Handle>,
     pub(crate) doc_fragment_proto: Option<Handle>,
+    pub(crate) doc_type_proto: Option<Handle>,
     pub(crate) html_collection_proto: Option<Handle>,
 }
 
@@ -36,6 +37,7 @@ pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
         protos.comment_proto,
         protos.document_proto,
         protos.doc_fragment_proto,
+        protos.doc_type_proto,
         protos.html_collection_proto,
     ]
     .into_iter()
@@ -73,13 +75,19 @@ pub(super) fn install_dialog_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()>
     Ok(())
 }
 
-/// Install `ProcessingInstruction.prototype` members (`target`).
+/// Install `ProcessingInstruction.prototype` members (`target` and pseudo-attribute methods).
 pub(super) fn install_processing_instruction_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_accessor(vm, proto, "target", Some(Box::new(pi_get_target)), None)?;
+    define_method(vm, proto, "hasAttributes", Box::new(pi_has_attributes))?;
+    define_method(vm, proto, "hasAttribute", Box::new(pi_has_attribute))?;
+    define_method(vm, proto, "getAttribute", Box::new(pi_get_attribute))?;
+    define_method(vm, proto, "setAttribute", Box::new(pi_set_attribute))?;
+    define_method(vm, proto, "getAttributeNames", Box::new(pi_get_attr_names))?;
+    define_method(vm, proto, "toggleAttribute", Box::new(pi_toggle_attribute))?;
     Ok(())
 }
 
-/// Install `CharacterData.prototype` members (`data`, `length`, `substringData`, `appendData`, `insertData`, `deleteData`, `replaceData`, `before`, `after`, `replaceWith`, `remove`).
+/// Install `CharacterData.prototype` members (`data`, `length`, `substringData`, `appendData`, `insertData`, `deleteData`, `replaceData`, `before`, `after`, `replaceWith`, `remove`, and `*HTML` methods).
 pub(super) fn install_character_data_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_accessor(
         vm,
@@ -104,6 +112,18 @@ pub(super) fn install_character_data_proto(vm: &mut Vm, proto: Handle) -> EcmaRe
     define_method(vm, proto, "after", Box::new(char_data_after))?;
     define_method(vm, proto, "replaceWith", Box::new(char_data_replace_with))?;
     define_method(vm, proto, "remove", Box::new(char_data_remove))?;
+    use crate::js::dom_bridge_doc::{node_after_html, node_before_html, node_replace_with_html};
+    type M = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    for (name, f) in [
+        ("beforeHTML", node_before_html as M),
+        ("beforeHTMLUnsafe", node_before_html),
+        ("afterHTML", node_after_html),
+        ("afterHTMLUnsafe", node_after_html),
+        ("replaceWithHTML", node_replace_with_html),
+        ("replaceWithHTMLUnsafe", node_replace_with_html),
+    ] {
+        define_method(vm, proto, name, Box::new(f))?;
+    }
     Ok(())
 }
 
@@ -305,6 +325,117 @@ fn pi_get_target(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
     js_str(vm, &t)
 }
 
+fn parse_pi_attrs(data: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = data.trim();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else { break };
+        let name = rest[..eq].trim();
+        let after_eq = rest[eq + 1..].trim_start();
+        let Some(quote) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            break;
+        };
+        let body = &after_eq[quote.len_utf8()..];
+        let Some(end_q) = body.find(quote) else { break };
+        if !name.is_empty() {
+            out.push((name.to_owned(), body[..end_q].to_owned()));
+        }
+        rest = body[end_q + quote.len_utf8()..].trim_start();
+    }
+    out
+}
+
+fn format_pi_attrs(attrs: &[(String, String)]) -> String {
+    attrs
+        .iter()
+        .map(|(k, v)| format!("{k}=\"{v}\""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn require_pi_data(vm: &Vm, this: JsValue) -> EcmaResult<(ElementHandle, String)> {
+    let handle = require_live_handle(vm, this)?;
+    let data = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        match &node.kind {
+            NodeKind::ProcessingInstruction { data, .. } => Some(data.clone()),
+            _ => None,
+        }
+    })?;
+    let Some(d) = data else {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    };
+    Ok((handle, d))
+}
+
+fn pi_has_attributes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, data) = require_pi_data(vm, this)?;
+    Ok(js_bool(!parse_pi_attrs(&data).is_empty()))
+}
+
+fn pi_has_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, data) = require_pi_data(vm, this)?;
+    let name = arg_str(vm, args, 0);
+    Ok(js_bool(
+        parse_pi_attrs(&data).iter().any(|(k, _)| k == &name),
+    ))
+}
+
+fn pi_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, data) = require_pi_data(vm, this)?;
+    let name = arg_str(vm, args, 0);
+    match parse_pi_attrs(&data).into_iter().find(|(k, _)| k == &name) {
+        Some((_, v)) => js_str(vm, &v),
+        None => Ok(crate::js::ecmar_rt::js_null()),
+    }
+}
+
+fn pi_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (handle, data) = require_pi_data(vm, this)?;
+    let name = arg_str(vm, args, 0);
+    let value = arg_str(vm, args, 1);
+    let mut attrs = parse_pi_attrs(&data);
+    if let Some(entry) = attrs.iter_mut().find(|(k, _)| k == &name) {
+        entry.1 = value;
+    } else {
+        attrs.push((name, value));
+    }
+    write_char_data(vm, &handle, format_pi_attrs(&attrs))?;
+    Ok(js_undef())
+}
+
+fn pi_get_attr_names(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_, data) = require_pi_data(vm, this)?;
+    let attrs = parse_pi_attrs(&data);
+    let mut items = Vec::with_capacity(attrs.len());
+    for (k, _) in attrs {
+        items.push(js_str(vm, &k)?);
+    }
+    Ok(JsValue::from_handle(crate::js::ecmar_rt::alloc_array(
+        vm, items,
+    )?))
+}
+
+fn pi_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (handle, data) = require_pi_data(vm, this)?;
+    let name = arg_str(vm, args, 0);
+    let force = arg(args, 1);
+    let mut attrs = parse_pi_attrs(&data);
+    let idx = attrs.iter().position(|(k, _)| k == &name);
+    let keep = if !force.is_undefined() {
+        vm.is_truthy(force)
+    } else {
+        idx.is_none()
+    };
+    if keep && idx.is_none() {
+        attrs.push((name, String::new()));
+    } else if !keep && let Some(i) = idx {
+        attrs.remove(i);
+    }
+    write_char_data(vm, &handle, format_pi_attrs(&attrs))?;
+    Ok(js_bool(keep))
+}
+
 fn read_char_data(vm: &Vm, handle: &ElementHandle) -> EcmaResult<String> {
     with_doc_dom(vm, handle.doc_id, |state| {
         let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
@@ -349,8 +480,18 @@ fn write_char_data(vm: &mut Vm, handle: &ElementHandle, text: String) -> EcmaRes
 
 fn char_data_set_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let old_len = read_char_data(vm, &handle)?.encode_utf16().count();
     let text = arg_str(vm, args, 0);
+    let new_len = text.encode_utf16().count();
     write_char_data(vm, &handle, text)?;
+    crate::js::focus_forms::notify_ranges_replace_data(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        0,
+        old_len,
+        new_len,
+    );
     Ok(js_undef())
 }
 
@@ -406,9 +547,19 @@ fn char_data_substring(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 fn char_data_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let added = arg_str(vm, args, 0);
+    let added_len = added.encode_utf16().count();
     let mut cur = read_char_data(vm, &handle)?;
+    let old_len = cur.encode_utf16().count();
     cur.push_str(&added);
     write_char_data(vm, &handle, cur)?;
+    crate::js::focus_forms::notify_ranges_replace_data(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        old_len,
+        0,
+        added_len,
+    );
     Ok(js_undef())
 }
 
@@ -416,10 +567,19 @@ fn char_data_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let handle = require_live_handle(vm, this)?;
     let offset = to_u32_arg(vm, args, 0);
     let data = arg_str(vm, args, 1);
+    let data_len = data.encode_utf16().count();
     let cur = read_char_data(vm, &handle)?;
     let (mut units, start_u, _) = utf16_units_and_bounds(vm, &cur, offset, None, "insertData")?;
     units.splice(start_u..start_u, data.encode_utf16());
     write_char_data(vm, &handle, String::from_utf16_lossy(&units))?;
+    crate::js::focus_forms::notify_ranges_replace_data(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        start_u,
+        0,
+        data_len,
+    );
     Ok(js_undef())
 }
 
@@ -432,6 +592,14 @@ fn char_data_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         utf16_units_and_bounds(vm, &cur, offset, Some(count), "deleteData")?;
     units.drain(start_u..end_u);
     write_char_data(vm, &handle, String::from_utf16_lossy(&units))?;
+    crate::js::focus_forms::notify_ranges_replace_data(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        start_u,
+        end_u.saturating_sub(start_u),
+        0,
+    );
     Ok(js_undef())
 }
 
@@ -440,11 +608,20 @@ fn char_data_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     let offset = to_u32_arg(vm, args, 0);
     let count = to_u32_arg(vm, args, 1);
     let data = arg_str(vm, args, 2);
+    let data_len = data.encode_utf16().count();
     let cur = read_char_data(vm, &handle)?;
     let (mut units, start_u, end_u) =
         utf16_units_and_bounds(vm, &cur, offset, Some(count), "replaceData")?;
     units.splice(start_u..end_u, data.encode_utf16());
     write_char_data(vm, &handle, String::from_utf16_lossy(&units))?;
+    crate::js::focus_forms::notify_ranges_replace_data(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        start_u,
+        end_u.saturating_sub(start_u),
+        data_len,
+    );
     Ok(js_undef())
 }
 

@@ -210,6 +210,8 @@ const SHARED_WINDOW_PROPS: &str = "\
     ResizeObserver DOMException EventTarget Window Node Document DocumentFragment \
     ShadowRoot Text Comment Element HTMLElement SVGElement NodeList HTMLCollection \
     DOMTokenList CSSStyleDeclaration NamedNodeMap DOMParser localStorage sessionStorage \
+    Range StaticRange AbstractRange Selection NodeIterator TreeWalker NodeFilter \
+    CharacterData CDATASection ProcessingInstruction DocumentType XMLSerializer \
     crypto URL URLSearchParams AbortController AbortSignal Headers Request Response Blob \
     Event CustomEvent KeyboardEvent MouseEvent InputEvent WheelEvent MessageChannel \
     WebAssembly navigator screen screenX screenY innerWidth innerHeight devicePixelRatio \
