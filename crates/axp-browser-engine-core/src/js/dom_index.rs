@@ -71,6 +71,7 @@ pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 use crate::css::{Selector, SelectorList, selector_list_matches_with_scope};
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::js::dom_index_sync::{lower_tag, prune_if_sparse};
 use crate::js::element::ElementHandle;
 
 const MAX_TRAVERSAL_NODES: usize = 65_536;
@@ -183,16 +184,20 @@ pub(crate) fn is_descendant_of(dom: &SlabDom, candidate: u32, root_slot: u32) ->
     false
 }
 
-/// Lazy `mutation_epoch`-keyed lookup index for connected element nodes in document order.
+/// Lazy `index_epoch`-keyed lookup index for connected element nodes in document order.
 #[derive(Debug, Default)]
 pub(crate) struct DomLookupIndex {
-    epoch: u64,
+    pub(super) epoch: u64,
     doc_gen: Option<u32>,
     doc_slot: u32,
     built: bool,
     last_query_epoch: u64,
     queries_on_epoch: u32,
-    stack: Vec<u32>,
+    rebuild_count: u64,
+    pub(super) incremental_sync_count: u64,
+    pub(super) stack: Vec<u32>,
+    pub(super) order_a: Vec<u32>,
+    pub(super) order_b: Vec<u32>,
     pub(crate) by_id: FxHashMap<String, Vec<u32>>,
     pub(crate) by_tag: FxHashMap<String, Vec<u32>>,
     pub(crate) by_class: FxHashMap<String, Vec<u32>>,
@@ -208,26 +213,23 @@ fn push_index_entry(map: &mut FxHashMap<String, Vec<u32>>, key: &str, idx: u32, 
     }
 }
 
-const PRUNE_MAP_THRESHOLD: usize = 256;
-
-fn prune_if_sparse(map: &mut FxHashMap<String, Vec<u32>>) {
-    if map.len() > PRUNE_MAP_THRESHOLD {
-        let empty = map.values().filter(|v| v.is_empty()).count();
-        if empty.saturating_mul(2) >= map.len() {
-            map.retain(|_, v| !v.is_empty());
-        }
-    }
-}
-
 impl DomLookupIndex {
     #[must_use]
     pub(crate) fn is_fresh(&self, epoch: u64, doc_gen: Option<u32>, doc_slot: u32) -> bool {
         self.built && self.epoch == epoch && self.doc_gen == doc_gen && self.doc_slot == doc_slot
     }
 
-    pub(crate) fn prepare_query(&mut self, dom: &SlabDom, doc_gen: Option<u32>) -> bool {
-        let (epoch, doc_slot) = (dom.mutation_epoch(), dom.document_slot());
+    pub(crate) fn prepare_query(&mut self, dom: &mut SlabDom, doc_gen: Option<u32>) -> bool {
+        let (epoch, doc_slot) = (dom.index_epoch(), dom.document_slot());
         if self.is_fresh(epoch, doc_gen, doc_slot) {
+            return true;
+        }
+        if self.built
+            && self.doc_gen == doc_gen
+            && self.doc_slot == doc_slot
+            && !dom.index_tracker.full_dirty
+        {
+            self.sync_incremental(dom);
             return true;
         }
         if self.last_query_epoch == epoch && self.doc_gen == doc_gen && self.doc_slot == doc_slot {
@@ -246,11 +248,7 @@ impl DomLookupIndex {
     }
 
     fn index_element(&mut self, idx: u32, tag: &str, slot: &NodeSlot) {
-        let lower: Cow<'_, str> = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(tag.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(tag)
-        };
+        let lower = lower_tag(tag);
         push_index_entry(&mut self.by_tag, lower.as_ref(), idx, false);
         if let Some(id) = slot.attr("id") {
             push_index_entry(&mut self.by_id, id, idx, false);
@@ -262,11 +260,14 @@ impl DomLookupIndex {
         }
     }
 
-    pub(crate) fn rebuild(&mut self, dom: &SlabDom, doc_gen: Option<u32>) {
-        self.epoch = dom.mutation_epoch();
+    pub(crate) fn rebuild(&mut self, dom: &mut SlabDom, doc_gen: Option<u32>) {
+        dom.index_tracker.full_dirty = false;
+        dom.index_tracker.events.clear();
+        self.epoch = dom.index_tracker.epoch;
         self.doc_gen = doc_gen;
         self.doc_slot = dom.document_slot();
         self.built = true;
+        self.rebuild_count = self.rebuild_count.saturating_add(1);
         self.by_id.values_mut().for_each(Vec::clear);
         self.by_tag.values_mut().for_each(Vec::clear);
         self.by_class.values_mut().for_each(Vec::clear);
@@ -628,12 +629,12 @@ mod tests {
     #[test]
     fn large_dom_rebuilds_index_on_first_query_and_extracts_rightmost_key() {
         let html = build_large_list_html(80);
-        let dom = parse_html_chunked(&html);
+        let mut dom = parse_html_chunked(&html);
         assert!(dom.len() >= LARGE_DOM_INDEX_THRESHOLD);
 
         let mut index = DomLookupIndex::default();
-        assert!(index.prepare_query(&dom, None));
-        assert!(index.is_fresh(dom.mutation_epoch(), None, dom.document_slot()));
+        assert!(index.prepare_query(&mut dom, None));
+        assert!(index.is_fresh(dom.index_epoch(), None, dom.document_slot()));
 
         let list = crate::css::parse_selector_list_strict("li:nth-child(2) .toggle").unwrap();
         let candidates = index.candidates_for_list(&list).unwrap();
@@ -713,5 +714,164 @@ mod tests {
             "#,
         );
         assert_eq!(out, "detached-child|1|1");
+    }
+
+    #[test]
+    fn text_and_non_index_attrs_do_not_rebuild_or_sync_dom_index() {
+        let html = build_large_list_html(80);
+        let mut dom = parse_html_chunked(&html);
+        let mut index = DomLookupIndex::default();
+        assert!(index.prepare_query(&mut dom, None));
+        assert_eq!(index.rebuild_count, 1);
+        assert_eq!(index.incremental_sync_count, 0);
+        let epoch_after_build = dom.index_epoch();
+        let mutation_after_build = dom.mutation_epoch();
+
+        // Find a connected element and a text node inside it.
+        let span_slot = index.first_simple(SimpleSelector::Id("s-1")).unwrap();
+        let text_slot = dom.get(span_slot).unwrap().children[0];
+
+        // Mutate text content and non-id/non-class attributes.
+        if let Some(t) = dom.get_mut(text_slot) {
+            t.kind = NodeKind::Text("updated text".to_owned());
+        }
+        for (name, val) in [
+            ("style", "color: red"),
+            ("data-testid", "row-1"),
+            ("aria-label", "first item"),
+            ("value", "abc"),
+        ] {
+            let old = dom
+                .get(span_slot)
+                .and_then(|n| n.attr(name))
+                .map(str::to_owned);
+            if let Some(n) = dom.get_mut(span_slot) {
+                n.set_attr(name, val.to_owned());
+            }
+            dom.note_index_attr_change(span_slot, name, old, Some(val.to_owned()));
+        }
+
+        assert!(dom.mutation_epoch() > mutation_after_build);
+        assert_eq!(dom.index_epoch(), epoch_after_build);
+        assert!(index.prepare_query(&mut dom, None));
+        assert_eq!(index.rebuild_count, 1);
+        assert_eq!(index.incremental_sync_count, 0);
+    }
+
+    #[test]
+    fn incremental_attr_and_tree_mutations_preserve_exact_document_order() {
+        let html = build_large_list_html(80);
+        let dom = parse_html_chunked(&html);
+        let state = Rc::new(RefCell::new(DomBridgeState::new(
+            dom,
+            JsLimits::default(),
+            Some("http://127.0.0.1:8080/".to_owned()),
+            crate::js::FetchCacheMap::default(),
+            HashMap::new(),
+            HashMap::new(),
+        )));
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default())).unwrap();
+        let _ = install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
+
+        let val = realm
+            .eval(
+                r#"
+                // Trigger initial index build.
+                var initialCount = document.getElementsByClassName("item").length;
+
+                // Attribute mutations: id & class updates + removeAttribute.
+                var s2 = document.getElementById("s-2");
+                s2.setAttribute("id", "s-2-renamed");
+                s2.setAttribute("class", "item label hot");
+                var s1 = document.getElementById("s-1");
+                s1.removeAttribute("class");
+                var foundOld = document.getElementById("s-2") === null;
+                var foundNew = document.getElementById("s-2-renamed").tagName === "SPAN";
+
+                // Tree mutations: appendChild, insertBefore (new node & reorder), removeChild.
+                var ul = document.querySelector(".todo-list");
+                var liFirst = document.getElementById("li-1");
+                var insertedBefore = document.createElement("li");
+                insertedBefore.setAttribute("id", "li-0");
+                insertedBefore.setAttribute("class", "row hot");
+                ul.insertBefore(insertedBefore, liFirst);
+
+                var appended = document.createElement("li");
+                appended.setAttribute("id", "li-end");
+                appended.setAttribute("class", "row hot");
+                ul.appendChild(appended);
+
+                // Reorder existing li-3 before li-0.
+                var li3 = document.getElementById("li-3");
+                li3.setAttribute("class", "row hot");
+                ul.insertBefore(li3, insertedBefore);
+
+                // Remove li-2 (which contains s-2-renamed).
+                var hotBeforeRemove = document.getElementsByClassName("hot").length;
+                var li2 = document.getElementById("li-2");
+                ul.removeChild(li2);
+
+                var hotOrder = Array.from(document.getElementsByClassName("hot"))
+                    .map(function(el) { return el.id; })
+                    .join(",");
+                var hotQsa = Array.from(document.querySelectorAll(".hot"))
+                    .map(function(el) { return el.id; })
+                    .join(",");
+                var liFirstThree = Array.from(document.getElementsByTagName("li"))
+                    .slice(0, 3)
+                    .map(function(el) { return el.id; })
+                    .join(",");
+                var hasS1InItems = Array.from(document.getElementsByClassName("item"))
+                    .some(function(el) { return el.id === "s-1"; });
+                var hasLi2 = document.getElementById("li-2") !== null;
+                var hasS2Renamed = document.getElementById("s-2-renamed") !== null;
+                [initialCount, foundOld, foundNew, hotBeforeRemove, hotOrder, hotQsa, liFirstThree, hasS1InItems, hasLi2, hasS2Renamed].join("|");
+                "#,
+            )
+            .unwrap();
+        let out = realm.format_value(val);
+        assert_eq!(
+            out,
+            "82|true|true|4|li-3,li-0,li-end|li-3,li-0,li-end|li-3,li-0,li-1|false|false|false"
+        );
+
+        let guard = state.borrow();
+        let index = guard.dom_indices.get(&None).unwrap();
+        assert_eq!(
+            index.rebuild_count, 1,
+            "incremental mutations must not trigger a full rebuild"
+        );
+        assert!(
+            index.incremental_sync_count >= 1,
+            "expected at least one incremental sync"
+        );
+    }
+
+    #[test]
+    fn bulk_mutations_fall_back_to_full_rebuild_cleanly() {
+        let html = build_large_list_html(80);
+        let mut dom = parse_html_chunked(&html);
+        let mut index = DomLookupIndex::default();
+        assert!(index.prepare_query(&mut dom, None));
+        assert_eq!(index.rebuild_count, 1);
+
+        let ul_slot = index
+            .first_simple(SimpleSelector::Class("todo-list"))
+            .unwrap();
+        // Exceed MAX_INDEX_EVENTS to trigger full-dirty fallback.
+        for i in 0..=crate::dom_ops::MAX_INDEX_EVENTS {
+            let li = dom.alloc_slot(
+                NodeKind::Element {
+                    tag: "li".to_owned(),
+                },
+                vec![("id".to_owned(), format!("bulk-{i}"))],
+            );
+            dom.append_child(ul_slot, li);
+        }
+
+        assert!(index.prepare_query(&mut dom, None));
+        assert_eq!(index.rebuild_count, 2);
+        let last_id = format!("bulk-{}", crate::dom_ops::MAX_INDEX_EVENTS);
+        assert!(index.first_simple(SimpleSelector::Id(&last_id)).is_some());
     }
 }

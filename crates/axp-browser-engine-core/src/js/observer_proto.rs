@@ -189,7 +189,11 @@ pub(crate) fn element_set_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
-            node.set_attr("id", value);
+            let old_val = node.attr("id").map(str::to_owned);
+            node.set_attr("id", value.clone());
+            state
+                .dom
+                .note_index_attr_change(handle.slot, "id", old_val, Some(value));
             state.dom_mutated = true;
             return Ok(Some(handle));
         }

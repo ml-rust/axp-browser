@@ -262,7 +262,7 @@ impl DomBridgeState {
         let doc_gen = doc_id.and_then(|id| self.child_frames.get(&id).map(|c| c.generation));
         let index = self.dom_indices.entry(doc_id).or_default();
         index
-            .prepare_query(&self.dom, doc_gen)
+            .prepare_query(&mut self.dom, doc_gen)
             .then(|| f(&self.dom, index))
     }
 

@@ -411,6 +411,9 @@ pub(crate) fn element_remove_attribute(
             && let Some(node) = state.dom.get_mut(handle.slot)
             && node.remove_attr(&name)
         {
+            state
+                .dom
+                .note_index_attr_change(handle.slot, &name, Some(prev.clone()), None);
             state.dom_mutated = true;
             return Ok(Some((name.into_owned(), prev)));
         }

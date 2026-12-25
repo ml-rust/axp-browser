@@ -25,6 +25,7 @@ mod dom_exception;
 mod dom_extras;
 mod dom_html_insert;
 mod dom_index;
+mod dom_index_sync;
 mod dom_ranges;
 mod ecmar_backend;
 mod ecmar_cache;

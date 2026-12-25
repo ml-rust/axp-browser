@@ -377,6 +377,9 @@ fn named_node_map_remove_named_item(
                 .cloned()
             && node.remove_attr(&orig_name)
         {
+            state
+                .dom
+                .note_index_attr_change(handle.slot, &orig_name, Some(prev.clone()), None);
             state.dom_mutated = true;
             return Ok(Some((orig_name, prev)));
         }

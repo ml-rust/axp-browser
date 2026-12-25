@@ -295,21 +295,28 @@ fn push_joined_token(out: &mut String, token: &str) {
 }
 
 fn check_and_set_token_attr(
-    node: &mut NodeSlot,
+    dom: &mut crate::dom::SlabDom,
+    slot: u32,
     attr: &str,
     joined: String,
     max_bytes: usize,
 ) -> Result<(), ClassListError> {
-    if joined.is_empty() {
-        let _ = node.remove_attr(attr);
-        return Ok(());
-    }
-    if joined.len() > max_bytes {
+    if !joined.is_empty() && joined.len() > max_bytes {
         return Err(ClassListError::Range(
             "token list attribute exceeded maximum length",
         ));
     }
-    node.set_attr(attr, joined);
+    let Some(node) = dom.get_mut(slot) else {
+        return Ok(());
+    };
+    let old_val = node.attr(attr).map(str::to_owned);
+    if joined.is_empty() {
+        let _ = node.remove_attr(attr);
+        dom.note_index_attr_change(slot, attr, old_val, None);
+    } else {
+        node.set_attr(attr, joined.clone());
+        dom.note_index_attr_change(slot, attr, old_val, Some(joined));
+    }
     Ok(())
 }
 
@@ -339,7 +346,11 @@ fn token_list_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
-            node.set_attr(attr, val);
+            let old_val = node.attr(attr).map(str::to_owned);
+            node.set_attr(attr, val.clone());
+            state
+                .dom
+                .note_index_attr_change(handle.slot, attr, old_val, Some(val));
             state.dom.bump_mutation_epoch();
             state.dom_mutated = true;
         }
@@ -406,8 +417,8 @@ fn class_list_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
                 "class attribute exceeded maximum length",
             ));
         }
-        if let Some(node) = state.dom.get_mut(handle.slot) {
-            check_and_set_token_attr(node, attr, out, max_bytes)?;
+        if state.dom.get(handle.slot).is_some() {
+            check_and_set_token_attr(&mut state.dom, handle.slot, attr, out, max_bytes)?;
             state.dom_mutated = true;
         }
         Ok(true)
@@ -451,8 +462,8 @@ fn class_list_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
                 push_joined_token(&mut out, existing);
             }
         }
-        if let Some(node) = state.dom.get_mut(handle.slot) {
-            check_and_set_token_attr(node, attr, out, max_bytes)?;
+        if state.dom.get(handle.slot).is_some() {
+            check_and_set_token_attr(&mut state.dom, handle.slot, attr, out, max_bytes)?;
             state.dom_mutated = true;
         }
         Ok(true)
@@ -514,8 +525,8 @@ fn class_list_toggle(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
                 "class attribute exceeded maximum length",
             ));
         }
-        if let Some(node) = state.dom.get_mut(handle.slot) {
-            check_and_set_token_attr(node, attr, out, max_bytes)?;
+        if state.dom.get(handle.slot).is_some() {
+            check_and_set_token_attr(&mut state.dom, handle.slot, attr, out, max_bytes)?;
             state.dom_mutated = true;
         }
         Ok((should_add, true))
@@ -579,8 +590,8 @@ fn class_list_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
                 "class attribute exceeded maximum length",
             ));
         }
-        if let Some(node) = state.dom.get_mut(handle.slot) {
-            check_and_set_token_attr(node, attr, out, max_bytes)?;
+        if state.dom.get(handle.slot).is_some() {
+            check_and_set_token_attr(&mut state.dom, handle.slot, attr, out, max_bytes)?;
             state.dom_mutated = true;
         }
         Ok((true, true))

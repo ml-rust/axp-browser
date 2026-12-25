@@ -346,6 +346,7 @@ pub(super) fn element_set_attribute(
             };
             let old_val = node.attr(&name).map(str::to_owned);
             node.set_attr(&name, value.clone());
+            dom.note_index_attr_change(handle.slot, &name, old_val.clone(), Some(value.clone()));
             *mutated = true;
             EcmaResult::Ok(Some((handle, old_val, value.clone())))
         })??;

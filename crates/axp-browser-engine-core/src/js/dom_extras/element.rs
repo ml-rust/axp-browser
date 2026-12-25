@@ -393,7 +393,11 @@ fn element_set_class_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
-            node.set_attr("class", value);
+            let old_val = node.attr("class").map(str::to_owned);
+            node.set_attr("class", value.clone());
+            state
+                .dom
+                .note_index_attr_change(handle.slot, "class", old_val, Some(value));
             state.dom_mutated = true;
         }
     })?;
@@ -417,7 +421,11 @@ fn element_set_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
             return None;
         }
         if let Some(node) = state.dom.get_mut(handle.slot) {
-            node.set_attr(&name, value.into_owned());
+            let new_val = value.into_owned();
+            node.set_attr(&name, new_val.clone());
+            state
+                .dom
+                .note_index_attr_change(handle.slot, &name, old.clone(), Some(new_val));
             state.dom_mutated = true;
             return Some(old);
         }
@@ -454,6 +462,9 @@ pub(crate) fn element_remove_attribute_node(
             && let Some(node) = state.dom.get_mut(handle.slot)
             && node.remove_attr(&name)
         {
+            state
+                .dom
+                .note_index_attr_change(handle.slot, &name, Some(prev.clone()), None);
             state.dom_mutated = true;
             return Ok(Some(prev));
         }

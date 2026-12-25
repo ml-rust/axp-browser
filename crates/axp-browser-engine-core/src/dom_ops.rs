@@ -8,6 +8,53 @@ use markup5ever::{LocalName, Namespace, QualName};
 use crate::dom::{DomHandle, NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom, SlabDomSink};
 use crate::dom_simple_fragment::{is_safe_fragment_context, try_parse_simple_html_fragment};
 
+/// Maximum queued incremental index events before falling back to a full rebuild.
+pub(crate) const MAX_INDEX_EVENTS: usize = 256;
+
+/// One incremental mutation affecting `DomLookupIndex`.
+#[derive(Debug, Clone)]
+pub(crate) enum DomIndexEvent {
+    /// Element subtree rooted at the given slot was inserted into the connected document.
+    SubtreeInserted(u32),
+    /// Connected element with its former `(tag, id, class)` was removed from the document.
+    ElementRemoved {
+        slot: u32,
+        tag: String,
+        id: Option<String>,
+        class: Option<String>,
+    },
+    /// Connected element changed its `id` attribute from `old` to `new`.
+    IdChanged {
+        slot: u32,
+        old: Option<String>,
+        new: Option<String>,
+    },
+    /// Connected element changed its `class` attribute from `old` to `new`.
+    ClassChanged {
+        slot: u32,
+        old: Option<String>,
+        new: Option<String>,
+    },
+}
+
+/// Per-`SlabDom` changelog tracking incremental updates for `DomLookupIndex`.
+#[derive(Debug, Clone)]
+pub(crate) struct DomIndexTracker {
+    pub(crate) epoch: u64,
+    pub(crate) events: Vec<DomIndexEvent>,
+    pub(crate) full_dirty: bool,
+}
+
+impl Default for DomIndexTracker {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            events: Vec::new(),
+            full_dirty: true,
+        }
+    }
+}
+
 impl SlabDom {
     /// Return `true` when `slot` is live and reachable from [`Self::document_slot`]
     /// through parent / shadow-host links.
@@ -44,6 +91,225 @@ impl SlabDom {
     #[must_use]
     pub fn style_epoch(&self) -> u64 {
         self.style_epoch
+    }
+
+    /// Add `(name, value)` attributes to `slot` when missing, tracking index changes.
+    pub(crate) fn add_attrs_if_missing_slot(&mut self, slot: u32, attrs: Vec<(String, String)>) {
+        for (name, value) in attrs {
+            let missing = self.get(slot).is_some_and(|s| s.attr(&name).is_none());
+            if missing && let Some(s) = self.get_mut(slot) {
+                s.set_attr(&name, value.clone());
+                self.note_index_attr_change(slot, &name, None, Some(value));
+            }
+        }
+    }
+
+    /// Return the monotonic DOM lookup index epoch incremented only when connected
+    /// element structure or `id`/`class` attributes change.
+    #[must_use]
+    pub fn index_epoch(&self) -> u64 {
+        self.index_tracker.epoch
+    }
+
+    /// Return `true` when `slot` is reachable from `document_slot()` via direct
+    /// parent links without crossing a closed shadow root.
+    pub(crate) fn is_index_connected(&self, slot: u32) -> bool {
+        let doc_slot = self.document_slot();
+        let mut cur = slot;
+        let max_hops = self.slot_capacity().max(1);
+        for _ in 0..max_hops {
+            if cur == doc_slot {
+                return true;
+            }
+            let Some(node) = self.get(cur) else {
+                return false;
+            };
+            if matches!(node.kind, NodeKind::ShadowRoot(ShadowMode::Closed))
+                || node.parent == NO_NODE
+            {
+                return false;
+            }
+            cur = node.parent;
+        }
+        false
+    }
+
+    /// Return `true` when `root` is an element or has any light-DOM element descendant
+    /// (stopping at closed shadow roots).
+    fn subtree_has_element(&self, root: u32) -> bool {
+        let Some(node) = self.get(root) else {
+            return false;
+        };
+        if matches!(node.kind, NodeKind::Element { .. }) {
+            return true;
+        }
+        if matches!(
+            node.kind,
+            NodeKind::Text(_)
+                | NodeKind::CDataSection(_)
+                | NodeKind::Comment(_)
+                | NodeKind::ProcessingInstruction { .. }
+                | NodeKind::ShadowRoot(ShadowMode::Closed)
+        ) || node.children.is_empty()
+        {
+            return false;
+        }
+        let mut stack: Vec<u32> = node.children.clone();
+        while let Some(idx) = stack.pop() {
+            let Some(n) = self.get(idx) else {
+                continue;
+            };
+            if matches!(n.kind, NodeKind::Element { .. }) {
+                return true;
+            }
+            if !matches!(n.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// Record insertion of `child` under `parent` for incremental `DomLookupIndex` updates.
+    pub(crate) fn note_subtree_inserted_for_index(&mut self, parent: u32, child: u32) {
+        if self.index_tracker.full_dirty {
+            return;
+        }
+        if !self.is_index_connected(parent) || !self.subtree_has_element(child) {
+            return;
+        }
+        self.index_tracker.epoch = self.index_tracker.epoch.wrapping_add(1);
+        if self.index_tracker.events.len() >= MAX_INDEX_EVENTS {
+            self.index_tracker.full_dirty = true;
+            self.index_tracker.events.clear();
+            return;
+        }
+        self.index_tracker
+            .events
+            .push(DomIndexEvent::SubtreeInserted(child));
+    }
+
+    /// Record removal of `child` (and its element descendants) from connected `parent`.
+    pub(crate) fn note_subtree_removed_for_index(&mut self, parent: u32, child: u32) {
+        if self.index_tracker.full_dirty || parent == NO_NODE {
+            return;
+        }
+        if !self.is_index_connected(parent) {
+            return;
+        }
+        let Some(root_node) = self.get(child) else {
+            return;
+        };
+        if matches!(
+            root_node.kind,
+            NodeKind::Text(_)
+                | NodeKind::CDataSection(_)
+                | NodeKind::Comment(_)
+                | NodeKind::ProcessingInstruction { .. }
+                | NodeKind::ShadowRoot(ShadowMode::Closed)
+        ) {
+            return;
+        }
+        let mut stack = vec![child];
+        let mut logged_any = false;
+        while let Some(idx) = stack.pop() {
+            let Some(slot) = self.get(idx) else {
+                continue;
+            };
+            if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+                continue;
+            }
+            let event = if let NodeKind::Element { tag } = &slot.kind {
+                Some(DomIndexEvent::ElementRemoved {
+                    slot: idx,
+                    tag: tag.clone(),
+                    id: slot.attr("id").map(str::to_owned),
+                    class: slot.attr("class").map(str::to_owned),
+                })
+            } else {
+                None
+            };
+            stack.extend(slot.children.iter().copied());
+            if let Some(ev) = event {
+                if self.index_tracker.events.len() >= MAX_INDEX_EVENTS {
+                    self.index_tracker.full_dirty = true;
+                    self.index_tracker.events.clear();
+                    self.index_tracker.epoch = self.index_tracker.epoch.wrapping_add(1);
+                    return;
+                }
+                self.index_tracker.events.push(ev);
+                logged_any = true;
+            }
+        }
+        if logged_any {
+            self.index_tracker.epoch = self.index_tracker.epoch.wrapping_add(1);
+        }
+    }
+
+    /// Record removal of all direct children of `parent` before `clear_children` detaches them.
+    pub(crate) fn note_children_cleared_for_index(&mut self, parent: u32) {
+        if self.index_tracker.full_dirty || !self.is_index_connected(parent) {
+            return;
+        }
+        let Some(children) = self.get(parent).map(|p| p.children.clone()) else {
+            return;
+        };
+        for child in children {
+            self.note_subtree_removed_for_index(parent, child);
+            if self.index_tracker.full_dirty {
+                break;
+            }
+        }
+    }
+
+    /// Record an attribute change on `slot` for incremental `DomLookupIndex` updates.
+    ///
+    /// Ignores attributes other than `id` and `class`, no-op writes, and detached or
+    /// non-element slots.
+    pub(crate) fn note_index_attr_change(
+        &mut self,
+        slot: u32,
+        name: &str,
+        old_val: Option<String>,
+        new_val: Option<String>,
+    ) {
+        if old_val == new_val {
+            return;
+        }
+        let is_id = name.eq_ignore_ascii_case("id");
+        let is_class = !is_id && name.eq_ignore_ascii_case("class");
+        if !is_id && !is_class {
+            return;
+        }
+        if self.index_tracker.full_dirty {
+            return;
+        }
+        if !self.is_index_connected(slot)
+            || !self
+                .get(slot)
+                .is_some_and(|n| matches!(n.kind, NodeKind::Element { .. }))
+        {
+            return;
+        }
+        self.index_tracker.epoch = self.index_tracker.epoch.wrapping_add(1);
+        if self.index_tracker.events.len() >= MAX_INDEX_EVENTS {
+            self.index_tracker.full_dirty = true;
+            self.index_tracker.events.clear();
+            return;
+        }
+        let event = if is_id {
+            DomIndexEvent::IdChanged {
+                slot,
+                old: old_val,
+                new: new_val,
+            }
+        } else {
+            DomIndexEvent::ClassChanged {
+                slot,
+                old: old_val,
+                new: new_val,
+            }
+        };
+        self.index_tracker.events.push(event);
     }
 
     /// Mark `slot_index` as needing an incremental style restyle.
@@ -172,6 +438,7 @@ impl SlabDom {
     }
 
     pub(crate) fn note_child_inserted_for_style(&mut self, parent: u32, child: u32) {
+        self.note_subtree_inserted_for_index(parent, child);
         if !self.style_slots.is_empty()
             && self
                 .get(parent)

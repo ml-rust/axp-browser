@@ -164,6 +164,7 @@ pub struct SlabDom {
     pub(crate) has_element_in_style: bool,
     pub(crate) style_dirty_roots: Vec<u32>,
     pub(crate) style_full_dirty: bool,
+    pub(crate) index_tracker: crate::dom_ops::DomIndexTracker,
 }
 
 impl Default for SlabDom {
@@ -189,6 +190,7 @@ impl SlabDom {
             has_element_in_style: false,
             style_dirty_roots: Vec::new(),
             style_full_dirty: true,
+            index_tracker: crate::dom_ops::DomIndexTracker::default(),
         };
         dom.document_slot = dom.alloc_slot(NodeKind::Document, Vec::new());
         dom
@@ -392,6 +394,7 @@ impl SlabDom {
         };
         if let Some(old_pos) = cpos {
             pos = if old_pos < pos { pos - 1 } else { pos };
+            self.note_subtree_removed_for_index(parent, child);
             self.unlink_siblings(cprev, cnext);
             if let Some(ps) = self.get_mut(parent)
                 && ps.children.get(old_pos) == Some(&child)
@@ -460,12 +463,14 @@ impl SlabDom {
             }
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             self.mark_style_dirty(parent);
+            self.note_subtree_removed_for_index(parent, child);
         }
         self.set_links(child, NO_NODE, NO_NODE, NO_NODE);
     }
 
     /// Detach all direct children of `parent` in one pass and return their slot indices.
     pub fn clear_children(&mut self, parent: u32) -> Vec<u32> {
+        self.note_children_cleared_for_index(parent);
         let Some(p) = self.slots.get_mut(parent as usize).and_then(Option::as_mut) else {
             return Vec::new();
         };
@@ -767,15 +772,9 @@ impl TreeSink for SlabDomSink<'_> {
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
-        let mut dom = self.dom.borrow_mut();
-        if let Some(slot) = dom.get_mut(target.slot) {
-            for attr in attrs {
-                let name = AsRef::<str>::as_ref(&attr.name.local).to_ascii_lowercase();
-                if slot.attr(&name).is_none() {
-                    slot.set_attr(&name, attr.value.to_string());
-                }
-            }
-        }
+        self.dom
+            .borrow_mut()
+            .add_attrs_if_missing_slot(target.slot, convert_attrs(attrs));
     }
 
     fn remove_from_parent(&self, target: &Self::Handle) {
