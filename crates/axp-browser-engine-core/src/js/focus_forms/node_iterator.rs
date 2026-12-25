@@ -482,7 +482,7 @@ mod tests {
                 Node.prototype.ELEMENT_NODE === 1 &&
                 Node.prototype.NOTATION_NODE === 12;
             var bad = 0;
-            var badNames = ["", "a b", "a<b", "a\0b", "1bad"];
+            var badNames = ["", "a b", "a>b", "a\0b", "1bad"];
             for (var i = 0; i < badNames.length; i++) {
                 try { document.createElement(badNames[i]); } catch (e) { if (e.code === 5 && e.name === "InvalidCharacterError") bad++; }
             }

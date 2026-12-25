@@ -695,7 +695,7 @@ mod tests {
                     <input id="em" type="email" value="bad"/>
                     <input id="num" type="number" min="5" max="10" value="2"/>
                 </form>
-                <div id="box" width="100" height="50"></div>
+                <div id="box" style="width: 100px; height: 50px;"></div>
             </body></html>"#,
             r#"
             var f = document.getElementById("f");
