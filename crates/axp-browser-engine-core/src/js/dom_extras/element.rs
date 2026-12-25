@@ -25,7 +25,7 @@ use crate::js::web_apis::arg_str_cow;
 use super::attributes::element_get_attributes;
 use super::node_ops::{
     el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
-    el_is_equal_node, el_is_same_node,
+    el_insert_adjacent_text, el_is_equal_node, el_is_same_node,
 };
 use super::style::element_get_style;
 use super::traversal::{
@@ -266,6 +266,12 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         proto,
         "insertAdjacentHTML",
         Box::new(el_insert_adjacent_html),
+    )?;
+    define_method(
+        vm,
+        proto,
+        "insertAdjacentText",
+        Box::new(el_insert_adjacent_text),
     )?;
     Ok(())
 }

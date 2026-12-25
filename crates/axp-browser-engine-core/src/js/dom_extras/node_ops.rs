@@ -8,6 +8,7 @@ use crate::js::dom_bridge::{build_document_object_for, check_string_limit, with_
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
     arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef, range_error,
+    throw_dom_exception, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
@@ -693,6 +694,62 @@ pub(super) fn el_insert_adjacent_html(
     Ok(js_undef())
 }
 
+pub(super) fn el_insert_adjacent_text(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    if args.len() < 2 {
+        return Err(type_error("insertAdjacentText requires 2 arguments"));
+    }
+    let position = arg_str(vm, args, 0).to_ascii_lowercase();
+    if !matches!(
+        position.as_str(),
+        "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+    ) {
+        return Err(throw_dom_exception(
+            vm,
+            "SyntaxError",
+            "invalid insertAdjacentText position",
+        ));
+    }
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let data = arg_str_cow(vm, args, 1);
+    check_string_limit(&data, max_bytes, "insertAdjacentText")?;
+    let outcome = with_doc_dom(vm, handle.doc_id, |st| {
+        let Some(node) = st.dom.get_checked(handle.slot, handle.generation) else {
+            return Ok(());
+        };
+        let parent_slot = node.parent;
+        let Some((target_parent, before)) =
+            adjacent_insert_target(&st.dom, handle.slot, parent_slot, position.as_str())
+        else {
+            return Ok(());
+        };
+        if st
+            .dom
+            .get(target_parent)
+            .is_some_and(|p| matches!(p.kind, NodeKind::Document))
+        {
+            return Err("cannot insert Text node as a child of Document");
+        }
+        let txt_slot = st
+            .dom
+            .alloc_slot(NodeKind::Text(data.into_owned()), Vec::new());
+        match before {
+            Some(anchor) => {
+                st.dom.insert_before(target_parent, txt_slot, anchor);
+            }
+            None => st.dom.append_child(target_parent, txt_slot),
+        }
+        st.dom_mutated = true;
+        Ok(())
+    })?;
+    outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?;
+    Ok(js_undef())
+}
+
 pub(crate) use super::node_editable::{
     element_get_content_editable, element_is_content_editable, element_set_content_editable,
     node_normalize,
@@ -851,6 +908,89 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "3|d1|i1|b1|true|d1,i1,b1|d1,i1,b1|0|0|1"
+        );
+    }
+
+    #[test]
+    fn element_insert_adjacent_text_positions_case_detached_and_errors() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="parent"><span id="target">mid</span></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var parent = document.getElementById("parent");
+                var target = document.getElementById("target");
+                target.insertAdjacentText("BEFOREBEGIN", "1");
+                target.insertAdjacentText("AfterBegin", "2");
+                target.insertAdjacentText("beforeEnd", "3");
+                target.insertAdjacentText("afterEnd", "4");
+
+                var order = [];
+                for (var i = 0; i < parent.childNodes.length; i++) {
+                    var n = parent.childNodes[i];
+                    order.push(n.nodeType + ":" + (n.nodeType === 3 ? n.nodeValue : n.textContent));
+                }
+
+                var detached = document.createElement("div");
+                var r1 = detached.insertAdjacentText("beforebegin", "x");
+                var r2 = detached.insertAdjacentText("afterend", "y");
+                var detachedOk = r1 === undefined && r2 === undefined && detached.parentNode === null && detached.childNodes.length === 0;
+
+                detached.insertAdjacentText("beforeend", undefined);
+                var undefOk = detached.textContent === "undefined";
+
+                var emptyHolder = document.createElement("div");
+                emptyHolder.insertAdjacentText("beforeend", "");
+                var emptyTextOk = emptyHolder.childNodes.length === 1 && emptyHolder.firstChild.nodeType === 3 && emptyHolder.firstChild.nodeValue === "";
+
+                var invalidName = "";
+                try {
+                    target.insertAdjacentText("invalid", "x");
+                } catch (e) {
+                    invalidName = e.name;
+                }
+
+                var hierarchyName = "";
+                try {
+                    document.documentElement.insertAdjacentText("beforebegin", "x");
+                } catch (e) {
+                    hierarchyName = e.name;
+                }
+
+                var arityOk = false;
+                try {
+                    target.insertAdjacentText("beforeend");
+                } catch (e) {
+                    arityOk = e.name === "TypeError";
+                }
+
+                document.getElementById("out").textContent = [
+                    order.join(","),
+                    detachedOk,
+                    undefOk,
+                    emptyTextOk,
+                    invalidName,
+                    hierarchyName,
+                    arityOk
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval insertAdjacentText");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "3:1,1:2mid3,3:4|true|true|true|SyntaxError|HierarchyRequestError|true"
         );
     }
 }
