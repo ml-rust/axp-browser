@@ -59,15 +59,13 @@ impl FrameJsRealm {
             );
         }
         let loader = Rc::new(loader);
-        let mut realm = match Realm::with_config(make_vm_config(limits, None)) {
+        let mut realm = match Realm::with_config(make_vm_config(limits)) {
             Ok(r) => r,
             Err(js_err) => {
                 restore_from_bridge(&shared, dom, storage);
                 return Err(CoreEngineError::Script(js_err.to_string()));
             }
         };
-        let wd = self.watchdog_deadline.clone();
-        realm.set_watchdog(Some(Box::new(move || wd.is_expired())));
         if !limits.allow_jit {
             realm.set_jit_enabled(false);
         }

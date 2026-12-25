@@ -180,7 +180,7 @@ fn build_module_realm(
         loader.set_fetcher(f);
     }
     let loader = Rc::new(loader);
-    let mut realm = Realm::with_config(make_vm_config(limits, None))
+    let mut realm = Realm::with_config(make_vm_config(limits))
         .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
     if !limits.allow_jit {
         realm.set_jit_enabled(false);
@@ -321,39 +321,40 @@ fn run_script_items_with_partial(
         .map(|_| ())
         .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
         .and_then(|()| {
-            let vm = realm.vm_mut();
-            execute_script_items(
-                scripts,
-                &loader,
-                base_url,
-                &shared,
-                vm,
-                &watchdog,
-                &mut scripts_executed,
-            )?;
-            if dispatch_dom_content_loaded {
+            crate::js::stop_timer::with_turn_stop(realm.vm_mut(), limits, |vm| {
+                execute_script_items(
+                    scripts,
+                    &loader,
+                    base_url,
+                    &shared,
+                    vm,
+                    &watchdog,
+                    &mut scripts_executed,
+                )?;
+                if dispatch_dom_content_loaded {
+                    watchdog.check()?;
+                    dispatch_lifecycle_event(vm, "DOMContentLoaded")
+                        .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                    drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
+                    watchdog.check()?;
+                    dispatch_document_load_event(vm)
+                        .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                    drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
+                }
                 watchdog.check()?;
-                dispatch_lifecycle_event(vm, "DOMContentLoaded")
-                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                drain_mutation_observers(vm, Some(&watchdog))?;
                 drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
                 watchdog.check()?;
-                dispatch_document_load_event(vm)
-                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                drain_animation_frames(vm, Some(&watchdog))?;
                 drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
-            }
-            watchdog.check()?;
-            drain_mutation_observers(vm, Some(&watchdog))?;
-            drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
-            watchdog.check()?;
-            drain_animation_frames(vm, Some(&watchdog))?;
-            drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
-            watchdog.check()?;
-            drain_timers(vm, max_timer_delay_ms, Some(&watchdog))?;
-            drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
-            watchdog.check()?;
-            drain_mutation_observers(vm, Some(&watchdog))?;
-            drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
-            Ok(())
+                watchdog.check()?;
+                drain_timers(vm, max_timer_delay_ms, Some(&watchdog))?;
+                drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
+                watchdog.check()?;
+                drain_mutation_observers(vm, Some(&watchdog))?;
+                drain_all_microtasks_watched(&shared, vm, Some(&watchdog))?;
+                Ok(())
+            })
         });
 
     let canvas_frames = crate::js::web_std::snapshot_canvas_frames(realm.vm_mut());

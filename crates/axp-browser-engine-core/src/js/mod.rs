@@ -72,6 +72,7 @@ pub(crate) mod remote_window;
 pub(crate) mod replay_env;
 mod runtime;
 mod shadow;
+mod stop_timer;
 mod streams;
 mod wasm;
 mod web_apis;

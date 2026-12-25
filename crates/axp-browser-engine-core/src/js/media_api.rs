@@ -915,7 +915,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         )));
-        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default())).unwrap();
         let _window = install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
         let video_slot = {
             let guard = state.borrow();

@@ -122,7 +122,7 @@ pub fn execute_isolated_content_scripts(
     let watchdog = WatchdogTimer::new(limits);
     watchdog.check()?;
 
-    let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog)))
+    let mut realm = Realm::with_config(make_vm_config(limits))
         .map_err(|err| CoreEngineError::Script(err.to_string()))?;
     if !limits.allow_jit {
         realm.set_jit_enabled(false);
@@ -155,24 +155,22 @@ pub fn execute_isolated_content_scripts(
             exec_err = Some(err);
             break;
         }
-        match realm.eval(script) {
-            Ok(_) => {
+        let step_res = crate::js::stop_timer::with_turn_stop(realm.vm_mut(), limits, |vm| {
+            vm.eval_source(script)
+                .map_err(|err| CoreEngineError::Script(err.to_string()))
+                .and_then(|_| drain_all_microtasks_watched(&shared, vm, Some(&watchdog)))
+        });
+        match step_res {
+            Ok(()) => {
                 scripts_executed = scripts_executed.saturating_add(1);
-                if let Err(err) =
-                    drain_all_microtasks_watched(&shared, realm.vm_mut(), Some(&watchdog))
-                {
-                    exec_err = Some(err);
-                    break;
-                }
             }
             Err(err) => {
-                exec_err = Some(CoreEngineError::Script(err.to_string()));
+                exec_err = Some(err);
                 break;
             }
         }
     }
 
-    realm.set_watchdog(None);
     let (dom_mutated, console_logs) = match shared.try_borrow_mut() {
         Ok(mut bridge) => {
             *dom = std::mem::take(&mut bridge.dom);

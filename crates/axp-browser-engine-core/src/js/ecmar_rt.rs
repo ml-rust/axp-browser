@@ -12,7 +12,7 @@ use ecmar::{
     VmConfig,
 };
 
-use crate::js::backend::{JsLimits, WatchdogTimer};
+use crate::js::backend::JsLimits;
 pub(crate) use crate::js::ecmar_cache::has_cached_wrapper;
 pub use crate::js::ecmar_cache::{
     EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, WrapperCacheKey, cache_wrapper, evict_wrappers,
@@ -387,11 +387,9 @@ fn vm_fuel_for_limits(limits: JsLimits) -> u64 {
     }
 }
 
-/// Construct an `ecmar` [`VmConfig`] from shared [`JsLimits`] and an optional [`WatchdogTimer`].
+/// Construct an `ecmar` [`VmConfig`] from shared [`JsLimits`].
 #[must_use]
-pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmConfig {
-    let watchdog_fn =
-        watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
+pub fn make_vm_config(limits: JsLimits) -> VmConfig {
     let is_page_vm = limits.max_loop_iterations > JsLimits::default().max_loop_iterations;
     let max_heap_bytes = if is_page_vm {
         1024 * 1024 * 1024
@@ -413,7 +411,6 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
         sync_tier2_budget_ns_per_sec: 0,
         max_jit_code_bytes,
         max_script_cache_bytes,
-        watchdog: watchdog_fn,
         ..VmConfig::default()
     }
 }
@@ -670,8 +667,7 @@ mod tests {
     #[test]
     fn page_vm_completes_heavy_loop_beyond_default_fuel() {
         let limits = JsLimits::benchmark();
-        let watchdog = WatchdogTimer::new(limits);
-        let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog))).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(limits)).unwrap();
         assert!(realm.fuel() > JsLimits::benchmark().max_loop_iterations);
         let result = realm
             .eval("let sum = 0; for (let i = 0; i < 200000; i++) { sum += 1; } sum;")
@@ -685,20 +681,20 @@ mod tests {
             hard_turn_ceiling_ms: 100,
             ..JsLimits::benchmark()
         };
-        let watchdog = WatchdogTimer::new(limits);
-        let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog))).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(limits)).unwrap();
         assert!(realm.fuel() > JsLimits::benchmark().max_loop_iterations);
         let start = std::time::Instant::now();
-        let err = realm
-            .eval("while (true) {}")
-            .expect_err("watchdog must abort infinite loop");
+        let err = crate::js::stop_timer::with_turn_stop(realm.vm_mut(), limits, |vm| {
+            vm.eval_source("while (true) {}")
+        })
+        .expect_err("stop signal must abort infinite loop");
         assert!(
             matches!(err, ecmar::EcmaError::Timeout),
             "expected Timeout, got {err:?}"
         );
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
-            "watchdog took too long: {:?}",
+            "stop signal took too long: {:?}",
             start.elapsed()
         );
     }

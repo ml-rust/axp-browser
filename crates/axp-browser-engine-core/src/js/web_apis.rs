@@ -751,7 +751,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         )));
-        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default())).unwrap();
         let _ = install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
         realm
             .eval(

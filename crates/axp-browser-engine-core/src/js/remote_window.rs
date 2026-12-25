@@ -703,7 +703,7 @@ mod tests {
     use std::rc::Rc;
 
     fn test_realm() -> (Realm, Rc<RefCell<DomBridgeState>>) {
-        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default())).unwrap();
         let state = Rc::new(RefCell::new(DomBridgeState::new(
             SlabDom::new(),
             JsLimits::default(),

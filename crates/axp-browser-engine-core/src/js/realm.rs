@@ -12,9 +12,8 @@ use super::realm_turn::{drain_queues, run_turn_no_timers, run_turn_with_watchdog
 use crate::dom::SlabDom;
 use crate::engine::EngineFrameTree;
 use crate::error::CoreEngineError;
-use crate::js::backend::{
-    FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogDeadline, WatchdogTimer,
-};
+use crate::js::backend::{FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer};
+use crate::js::stop_timer::with_turn_stop;
 use crate::js::dom_bridge::{DomBridgeState, FetchCacheMap, dispatch_lifecycle_event};
 use crate::js::element::ElementHandle;
 use crate::js::events::dispatch_event_with_key;
@@ -50,8 +49,6 @@ pub struct FrameJsRealm {
     pub(super) pending_idb_seed: Option<Vec<axp_browser_ipc::WireIdbDbSeed>>,
     /// Inbound WebSocket/realtime events queued to deliver on the next `tick_frame_with_raf`.
     pub(super) pending_realtime_events: Vec<crate::js::realtime::RealtimeEvent>,
-    /// Shared deadline polled by `ecmar`'s VM watchdog callback during active turns.
-    pub(super) watchdog_deadline: WatchdogDeadline,
 }
 
 impl fmt::Debug for FrameJsRealm {
@@ -93,7 +90,6 @@ impl FrameJsRealm {
             pushed_url: None,
             pending_idb_seed: None,
             pending_realtime_events: Vec::new(),
-            watchdog_deadline: WatchdogDeadline::new(),
         }
     }
 
@@ -152,7 +148,6 @@ impl FrameJsRealm {
         self.pending_frame_tree = None;
         self.origin_url = None;
         self.pushed_url = None;
-        self.watchdog_deadline.disarm();
         self.document_epoch = new_epoch;
     }
 
@@ -210,8 +205,6 @@ impl FrameJsRealm {
         if let Err(err) = watchdog.check() {
             return (JsRunOutcome::default(), Some(err));
         }
-        let wd = self.watchdog_deadline.clone();
-        let _wd_guard = wd.arm_guard(limits);
 
         let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
@@ -243,31 +236,32 @@ impl FrameJsRealm {
                 self.raf_mode
             };
         let mut scripts_executed = 0usize;
-        let vm = realm.vm_mut();
-        let turn_res = execute_script_items(
-            &items,
-            loader,
-            base_url,
-            shared,
-            vm,
-            &watchdog,
-            &mut scripts_executed,
-        )
-        .and_then(|()| {
-            watchdog.check()?;
-            dispatch_lifecycle_event(vm, "DOMContentLoaded")
-                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
-            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
-            watchdog.check()?;
-            dispatch_document_load_event(vm)
-                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
-            drain_queues(
+        let turn_res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            execute_script_items(
+                &items,
+                loader,
+                base_url,
                 shared,
                 vm,
-                effective_raf_mode,
-                max_timer_delay_ms,
                 &watchdog,
+                &mut scripts_executed,
             )
+            .and_then(|()| {
+                watchdog.check()?;
+                dispatch_lifecycle_event(vm, "DOMContentLoaded")
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+                watchdog.check()?;
+                dispatch_document_load_event(vm)
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                drain_queues(
+                    shared,
+                    vm,
+                    effective_raf_mode,
+                    max_timer_delay_ms,
+                    &watchdog,
+                )
+            })
         });
 
         match self.take_turn_outcome(dom, &mut storage, scripts_executed, false) {
@@ -290,8 +284,6 @@ impl FrameJsRealm {
         }
         let watchdog = WatchdogTimer::new(limits);
         watchdog.check()?;
-        let wd = self.watchdog_deadline.clone();
-        let _wd_guard = wd.arm_guard(limits);
         self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
 
         let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
@@ -307,10 +299,11 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
-        let vm = realm.vm_mut();
-        let turn_res = dispatch_document_load_event(vm)
-            .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
-            .and_then(|()| drain_queues(shared, vm, effective_raf_mode, None, &watchdog));
+        let turn_res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            dispatch_document_load_event(vm)
+                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
+                .and_then(|()| drain_queues(shared, vm, effective_raf_mode, None, &watchdog))
+        });
         let outcome = self.take_turn_outcome(dom, &mut storage, 0, false)?;
         turn_res?;
         Ok(outcome)
@@ -337,8 +330,6 @@ impl FrameJsRealm {
         }
         let watchdog = WatchdogTimer::new(limits);
         watchdog.check()?;
-        let wd = self.watchdog_deadline.clone();
-        let _wd_guard = wd.arm_guard(limits);
 
         self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
 
@@ -360,13 +351,14 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
-        let vm = realm.vm_mut();
-        let turn_res = dispatch_event_with_key(handle, event_type, bubbles, cancelable, key, vm)
-            .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
-            .and_then(|prevented| {
-                drain_queues(shared, vm, effective_raf_mode, Some(0), &watchdog)?;
-                Ok(prevented)
-            });
+        let turn_res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            dispatch_event_with_key(handle, event_type, bubbles, cancelable, key, vm)
+                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
+                .and_then(|prevented| {
+                    drain_queues(shared, vm, effective_raf_mode, Some(0), &watchdog)?;
+                    Ok(prevented)
+                })
+        });
 
         let default_prevented = turn_res.as_ref().copied().unwrap_or(false);
         let outcome = self.take_turn_outcome(dom, &mut storage, 0, default_prevented)?;
@@ -445,8 +437,6 @@ impl FrameJsRealm {
         if let Err(err) = watchdog.check() {
             return (JsRunOutcome::default(), Err(err));
         }
-        let wd = self.watchdog_deadline.clone();
-        let _wd_guard = wd.arm_guard(limits);
 
         let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
@@ -479,17 +469,13 @@ impl FrameJsRealm {
                 current_script.map(|(slot, generation)| (None, slot, generation));
             prev
         });
-        let turn_res = if drain_timers_and_raf {
-            run_turn_with_watchdog(
-                shared,
-                realm.vm_mut(),
-                script,
-                effective_raf_mode,
-                &watchdog,
-            )
-        } else {
-            run_turn_no_timers(shared, realm.vm_mut(), script, &watchdog)
-        };
+        let turn_res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            if drain_timers_and_raf {
+                run_turn_with_watchdog(shared, vm, script, effective_raf_mode, &watchdog)
+            } else {
+                run_turn_no_timers(shared, vm, script, &watchdog)
+            }
+        });
         if let Ok(mut guard) = shared.try_borrow_mut() {
             guard.current_script = prev_script;
         }

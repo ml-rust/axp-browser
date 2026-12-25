@@ -146,7 +146,7 @@ pub(super) fn build_worker_realm(
     scripts: Rc<HashMap<String, String>>,
     outbox: Rc<RefCell<WorkerOutbox>>,
 ) -> EcmaResult<Realm> {
-    let mut realm = Realm::with_config(make_vm_config(limits, None))?;
+    let mut realm = Realm::with_config(make_vm_config(limits))?;
     if !limits.allow_jit {
         realm.set_jit_enabled(false);
     }

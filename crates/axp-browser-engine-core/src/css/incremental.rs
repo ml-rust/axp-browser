@@ -289,6 +289,55 @@ fn resolve_ancestor_context(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_slot_style_for_walk(
+    dom: &SlabDom,
+    slot_idx: u32,
+    slot: &crate::dom::NodeSlot,
+    parent_style: &ComputedStyle,
+    parent_props: Option<&Arc<HashMap<String, String>>>,
+    cctx: &CascadeContext<'_>,
+    containers: &[ContainerSize],
+    scratch: &mut CascadeScratch,
+    cosmetic_parsed: &[SelectorList],
+    out: &mut StyleMap,
+) -> Option<(ComputedStyle, Option<Arc<HashMap<String, String>>>)> {
+    let (mut style, own_props) = match &slot.kind {
+        NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
+        NodeKind::Comment(_) => return None,
+        NodeKind::Text(_) => {
+            let new_st = text_child_style(parent_style);
+            if out
+                .get(&slot_idx)
+                .is_none_or(|old| !style_eq_bits(old, &new_st))
+            {
+                out.insert(slot_idx, new_st);
+            }
+            return None;
+        }
+        NodeKind::Element { tag } => resolve_element_style(
+            dom,
+            slot,
+            tag,
+            parent_style,
+            parent_props,
+            cctx,
+            containers,
+            scratch,
+        ),
+    };
+
+    if matches!(slot.kind, NodeKind::Element { .. })
+        && !cosmetic_parsed.is_empty()
+        && cosmetic_parsed
+            .iter()
+            .any(|list| selector_list_matches(dom, slot_idx, list))
+    {
+        style.display = Display::None;
+    }
+    Some((style, own_props))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_subtree_incremental(
     dom: &SlabDom,
     slot_idx: u32,
@@ -311,39 +360,20 @@ fn walk_subtree_incremental(
         return;
     };
 
-    let (mut style, own_props) = match &slot.kind {
-        NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
-        NodeKind::Comment(_) => return,
-        NodeKind::Text(_) => {
-            let new_st = text_child_style(parent_style);
-            if out
-                .get(&slot_idx)
-                .is_none_or(|old| !style_eq_bits(old, &new_st))
-            {
-                out.insert(slot_idx, new_st);
-            }
-            return;
-        }
-        NodeKind::Element { tag } => resolve_element_style(
-            dom,
-            slot,
-            tag,
-            parent_style,
-            parent_props,
-            cctx,
-            containers,
-            scratch,
-        ),
+    let Some((style, own_props)) = resolve_slot_style_for_walk(
+        dom,
+        slot_idx,
+        slot,
+        parent_style,
+        parent_props,
+        cctx,
+        containers,
+        scratch,
+        cosmetic_parsed,
+        out,
+    ) else {
+        return;
     };
-
-    if matches!(slot.kind, NodeKind::Element { .. })
-        && !cosmetic_parsed.is_empty()
-        && cosmetic_parsed
-            .iter()
-            .any(|list| selector_list_matches(dom, slot_idx, list))
-    {
-        style.display = Display::None;
-    }
 
     let style_unchanged = out
         .get(&slot_idx)

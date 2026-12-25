@@ -475,108 +475,108 @@ mod tests {
         assert!(!text.contains("Invisible"));
     }
 
+    // Expected values captured directly from headless Google Chrome via Playwright.
+    const CHROME_INNER_TEXT_CASES: &[(&str, &str, &str)] = &[
+        (
+            "adjacent_links",
+            r##"<div><a href="#">Afrikaans</a><a href="#">Alemannisch</a><a href="#">Aragonés</a></div>"##,
+            "AfrikaansAlemannischAragonés",
+        ),
+        (
+            "adjacent_spans",
+            "<div><span>Animals</span><span>Fossils</span><span>Landscapes</span></div>",
+            "AnimalsFossilsLandscapes",
+        ),
+        (
+            "links_with_ws",
+            "<div><a href=\"#\">Afrikaans</a>\n  <a href=\"#\">Alemannisch</a> <a href=\"#\">Aragonés</a></div>",
+            "Afrikaans Alemannisch Aragonés",
+        ),
+        (
+            "flex_adjacent_links",
+            "<style>.f{display:flex}</style><nav class=\"f\"><a href=\"#\">Home</a><a href=\"#\">Docs</a><a href=\"#\">Examples</a></nav>",
+            "Home\nDocs\nExamples",
+        ),
+        (
+            "grid_adjacent_spans",
+            "<style>.g{display:grid}</style><div class=\"g\"><a href=\"#\">One</a><a href=\"#\">Two</a><a href=\"#\">Three</a></div>",
+            "One\nTwo\nThree",
+        ),
+        (
+            "hlist_inline_li",
+            "<style>.hlist li{display:inline}</style><div class=\"hlist\"><ul><li><a>Animals</a></li>\n<li><a>Fossils</a></li>\n<li><a>Landscapes</a></li></ul></div>",
+            "Animals Fossils Landscapes",
+        ),
+        (
+            "hlist_no_ws",
+            "<style>.hlist li{display:inline}</style><div class=\"hlist\"><ul><li><a>Animals</a></li><li><a>Fossils</a></li><li><a>Landscapes</a></li></ul></div>",
+            "AnimalsFossilsLandscapes",
+        ),
+        (
+            "paragraphs",
+            "<p>First paragraph</p><p>Second paragraph</p>",
+            "First paragraph\n\nSecond paragraph",
+        ),
+        (
+            "heading_then_para",
+            "<h1>Title</h1><p>one<br>two</p>",
+            "Title\n\none\ntwo",
+        ),
+        (
+            "para_then_div",
+            "<p>Para</p><div>Div</div>",
+            "Para\n\nDiv",
+        ),
+        (
+            "div_then_para",
+            "<div>Div</div><p>Para</p>",
+            "Div\n\nPara",
+        ),
+        (
+            "br_single_and_double",
+            "<div>a<br>b<br><br>c</div>",
+            "a\nb\n\nc",
+        ),
+        (
+            "table_cells",
+            "<table><tr><th>H1</th><th>H2</th></tr><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>",
+            "H1\tH2\nA\tB\nC\tD",
+        ),
+        (
+            "hidden_and_display_none",
+            "<style>.gone{display:none}.invis{visibility:hidden}.vis{visibility:visible}</style><div class=\"gone\">Removed</div><div class=\"invis\">Invisible<span class=\"vis\">Shown</span></div><div hidden>HiddenAttr</div><p>Visible <span hidden>nope</span> text</p>",
+            "Shown\n\nVisible text",
+        ),
+        (
+            "nested_inline",
+            "<div><span><b>a</b><i>b</i></span><em>c</em><strong>d</strong><code>e</code></div>",
+            "abcde",
+        ),
+        (
+            "pre_and_collapse",
+            "<div>  hello    world  </div><pre>a  b\nc</pre>",
+            "hello world\na  b\nc",
+        ),
+        (
+            "trailing_ws_before_block",
+            "<div>hello   </div><div>world</div>",
+            "hello\nworld",
+        ),
+        (
+            "ws_around_inline",
+            "<div>  <span>a</span>  <span>b</span>  </div>",
+            "a b",
+        ),
+        (
+            "flex_wrap_ul",
+            "<style>ul{display:flex}li{display:inline}</style><ul><li><a>Animals</a></li>\n<li><a>Fossils</a></li>\n<li><a>Landscapes</a></li></ul>",
+            "Animals\nFossils\nLandscapes",
+        ),
+    ];
+
     #[test]
     fn matches_chrome_inner_text_cases() {
-        // Expected values captured directly from headless Google Chrome via Playwright.
-        let cases: &[(&str, &str, &str)] = &[
-            (
-                "adjacent_links",
-                r##"<div><a href="#">Afrikaans</a><a href="#">Alemannisch</a><a href="#">Aragonés</a></div>"##,
-                "AfrikaansAlemannischAragonés",
-            ),
-            (
-                "adjacent_spans",
-                "<div><span>Animals</span><span>Fossils</span><span>Landscapes</span></div>",
-                "AnimalsFossilsLandscapes",
-            ),
-            (
-                "links_with_ws",
-                "<div><a href=\"#\">Afrikaans</a>\n  <a href=\"#\">Alemannisch</a> <a href=\"#\">Aragonés</a></div>",
-                "Afrikaans Alemannisch Aragonés",
-            ),
-            (
-                "flex_adjacent_links",
-                "<style>.f{display:flex}</style><nav class=\"f\"><a href=\"#\">Home</a><a href=\"#\">Docs</a><a href=\"#\">Examples</a></nav>",
-                "Home\nDocs\nExamples",
-            ),
-            (
-                "grid_adjacent_spans",
-                "<style>.g{display:grid}</style><div class=\"g\"><a href=\"#\">One</a><a href=\"#\">Two</a><a href=\"#\">Three</a></div>",
-                "One\nTwo\nThree",
-            ),
-            (
-                "hlist_inline_li",
-                "<style>.hlist li{display:inline}</style><div class=\"hlist\"><ul><li><a>Animals</a></li>\n<li><a>Fossils</a></li>\n<li><a>Landscapes</a></li></ul></div>",
-                "Animals Fossils Landscapes",
-            ),
-            (
-                "hlist_no_ws",
-                "<style>.hlist li{display:inline}</style><div class=\"hlist\"><ul><li><a>Animals</a></li><li><a>Fossils</a></li><li><a>Landscapes</a></li></ul></div>",
-                "AnimalsFossilsLandscapes",
-            ),
-            (
-                "paragraphs",
-                "<p>First paragraph</p><p>Second paragraph</p>",
-                "First paragraph\n\nSecond paragraph",
-            ),
-            (
-                "heading_then_para",
-                "<h1>Title</h1><p>one<br>two</p>",
-                "Title\n\none\ntwo",
-            ),
-            (
-                "para_then_div",
-                "<p>Para</p><div>Div</div>",
-                "Para\n\nDiv",
-            ),
-            (
-                "div_then_para",
-                "<div>Div</div><p>Para</p>",
-                "Div\n\nPara",
-            ),
-            (
-                "br_single_and_double",
-                "<div>a<br>b<br><br>c</div>",
-                "a\nb\n\nc",
-            ),
-            (
-                "table_cells",
-                "<table><tr><th>H1</th><th>H2</th></tr><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>",
-                "H1\tH2\nA\tB\nC\tD",
-            ),
-            (
-                "hidden_and_display_none",
-                "<style>.gone{display:none}.invis{visibility:hidden}.vis{visibility:visible}</style><div class=\"gone\">Removed</div><div class=\"invis\">Invisible<span class=\"vis\">Shown</span></div><div hidden>HiddenAttr</div><p>Visible <span hidden>nope</span> text</p>",
-                "Shown\n\nVisible text",
-            ),
-            (
-                "nested_inline",
-                "<div><span><b>a</b><i>b</i></span><em>c</em><strong>d</strong><code>e</code></div>",
-                "abcde",
-            ),
-            (
-                "pre_and_collapse",
-                "<div>  hello    world  </div><pre>a  b\nc</pre>",
-                "hello world\na  b\nc",
-            ),
-            (
-                "trailing_ws_before_block",
-                "<div>hello   </div><div>world</div>",
-                "hello\nworld",
-            ),
-            (
-                "ws_around_inline",
-                "<div>  <span>a</span>  <span>b</span>  </div>",
-                "a b",
-            ),
-            (
-                "flex_wrap_ul",
-                "<style>ul{display:flex}li{display:inline}</style><ul><li><a>Animals</a></li>\n<li><a>Fossils</a></li>\n<li><a>Landscapes</a></li></ul>",
-                "Animals\nFossils\nLandscapes",
-            ),
-        ];
-
-        for &(name, snippet, expected) in cases {
+        for &(name, snippet, expected) in CHROME_INNER_TEXT_CASES {
             let html = format!("<!doctype html><html><body>{snippet}</body></html>");
             let (dom, body) = parse_body(&html);
             let styles = compute_styles(&dom);
