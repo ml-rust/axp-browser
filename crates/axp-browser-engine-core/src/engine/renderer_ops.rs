@@ -113,12 +113,24 @@ impl CoreRenderer {
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         let doc_font_style = primary_document_font_style(&frame.dom);
+        let resolve_font = |fam: Option<&str>, weight: u16, italic: bool| {
+            let effective_fam = fam.or(doc_font_style.family.as_deref());
+            if let Some(family_list) = effective_fam {
+                for raw in family_list.split(',') {
+                    let cand = raw.trim().trim_matches(['"', '\'']).trim();
+                    if cand.is_empty() {
+                        continue;
+                    }
+                    if let Some(bytes) = frame.font_faces.resolve_style_bytes(cand, weight, italic)
+                    {
+                        return Some(bytes);
+                    }
+                }
+            }
+            self.active_font_for_style(effective_fam, weight, italic)
+        };
         let paint_ctx = PaintContext {
-            font_bytes: self.active_font_for_style(
-                doc_font_style.family.as_deref(),
-                doc_font_style.weight,
-                doc_font_style.italic,
-            ),
+            font_bytes: resolve_font(None, doc_font_style.weight, doc_font_style.italic),
             images: Some(&self.image_cache),
             video_frames: Some(&frame.video_frames),
             canvas_frames: Some(&frame.canvas_frames),
@@ -128,9 +140,7 @@ impl CoreRenderer {
             max_width,
             max_height,
             &paint_ctx,
-            |fam, weight, italic| {
-                self.active_font_for_style(fam.or(doc_font_style.family.as_deref()), weight, italic)
-            },
+            resolve_font,
         )
     }
 

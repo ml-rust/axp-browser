@@ -15,7 +15,9 @@ mod traversal;
 mod window;
 
 pub(crate) use computed_style::invalidate_computed_style_cache;
-pub(crate) use element::{attach_extra_element_apis, element_append, element_remove_child};
+pub(crate) use element::{
+    attach_extra_element_apis, attach_extra_node_apis, element_append, element_remove_child,
+};
 pub(crate) use inline_script::{
     evict_doc_inline_scripts, maybe_exec_inline_script, notify_slotchange,
 };

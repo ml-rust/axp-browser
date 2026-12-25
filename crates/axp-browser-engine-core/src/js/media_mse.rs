@@ -14,108 +14,25 @@ use crate::js::ecmar_rt::{
     dom_exception, get_prop, get_this_data, get_vm_data_mut, install_host_data_object, js_bool,
     js_num, js_str, js_undef, set_prop, type_error,
 };
+use crate::js::element::ElementHandle;
+use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::media_api::{MediaStore, can_play_mime};
+use crate::js::media_probe::{MediaMetadata, probe_media_metadata};
+use crate::js::media_ranges::{BYTES_PER_SECOND_ESTIMATE, build_time_ranges_object};
 
 /// Aggregate byte quota for all `SourceBuffer` appends within one `MediaSource` (`16 MiB`).
 const MAX_MSE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MSE_PENDING_CHUNKS: usize = 256;
-const MAX_BUFFERED_RANGES: usize = 64;
-const INITIAL_RANGE_BYTES: u64 = 65_536;
 const MAX_SOURCE_BUFFERS: usize = 16;
 const MAX_SB_LISTENERS: usize = 32;
 const MAX_SB_EVENT_TYPE_BYTES: usize = 64;
 const MAX_SB_EVENT_DEPTH: u32 = 8;
 const MAX_OBJECT_URLS: usize = 2_048;
-const BYTES_PER_SECOND_ESTIMATE: f64 = 65_536.0;
+const HAVE_METADATA: u32 = 1;
 const HAVE_CURRENT_DATA: u32 = 2;
+const HAVE_FUTURE_DATA: u32 = 3;
 const HAVE_ENOUGH_DATA: u32 = 4;
-
-/// Return `true` if `url` uses `http://` or `https://` (never `blob:` or `data:`).
-#[must_use]
-pub(crate) fn is_http_media_url(url: &str) -> bool {
-    (url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://"))
-        || (url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://"))
-}
-
-/// Estimate an HTTP `206` byte range `(start, end)` for seeking to `target_secs`.
-#[must_use]
-pub(crate) fn estimate_seek_range(
-    total_bytes: Option<u64>,
-    duration: f64,
-    target_secs: f64,
-) -> (u64, u64) {
-    let raw_start = if let Some(total) = total_bytes
-        && total > 0
-        && duration.is_finite()
-        && duration > 0.0
-    {
-        let ratio = (target_secs / duration).clamp(0.0, 1.0);
-        (ratio * total as f64).floor() as u64
-    } else {
-        (target_secs.max(0.0) * BYTES_PER_SECOND_ESTIMATE).round() as u64
-    };
-    let start = match total_bytes {
-        Some(total) if total > 0 => raw_start.min(total - 1),
-        _ => raw_start,
-    };
-    let end = start.saturating_add(INITIAL_RANGE_BYTES - 1);
-    let clamped_end = match total_bytes {
-        Some(total) if total > 0 => end.min(total - 1),
-        _ => end,
-    };
-    (start, clamped_end)
-}
-
-/// Merge a half-open byte interval `[start, end)` into a sorted, bounded range list.
-pub(crate) fn merge_byte_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
-    if end <= start {
-        return;
-    }
-    ranges.push((start, end));
-    ranges.sort_by_key(|r| (r.0, r.1));
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (s, e) in ranges.drain(..) {
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-    if merged.len() > MAX_BUFFERED_RANGES {
-        merged.truncate(MAX_BUFFERED_RANGES);
-    }
-    *ranges = merged;
-}
-
-/// Convert half-open byte intervals into estimated time intervals in seconds.
-#[must_use]
-pub(crate) fn byte_ranges_to_time_ranges(
-    byte_ranges: &[(u64, u64)],
-    total_bytes: Option<u64>,
-    duration: f64,
-) -> Vec<(f64, f64)> {
-    byte_ranges
-        .iter()
-        .map(|&(s, e)| {
-            if let Some(total) = total_bytes
-                && total > 0
-                && duration.is_finite()
-                && duration > 0.0
-            {
-                let start_s = (s as f64 / total as f64) * duration;
-                let end_s = (e as f64 / total as f64) * duration;
-                (start_s, end_s.max(start_s))
-            } else {
-                let start_s = s as f64 / BYTES_PER_SECOND_ESTIMATE;
-                let end_s = e as f64 / BYTES_PER_SECOND_ESTIMATE;
-                (start_s, end_s.max(start_s))
-            }
-        })
-        .collect()
-}
 
 /// Raw chunk appended to an MSE `SourceBuffer`, queued for demux/decode pumping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +67,8 @@ pub(crate) struct SourceBufferState {
 pub(crate) struct MediaSourceState {
     pub(crate) ready_state: &'static str,
     pub(crate) duration: f64,
+    pub(crate) video_width: Option<u32>,
+    pub(crate) video_height: Option<u32>,
     pub(crate) source_buffers: Vec<Rc<RefCell<SourceBufferState>>>,
 }
 
@@ -158,6 +77,8 @@ impl Default for MediaSourceState {
         Self {
             ready_state: "open",
             duration: f64::NAN,
+            video_width: None,
+            video_height: None,
             source_buffers: Vec::new(),
         }
     }
@@ -227,21 +148,6 @@ impl HostData for SourceBufferHandle {
     }
 }
 
-#[derive(Clone)]
-struct TimeRangesData {
-    ranges: Vec<(f64, f64)>,
-}
-
-impl HostData for TimeRangesData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
 /// Register the global `MediaSource` constructor and `MediaSource.isTypeSupported`.
 pub(crate) fn install_media_source_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor_handle, _proto) = vm.create_constructor(Box::new(ms_ctor))?;
@@ -300,45 +206,6 @@ pub(crate) fn url_revoke_object_url(
         store.object_urls.remove(&url);
     }
     Ok(js_undef())
-}
-
-/// Build a JS `TimeRanges` object exposing `length`, `start(index)`, and `end(index)`.
-pub(crate) fn build_time_ranges_object(ranges: Vec<(f64, f64)>, vm: &mut Vm) -> EcmaResult<Handle> {
-    let obj = install_host_data_object(vm, vm.object_proto(), TimeRangesData { ranges })?;
-    define_accessor(vm, obj, "length", Some(Box::new(tr_get_length)), None)?;
-    define_method(vm, obj, "start", Box::new(tr_start))?;
-    define_method(vm, obj, "end", Box::new(tr_end))?;
-    Ok(obj)
-}
-
-fn tr_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let data = get_this_data::<TimeRangesData>(vm, this)
-        .ok_or_else(|| type_error("invalid TimeRanges receiver"))?;
-    Ok(js_num(data.ranges.len() as f64))
-}
-
-fn tr_bound(vm: &mut Vm, this: JsValue, args: &[JsValue], end: bool) -> EcmaResult<JsValue> {
-    let idx = arg_f64(vm, args, 0).unwrap_or(0.0).max(0.0) as usize;
-    let range = get_this_data::<TimeRangesData>(vm, this)
-        .ok_or_else(|| type_error("invalid TimeRanges receiver"))?
-        .ranges
-        .get(idx)
-        .copied();
-    let Some((s, e)) = range else {
-        return Err(dom_exception(
-            "IndexSizeError",
-            "TimeRanges index out of bounds",
-        ));
-    };
-    Ok(js_num(if end { e } else { s }))
-}
-
-fn tr_start(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    tr_bound(vm, this, args, false)
-}
-
-fn tr_end(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    tr_bound(vm, this, args, true)
 }
 
 fn ms_is_type_supported(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -589,41 +456,88 @@ fn sb_fire_event(
     Ok(())
 }
 
-fn sync_attached_elements_ready_state(parent_rc: &Rc<RefCell<MediaSourceState>>, vm: &mut Vm) {
-    let (max_end, ended) = match parent_rc.try_borrow() {
-        Ok(ms) => {
-            let end = ms
-                .combined_buffered()
-                .into_iter()
-                .map(|(_, e)| e)
-                .fold(0.0_f64, f64::max);
-            (end, ms.ready_state == "ended")
-        }
-        Err(_) => return,
+fn sync_attached_elements_ready_state(
+    parent_rc: &Rc<RefCell<MediaSourceState>>,
+    probed: Option<&MediaMetadata>,
+    vm: &mut Vm,
+) {
+    let Ok(ms) = parent_rc.try_borrow() else {
+        return;
     };
-    if max_end <= 0.0 {
+    let max_end = ms
+        .combined_buffered()
+        .into_iter()
+        .map(|(_, e)| e)
+        .fold(0.0_f64, f64::max);
+    let (ended, ms_dur, ms_w, ms_h) = (
+        ms.ready_state == "ended",
+        ms.duration,
+        ms.video_width,
+        ms.video_height,
+    );
+    drop(ms);
+    let has_meta = probed.is_some() || ms_dur.is_finite();
+    if max_end <= 0.0 && !has_meta {
         return;
     }
-    let next_state = if max_end >= 1.0 || ended {
+    let next_state = if max_end >= 1.0 || ended || (probed.is_some() && max_end > 0.0) {
         HAVE_ENOUGH_DATA
-    } else {
+    } else if max_end > 0.0 {
         HAVE_CURRENT_DATA
+    } else {
+        HAVE_METADATA
     };
-    let Some(store) = get_vm_data_mut::<MediaStore>(vm) else {
-        return;
-    };
-    let matching_urls: Vec<String> = store
-        .object_urls
-        .iter()
-        .filter(|(_, rc)| Rc::ptr_eq(rc, parent_rc))
-        .map(|(url, _)| url.clone())
-        .collect();
-    if matching_urls.is_empty() {
-        return;
+    let mut events_to_fire = Vec::new();
+    if let Some(store) = get_vm_data_mut::<MediaStore>(vm) {
+        let urls: Vec<String> = store
+            .object_urls
+            .iter()
+            .filter(|(_, rc)| Rc::ptr_eq(rc, parent_rc))
+            .map(|(u, _)| u.clone())
+            .collect();
+        if urls.is_empty() {
+            return;
+        }
+        for (&slot, elem) in &mut store.elements {
+            if !urls.iter().any(|u| u == &elem.src) {
+                continue;
+            }
+            let (prev_ready, had_meta) = (elem.ready_state, elem.metadata_loaded);
+            if ms_dur.is_finite() && ms_dur > 0.0 {
+                elem.duration = ms_dur;
+            }
+            if let Some(w) = ms_w {
+                elem.video_width = w;
+            }
+            if let Some(h) = ms_h {
+                elem.video_height = h;
+            }
+            elem.ready_state = elem.ready_state.max(next_state);
+            let fire_meta = !had_meta && has_meta && elem.ready_state >= HAVE_METADATA;
+            if fire_meta {
+                elem.metadata_loaded = true;
+            }
+            let fire_canplay =
+                prev_ready < HAVE_FUTURE_DATA && elem.ready_state >= HAVE_FUTURE_DATA;
+            if (fire_meta || fire_canplay) && elem.generation > 0 {
+                events_to_fire.push((
+                    ElementHandle {
+                        doc_id: elem.doc_id,
+                        slot,
+                        generation: elem.generation,
+                    },
+                    fire_meta,
+                    fire_canplay,
+                ));
+            }
+        }
     }
-    for elem in store.elements.values_mut() {
-        if matching_urls.iter().any(|u| u == &elem.src) && elem.ready_state < next_state {
-            elem.ready_state = next_state;
+    for (handle, fire_meta, fire_canplay) in events_to_fire {
+        if fire_meta {
+            let _ = dispatch_event_on_handle(handle.clone(), "loadedmetadata", vm);
+        }
+        if fire_canplay {
+            let _ = dispatch_event_on_handle(handle, "canplay", vm);
         }
     }
 }
@@ -707,6 +621,23 @@ fn sb_append_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         ));
     }
     let chunk_bytes = extract_buffer_bytes(vm, data_arg)?;
+    let probed = probe_media_metadata(&chunk_bytes);
+    if let Some(meta) = &probed
+        && let Ok(mut ms) = parent_rc.try_borrow_mut()
+    {
+        if let Some(d) = meta.duration_secs
+            && d.is_finite()
+            && d > 0.0
+        {
+            ms.duration = d;
+        }
+        if let Some(w) = meta.width {
+            ms.video_width = Some(w);
+        }
+        if let Some(h) = meta.height {
+            ms.video_height = Some(h);
+        }
+    }
     let sb_obj = this
         .as_handle()
         .ok_or_else(|| type_error("invalid SourceBuffer receiver"))?;
@@ -715,7 +646,13 @@ fn sb_append_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             .try_borrow_mut()
             .map_err(|_| type_error("SourceBuffer re-entrancy error"))?;
         sb.byte_len = sb.byte_len.saturating_add(add_len);
-        if sb.byte_len > 0 {
+        if let Some(d) = probed
+            .as_ref()
+            .and_then(|m| m.duration_secs)
+            .filter(|d| d.is_finite() && *d > 0.0)
+        {
+            sb.buffered = vec![(0.0, d)];
+        } else if sb.byte_len > 0 {
             let end = (sb.byte_len as f64 / BYTES_PER_SECOND_ESTIMATE).max(0.001);
             sb.buffered = vec![(0.0, end)];
         }
@@ -731,7 +668,7 @@ fn sb_append_buffer(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
             bytes: chunk_bytes,
         });
     }
-    sync_attached_elements_ready_state(&parent_rc, vm);
+    sync_attached_elements_ready_state(&parent_rc, probed.as_ref(), vm);
     sb_fire_event(sb_obj, &sb_rc, "updateend", vm)?;
     Ok(js_undef())
 }

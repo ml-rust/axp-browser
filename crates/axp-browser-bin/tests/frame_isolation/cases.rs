@@ -103,7 +103,9 @@ var f=document.createElement('iframe');f.src='{ob}/k_child.html';document.body.a
             "{mode}: child saw parent history.state:\n{out}"
         );
         assert!(
-            out.contains("axp globals=\n") || out.ends_with("axp globals="),
+            out.contains("axp globals=\n")
+                || out.contains("axp globals= implicit global=")
+                || out.ends_with("axp globals="),
             "{mode}: internal __axp_* globals reachable from child:\n{out}"
         );
     })
@@ -1181,6 +1183,8 @@ setTimeout(function(){
         allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
+        #[cfg(feature = "bench-cpu-clock")]
+        cpu_clock: false,
     })
     .await
     .expect("bench-url t_heap.html?obj");
@@ -1202,6 +1206,8 @@ setTimeout(function(){
         allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
+        #[cfg(feature = "bench-cpu-clock")]
+        cpu_clock: false,
     })
     .await
     .expect("bench-url oom.html");

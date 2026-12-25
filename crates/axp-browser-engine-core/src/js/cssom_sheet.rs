@@ -12,11 +12,10 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::css::{ColorScheme, MediaEnv, compute_styles_with_media_and_extra};
 use crate::dom::SlabDom;
-use crate::font_face::{FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_extras::current_media_env;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
     dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut,
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise,
     pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
@@ -69,33 +68,6 @@ struct AdoptedSheetsState {
     gc_root: Option<Handle>,
 }
 
-#[derive(Default)]
-struct FontSetState {
-    registry: FontFaceRegistry,
-}
-
-impl HostData for FontSetState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-struct FontFaceData {
-    rule: FontFaceRule,
-}
-
-impl HostData for FontFaceData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
 /// Install `CSSStyleSheet`, `document.adoptedStyleSheets`, real layout geometry getters/methods,
 /// `document.elementFromPoint` / `elementsFromPoint`, and `document.fonts` / `FontFace`.
 pub(crate) fn install_cssom_and_geometry_apis(
@@ -113,7 +85,7 @@ pub(crate) fn install_cssom_and_geometry_apis(
     vm.set_global("CSSStyleSheet", val);
     install_adopted_stylesheets_accessor(vm, doc)?;
     install_geometry_apis(vm, doc, el_proto)?;
-    install_font_apis(vm, window, doc)
+    super::cssom_fonts::install_font_apis(vm, window, doc)
 }
 
 /// Return active (non-disabled) CSS rule texts from `document.adoptedStyleSheets` for `doc_id`.
@@ -295,7 +267,7 @@ fn sheet_get_rules(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
         define_readonly_prop(vm, obj, "selectorText", sel_val)?;
         items.push(JsValue::from_handle(obj));
     }
-    let arr = alloc_array(vm, items)?;
+    let arr = crate::js::class_list::alloc_dom_collection(vm, items)?;
     Ok(JsValue::from_handle(arr))
 }
 
@@ -345,7 +317,9 @@ fn doc_get_stylesheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             split_top_level_rules(&css),
         )?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 fn doc_get_adopted_sheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -355,7 +329,9 @@ fn doc_get_adopted_sheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
         .cloned()
         .unwrap_or_default();
     let vals = handles.into_iter().map(JsValue::from_handle).collect();
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 fn doc_set_adopted_sheets(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -645,128 +621,9 @@ fn doc_elements_from_point(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     for h in hits {
         vals.push(JsValue::from_handle(make_element_object(h, vm)?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
-}
-
-fn install_font_apis(vm: &mut Vm, window: Handle, doc: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(font_face_ctor))?;
-    let ctor_val = JsValue::from_handle(ctor);
-    set_prop(vm, window, "FontFace", ctor_val)?;
-    vm.set_global("FontFace", ctor_val);
-
-    let set_obj = install_host_data_object(vm, vm.object_proto(), FontSetState::default())?;
-    define_accessor(vm, set_obj, "size", Some(Box::new(fonts_get_size)), None)?;
-    define_accessor(
-        vm,
-        set_obj,
-        "status",
-        Some(Box::new(fonts_get_status)),
-        None,
-    )?;
-    define_accessor(vm, set_obj, "ready", Some(Box::new(fonts_get_ready)), None)?;
-    define_method(vm, set_obj, "check", Box::new(fonts_check))?;
-    define_method(vm, set_obj, "add", Box::new(fonts_add))?;
-    define_readonly_prop(vm, doc, "fonts", JsValue::from_handle(set_obj))?;
-    Ok(())
-}
-
-fn font_face_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let family = arg_str(vm, args, 0)
-        .trim()
-        .trim_matches(['"', '\''])
-        .to_owned();
-    let source = arg_str(vm, args, 1);
-    if family.is_empty() {
-        return Err(type_error("FontFace requires a font family name"));
-    }
-    let rule = FontFaceRule {
-        family: family.clone(),
-        sources: vec![FontFaceSrc::Url {
-            url: source.clone(),
-            format: None,
-        }],
-        weight_min: 400,
-        weight_max: 400,
-        italic: false,
-        stretch_min: 100.0,
-        stretch_max: 100.0,
-        unicode_ranges: Vec::new(),
-        load_state: FontFaceLoadState::Loaded,
-        bytes: None,
-    };
-    let obj = install_host_data_object(vm, vm.object_proto(), FontFaceData { rule })?;
-    let fam_val = js_str(vm, &family)?;
-    define_readonly_prop(vm, obj, "family", fam_val)?;
-    define_accessor(
-        vm,
-        obj,
-        "status",
-        Some(Box::new(font_face_get_status)),
-        None,
-    )?;
-    define_method(vm, obj, "load", Box::new(font_face_load))?;
-    Ok(JsValue::from_handle(obj))
-}
-
-fn font_face_get_status(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let status =
-        get_this_data::<FontFaceData>(vm, this).map_or("unloaded", |d| match d.rule.load_state {
-            FontFaceLoadState::Loaded => "loaded",
-            FontFaceLoadState::Loading => "loading",
-            FontFaceLoadState::Error => "error",
-        });
-    js_str(vm, status)
-}
-
-fn font_face_load(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(d) = get_this_data_mut::<FontFaceData>(vm, this) {
-        d.rule.load_state = FontFaceLoadState::Loaded;
-    }
-    make_resolved_promise(vm, this)
-}
-
-fn fonts_get_size(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let len = get_this_data::<FontSetState>(vm, this).map_or(0, |s| s.registry.faces().len());
-    Ok(js_num(len as f64))
-}
-
-fn fonts_get_status(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let loading = get_this_data::<FontSetState>(vm, this).is_some_and(|s| {
-        s.registry
-            .faces()
-            .iter()
-            .any(|f| f.load_state == FontFaceLoadState::Loading)
-    });
-    js_str(vm, if loading { "loading" } else { "loaded" })
-}
-
-fn fonts_get_ready(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    make_resolved_promise(vm, this)
-}
-
-fn fonts_check(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let spec = arg_str(vm, args, 0);
-    let lower = spec.to_ascii_lowercase();
-    let ok = get_this_data::<FontSetState>(vm, this).is_some_and(|s| {
-        s.registry.faces().iter().any(|f| {
-            f.load_state == FontFaceLoadState::Loaded
-                && lower.contains(&f.family.to_ascii_lowercase())
-        })
-    });
-    Ok(js_bool(ok))
-}
-
-fn fonts_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let face_val = arg(args, 0);
-    let Some(rule) = get_this_data::<FontFaceData>(vm, face_val).map(|d| d.rule.clone()) else {
-        return Err(type_error(
-            "document.fonts.add requires a FontFace instance",
-        ));
-    };
-    if let Some(state) = get_this_data_mut::<FontSetState>(vm, this) {
-        state.registry.register(rule);
-    }
-    Ok(this)
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 #[cfg(test)]
@@ -910,21 +767,27 @@ mod tests {
             .eval(
                 r#"
                 var ff = new FontFace("BrandSans", "url(/brand.woff2)");
+                var initialStatus = ff.status;
+                ff.load();
                 document.fonts.add(ff);
+                var bad = new FontFace("BadFont", "url(data:font/woff2;base64,AAAA)");
+                document.fonts.add(bad);
                 [
                     document.fonts.size,
                     document.fonts.status,
                     document.fonts.check("16px BrandSans"),
                     document.fonts.check("16px UnknownFont"),
                     ff.family,
-                    ff.status
+                    initialStatus,
+                    ff.status,
+                    bad.status
                 ].join("|");
                 "#,
             )
             .unwrap();
         assert_eq!(
             realm.format_value(out),
-            "1|loaded|true|false|BrandSans|loaded"
+            "2|loading|false|false|BrandSans|unloaded|loading|error"
         );
     }
 

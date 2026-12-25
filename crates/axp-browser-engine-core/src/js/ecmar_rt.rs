@@ -4,7 +4,6 @@
 #![allow(dead_code)]
 
 use std::any::Any;
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use ecmar::heap::PromiseState;
@@ -615,24 +614,42 @@ pub fn rejected_promise_reason(vm: &Vm, val: JsValue) -> Option<String> {
     }
 }
 
+/// Return cooperative fuel for `limits`: unlimited (`u64::MAX`) for page VMs,
+/// finite budget otherwise so restricted tests and sandboxes still enforce caps.
+fn vm_fuel_for_limits(limits: JsLimits) -> u64 {
+    if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
+        u64::MAX
+    } else {
+        limits.max_loop_iterations
+    }
+}
+
 /// Construct an `ecmar` [`VmConfig`] from shared [`JsLimits`] and an optional [`WatchdogTimer`].
 #[must_use]
 pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmConfig {
     let watchdog_fn =
         watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
-    let max_heap_bytes = if limits.max_loop_iterations > JsLimits::default().max_loop_iterations {
+    let is_page_vm = limits.max_loop_iterations > JsLimits::default().max_loop_iterations;
+    let max_heap_bytes = if is_page_vm {
         1024 * 1024 * 1024
     } else {
         64 * 1024 * 1024
     };
+    let max_jit_code_bytes = if is_page_vm {
+        192 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    let max_script_cache_bytes = is_page_vm.then_some(256 * 1024 * 1024);
     VmConfig {
-        fuel: limits.max_loop_iterations,
+        fuel: vm_fuel_for_limits(limits),
         max_call_depth: limits.max_recursion_depth,
         max_heap_bytes,
         hot_threshold: 4_096,
         jit_loop_free_threshold: 16_384,
         sync_tier2_budget_ns_per_sec: 0,
-        max_jit_code_bytes: 64 * 1024 * 1024,
+        max_jit_code_bytes,
+        max_script_cache_bytes,
         watchdog: watchdog_fn,
         ..VmConfig::default()
     }
@@ -657,140 +674,13 @@ pub fn define_symbol_iterator(vm: &mut Vm, obj: Handle, f: HostMethodFn) -> Ecma
     set_prop(vm, obj, "Symbol(Symbol.iterator)", fn_val)
 }
 
-/// Projection mode for key/value pair iterators (`entries`, `keys`, `values`).
-#[derive(Clone, Copy)]
-pub enum PairIterKind {
-    /// Yield `[key, value]` arrays.
-    Entries,
-    /// Yield `key` strings.
-    Keys,
-    /// Yield `value` strings.
-    Values,
-}
-
-/// Projection mode for ordered value iterators (`DOMTokenList`, etc.).
-#[derive(Clone, Copy)]
-pub enum ValueIterKind {
-    /// Yield `[index, value]` arrays.
-    Entries,
-    /// Yield numeric indices.
-    Keys,
-    /// Yield `value` strings.
-    Values,
-}
-
-struct IterState<T> {
-    items: Vec<T>,
-    index: Cell<usize>,
-    kind: u8,
-}
-
-impl<T: 'static> HostData for IterState<T> {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-fn iter_return_this(_vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(this)
-}
-
-fn make_iter_result(vm: &mut Vm, value: JsValue, done: bool) -> EcmaResult<JsValue> {
-    let next_obj = alloc_object(vm)?;
-    set_prop(vm, next_obj, "value", value)?;
-    set_prop(vm, next_obj, "done", js_bool(done))?;
-    Ok(JsValue::from_handle(next_obj))
-}
-
-fn iter_next_item<T: Clone + 'static>(
-    vm: &mut Vm,
-    this: JsValue,
-) -> EcmaResult<(u8, Option<(usize, T)>)> {
-    let state = get_this_data::<IterState<T>>(vm, this)
-        .ok_or_else(|| type_error("invalid iterator receiver"))?;
-    let idx = state.index.get();
-    if idx >= state.items.len() {
-        return Ok((state.kind, None));
-    }
-    state.index.set(idx + 1);
-    Ok((state.kind, Some((idx, state.items[idx].clone()))))
-}
-
-fn build_iterator<T: Clone + 'static>(
-    vm: &mut Vm,
-    items: Vec<T>,
-    kind: u8,
-    next: HostMethodFn,
-) -> EcmaResult<JsValue> {
-    let state = IterState {
-        items,
-        index: Cell::new(0),
-        kind,
-    };
-    let obj = install_host_data_object(vm, vm.object_proto(), state)?;
-    define_method(vm, obj, "next", next)?;
-    define_symbol_iterator(vm, obj, Box::new(iter_return_this))?;
-    Ok(JsValue::from_handle(obj))
-}
-
-/// Build an iterable iterator object (`next()` and `[Symbol.iterator]()`) over string pairs.
-pub fn build_pair_iterator(
-    vm: &mut Vm,
-    items: Vec<(String, String)>,
-    kind: PairIterKind,
-) -> EcmaResult<JsValue> {
-    build_iterator(vm, items, kind as u8, Box::new(pair_iter_next))
-}
-
-fn pair_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (kind, pair) = iter_next_item::<(String, String)>(vm, this)?;
-    let Some((_, (k, v))) = pair else {
-        return make_iter_result(vm, js_undef(), true);
-    };
-    let val = match kind {
-        0 => {
-            let k_js = js_str(vm, &k)?;
-            let v_js = js_str(vm, &v)?;
-            JsValue::from_handle(alloc_array(vm, vec![k_js, v_js])?)
-        }
-        1 => js_str(vm, &k)?,
-        _ => js_str(vm, &v)?,
-    };
-    make_iter_result(vm, val, false)
-}
-
-/// Build an iterable iterator object (`next()` and `[Symbol.iterator]()`) over ordered strings.
-pub fn build_value_iterator(
-    vm: &mut Vm,
-    items: Vec<String>,
-    kind: ValueIterKind,
-) -> EcmaResult<JsValue> {
-    build_iterator(vm, items, kind as u8, Box::new(value_iter_next))
-}
-
-fn value_iter_next(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (kind, entry) = iter_next_item::<String>(vm, this)?;
-    let Some((idx, v)) = entry else {
-        return make_iter_result(vm, js_undef(), true);
-    };
-    let val = match kind {
-        0 => {
-            let v_js = js_str(vm, &v)?;
-            JsValue::from_handle(alloc_array(vm, vec![js_num(idx as f64), v_js])?)
-        }
-        1 => js_num(idx as f64),
-        _ => js_str(vm, &v)?,
-    };
-    make_iter_result(vm, val, false)
-}
+pub use super::ecmar_rt_iter::{
+    PairIterKind, ValueIterKind, build_pair_iterator, build_value_iterator,
+};
 
 /// Update fuel and call-depth limits on an existing `ecmar` [`Vm`].
 pub fn configure_vm_limits(vm: &mut Vm, limits: JsLimits) {
-    vm.fuel = limits.max_loop_iterations;
+    vm.fuel = vm_fuel_for_limits(limits);
     vm.max_call_depth = limits.max_recursion_depth;
 }
 
@@ -885,5 +775,41 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn page_vm_completes_heavy_loop_beyond_default_fuel() {
+        let limits = JsLimits::benchmark();
+        let watchdog = WatchdogTimer::new(limits);
+        let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog))).unwrap();
+        assert!(realm.fuel() > JsLimits::benchmark().max_loop_iterations);
+        let result = realm
+            .eval("let sum = 0; for (let i = 0; i < 200000; i++) { sum += 1; } sum;")
+            .expect("page VM should not exhaust fuel on normal heavy work");
+        assert_eq!(realm.format_value(result), "200000");
+    }
+
+    #[test]
+    fn page_vm_watchdog_stops_infinite_loop_with_unlimited_fuel() {
+        let limits = JsLimits {
+            hard_turn_ceiling_ms: 100,
+            ..JsLimits::benchmark()
+        };
+        let watchdog = WatchdogTimer::new(limits);
+        let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog))).unwrap();
+        assert!(realm.fuel() > JsLimits::benchmark().max_loop_iterations);
+        let start = std::time::Instant::now();
+        let err = realm
+            .eval("while (true) {}")
+            .expect_err("watchdog must abort infinite loop");
+        assert!(
+            matches!(err, ecmar::EcmaError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "watchdog took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

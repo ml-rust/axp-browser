@@ -261,6 +261,10 @@ pub struct OopifProcessPoolBridge {
     config: Option<ChildRendererConfig>,
     cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     web_storage: Option<Arc<PartitionedStorage>>,
+    #[cfg(feature = "site-replay")]
+    har_replay: Option<Arc<axp_browser_net::HarReplayStore>>,
+    #[cfg(feature = "site-replay")]
+    user_agent: Option<String>,
     pub(super) state: Mutex<BridgeState>,
 }
 
@@ -361,6 +365,32 @@ impl OopifProcessPoolBridge {
         self.web_storage.clone()
     }
 
+    #[cfg(feature = "site-replay")]
+    pub(super) fn har_replay_clone(&self) -> Option<Arc<axp_browser_net::HarReplayStore>> {
+        self.har_replay.clone()
+    }
+
+    #[cfg(feature = "site-replay")]
+    pub(super) fn user_agent_clone(&self) -> Option<String> {
+        self.user_agent.clone()
+    }
+
+    /// Attach an offline [`axp_browser_net::HarReplayStore`] to every spawned OOPIF site process.
+    #[cfg(feature = "site-replay")]
+    #[must_use]
+    pub fn with_har_replay(mut self, store: Arc<axp_browser_net::HarReplayStore>) -> Self {
+        self.har_replay = Some(store);
+        self
+    }
+
+    /// Override the default `User-Agent` header on every spawned OOPIF site process.
+    #[cfg(feature = "site-replay")]
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
     /// Create a bridge that spawns real sandboxed/unsandboxed renderer child processes
     /// for cross-site iframes using `config`.
     #[must_use]
@@ -374,6 +404,10 @@ impl OopifProcessPoolBridge {
             config: Some(config),
             cookie_jar,
             web_storage,
+            #[cfg(feature = "site-replay")]
+            har_replay: None,
+            #[cfg(feature = "site-replay")]
+            user_agent: None,
             state: Mutex::new(BridgeState::new(profile_id.into())),
         }
     }
@@ -386,6 +420,10 @@ impl OopifProcessPoolBridge {
             config: None,
             cookie_jar: Arc::new(std::sync::Mutex::new(CookieJar::new())),
             web_storage: None,
+            #[cfg(feature = "site-replay")]
+            har_replay: None,
+            #[cfg(feature = "site-replay")]
+            user_agent: None,
             state: Mutex::new(BridgeState::new(profile_id.into())),
         }
     }

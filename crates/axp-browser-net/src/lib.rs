@@ -9,6 +9,7 @@ mod broker;
 mod byte_range;
 mod client;
 mod client_cache;
+mod client_cookies;
 mod client_http;
 mod client_pool;
 mod client_privacy;
@@ -21,6 +22,8 @@ mod cors;
 mod download;
 mod error;
 mod filter;
+#[cfg(feature = "site-replay")]
+mod har_replay;
 mod hsts;
 mod http3;
 mod http_cache;
@@ -63,6 +66,8 @@ pub use error::NetError;
 pub use filter::{
     CosmeticRuleIndex, FilterDecision, FilterEngine, FilterRequest, FilterResourceType,
 };
+#[cfg(feature = "site-replay")]
+pub use har_replay::{HarReplayResponse, HarReplayStore};
 pub use hsts::HstsStore;
 pub use http_cache::{
     CacheControl, CacheLookup, CachedResponse, HttpCache, HttpCacheKey, RevalidationHeaders,

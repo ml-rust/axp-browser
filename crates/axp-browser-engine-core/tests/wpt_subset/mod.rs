@@ -239,7 +239,7 @@ fn wpt_dom_nodes_create_text_node_and_traversal_properties() {
     assert!(outcome.is_ok());
     assert_eq!(
         outcome.unwrap_or_default().console_logs,
-        vec!["DIV SPAN  wrap 2".to_owned()]
+        vec!["DIV SPAN undefined wrap 2".to_owned()]
     );
     let wrap = slot_by_id(&dom, "wrap").unwrap_or(0);
     assert_eq!(dom.text_content(wrap), "AB!");

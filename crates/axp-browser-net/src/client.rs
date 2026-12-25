@@ -18,7 +18,7 @@ use crate::client_http::{RequestOptions, TargetUrl, build_request, parse_target_
 use crate::client_pool::H2Pool;
 use crate::client_privacy::{
     apply_cors_set_cookie_policy, apply_post_response_privacy, apply_pre_resolve_privacy,
-    apply_redirect_method_rewrite, find_header_value, is_hsts_host,
+    apply_redirect_method_rewrite, is_hsts_host,
 };
 use crate::client_proxy::{
     ProxyConfig, connect_checked_tcp, dial_proxy_stream, parse_proxy_url, with_proxy_auth,
@@ -28,7 +28,7 @@ use crate::client_tls::{
     execute_direct_tls_hop, execute_proxy_tls_hop,
 };
 use crate::content_encoding::decode_response_headers_and_body;
-use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
+use crate::cookies::{ClearSiteDataDirective, CookieJar};
 use crate::error::NetError;
 use crate::filter::FilterEngine;
 use crate::hsts::HstsStore;
@@ -170,6 +170,8 @@ pub struct NetworkClient {
     h3_client: Option<Arc<H3Client>>,
     pub(crate) h2_pool: Arc<H2Pool>,
     singleflight: Arc<SingleFlight<NetworkResponse>>,
+    #[cfg(feature = "site-replay")]
+    replay_store: Option<Arc<crate::har_replay::HarReplayStore>>,
 }
 
 impl NetworkClient {
@@ -233,7 +235,25 @@ impl NetworkClient {
             h3_client: None,
             h2_pool: Arc::new(H2Pool::new()),
             singleflight: Arc::new(SingleFlight::new()),
+            #[cfg(feature = "site-replay")]
+            replay_store: None,
         }
+    }
+
+    /// Attach an offline [`crate::HarReplayStore`] that bypasses all network dials.
+    #[cfg(feature = "site-replay")]
+    #[must_use]
+    pub fn with_har_replay(mut self, store: Arc<crate::har_replay::HarReplayStore>) -> Self {
+        self.replay_store = Some(store);
+        self
+    }
+
+    /// Override the default `User-Agent` header sent by this client.
+    #[cfg(feature = "site-replay")]
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.config.user_agent = user_agent.into();
+        self
     }
 
     /// Attach an origin-partitioned [`CookieJar`] used when requests supply `cookie_context`.
@@ -334,6 +354,30 @@ impl NetworkClient {
             .map_err(|_| NetError::Http("request timed out".to_owned()))?
     }
 
+    fn is_replay_active(&self) -> bool {
+        #[cfg(feature = "site-replay")]
+        {
+            self.replay_store.is_some()
+        }
+        #[cfg(not(feature = "site-replay"))]
+        {
+            false
+        }
+    }
+
+    fn resolve_initial_url(&self, url: &str, top_site: Option<&str>) -> Result<String, NetError> {
+        if self.is_replay_active() {
+            return Ok(url.to_owned());
+        }
+        apply_pre_resolve_privacy(
+            url,
+            top_site,
+            self.shield_mode,
+            self.filter_engine.as_deref(),
+            self.hsts_store.as_ref(),
+        )
+    }
+
     async fn send_with_redirects(
         &self,
         request: NetworkRequest,
@@ -341,13 +385,8 @@ impl NetworkClient {
     ) -> Result<NetworkResponse, NetError> {
         let cookie_context = request.cookie_context;
         let top_site = cookie_context.as_ref().map(|(_, s)| s.as_str());
-        let initial_url = apply_pre_resolve_privacy(
-            &request.url,
-            top_site,
-            self.shield_mode,
-            self.filter_engine.as_deref(),
-            self.hsts_store.as_ref(),
-        )?;
+        let replay_active = self.is_replay_active();
+        let initial_url = self.resolve_initial_url(&request.url, top_site)?;
         let mut target = parse_target_url(&initial_url)?;
         let mut method = request.method;
         let mut headers = request.headers;
@@ -388,7 +427,7 @@ impl NetworkClient {
                     cookie_context.as_ref().map(|(p, _)| p.as_str()),
                 )
                 .await?;
-            if should_decode_body(&method, status) {
+            if !replay_active && should_decode_body(&method, status) {
                 let _ = decode_response_headers_and_body(
                     &mut resp_headers,
                     &mut resp_body,
@@ -515,13 +554,21 @@ impl NetworkClient {
                 url: location.to_owned(),
                 reason: err.to_string(),
             })?;
-        let checked_next_url = apply_pre_resolve_privacy(
-            joined_url.as_str(),
-            top_site,
-            self.shield_mode,
-            self.filter_engine.as_deref(),
-            self.hsts_store.as_ref(),
-        )?;
+        #[cfg(feature = "site-replay")]
+        let replay_active = self.replay_store.is_some();
+        #[cfg(not(feature = "site-replay"))]
+        let replay_active = false;
+        let checked_next_url = if replay_active {
+            joined_url.to_string()
+        } else {
+            apply_pre_resolve_privacy(
+                joined_url.as_str(),
+                top_site,
+                self.shield_mode,
+                self.filter_engine.as_deref(),
+                self.hsts_store.as_ref(),
+            )?
+        };
         let next_target = parse_target_url(&checked_next_url)?;
         sanitize_redirect_headers(&current.origin, &next_target.origin, headers);
         apply_redirect_method_rewrite(status, method, body, headers);
@@ -550,6 +597,11 @@ impl NetworkClient {
         max_body_bytes: usize,
         profile_id: Option<&str>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<TlsCertSummary>), NetError> {
+        #[cfg(feature = "site-replay")]
+        if let Some(store) = self.replay_store.as_ref() {
+            let resp = store.lookup(method.as_str(), target.url.as_str())?;
+            return Ok((resp.status, resp.headers, resp.body, None));
+        }
         if let Some(proxy) = self.proxy.as_ref() {
             return self
                 .execute_proxy_hop(proxy, target, method, headers, body, max_body_bytes)
@@ -699,101 +751,10 @@ impl NetworkClient {
         let (status, resp_headers, resp_body) = send_http1(tcp, req, max_body_bytes).await?;
         Ok((status, resp_headers, resp_body, None))
     }
-
-    pub(crate) fn headers_with_jar_cookies(
-        &self,
-        target: &TargetUrl,
-        cookie_context: Option<&(String, String)>,
-        base_headers: &[(String, String)],
-        is_top_level_safe_navigation: bool,
-    ) -> Vec<(String, String)> {
-        let mut hop_headers = base_headers.to_vec();
-        let (Some(jar), Some((profile_id, top_site))) = (self.cookie_jar.as_ref(), cookie_context)
-        else {
-            return hop_headers;
-        };
-        let guard = jar.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(cookie_val) = guard.cookie_header_for_request(
-            profile_id,
-            top_site,
-            &target.origin,
-            target.url.path(),
-            target.is_tls,
-            is_top_level_safe_navigation,
-        ) else {
-            return hop_headers;
-        };
-        if let Some((_, existing)) = hop_headers
-            .iter_mut()
-            .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-        {
-            existing.push_str("; ");
-            existing.push_str(&cookie_val);
-        } else {
-            hop_headers.push(("cookie".to_owned(), cookie_val));
-        }
-        hop_headers
-    }
-
-    pub(crate) fn store_response_cookies(
-        &self,
-        target: &TargetUrl,
-        cookie_context: Option<&(String, String)>,
-        resp_headers: &[(String, String)],
-    ) {
-        let (Some(jar), Some((profile_id, top_site))) = (self.cookie_jar.as_ref(), cookie_context)
-        else {
-            return;
-        };
-        if !resp_headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-        {
-            return;
-        }
-        let mut guard = jar.lock().unwrap_or_else(PoisonError::into_inner);
-        for (name, value) in resp_headers {
-            if !name.eq_ignore_ascii_case("set-cookie") {
-                continue;
-            }
-            if let Some(cookie) = Cookie::parse_set_cookie(value) {
-                let _ = guard.set_cookie(profile_id, top_site, &target.origin, cookie);
-            }
-        }
-    }
 }
 
-fn cached_network_response(
-    final_url: String,
-    cached: crate::http_cache::CachedResponse,
-    redirects_followed: usize,
-) -> NetworkResponse {
-    NetworkResponse {
-        final_url,
-        status: cached.status,
-        headers: cached.headers,
-        body: cached.body,
-        redirects_followed,
-        tls_summary: None,
-        clear_site_data: None,
-    }
-}
-
-pub(crate) fn redirect_location(status: u16, resp_headers: &[(String, String)]) -> Option<String> {
-    if is_redirect_status(status) {
-        find_header_value(resp_headers, "location").map(ToOwned::to_owned)
-    } else {
-        None
-    }
-}
-
-fn should_decode_body(method: &Method, status: u16) -> bool {
-    method != Method::HEAD && !(100..200).contains(&status) && !matches!(status, 204 | 206 | 304)
-}
-
-const fn is_redirect_status(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
+pub(crate) use crate::client_cookies::redirect_location;
+use crate::client_cookies::{cached_network_response, should_decode_body};
 
 #[cfg(test)]
 mod tests {

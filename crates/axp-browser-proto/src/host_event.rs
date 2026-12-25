@@ -7,6 +7,10 @@ use crate::permissions::PermissionKind;
 /// Maximum serialized JSON byte length permitted for a single [`HostEvent`].
 pub const MAX_HOST_EVENT_BYTES: usize = 64 * 1024;
 
+/// Framing headroom reserved inside [`MAX_HOST_EVENT_BYTES`] when deciding whether
+/// to inline a [`HostEvent::StateSnapshot`].
+const STATE_SNAPSHOT_HEADROOM_BYTES: usize = 2 * 1024;
+
 /// Lifecycle state of a browser-managed download.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -109,6 +113,38 @@ pub enum HostEvent {
         /// Monotonic host revision associated with the change.
         revision: u64,
     },
+    /// Compact JSON snapshot of host state under `uri` at `revision`.
+    StateSnapshot {
+        /// Canonical state URI whose snapshot is carried (e.g. `state://browser/tabs`).
+        uri: String,
+        /// Monotonic host revision associated with the snapshot.
+        revision: u64,
+        /// Compact JSON-encoded snapshot payload.
+        payload_json: String,
+    },
+}
+
+/// Construct a [`HostEvent::StateSnapshot`] if its serialized JSON representation fits within
+/// [`MAX_HOST_EVENT_BYTES`] minus 2 KiB framing headroom, otherwise fall back to
+/// [`HostEvent::StateChanged`].
+#[must_use]
+pub fn state_snapshot_bounded(uri: String, revision: u64, payload_json: String) -> HostEvent {
+    let limit = MAX_HOST_EVENT_BYTES.saturating_sub(STATE_SNAPSHOT_HEADROOM_BYTES);
+    let candidate = HostEvent::StateSnapshot {
+        uri,
+        revision,
+        payload_json,
+    };
+    let fits = serde_json::to_vec(&candidate)
+        .map(|bytes| bytes.len() <= limit)
+        .unwrap_or(false);
+    if fits {
+        candidate
+    } else if let HostEvent::StateSnapshot { uri, revision, .. } = candidate {
+        HostEvent::StateChanged { uri, revision }
+    } else {
+        candidate
+    }
 }
 
 #[cfg(test)]
@@ -170,6 +206,11 @@ mod tests {
                 uri: "state://browser/tabs".to_owned(),
                 revision: 42,
             },
+            HostEvent::StateSnapshot {
+                uri: "state://browser/tabs".to_owned(),
+                revision: 43,
+                payload_json: r#"{"tabs":[]}"#.to_owned(),
+            },
         ];
 
         for event in events {
@@ -177,5 +218,29 @@ mod tests {
             let decoded: HostEvent = serde_json::from_slice(&encoded).expect("decode HostEvent");
             assert_eq!(decoded, event);
         }
+    }
+
+    #[test]
+    fn state_snapshot_bounded_enforces_size_cap() {
+        let small = state_snapshot_bounded(
+            "state://browser/tabs".to_owned(),
+            1,
+            r#"{"tabs":[1,2,3]}"#.to_owned(),
+        );
+        assert!(matches!(
+            small,
+            HostEvent::StateSnapshot { revision: 1, .. }
+        ));
+
+        let oversized_payload = "x".repeat(MAX_HOST_EVENT_BYTES);
+        let fallback =
+            state_snapshot_bounded("state://browser/history".to_owned(), 9, oversized_payload);
+        assert_eq!(
+            fallback,
+            HostEvent::StateChanged {
+                uri: "state://browser/history".to_owned(),
+                revision: 9,
+            }
+        );
     }
 }

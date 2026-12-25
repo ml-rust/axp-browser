@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axp_browser_bin::run_from;
 use axp_browser_engine_core::CoreRenderer;
-use axp_browser_host::{BROWSER_CAPABILITIES, SocketPairAdapter, serve_browser_unix_with_shutdown};
+#[cfg(unix)]
+use axp_browser_host::serve_browser_unix_with_shutdown;
+use axp_browser_host::{BROWSER_CAPABILITIES, SocketPairAdapter};
 use axp_browser_ipc::FramedTransport;
 use axp_browser_net::sha256_hex;
 use axp_browser_present::{
@@ -16,13 +18,16 @@ use axp_browser_present::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 mod frame_isolation;
+mod graphical_parity;
 mod real_w01_and_capture;
 
 const DEMO_BUILD_ID: &str = "axp-browser-m4-demo";
@@ -46,6 +51,7 @@ const PORTAL_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+#[cfg(unix)]
 struct LiveStack {
     dir: PathBuf,
     socket_path: PathBuf,
@@ -596,6 +602,7 @@ async fn serve_multiprocess_daemon_handles_full_axp_v1_sequence() -> TestResult 
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn m4_supplier_portal_end_to_end_demo_with_takeover_and_step_transfer() -> TestResult {
     let stack = spawn_live_stack().await?;
@@ -851,6 +858,7 @@ async fn verify_resume_and_step_transfer(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn spawn_live_stack() -> TestResult<LiveStack> {
     use std::os::unix::fs::DirBuilderExt as _;
 
@@ -900,6 +908,7 @@ async fn spawn_live_stack() -> TestResult<LiveStack> {
     Err("unix socket never became ready".into())
 }
 
+#[cfg(unix)]
 async fn spawn_portal_server() -> TestResult<(String, oneshot::Sender<()>, JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -925,6 +934,7 @@ async fn spawn_portal_server() -> TestResult<(String, oneshot::Sender<()>, JoinH
     Ok((format!("http://{addr}/portal"), shutdown_tx, task))
 }
 
+#[cfg(unix)]
 async fn shutdown_live_stack(stack: LiveStack) -> TestResult {
     let _ = stack.host_shutdown_tx.send(());
     let _ = stack.portal_shutdown_tx.send(());
@@ -4239,12 +4249,14 @@ async fn unix_rpc(socket_path: &Path, method: &str, params: Value) -> TestResult
     Ok(serde_json::from_str(&resp_body)?)
 }
 
+#[cfg(unix)]
 async fn unix_http_get(socket_path: &Path, path: &str, bearer: Option<&str>) -> TestResult<String> {
     let auth = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
     unix_http_exchange(socket_path, req.as_bytes()).await
 }
 
+#[cfg(unix)]
 async fn unix_http_exchange(socket_path: &Path, request: &[u8]) -> TestResult<String> {
     let mut stream = UnixStream::connect(socket_path).await?;
     stream.write_all(request).await?;
@@ -5564,6 +5576,8 @@ async fn bench_mode_defer_script_click_and_tick_loop_updates_score() -> TestResu
         allow_degraded_sandbox: false,
         proxy: None,
         browser_headers: false,
+        #[cfg(feature = "bench-cpu-clock")]
+        cpu_clock: false,
     })
     .await?;
     assert_eq!(report.status, "ok");

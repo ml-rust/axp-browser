@@ -289,6 +289,9 @@ mod tests {
             ShellControlCommand::SyncConfigure {
                 enabled: true,
                 backend: "webdav".to_owned(),
+                endpoint: None,
+                token_ref: None,
+                allow_loopback_http: false,
             },
             ShellControlCommand::SyncTrigger,
             ShellControlCommand::ExtensionSetEnabled {
@@ -330,6 +333,9 @@ mod tests {
             ShellControlCommand::SyncConfigure {
                 enabled: true,
                 backend: "local_dir".to_owned(),
+                endpoint: None,
+                token_ref: None,
+                allow_loopback_http: false,
             },
             ShellControlCommand::SyncTrigger,
             ShellControlCommand::ExtensionSetEnabled {

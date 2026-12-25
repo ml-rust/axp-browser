@@ -66,12 +66,14 @@ pub(super) struct FrameState {
     pub(super) module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
     pub(super) module_script_urls: HashSet<String>,
     pub(super) pending_script_urls: HashSet<String>,
+    pub(super) failed_script_urls: HashSet<String>,
     pub(super) pending_script_order: Vec<PendingScriptEntry>,
     pub(super) script_sources: HashMap<String, String>,
     pub(super) import_map: Arc<ImportMap>,
     pub(super) lifecycle_dispatched: bool,
     pub(super) seen_subresource_urls: HashSet<String>,
     pub(super) completed_script_slots: HashSet<(u32, u32)>,
+    pub(super) executed_script_slots: HashSet<(u32, u32)>,
     pub(super) pending_tick_subresources: Vec<WireSubresourceHint>,
     pub(super) pending_cancelled_fetch_ids: Vec<u64>,
     pub(super) pending_cookie_writes: Vec<(String, String)>,
@@ -98,6 +100,7 @@ pub(super) struct FrameState {
     pub(super) pending_dialogs: Vec<axp_browser_ipc::WireDialogEvent>,
     pub(super) pending_navigation: Option<(String, bool)>,
     pub(super) cosmetic_selectors: Vec<String>,
+    pub(super) font_faces: crate::font_face::FontFaceRegistry,
 }
 
 impl FrameState {
@@ -110,6 +113,7 @@ impl FrameState {
         self.canvas_frames.clear();
         self.pending_navigation = None;
         self.completed_script_slots.clear();
+        self.executed_script_slots.clear();
         self.pending_cancelled_fetch_ids.clear();
         self.pending_cookie_writes.clear();
         self.pending_cross_process_messages.clear();
@@ -490,6 +494,51 @@ pub(super) fn append_external_stylesheet(dom: &mut SlabDom, css: &str) {
     dom.append_child(parent, style_slot);
 }
 
+/// Wrap external stylesheet CSS in `@media <query> { ... }` when every matching
+/// `<link rel="stylesheet" href="...">` element restricts its media attribute.
+pub(super) fn wrap_stylesheet_media_query(
+    dom: &SlabDom,
+    base_url: &str,
+    raw_url: &str,
+    css: &str,
+) -> Option<String> {
+    let resolved = super::subresource_ingest::resolve_url_against_base(base_url, raw_url);
+    let mut media_queries = Vec::new();
+    let mut matched = false;
+    for slot in dom.iter_slots() {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("link")) {
+            continue;
+        }
+        if !is_stylesheet_rel(slot.attr("rel")) {
+            continue;
+        }
+        let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if href != raw_url
+            && super::subresource_ingest::resolve_url_against_base(base_url, href) != resolved
+        {
+            continue;
+        }
+        matched = true;
+        let media = slot.attr("media").map(str::trim).unwrap_or("");
+        if media.is_empty() || media.eq_ignore_ascii_case("all") {
+            return None;
+        }
+        if !media_queries
+            .iter()
+            .any(|m: &String| m.eq_ignore_ascii_case(media))
+        {
+            media_queries.push(media.to_owned());
+        }
+    }
+    if !matched || media_queries.is_empty() {
+        return None;
+    }
+    let query = media_queries.join(", ");
+    Some(format!("@media {query} {{\n{css}\n}}"))
+}
+
 fn find_element_slot(dom: &SlabDom, tag: &str) -> Option<u32> {
     dom.iter_slots()
         .find(|slot| slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
@@ -500,6 +549,7 @@ pub(super) use super::frame_font::primary_document_font_style;
 
 pub(super) use super::frame_state_scripts::{
     SubresourceKind, apply_isolated_scripts_to_frame, apply_script_to_frame,
-    apply_turn_side_effects, classify_subresource, dispatch_dom_event_to_frame,
-    is_module_script_url, parse_fetch_subresource_meta, replay_document_scripts, target_frame_id,
+    apply_script_to_frame_with_limits, apply_turn_side_effects, classify_subresource,
+    dispatch_dom_event_to_frame, is_module_script_url, parse_fetch_subresource_meta,
+    replay_document_scripts, target_frame_id,
 };

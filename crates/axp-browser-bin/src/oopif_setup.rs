@@ -85,6 +85,42 @@ pub(crate) fn default_oopif_bridge(
     ))
 }
 
+/// Construct an [`OopifProcessPoolBridge`] configured with optional offline HAR replay
+/// and `User-Agent` override for every spawned site process.
+#[cfg(all(unix, feature = "site-replay"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn default_oopif_bridge_with_replay(
+    profile_id: &str,
+    cookie_jar: Arc<Mutex<CookieJar>>,
+    web_storage: Option<Arc<PartitionedStorage>>,
+    allow_loopback: bool,
+    allow_degraded_sandbox: bool,
+    proxy_url: Option<String>,
+    browser_headers: bool,
+    har_replay: Option<Arc<axp_browser_net::HarReplayStore>>,
+    user_agent: Option<String>,
+) -> Arc<OopifProcessPoolBridge> {
+    let binary = resolve_renderer_child_binary();
+    let config = ChildRendererConfig {
+        binary,
+        sandbox: cfg!(target_os = "linux"),
+        allow_degraded_sandbox,
+        allow_jit: true,
+        open_timeout: DEFAULT_OOPIF_OPEN_TIMEOUT,
+        allow_loopback,
+        proxy_url,
+        browser_headers,
+    };
+    let mut bridge = OopifProcessPoolBridge::new(profile_id, config, cookie_jar, web_storage);
+    if let Some(store) = har_replay {
+        bridge = bridge.with_har_replay(store);
+    }
+    if let Some(ua) = user_agent {
+        bridge = bridge.with_user_agent(ua);
+    }
+    Arc::new(bridge)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

@@ -625,7 +625,7 @@ fn port_add_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         return Ok(js_undef());
     }
     let cb = arg(args, 1);
-    if !is_callable(vm, cb) {
+    if cb.is_nullish() || !crate::js::events::is_valid_listener(cb) {
         return Ok(js_undef());
     }
     let doc_id = with_bridge(vm, |s| s.active_doc).ok().flatten();
@@ -781,9 +781,9 @@ fn deliver_port_msg_inner(
     define_readonly_prop(vm, ev, "target", peer_val)?;
     define_readonly_prop(vm, ev, "ports", JsValue::from_handle(ports_arr))?;
     for listener in cbs {
-        if is_callable(vm, listener.callback) {
+        if crate::js::events::is_valid_listener(listener.callback) {
             let _ = with_child_frame_globals(vm, listener.doc_id, |vm| {
-                vm.call_value(listener.callback, peer_val, &[ev_val])
+                crate::js::events::invoke_event_listener(vm, listener.callback, peer_val, ev_val)
             })?;
         }
     }

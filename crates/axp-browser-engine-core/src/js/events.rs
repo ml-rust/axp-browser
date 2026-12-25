@@ -20,9 +20,7 @@ use crate::js::event_ctors::{
     has_event_state, prepare_in_place_event, set_event_cursor, sync_source_event,
 };
 pub(crate) use crate::js::event_ctors::{document_create_event, install_event_constructors};
-use crate::js::events_plain::{
-    plain_add_event_listener, plain_dispatch_event, plain_remove_event_listener,
-};
+use crate::js::events_plain::{plain_add_event_listener, plain_remove_event_listener};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::{get_or_create_child_document, get_or_create_child_window, with_doc_dom};
 use crate::js::iframe_lifecycle::{restore_window_globals, swap_window_globals};
@@ -30,9 +28,9 @@ use crate::js::iframe_nav::wrap_frame_window_proxy;
 use crate::js::web_apis::arg_str_cow;
 
 const MAX_PARENT_HOPS: usize = 512;
-const EVENT_PHASE_CAPTURING: u8 = 1;
+pub(super) const EVENT_PHASE_CAPTURING: u8 = 1;
 pub(super) const EVENT_PHASE_AT_TARGET: u8 = 2;
-const EVENT_PHASE_BUBBLING: u8 = 3;
+pub(super) const EVENT_PHASE_BUBBLING: u8 = 3;
 
 type HandleKey = (Option<u32>, u32, u32);
 
@@ -386,7 +384,7 @@ impl ListenerSnapshot {
     }
 }
 
-fn event_on_prop(event_type: &str) -> Cow<'static, str> {
+pub(super) fn event_on_prop(event_type: &str) -> Cow<'static, str> {
     match event_type {
         "click" => Cow::Borrowed("onclick"),
         "input" => Cow::Borrowed("oninput"),
@@ -437,11 +435,11 @@ fn snapshot_listeners(
     out
 }
 
-pub(super) fn is_valid_listener(v: JsValue) -> bool {
+pub(crate) fn is_valid_listener(v: JsValue) -> bool {
     is_callable(v) || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Object)
 }
 
-fn invoke_event_listener(
+pub(crate) fn invoke_event_listener(
     vm: &mut Vm,
     listener: JsValue,
     target: JsValue,
@@ -453,6 +451,26 @@ fn invoke_event_listener(
         let he = get_prop(vm, h, "handleEvent")?;
         if is_callable(he) {
             let _ = vm.call_value(he, listener, &[event_val])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn invoke_event_listener_in_doc(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    listener: JsValue,
+    target: JsValue,
+    event_val: JsValue,
+) -> EcmaResult<()> {
+    if is_callable(listener) {
+        let _ =
+            crate::js::iframe_lifecycle::call_in_doc(vm, doc_id, listener, target, &[event_val])?;
+    } else if let Some(h) = listener.as_handle() {
+        let he = get_prop(vm, h, "handleEvent")?;
+        if is_callable(he) {
+            let _ =
+                crate::js::iframe_lifecycle::call_in_doc(vm, doc_id, he, listener, &[event_val])?;
         }
     }
     Ok(())
@@ -506,7 +524,7 @@ fn invoke_snapshot_entry(
     Ok(true)
 }
 
-fn invoke_node_listeners(
+pub(super) fn invoke_node_listeners(
     node_handle: &ElementHandle,
     event_type: &str,
     on_prop: &str,
@@ -625,7 +643,7 @@ pub(crate) fn dispatch_event_with_options(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_three_phase(
+pub(super) fn dispatch_three_phase(
     handle: ElementHandle,
     event_type: &str,
     bubbles: bool,
@@ -701,93 +719,8 @@ fn dispatch_three_phase(
     result
 }
 
-fn run_three_phases(
-    vm: &mut Vm,
-    ancestors: &[ElementHandle],
-    handle: &ElementHandle,
-    event_type: &str,
-    bubbles: bool,
-    event_obj: Handle,
-) -> EcmaResult<bool> {
-    let on_prop = event_on_prop(event_type);
-    for anc in ancestors {
-        invoke_node_listeners(
-            anc,
-            event_type,
-            &on_prop,
-            EVENT_PHASE_CAPTURING,
-            Some(true),
-            event_obj,
-            vm,
-        )?;
-        let (stopped, _, prevented) = event_flags(vm, event_obj);
-        if stopped {
-            return Ok(prevented);
-        }
-    }
-    invoke_node_listeners(
-        handle,
-        event_type,
-        &on_prop,
-        EVENT_PHASE_AT_TARGET,
-        None,
-        event_obj,
-        vm,
-    )?;
-    if bubbles && !event_flags(vm, event_obj).0 {
-        for anc in ancestors.iter().rev() {
-            invoke_node_listeners(
-                anc,
-                event_type,
-                &on_prop,
-                EVENT_PHASE_BUBBLING,
-                Some(false),
-                event_obj,
-                vm,
-            )?;
-            if event_flags(vm, event_obj).0 {
-                break;
-            }
-        }
-    }
-    Ok(event_flags(vm, event_obj).2)
-}
-
-/// Dispatch a bubbling, cancelable event on `handle` (used by `click()` / `submit()`).
-pub(crate) fn dispatch_event_on_handle(
-    handle: ElementHandle,
-    event_type: &str,
-    vm: &mut Vm,
-) -> EcmaResult<JsValue> {
-    dispatch_event_with_options(handle, event_type, true, true, vm)
-}
-
-/// Native `element.dispatchEvent(eventOrType)` implementation.
-pub(crate) fn element_dispatch_event(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    if read_element_handle(vm, this).is_none() {
-        return plain_dispatch_event(vm, this, args);
-    }
-    let handle = require_live_handle(vm, this)?;
-    let (event_type, bubbles, cancelable, composed, source_obj) =
-        parse_dispatch_event_args(vm, args)?;
-    enter_dispatch(vm)?;
-    let result = dispatch_three_phase(
-        handle,
-        &event_type,
-        bubbles,
-        cancelable,
-        composed,
-        None,
-        source_obj,
-        vm,
-    );
-    exit_dispatch(vm);
-    Ok(js_bool(!result?))
-}
+use super::events_dispatch::run_three_phases;
+pub(crate) use super::events_dispatch::{dispatch_event_on_handle, element_dispatch_event};
 
 pub(crate) use crate::js::dom_extras::{
     element_get_content_editable, element_is_content_editable, element_set_content_editable,

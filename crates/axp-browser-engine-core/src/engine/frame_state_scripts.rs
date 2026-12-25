@@ -21,6 +21,7 @@ pub(super) enum SubresourceKind {
     Script,
     Fetch,
     Document,
+    Font,
 }
 
 pub(super) fn classify_subresource(headers: &[(String, String)]) -> Option<SubresourceKind> {
@@ -44,6 +45,9 @@ pub(super) fn classify_subresource(headers: &[(String, String)]) -> Option<Subre
         if kind.eq_ignore_ascii_case("document") {
             return Some(SubresourceKind::Document);
         }
+        if kind.eq_ignore_ascii_case("font") {
+            return Some(SubresourceKind::Font);
+        }
     }
     for (name, value) in headers {
         if !name.eq_ignore_ascii_case("content-type") {
@@ -63,6 +67,18 @@ pub(super) fn classify_subresource(headers: &[(String, String)]) -> Option<Subre
         }
         if media.contains("javascript") || media.contains("ecmascript") {
             return Some(SubresourceKind::Script);
+        }
+        if media.starts_with("font/")
+            || matches!(
+                media.as_str(),
+                "application/font-woff"
+                    | "application/font-woff2"
+                    | "application/x-font-ttf"
+                    | "application/x-font-opentype"
+                    | "application/vnd.ms-fontobject"
+            )
+        {
+            return Some(SubresourceKind::Font);
         }
     }
     None
@@ -163,6 +179,20 @@ pub(super) fn apply_script_to_frame(
     fetch_cache: &Arc<FetchCacheMap>,
     local_storage: &mut HashMap<String, String>,
 ) -> Result<JsRunOutcome, CoreEngineError> {
+    let limits = JsLimits {
+        allow_jit: frame.allow_jit,
+        ..JsLimits::default()
+    };
+    apply_script_to_frame_with_limits(frame, source, limits, fetch_cache, local_storage)
+}
+
+pub(super) fn apply_script_to_frame_with_limits(
+    frame: &mut FrameState,
+    source: &str,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+) -> Result<JsRunOutcome, CoreEngineError> {
     let epoch = frame.document_epoch;
     let url = frame.url.clone();
     let raf_mode = frame.js_raf_mode;
@@ -173,10 +203,6 @@ pub(super) fn apply_script_to_frame(
     let actor = frame
         .js_actor
         .get_or_insert_with(|| JsRealmActor::new(epoch));
-    let limits = JsLimits {
-        allow_jit: frame.allow_jit,
-        ..JsLimits::default()
-    };
     let (returned, result) = actor.eval_script(
         turn_state,
         source.to_owned(),

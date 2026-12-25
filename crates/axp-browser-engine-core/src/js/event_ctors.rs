@@ -49,6 +49,7 @@ const EVENT_INIT_FIELDS: &[&str] = &[
     "oldURL",
     "newURL",
     "state",
+    "dataTransfer",
 ];
 
 const EVENT_PROTECTED_KEYS: &[&str] = &[
@@ -80,6 +81,7 @@ const EVENT_CTORS: &[&str] = &[
     "SubmitEvent",
     "HashChangeEvent",
     "PopStateEvent",
+    "DragEvent",
 ];
 
 struct EventProtosRoot(Handle);
@@ -279,6 +281,7 @@ fn apply_subclass_defaults(vm: &mut Vm, ev: Handle, ctor_name: &str) -> EcmaResu
             set_prop(vm, ev, "newURL", empty)
         }
         "PopStateEvent" => set_prop(vm, ev, "state", js_null()),
+        "DragEvent" => set_prop(vm, ev, "dataTransfer", js_null()),
         _ => Ok(()),
     }
 }

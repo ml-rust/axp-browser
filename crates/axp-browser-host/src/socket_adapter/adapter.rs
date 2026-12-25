@@ -169,6 +169,26 @@ impl SocketPairAdapter {
         self
     }
 
+    /// Attach an offline [`axp_browser_net::HarReplayStore`] to this adapter's network client.
+    #[cfg(feature = "site-replay")]
+    #[must_use]
+    pub fn with_har_replay(mut self, store: Arc<axp_browser_net::HarReplayStore>) -> Self {
+        if let Ok(client) = self.net_client {
+            self.net_client = Ok(client.with_har_replay(store));
+        }
+        self
+    }
+
+    /// Override the default `User-Agent` header on this adapter's network client.
+    #[cfg(feature = "site-replay")]
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        if let Ok(client) = self.net_client {
+            self.net_client = Ok(client.with_user_agent(user_agent));
+        }
+        self
+    }
+
     fn build_with_net_client(
         transport: FramedTransport,
         net_client: Result<NetworkClient, String>,

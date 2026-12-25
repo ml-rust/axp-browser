@@ -10,8 +10,16 @@ use std::thread::{self, JoinHandle};
 
 static NEXT_ACTOR_ID: AtomicU64 = AtomicU64::new(1);
 
+/// OS thread stack size for each dedicated `axp-js-realm-*` worker thread.
+///
+/// The default Linux spawned-thread stack (2 MiB) overflows before `ecmar` reaches
+/// `JsLimits::benchmark().max_recursion_depth` (1,024) on deep `new`/JIT call chains.
+/// 16 MiB is demand-paged and leaves headroom so `max_call_depth` throws a catchable
+/// JS `RangeError` instead of aborting the process.
+const JS_REALM_THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
+
 thread_local! {
-    static LOCAL_REALMS: RefCell<HashMap<u64, FrameJsRealm>> = RefCell::new(HashMap::new());
+    pub(super) static LOCAL_REALMS: RefCell<HashMap<u64, FrameJsRealm>> = RefCell::new(HashMap::new());
 }
 
 use super::actor_ops::{execute_command_on_realm, run_actor_loop};
@@ -69,6 +77,7 @@ pub(super) enum RealmCommand {
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
         drain_timers: bool,
+        current_script: Option<(u32, u32)>,
     },
     EvalModuleGraph {
         state: TurnState,
@@ -259,10 +268,10 @@ pub(super) fn empty_turn_state() -> TurnState {
 /// Falls back to a persistent thread-local realm when OS thread spawning fails
 /// (for example inside a seccomp-bpf sandboxed renderer child returning `EPERM`).
 pub(crate) struct JsRealmActor {
-    actor_id: u64,
-    epoch: u64,
-    use_thread_local: bool,
-    tx: Option<mpsc::SyncSender<WorkerMessage>>,
+    pub(super) actor_id: u64,
+    pub(super) epoch: u64,
+    pub(super) use_thread_local: bool,
+    pub(super) tx: Option<mpsc::SyncSender<WorkerMessage>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -323,6 +332,7 @@ impl JsRealmActor {
             let epoch = self.epoch;
             match thread::Builder::new()
                 .name(format!("axp-js-realm-{epoch}"))
+                .stack_size(JS_REALM_THREAD_STACK_SIZE)
                 .spawn(move || run_actor_loop(epoch, rx))
             {
                 Ok(handle) => {
@@ -456,6 +466,35 @@ impl JsRealmActor {
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     ) -> (TurnState, Result<JsRunOutcome, CoreEngineError>) {
+        self.eval_script_with_current(
+            state,
+            script,
+            None,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            import_map,
+            raf_mode,
+            farbling_seed,
+        )
+    }
+
+    /// Evaluate a classic `<script>` element with `document.currentScript` bound to `current_script`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_script_with_current(
+        &mut self,
+        state: TurnState,
+        script: String,
+        current_script: Option<(u32, u32)>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        import_map: Arc<ImportMap>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, Result<JsRunOutcome, CoreEngineError>) {
         let reply = self.send_or_run(RealmCommand::EvalScript {
             state,
             script,
@@ -467,6 +506,7 @@ impl JsRealmActor {
             raf_mode,
             farbling_seed,
             drain_timers: false,
+            current_script,
         });
         let result = match reply.error {
             Some(err) => Err(err),
@@ -500,6 +540,7 @@ impl JsRealmActor {
             raf_mode,
             farbling_seed,
             drain_timers: true,
+            current_script: None,
         });
         let result = match reply.error {
             Some(err) => Err(err),
@@ -700,66 +741,57 @@ impl JsRealmActor {
         });
         (reply.state, reply.outcome, reply.clicked, reply.error)
     }
+}
 
-    /// Record a transient user activation timestamp in the realm's autoplay state.
-    pub(crate) fn record_user_activation(&mut self, now_ms: u64) {
-        if !self.use_thread_local && self.tx.is_none() {
-            return;
-        }
-        let _ = self.send_or_run(RealmCommand::RecordUserActivation { now_ms });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_in_actor(script: &str, limits: JsLimits) -> Result<String, CoreEngineError> {
+        let mut actor = JsRealmActor::new(1);
+        let state = empty_turn_state();
+        let (_state, _outcome, res) = actor.eval_script_with_value(
+            state,
+            script.to_owned(),
+            limits,
+            None,
+            Arc::new(FetchCacheMap::default()),
+            Arc::new(HashMap::new()),
+            Arc::new(ImportMap::default()),
+            RafMode::Efficient,
+            None,
+        );
+        res
     }
 
-    /// Set or replace the autoplay permission override for `origin` in the realm.
-    pub(crate) fn set_autoplay_override(
-        &mut self,
-        origin: String,
-        decision: axp_browser_proto::PermissionDecision,
-    ) {
-        if !self.use_thread_local && self.tx.is_none() {
-            return;
-        }
-        let _ = self.send_or_run(RealmCommand::SetAutoplayOverride { origin, decision });
+    #[test]
+    fn deep_js_recursion_throws_range_error_instead_of_aborting() {
+        let script = r#"
+            function recurse() { return recurse() + 1; }
+            try { recurse(); "no-error"; } catch (e) { e.name; }
+        "#;
+        let res = eval_in_actor(script, JsLimits::benchmark());
+        assert_eq!(res.unwrap(), "RangeError");
     }
 
-    pub(super) fn has_realm(&self) -> bool {
-        self.use_thread_local || self.tx.is_some()
+    #[test]
+    fn deep_js_constructor_recursion_throws_range_error_instead_of_aborting() {
+        let script = r#"
+            function Node() { return new Node(); }
+            try { new Node(); "no-error"; } catch (e) { e.name; }
+        "#;
+        let res = eval_in_actor(script, JsLimits::benchmark());
+        assert_eq!(res.unwrap(), "RangeError");
     }
 
-    /// Resolve a pending geolocation callback in the realm with a host IPC result.
-    pub(crate) fn resolve_geolocation(
-        &mut self,
-        request_id: u64,
-        result: axp_browser_ipc::WireGeolocationResult,
-    ) {
-        if !self.has_realm() {
-            return;
-        }
-        let _ = self.send_or_run(RealmCommand::ResolveGeolocation { request_id, result });
-    }
-
-    /// Reset the realm context for `new_epoch`, clearing all globals and listeners.
-    pub(crate) fn reset_epoch(&mut self, new_epoch: u64) {
-        self.epoch = new_epoch;
-        if self.use_thread_local {
-            let actor_id = self.actor_id;
-            LOCAL_REALMS.with(|realms| {
-                if let Ok(mut map) = realms.try_borrow_mut() {
-                    map.insert(actor_id, FrameJsRealm::new(new_epoch));
-                }
-            });
-            return;
-        }
-        if let Some(tx) = self.tx.as_ref() {
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if tx
-                .send(WorkerMessage {
-                    cmd: RealmCommand::ResetEpoch { new_epoch },
-                    reply: reply_tx,
-                })
-                .is_ok()
-            {
-                let _ = reply_rx.recv();
-            }
-        }
+    #[test]
+    fn jit_warmed_constructor_recursion_throws_range_error_instead_of_aborting() {
+        let script = r#"
+            function C(n) { if (n <= 0) return this; return new C(n - 1); }
+            for (var i = 0; i < 4200; i++) { new C(0); }
+            try { new C(5000); "no-error"; } catch (e) { e.name; }
+        "#;
+        let res = eval_in_actor(script, JsLimits::benchmark());
+        assert_eq!(res.unwrap(), "RangeError");
     }
 }

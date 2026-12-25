@@ -128,13 +128,14 @@ fn run_eval_script(
     raf_mode: RafMode,
     farbling_seed: Option<FarblingSeed>,
     drain_timers: bool,
+    current_script: Option<(u32, u32)>,
 ) -> TurnReply {
     run_guarded_turn(realm, epoch, state, |realm, state| {
         apply_turn_config(realm, raf_mode, module_sources, farbling_seed);
         if !import_map.is_empty() {
             realm.set_import_map(import_map);
         }
-        let (outcome, result) = realm.eval_script_with_value_opts(
+        let (outcome, result) = realm.eval_script_with_value_opts_and_current(
             &mut state.dom,
             &script,
             limits,
@@ -142,6 +143,7 @@ fn run_eval_script(
             Some((&mut state.local_storage, &mut state.session_storage)),
             &fetch_cache,
             drain_timers,
+            current_script,
         );
         match result {
             Ok(value) => (outcome, Some(value), None),
@@ -251,6 +253,7 @@ pub(super) fn execute_command_on_realm(
             raf_mode,
             farbling_seed,
             drain_timers,
+            current_script,
         } => run_eval_script(
             realm,
             *epoch,
@@ -264,6 +267,7 @@ pub(super) fn execute_command_on_realm(
             raf_mode,
             farbling_seed,
             drain_timers,
+            current_script,
         ),
         RealmCommand::DispatchDomEvent {
             state,

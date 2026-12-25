@@ -279,7 +279,9 @@ pub use error::ProtoError;
 pub use ext::{
     ExtensionCapability, ExtensionEntry, ExtensionId, ExtensionKind, ext_capability_name,
 };
-pub use host_event::{DownloadProgressEvent, DownloadState, HostEvent, MAX_HOST_EVENT_BYTES};
+pub use host_event::{
+    DownloadProgressEvent, DownloadState, HostEvent, MAX_HOST_EVENT_BYTES, state_snapshot_bounded,
+};
 pub use lifecycle::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
 pub use permissions::{AgentGrantScope, ModalityKind, PermissionDecision, PermissionKind};

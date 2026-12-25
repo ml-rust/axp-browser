@@ -9,6 +9,7 @@ mod html_tables;
 mod intersection;
 mod node_iterator;
 mod range_ops;
+mod selection;
 mod window_env;
 
 pub(crate) use dialogs::{MAX_DIALOG_EVENTS, drain_vm_dialogs};
@@ -25,4 +26,5 @@ pub(crate) use range_ops::{
     range_compare_boundary_points, range_delete_contents, range_extract_contents,
     range_insert_node, range_to_string,
 };
+pub(crate) use selection::{active_selection_range, set_selection_range};
 pub(crate) use window_env::{cancel_doc_idle_callbacks, install_section5_apis};

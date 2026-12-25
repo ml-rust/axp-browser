@@ -15,6 +15,7 @@ mod advanced_domains;
 mod command_layer;
 mod containment;
 mod fault_injection;
+mod headless_parity;
 mod priority1_domains;
 mod wave7_domains;
 mod wave8_domains;

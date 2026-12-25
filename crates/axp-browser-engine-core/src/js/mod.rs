@@ -1,18 +1,24 @@
 //! Embedded pure-Rust JavaScript runtime (`ecmar`) with bounded DOM bridge.
 
 mod actor;
+mod actor_epoch;
 mod actor_events;
 mod actor_ops;
+mod anchor_url;
 mod autoplay;
 mod backend;
 mod blob;
 mod class_list;
 mod cross_origin;
 mod crypto;
+mod css_api;
+mod cssom_fonts;
 mod cssom_sheet;
 mod data_url;
 mod dom_bridge;
 pub(crate) mod dom_bridge_doc;
+mod dom_bridge_doc_create;
+mod dom_bridge_query;
 mod dom_constructors;
 mod dom_exception;
 mod dom_extras;
@@ -21,11 +27,16 @@ mod dom_ranges;
 mod ecmar_backend;
 mod ecmar_dom;
 mod ecmar_rt;
+mod ecmar_rt_iter;
 mod element;
+mod element_match;
 mod element_select;
 mod event_ctors;
 mod events;
+mod events_dispatch;
 mod events_plain;
+mod exec_command;
+mod exec_command_helpers;
 mod fetch_api;
 mod fetch_response;
 pub(crate) mod focus_forms;
@@ -48,6 +59,8 @@ mod isolated_world;
 pub(crate) mod location;
 mod media_api;
 mod media_mse;
+mod media_probe;
+mod media_ranges;
 mod module_imports;
 mod modules;
 mod observer;
@@ -55,9 +68,12 @@ mod observer_proto;
 mod performance;
 mod post_message;
 mod realm;
+mod realm_drain;
 mod realm_ops;
 mod realtime;
 pub(crate) mod remote_window;
+#[cfg(feature = "site-replay")]
+pub(crate) mod replay_env;
 mod runtime;
 mod shadow;
 mod streams;
@@ -68,6 +84,12 @@ mod web_std;
 mod web_storage;
 mod web_xr;
 mod webaudio;
+mod webaudio_dsp;
+mod webaudio_nodes;
+mod webrtc;
+mod webrtc_dc;
+mod webrtc_sdp;
+mod webrtc_tracks;
 mod webtransport;
 mod worker;
 mod xhr;
@@ -81,7 +103,7 @@ pub use autoplay::{
 };
 
 pub use backend::{FarblingSeed, JsFetchResponse, JsLimits, JsRunOutcome, RafMode, WatchdogTimer};
-pub(crate) use data_url::decode_data_url_script;
+pub(crate) use data_url::{decode_data_url, decode_data_url_script};
 pub(crate) use dom_bridge::FetchCacheMap;
 pub use dom_bridge::JsPendingFetch;
 pub use ecmar_backend::{EcmarEvalReport, JsEngineKind, eval_with_ecmar};
@@ -96,7 +118,11 @@ pub use modules::{
     ImportMap, MAX_MODULES, MapModuleFetcher, ModuleFetchResponse, ModuleFetcher,
     same_origin_or_cors,
 };
+#[cfg(feature = "bench-cpu-clock")]
+pub use performance::set_performance_cpu_clock_enabled;
 pub use realm::FrameJsRealm;
+#[cfg(feature = "site-replay")]
+pub use replay_env::set_replay_env;
 pub(crate) use runtime::collect_script_items;
 #[cfg(test)]
 pub(crate) use runtime::eval_script_on_dom_with_fetch;

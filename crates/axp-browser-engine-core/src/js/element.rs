@@ -8,14 +8,12 @@ use super::element_select::{
     element_get_options, element_get_selected_index, element_set_selected_index, get_bool_attr,
     set_bool_attr,
 };
-use crate::css::selector_list_matches;
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::backend::JsLimits;
 use crate::js::dom_bridge::{
     DomBridgeState, cache_element_wrapper, check_string_limit, get_cached_element_wrapper,
-    with_bridge,
 };
-use crate::js::dom_extras::{attach_extra_element_apis, node_normalize};
+use crate::js::dom_extras::{attach_extra_element_apis, attach_extra_node_apis, node_normalize};
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
 use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
@@ -24,9 +22,8 @@ use crate::js::ecmar_rt::{
     js_str, pin_internal_gc_root, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::events::{
-    dispatch_event_on_handle, element_add_event_listener, element_dispatch_event,
-    element_get_content_editable, element_is_content_editable, element_remove_event_listener,
-    element_set_content_editable,
+    element_add_event_listener, element_dispatch_event, element_get_content_editable,
+    element_is_content_editable, element_remove_event_listener, element_set_content_editable,
 };
 use crate::js::iframe::{
     attach_iframe_accessors, is_iframe_tag, with_doc_dom, with_target_dom, with_target_dom_mut,
@@ -38,12 +35,10 @@ use crate::js::observer::{
     has_active_child_list_observer, record_attribute_mutation, record_child_list_mutation,
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
-use crate::js::web_apis::{
-    arg_str_cow, element_get_class_list, element_remove_attribute, parse_selector_cached,
-};
-use crate::js::web_std::element_get_context;
+use crate::js::web_apis::{arg_str_cow, element_get_class_list, element_remove_attribute};
+use crate::js::web_std::{element_get_context, element_to_blob, element_to_data_url};
 
-const MAX_PARENT_HOPS: usize = 512;
+pub(super) const MAX_PARENT_HOPS: usize = 512;
 
 /// Unforgeable generational reference stored as [`HostData`] on JS element handles.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +137,14 @@ pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
         Some(element_get_text),
         Some(element_set_text),
     )?;
+    define_stateless_accessor(
+        vm,
+        html_element_proto,
+        "innerText",
+        Some(element_get_inner_text),
+        Some(element_set_inner_text),
+    )?;
+    attach_extra_node_apis(vm, node_proto)?;
     attach_element_proto_methods(vm, element_proto)?;
     attach_element_proto_accessors(vm, element_proto)?;
     attach_extra_element_apis(vm, element_proto)?;
@@ -190,6 +193,8 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("submit", element_submit),
         ("attachShadow", element_attach_shadow),
         ("getContext", element_get_context),
+        ("toDataURL", element_to_data_url),
+        ("toBlob", element_to_blob),
         ("matches", element_matches),
         ("closest", element_closest),
     ];
@@ -253,25 +258,48 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         return Ok(cached);
     }
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
-    let (is_shadow, is_media, is_iframe) = with_target_dom(vm, handle.doc_id, |dom, _, _| {
+    let (
+        is_shadow,
+        is_media,
+        is_iframe,
+        is_dialog,
+        is_anchor,
+        is_link_or_base,
+        is_text,
+        is_comment,
+    ) = with_target_dom(vm, handle.doc_id, |dom, _, _| {
         dom.get_checked(handle.slot, handle.generation).map(|n| {
             let t = n.tag();
             (
                 matches!(n.kind, NodeKind::ShadowRoot(_)),
                 t.is_some_and(is_media_tag),
                 t.is_some_and(is_iframe_tag),
+                t.is_some_and(|tag| tag.eq_ignore_ascii_case("dialog")),
+                t.is_some_and(crate::js::anchor_url::is_anchor_tag),
+                t.is_some_and(crate::js::anchor_url::is_link_or_base_tag),
+                matches!(n.kind, NodeKind::Text(_)),
+                matches!(n.kind, NodeKind::Comment(_)),
             )
         })
     })
     .unwrap_or(None)
-    .unwrap_or((false, false, false));
+    .unwrap_or((false, false, false, false, false, false, false, false));
     if is_shadow {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
 
-    let proto = dom_prototypes(vm)
-        .map(|p| p.html_element_proto)
-        .or_else(|| vm.object_proto());
+    let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
+    let proto = if is_text {
+        iface_protos.and_then(|p| p.text_proto)
+    } else if is_comment {
+        iface_protos.and_then(|p| p.comment_proto)
+    } else if is_dialog {
+        iface_protos.and_then(|p| p.dialog_proto)
+    } else {
+        None
+    }
+    .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
+    .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
     vm.set_host_data(obj, Box::new(handle))?;
 
@@ -280,6 +308,11 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     }
     if is_media {
         attach_media_element_api(vm, obj)?;
+    }
+    if is_anchor {
+        crate::js::anchor_url::attach_anchor_url_accessors(vm, obj)?;
+    } else if is_link_or_base {
+        crate::js::anchor_url::attach_href_accessor(vm, obj)?;
     }
     cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
     Ok(obj)
@@ -544,6 +577,52 @@ fn element_get_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
     js_str(vm, &text)
 }
 
+fn element_get_inner_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let text = with_live_node(vm, this, |dom, h, _| dom.inner_text(h.slot))?;
+    js_str(vm, &text)
+}
+
+fn element_set_inner_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let text = arg_str(vm, args, 0);
+    let (handle, has_frames) =
+        with_live_node_mut(vm, this, |_, _, limits, has_frames, handle| {
+            check_string_limit(&text, limits.max_string_bytes, "innerText")?;
+            EcmaResult::Ok((handle, has_frames))
+        })??;
+    if has_frames {
+        crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
+    }
+    let doc_id = handle.doc_id;
+    with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        if text.contains('\n') || text.contains('\r') {
+            let detached = dom.clear_children(handle.slot);
+            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let mut parts = normalized.split('\n').peekable();
+            while let Some(part) = parts.next() {
+                if !part.is_empty() {
+                    let txt = dom.alloc_slot(NodeKind::Text(part.to_owned()), Vec::new());
+                    dom.append_child(handle.slot, txt);
+                }
+                if parts.peek().is_some() {
+                    let br = dom.alloc_slot(
+                        NodeKind::Element {
+                            tag: "br".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                    dom.append_child(handle.slot, br);
+                }
+            }
+            *mutated = true;
+        } else if let Some(detached) = set_text_content_detached(dom, handle, text) {
+            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            *mutated = true;
+        }
+    })?;
+    Ok(JsValue::undefined())
+}
+
 fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let text = arg_str(vm, args, 0);
     let (handle, has_frames) =
@@ -641,86 +720,5 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     Ok(JsValue::undefined())
 }
 
-fn element_click(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (handle, onclick_src) = with_live_node(vm, this, |_, handle, node| {
-        let src = node
-            .attr("onclick")
-            .map(str::to_owned)
-            .filter(|s| !s.trim().is_empty());
-        (handle, src)
-    })?;
-    if let Some(src) = onclick_src {
-        let _ = vm.eval_source(&src)?;
-    }
-    dispatch_event_on_handle(handle, "click", vm)
-}
-
-fn parse_element_selector(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<crate::css::SelectorList> {
-    let selector = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&selector, max_bytes, "selector")?;
-    parse_selector_cached(&selector)
-        .map_err(|()| throw_dom_exception(vm, "SyntaxError", "invalid selector"))
-}
-
-fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let list = parse_element_selector(vm, args)?;
-    Ok(js_bool(with_live_node(vm, this, |dom, h, _| {
-        selector_list_matches(dom, h.slot, &list)
-    })?))
-}
-
-fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let list = parse_element_selector(vm, args)?;
-    let found = with_live_node(vm, this, |dom, handle, _node| {
-        let (mut cur, mut hops) = (handle.slot, 0usize);
-        while cur != NO_NODE && hops < MAX_PARENT_HOPS {
-            let node = dom.get(cur)?;
-            if !matches!(node.kind, NodeKind::Element { .. }) {
-                return None;
-            }
-            if selector_list_matches(dom, cur, &list) {
-                return Some(ElementHandle {
-                    slot: node.slot_index,
-                    generation: node.generation,
-                    doc_id: handle.doc_id,
-                });
-            }
-            cur = node.parent;
-            hops = hops.saturating_add(1);
-        }
-        None
-    })?;
-    found.map_or_else(
-        || Ok(JsValue::null()),
-        |h| Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-    )
-}
-
-pub(super) fn has_tag(node: &NodeSlot, tag: &str) -> bool {
-    node.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag))
-}
-
-pub(super) fn collect_select_options(
-    dom: &SlabDom,
-    root: u32,
-    doc_id: Option<u32>,
-) -> Vec<ElementHandle> {
-    let mut out = Vec::new();
-    let Some(start) = dom.get(root) else {
-        return out;
-    };
-    let mut stack: Vec<u32> = start.children.iter().rev().copied().collect();
-    while let Some(idx) = stack.pop() {
-        let Some(node) = dom.get(idx) else { continue };
-        if has_tag(node, "option") {
-            out.push(ElementHandle {
-                slot: node.slot_index,
-                generation: node.generation,
-                doc_id,
-            });
-        }
-        stack.extend(node.children.iter().rev().copied());
-    }
-    out
-}
+pub(super) use super::element_match::{collect_select_options, has_tag};
+use super::element_match::{element_click, element_closest, element_matches};

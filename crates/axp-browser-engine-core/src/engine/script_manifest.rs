@@ -197,3 +197,148 @@ fn is_classic_script_type(raw_type: &str) -> bool {
         || raw_type.eq_ignore_ascii_case("text/ecmascript")
         || raw_type.eq_ignore_ascii_case("application/ecmascript")
 }
+
+/// Find an unexecuted DOM `(slot, generation)` matching an external `<script src="...">` element.
+pub(super) fn find_external_script_slot(
+    dom: &SlabDom,
+    base_url: &str,
+    raw_url: &str,
+    resolved_url: &str,
+    completed: &HashSet<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    dom.iter_slots().find_map(|slot| {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
+            return None;
+        }
+        let pair = (slot.slot_index, slot.generation);
+        if completed.contains(&pair) {
+            return None;
+        }
+        let src = slot.attr("src")?.trim();
+        if src == raw_url || resolve_url_against_base(base_url, src) == resolved_url {
+            Some(pair)
+        } else {
+            None
+        }
+    })
+}
+
+/// Find an unexecuted DOM `(slot, generation)` matching an inline classic `<script>` element's text.
+pub(super) fn find_inline_classic_script_slot(
+    dom: &SlabDom,
+    source: &str,
+    completed: &HashSet<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    dom.iter_slots().find_map(|slot| {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
+            || slot.attr("src").is_some()
+        {
+            return None;
+        }
+        let pair = (slot.slot_index, slot.generation);
+        if completed.contains(&pair) {
+            return None;
+        }
+        let ty = slot.attr("type").map(str::trim).unwrap_or("");
+        if ty.eq_ignore_ascii_case("module") || ty.eq_ignore_ascii_case("importmap") {
+            return None;
+        }
+        if dom.text_content(slot.slot_index) == source {
+            Some(pair)
+        } else {
+            None
+        }
+    })
+}
+
+/// Collect parser-blocking classic external `<script src="...">` elements inserted by `document.write`.
+pub(super) fn collect_written_external_scripts(
+    dom: &SlabDom,
+    base_url: &str,
+    written_slots: &[(u32, u32)],
+    completed: &HashSet<(u32, u32)>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for &(slot_index, generation) in written_slots {
+        if completed.contains(&(slot_index, generation)) {
+            continue;
+        }
+        let Some(slot) = dom.get_checked(slot_index, generation) else {
+            continue;
+        };
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script")) {
+            continue;
+        }
+        if slot.attr("async").is_some() || slot.attr("defer").is_some() {
+            continue;
+        }
+        let raw_type = slot.attr("type").map(str::trim).unwrap_or("");
+        if !is_classic_script_type(raw_type) {
+            continue;
+        }
+        let Some(raw) = slot.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if raw
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            continue;
+        }
+        let resolved = resolve_url_against_base(base_url, raw);
+        out.push((raw.to_owned(), resolved));
+    }
+    out
+}
+
+/// Classic script execution item: `(source, optional (slot, gen), is_defer)`.
+pub(super) type ClassicScriptRun = (String, Option<(u32, u32)>, bool);
+
+/// Rebuild remaining unexecuted script entries after `document.write` inserted new scripts.
+pub(super) fn build_paused_script_entries(
+    dom: &SlabDom,
+    base_url: &str,
+    mut paused_entries: Vec<PendingScriptEntry>,
+    remaining_classic: &[ClassicScriptRun],
+    module_phase: &[(String, String)],
+    completed: &HashSet<(u32, u32)>,
+) -> Vec<PendingScriptEntry> {
+    for (rem_src, rem_slot, is_defer) in remaining_classic {
+        if let Some(pair) = *rem_slot
+            && completed.contains(&pair)
+        {
+            continue;
+        }
+        if let Some((s, g)) = *rem_slot
+            && let Some(node) = dom.get_checked(s, g)
+            && let Some(raw) = node.attr("src").map(str::trim).filter(|u| !u.is_empty())
+        {
+            let resolved = resolve_url_against_base(base_url, raw);
+            let entry = if *is_defer {
+                PendingScriptEntry::ExternalDefer {
+                    raw_url: raw.to_owned(),
+                    resolved_url: resolved,
+                }
+            } else {
+                PendingScriptEntry::ExternalClassic {
+                    raw_url: raw.to_owned(),
+                    resolved_url: resolved,
+                }
+            };
+            paused_entries.push(entry);
+        } else {
+            paused_entries.push(PendingScriptEntry::InlineClassic(rem_src.clone()));
+        }
+    }
+    for (mod_url, mod_src) in module_phase {
+        if mod_url == base_url {
+            paused_entries.push(PendingScriptEntry::InlineModule(mod_src.clone()));
+        } else {
+            paused_entries.push(PendingScriptEntry::ExternalModule {
+                raw_url: mod_url.clone(),
+                resolved_url: mod_url.clone(),
+            });
+        }
+    }
+    paused_entries
+}

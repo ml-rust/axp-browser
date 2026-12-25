@@ -18,7 +18,7 @@ use crate::app_events::{
     is_profile_dismiss_hit, scroll_delta_to_pixels, take_overlay_bar_click,
 };
 use crate::app_input::{
-    ChromeClickOutcome, ContextMenuPointerOutcome, apply_chrome_left_click, apply_chrome_wheel,
+    ContextMenuPointerOutcome, apply_chrome_left_click_with_layout, apply_chrome_wheel,
     apply_command_palette_key, apply_context_menu_key, apply_context_menu_pointer,
     apply_escape_dismiss, apply_find_bar_key, apply_internal_editor_key, apply_modal_dialog_key,
     apply_popover_key, apply_primary_shortcut, apply_profile_switcher_key, is_new_window_shortcut,
@@ -42,7 +42,7 @@ use crate::interaction::UiInteractionState;
 use crate::model::ShellState;
 use crate::omnibox::{OmniboxKeyOutcome, handle_omnibox_key};
 use crate::rendr_bridge::RendrShellCompositor;
-use crate::shell::layout::{ShellHitTarget, ShellLayout, hit_test_shell};
+use crate::shell::layout::{ChromeControlOutcome, ShellHitTarget, ShellLayout, hit_test_shell};
 use crate::sideband_bridge::{ShellUserEvent, SidebandBridgeHandle};
 use crate::window_manager::{ShellWindowId, WindowManager};
 
@@ -456,18 +456,16 @@ impl ShellApp {
             return;
         }
         if is_left_press {
-            match apply_chrome_left_click(&mut self.state, hit) {
-                ChromeClickOutcome::None => {}
-                ChromeClickOutcome::Redraw => self.request_redraw_with_chrome(),
-                ChromeClickOutcome::Takeover {
-                    tab_id,
-                    agent_active,
-                } => {
-                    let cmd = if agent_active {
-                        ShellControlCommand::ResumeAgent { tab_id }
-                    } else {
-                        ShellControlCommand::TakeOver { tab_id }
-                    };
+            match apply_chrome_left_click_with_layout(
+                &mut self.state,
+                self.last_layout.as_ref(),
+                cx,
+                cy,
+                hit,
+            ) {
+                ChromeControlOutcome::None => {}
+                ChromeControlOutcome::Redraw => self.request_redraw_with_chrome(),
+                ChromeControlOutcome::Command(cmd) => {
                     self.send_control_command(cmd);
                     self.request_redraw_with_chrome();
                 }

@@ -11,11 +11,11 @@ use crate::js::event_ctors::{
     has_event_state, prepare_in_place_event, set_event_cursor, sync_source_event,
 };
 use crate::js::events::{
-    EVENT_PHASE_AT_TARGET, enter_dispatch, exit_dispatch, is_valid_listener,
-    parse_dispatch_event_args, parse_listener_options,
+    EVENT_PHASE_AT_TARGET, enter_dispatch, exit_dispatch, invoke_event_listener_in_doc,
+    is_valid_listener, parse_dispatch_event_args, parse_listener_options,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
-use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
+use crate::js::iframe_lifecycle::active_doc_id;
 use crate::js::web_apis::arg_str_cow;
 
 #[derive(Default)]
@@ -165,7 +165,7 @@ fn invoke_plain_entry(
     {
         data.entries.remove(pos);
     }
-    let _ = call_in_doc(vm, doc_id, callback, this, &[event_val])?;
+    invoke_event_listener_in_doc(vm, doc_id, callback, this, event_val)?;
     Ok(true)
 }
 

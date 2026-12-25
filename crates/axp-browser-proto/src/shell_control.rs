@@ -191,6 +191,15 @@ pub enum ShellControlCommand {
         enabled: bool,
         /// Canonical sync backend identifier (`"local_dir"`, `"webdav"`, `"http"`, `"lan_pairing"`).
         backend: String,
+        /// Optional backend endpoint (filesystem path, URL, or `host:port`).
+        #[serde(default)]
+        endpoint: Option<String>,
+        /// Optional keyring secret reference holding a bearer token or LAN pairing hex code.
+        #[serde(default)]
+        token_ref: Option<String>,
+        /// Allow plaintext `http://` endpoints only when targeting loopback hosts.
+        #[serde(default)]
+        allow_loopback_http: bool,
     },
     /// Trigger an immediate sync cycle (privileged shell only).
     SyncTrigger,
@@ -549,6 +558,9 @@ mod tests {
             ShellControlCommand::SyncConfigure {
                 enabled: true,
                 backend: "local_dir".to_owned(),
+                endpoint: Some("/tmp/sync".to_owned()),
+                token_ref: None,
+                allow_loopback_http: false,
             },
             ShellControlCommand::SyncTrigger,
             ShellControlCommand::ExtensionSetEnabled {
@@ -576,6 +588,19 @@ mod tests {
         assert!(matches!(
             parsed,
             ShellControlCommand::ApprovePermission { persist: false, .. }
+        ));
+
+        let legacy_sync = r#"{"SyncConfigure":{"enabled":true,"backend":"webdav"}}"#;
+        let parsed_sync: ShellControlCommand = serde_json::from_str(legacy_sync).expect("parse");
+        assert!(matches!(
+            parsed_sync,
+            ShellControlCommand::SyncConfigure {
+                enabled: true,
+                endpoint: None,
+                token_ref: None,
+                allow_loopback_http: false,
+                ..
+            }
         ));
     }
 }

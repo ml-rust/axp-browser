@@ -5,10 +5,10 @@ use ecmar::{EcmaError, EcmaResult, Handle, JsValue, Vm};
 use crate::dom::NodeSlot;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, StatelessMethodFn, WrapperCacheKey,
+    EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, StatelessMethodFn, WrapperCacheKey, alloc_array,
     alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_method, dom_exception,
-    get_vm_data, install_host_data_object, js_bool, js_undef, pin_internal_gc_root, range_error,
-    set_prop, set_vm_data,
+    get_vm_data, install_host_data_object, js_bool, js_null, js_str, js_undef,
+    pin_internal_gc_root, range_error, set_prop, set_vm_data,
 };
 use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
@@ -74,6 +74,7 @@ fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         ("remove", class_list_remove),
         ("toggle", class_list_toggle),
         ("contains", class_list_contains),
+        ("item", class_list_item),
         ("entries", class_list_entries),
         ("keys", class_list_keys),
         ("values", class_list_values),
@@ -376,6 +377,40 @@ fn class_list_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 fn class_list_keys(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let tokens = class_list_snapshot(vm, this)?;
     crate::js::ecmar_rt::build_value_iterator(vm, tokens, crate::js::ecmar_rt::ValueIterKind::Keys)
+}
+
+fn class_list_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let num = vm.to_number(arg(args, 0));
+    if !num.is_finite() || num < 0.0 {
+        return Ok(js_null());
+    }
+    let idx = num.trunc() as usize;
+    let tokens = class_list_snapshot(vm, this)?;
+    match tokens.get(idx) {
+        Some(tok) => js_str(vm, tok),
+        None => Ok(js_null()),
+    }
+}
+
+fn collection_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return Ok(js_null());
+    };
+    let num = vm.to_number(arg(args, 0));
+    if !num.is_finite() || num < 0.0 {
+        return Ok(js_null());
+    }
+    let idx = num.trunc() as usize;
+    let val = vm.heap.array(h).and_then(|elems| elems.get(idx).copied());
+    Ok(val.unwrap_or_else(js_null))
+}
+
+/// Allocate a JS array representing a DOM collection (`NodeList`, `HTMLCollection`,
+/// `StyleSheetList`, `CSSRuleList`) with a spec-compliant `.item(index)` method.
+pub(crate) fn alloc_dom_collection(vm: &mut Vm, vals: Vec<JsValue>) -> EcmaResult<Handle> {
+    let arr = alloc_array(vm, vals)?;
+    define_stateless_method(vm, arr, "item", collection_item)?;
+    Ok(arr)
 }
 
 fn class_list_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

@@ -387,12 +387,14 @@ impl CoreRenderer {
             module_sources: Arc::new(HashMap::new()),
             module_script_urls: prep.manifest.module_urls,
             pending_script_urls: prep.manifest.external_urls,
+            failed_script_urls: std::collections::HashSet::new(),
             pending_script_order: prep.pending_script_order,
             script_sources: HashMap::new(),
             import_map: Arc::new(prep.manifest.import_map),
             lifecycle_dispatched: !prep.manifest.has_external,
             seen_subresource_urls: prep.seen_subresource_urls,
             completed_script_slots: std::collections::HashSet::new(),
+            executed_script_slots: std::collections::HashSet::new(),
             pending_tick_subresources: prep.overflow_subresources,
             pending_cancelled_fetch_ids: Vec::new(),
             pending_cookie_writes: Vec::new(),
@@ -419,6 +421,7 @@ impl CoreRenderer {
             pending_dialogs: Vec::new(),
             pending_navigation: prep.built.pending_navigation,
             cosmetic_selectors: Vec::new(),
+            font_faces: crate::font_face::FontFaceRegistry::new(),
         };
         self.frames.insert(frame_id, frame);
         self.last_active_frame_id = Some(frame_id);

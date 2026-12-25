@@ -111,14 +111,16 @@ const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("EventTarget", None),
     ("Window", Some("EventTarget")),
     ("Node", Some("EventTarget")),
+    ("CharacterData", Some("Node")),
     ("Document", Some("Node")),
     ("DocumentFragment", Some("Node")),
     ("ShadowRoot", Some("Node")),
-    ("Text", Some("Node")),
-    ("Comment", Some("Node")),
+    ("Text", Some("CharacterData")),
+    ("Comment", Some("CharacterData")),
     ("Element", Some("Node")),
     ("HTMLElement", Some("Element")),
     ("SVGElement", Some("Element")),
+    ("HTMLDialogElement", Some("HTMLElement")),
     ("HTMLInputElement", Some("HTMLElement")),
     ("HTMLTextAreaElement", Some("HTMLElement")),
     ("HTMLSelectElement", Some("HTMLElement")),
@@ -261,6 +263,14 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
     }
     let img_ctor_val = JsValue::from_handle(img_ctor);
     crate::js::ecmar_rt::set_vm_data(vm, ImageProto(img_proto));
+    super::interfaces::store_interface_protos(
+        vm,
+        super::interfaces::DomInterfaceProtos {
+            dialog_proto: protos.get("HTMLDialogElement").copied(),
+            text_proto: protos.get("Text").copied(),
+            comment_proto: protos.get("Comment").copied(),
+        },
+    );
     set_prop(vm, window, "Image", img_ctor_val)?;
     vm.set_global("Image", img_ctor_val);
     Ok(())
@@ -366,6 +376,12 @@ fn install_ctor_extras(vm: &mut Vm, name: &str, ctor: Handle, proto: Handle) -> 
                 Some(Box::new(proto_set_value)),
             )?;
         }
+        "HTMLDialogElement" => {
+            super::interfaces::install_dialog_proto(vm, proto)?;
+        }
+        "CharacterData" => {
+            super::interfaces::install_character_data_proto(vm, proto)?;
+        }
         _ => {}
     }
     Ok(())
@@ -400,7 +416,10 @@ pub(crate) fn document_add_event_listener(
     if is_document_lifecycle_event(&event_type) {
         if let Some(iframe_slot) = read_doc_id(vm, this) {
             let callback = arg(args, 1);
-            if !is_callable(callback) {
+            if callback.is_nullish() {
+                return Ok(js_undef());
+            }
+            if !crate::js::events::is_valid_listener(callback) {
                 return Err(type_error("addEventListener requires a callable listener"));
             }
             record_child_listener(
@@ -419,7 +438,10 @@ pub(crate) fn document_add_event_listener(
     }
     if let Some(iframe_slot) = read_doc_id(vm, this) {
         let callback = arg(args, 1);
-        if !is_callable(callback) {
+        if callback.is_nullish() {
+            return Ok(js_undef());
+        }
+        if !crate::js::events::is_valid_listener(callback) {
             return Err(type_error("addEventListener requires a callable listener"));
         }
         record_child_listener(
@@ -446,7 +468,10 @@ pub(crate) fn window_add_event_listener(
     {
         let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
         let callback = arg(args, 1);
-        if !is_callable(callback) {
+        if callback.is_nullish() {
+            return Ok(js_undef());
+        }
+        if !crate::js::events::is_valid_listener(callback) {
             return Err(type_error("addEventListener requires a callable listener"));
         }
         record_child_listener(vm, doc_id, false, event_type, callback);
@@ -537,6 +562,42 @@ pub(crate) fn window_dispatch_event(
     _this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    dispatch_lifecycle_target_event(vm, LifecycleTarget::Window, args)
+}
+
+/// Native `document.dispatchEvent(eventOrType)`.
+pub(crate) fn document_dispatch_event(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let first = arg(args, 0);
+    let event_name = match first.as_handle() {
+        Some(obj) => {
+            let type_val = get_prop(vm, obj, "type")?;
+            vm.format_value(type_val)
+        }
+        None => vm.format_value(first),
+    };
+    if is_document_lifecycle_event(&event_name) {
+        return dispatch_lifecycle_target_event(vm, LifecycleTarget::Document, args);
+    }
+    if let Some(handle) = document_element_handle(vm, this)? {
+        let target_obj = crate::js::element::make_element_object(handle, vm)?;
+        return crate::js::events::element_dispatch_event(
+            vm,
+            JsValue::from_handle(target_obj),
+            args,
+        );
+    }
+    dispatch_lifecycle_target_event(vm, LifecycleTarget::Document, args)
+}
+
+fn dispatch_lifecycle_target_event(
+    vm: &mut Vm,
+    target: LifecycleTarget,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let first = arg(args, 0);
     let (event_type, custom) = match first.as_handle() {
         Some(obj) => {
@@ -546,7 +607,7 @@ pub(crate) fn window_dispatch_event(
         }
         None => (vm.format_value(first), None),
     };
-    dispatch_to_target(vm, LifecycleTarget::Window, &event_type, custom)?;
+    dispatch_to_target(vm, target, &event_type, custom)?;
     Ok(js_bool(true))
 }
 
@@ -564,7 +625,10 @@ fn add_lifecycle_listener(
     })?;
     check_string_limit(&event_type, max_string, "event type")?;
     let callback = arg(args, 1);
-    if !is_callable(callback) {
+    if callback.is_nullish() {
+        return Ok(js_undef());
+    }
+    if !crate::js::events::is_valid_listener(callback) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
     let doc_id = active_doc_id(vm);
@@ -676,7 +740,9 @@ fn dispatch_to_target(
     }
     if call_result.is_ok() {
         for (doc_id, listener) in listeners {
-            if let Err(err) = call_in_doc(vm, doc_id, listener, target_obj, &[event_obj]) {
+            if let Err(err) = crate::js::events::invoke_event_listener_in_doc(
+                vm, doc_id, listener, target_obj, event_obj,
+            ) {
                 call_result = Err(err);
                 break;
             }

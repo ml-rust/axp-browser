@@ -1,17 +1,22 @@
 //! Shaped paragraph and RTL text painting helpers for the `vello_cpu` backend.
 
-use skrifa::FontRef;
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, MetadataProvider};
 use vello_cpu::RenderContext;
 use vello_cpu::kurbo::{BezPath, Rect as KRect};
 
 use crate::layout::{LayoutBox, line_height_px, wrap_text_lines};
+use crate::opentype_shaper::shape_run_opentype;
+use crate::shaping_metrics::VariableAxisConfig;
 use crate::text_shaping::{
     ScriptKind, ShapedRun, TextDirection, detect_base_direction, is_combining_mark,
     shape_paragraph, unshape_arabic_to_base,
 };
 
 use super::backend::{DEFAULT_TEXT_COLOR, color_with_opacity};
-use super::glyphs::{append_text_run_advancing_with_fallback, scaled_ascent};
+use super::glyphs::{
+    append_positioned_glyphs_to_path, append_text_run_advancing_with_fallback, scaled_ascent,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_text_with_font(
@@ -88,6 +93,14 @@ fn reverse_rtl_graphemes(text: &str) -> String {
     out
 }
 
+fn visual_run_text(run: &ShapedRun) -> std::borrow::Cow<'_, str> {
+    if run.direction == TextDirection::Rtl {
+        std::borrow::Cow::Owned(reverse_rtl_graphemes(&run.text))
+    } else {
+        std::borrow::Cow::Borrowed(&run.text)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_shaped_run(
     font: &FontRef<'_>,
@@ -100,13 +113,36 @@ fn paint_shaped_run(
     italic: bool,
     path: &mut BezPath,
 ) -> (bool, f64) {
+    let axes = VariableAxisConfig::from_css(weight, 100.0)
+        .with_italic(italic)
+        .with_optical_size(font_px);
+    if (font.gsub().is_ok() || font.gpos().is_ok()) && !run.text.is_empty() {
+        let charmap = font.charmap();
+        let all_mapped = run
+            .text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .all(|ch| charmap.map(ch).is_some_and(|gid| gid.to_u32() != 0));
+        if all_mapped {
+            let positioned =
+                shape_run_opentype(font, &run.text, run.script, run.direction, font_px, axes);
+            if !positioned.is_empty() {
+                return append_positioned_glyphs_to_path(
+                    font,
+                    &positioned,
+                    font_px,
+                    pen_x,
+                    baseline_y,
+                    max_x,
+                    axes,
+                    path,
+                );
+            }
+        }
+    }
     let mut resolve_fb =
         |ch: char| crate::engine::resolve_system_fallback_for_char(ch, weight, italic);
-    let visual: std::borrow::Cow<'_, str> = if run.direction == TextDirection::Rtl {
-        std::borrow::Cow::Owned(reverse_rtl_graphemes(&run.text))
-    } else {
-        std::borrow::Cow::Borrowed(&run.text)
-    };
+    let visual = visual_run_text(run);
     let (emitted, next_x) = append_text_run_advancing_with_fallback(
         font,
         &visual,
@@ -114,6 +150,7 @@ fn paint_shaped_run(
         pen_x,
         baseline_y,
         max_x,
+        axes,
         path,
         &mut resolve_fb,
     );
@@ -136,7 +173,53 @@ fn paint_shaped_run(
         pen_x,
         baseline_y,
         max_x,
+        axes,
         path,
         &mut resolve_fb,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_run_text_preserves_ltr_digits_and_latin_inside_rtl() {
+        let runs = shape_paragraph("مرحبا ABC 123 عالم", TextDirection::Rtl, 16.0);
+        let rendered: Vec<String> = runs
+            .iter()
+            .map(|r| visual_run_text(r).into_owned())
+            .collect();
+        assert!(
+            rendered.iter().any(|s| s.contains("ABC")),
+            "expected ABC unreversed in {rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|s| s.contains("123")),
+            "expected 123 unreversed in {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn append_positioned_glyphs_emits_outlines_and_advances() {
+        let bytes = crate::fonts::resolve_bundled_orlo_font(None, 400, false);
+        let font = FontRef::new(bytes).expect("bundled font");
+        let axes = VariableAxisConfig::default();
+        let shaped = shape_run_opentype(
+            &font,
+            "AV",
+            ScriptKind::Latin,
+            TextDirection::Ltr,
+            16.0,
+            axes,
+        );
+        assert!(!shaped.is_empty());
+        let mut path = BezPath::new();
+        let (emitted, end_x) = append_positioned_glyphs_to_path(
+            &font, &shaped, 16.0, 10.0, 30.0, 200.0, axes, &mut path,
+        );
+        assert!(emitted);
+        assert!(end_x > 10.0);
+        assert!(!path.elements().is_empty());
+    }
 }

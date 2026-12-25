@@ -626,6 +626,7 @@ pub(super) fn apply_nav_outcome(frame: &mut FrameState, outcome: &crate::js::JsR
 
 pub(super) fn find_selector_text(
     dom: &crate::dom::SlabDom,
+    styles: Option<&crate::css::StyleMap>,
     list: &crate::css::SelectorList,
 ) -> (bool, Option<String>) {
     let mut stack = vec![dom.document_slot()];
@@ -641,10 +642,11 @@ pub(super) fn find_selector_text(
         if matches!(slot.kind, crate::dom::NodeKind::Element { .. })
             && crate::css::selector_list_matches(dom, slot.slot_index, list)
         {
-            return (
-                true,
-                Some(dom.text_content(slot.slot_index).trim().to_owned()),
-            );
+            let text = match styles {
+                Some(map) => dom.inner_text_with_styles(slot.slot_index, map),
+                None => dom.inner_text(slot.slot_index),
+            };
+            return (true, Some(text));
         }
         stack.extend(slot.children.iter().rev().copied());
     }

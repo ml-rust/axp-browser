@@ -130,6 +130,30 @@ pub enum Command {
         /// Emit standard browser `User-Agent`, `Accept`, `Accept-Language`, and `sec-ch-ua*` headers.
         #[arg(long)]
         browser_headers: bool,
+        /// Measure `performance.now()` using the JS thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`).
+        #[cfg(feature = "bench-cpu-clock")]
+        #[arg(long)]
+        cpu_clock: bool,
+        /// Replay all HTTP/HTTPS requests strictly offline from a HAR 1.2 file.
+        #[cfg(feature = "site-replay")]
+        #[arg(long)]
+        replay_har: Option<PathBuf>,
+        /// Capture a 1280x720 PNG screenshot of the final page to this path.
+        #[cfg(feature = "site-replay")]
+        #[arg(long)]
+        screenshot_out: Option<PathBuf>,
+        /// Override the `User-Agent` HTTP header and `navigator.userAgent`.
+        #[cfg(feature = "site-replay")]
+        #[arg(long)]
+        user_agent: Option<String>,
+        /// Deterministic initial `Date.now()` / `new Date()` epoch in milliseconds.
+        #[cfg(feature = "site-replay")]
+        #[arg(long)]
+        clock_start_ms: Option<u64>,
+        /// Deterministic `Math.random()` PRNG seed (`xorshift64*`).
+        #[cfg(feature = "site-replay")]
+        #[arg(long)]
+        random_seed: Option<u64>,
     },
     /// Run as an out-of-process renderer child bound to an inherited IPC descriptor.
     RendererChild {
@@ -577,6 +601,18 @@ fn dispatch_render_cmd(command: Command) -> ExitCode {
             allow_degraded_sandbox,
             proxy,
             browser_headers,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock,
+            #[cfg(feature = "site-replay")]
+            replay_har,
+            #[cfg(feature = "site-replay")]
+            screenshot_out,
+            #[cfg(feature = "site-replay")]
+            user_agent,
+            #[cfg(feature = "site-replay")]
+            clock_start_ms,
+            #[cfg(feature = "site-replay")]
+            random_seed,
         } => crate::bench_url::run_bench_url(crate::bench_url::BenchUrlOptions {
             url,
             click,
@@ -587,6 +623,18 @@ fn dispatch_render_cmd(command: Command) -> ExitCode {
             allow_degraded_sandbox,
             proxy,
             browser_headers,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock,
+            #[cfg(feature = "site-replay")]
+            replay_har,
+            #[cfg(feature = "site-replay")]
+            screenshot_out,
+            #[cfg(feature = "site-replay")]
+            user_agent,
+            #[cfg(feature = "site-replay")]
+            clock_start_ms,
+            #[cfg(feature = "site-replay")]
+            random_seed,
         }),
         other => dispatch_media(other),
     }
@@ -1313,6 +1361,18 @@ mod tests {
                 allow_degraded_sandbox: false,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
+                #[cfg(feature = "bench-cpu-clock")]
+                cpu_clock: false,
+                #[cfg(feature = "site-replay")]
+                replay_har: None,
+                #[cfg(feature = "site-replay")]
+                screenshot_out: None,
+                #[cfg(feature = "site-replay")]
+                user_agent: None,
+                #[cfg(feature = "site-replay")]
+                clock_start_ms: None,
+                #[cfg(feature = "site-replay")]
+                random_seed: None,
             }
         );
 

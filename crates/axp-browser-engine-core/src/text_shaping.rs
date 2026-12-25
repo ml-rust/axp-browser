@@ -100,30 +100,18 @@ const ARABIC_FORMS: &[(char, char, char, char, char)] = &[
     ('\u{06CF}', '\u{06CF}', '\u{06CF}', '\0', '\0'),             // va (right-joining)
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BidiClass {
-    StrongL,
-    StrongR,
-    Numeric,
-    Neutral,
-    Lri,
-    Rli,
-    Fsi,
-    Pdi,
-}
+use crate::text_bidi::{
+    BidiClass, classify_bidi, detect_paragraph_direction, group_runs, reorder_visual,
+    resolve_levels,
+};
 
-#[derive(Debug, Clone, Copy)]
-struct IsolateEntry {
-    scope_id: usize,
-    level: u8,
-}
-
-#[derive(Debug, Clone)]
-struct RawRun {
-    chars: Vec<char>,
-    level: u8,
-    script: ScriptKind,
-}
+/// Mandatory Arabic/Jawi Lam-Alef ligature forms: `(alef_base, isolated, final)`.
+const LAM_ALEF_LIGATURES: &[(char, char, char)] = &[
+    ('\u{0622}', '\u{FEF5}', '\u{FEF6}'), // lam + alef madda
+    ('\u{0623}', '\u{FEF7}', '\u{FEF8}'), // lam + alef hamza above
+    ('\u{0625}', '\u{FEF9}', '\u{FEFA}'), // lam + alef hamza below
+    ('\u{0627}', '\u{FEFB}', '\u{FEFC}'), // lam + alef
+];
 
 /// Return `true` when `text` contains any complex, RTL, CJK, Devanagari, or Emoji script.
 #[must_use]
@@ -143,19 +131,7 @@ pub fn needs_shaping(text: &str) -> bool {
 /// Detect the paragraph base direction from the first strong BiDi character.
 #[must_use]
 pub fn detect_base_direction(text: &str) -> TextDirection {
-    for ch in text.chars() {
-        match classify_bidi(ch, classify_char(ch)) {
-            BidiClass::StrongR => return TextDirection::Rtl,
-            BidiClass::StrongL => return TextDirection::Ltr,
-            BidiClass::Numeric
-            | BidiClass::Neutral
-            | BidiClass::Lri
-            | BidiClass::Rli
-            | BidiClass::Fsi
-            | BidiClass::Pdi => {}
-        }
-    }
-    TextDirection::Ltr
+    detect_paragraph_direction(text, classify_char)
 }
 
 /// Mirror a paired Unicode bracket character inside an RTL run (UAX #9 L4).
@@ -278,279 +254,6 @@ fn classify_char(ch: char) -> ScriptKind {
     }
 }
 
-fn classify_bidi(ch: char, script: ScriptKind) -> BidiClass {
-    match ch {
-        '\u{2066}' => return BidiClass::Lri,
-        '\u{2067}' => return BidiClass::Rli,
-        '\u{2068}' => return BidiClass::Fsi,
-        '\u{2069}' => return BidiClass::Pdi,
-        _ => {}
-    }
-    match script {
-        ScriptKind::Arabic | ScriptKind::Hebrew => BidiClass::StrongR,
-        ScriptKind::Latin | ScriptKind::Cjk | ScriptKind::Devanagari | ScriptKind::Emoji => {
-            BidiClass::StrongL
-        }
-        ScriptKind::Common => {
-            if ch.is_ascii_digit() {
-                BidiClass::Numeric
-            } else {
-                BidiClass::Neutral
-            }
-        }
-    }
-}
-
-fn is_isolate_control(cls: BidiClass) -> bool {
-    matches!(
-        cls,
-        BidiClass::Lri | BidiClass::Rli | BidiClass::Fsi | BidiClass::Pdi
-    )
-}
-
-fn detect_fsi_dir(classes: &[BidiClass], start: usize) -> TextDirection {
-    let mut depth = 0usize;
-    for &cls in &classes[start..] {
-        match cls {
-            BidiClass::Lri | BidiClass::Rli | BidiClass::Fsi => depth = depth.saturating_add(1),
-            BidiClass::Pdi => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            BidiClass::StrongR if depth == 0 => return TextDirection::Rtl,
-            BidiClass::StrongL if depth == 0 => return TextDirection::Ltr,
-            _ => {}
-        }
-    }
-    TextDirection::Ltr
-}
-
-fn next_isolate_level(current_level: u8, dir: TextDirection) -> u8 {
-    let candidate = match dir {
-        TextDirection::Ltr => {
-            if current_level.is_multiple_of(2) {
-                current_level.saturating_add(2)
-            } else {
-                current_level.saturating_add(1)
-            }
-        }
-        TextDirection::Rtl => {
-            if !current_level.is_multiple_of(2) {
-                current_level.saturating_add(2)
-            } else {
-                current_level.saturating_add(1)
-            }
-        }
-    };
-    candidate.min(125)
-}
-
-fn resolve_levels(_chars: &[char], classes: &[BidiClass], base_level: u8) -> Vec<u8> {
-    let n = classes.len();
-    let mut levels = vec![base_level; n];
-    let mut scope_ids = vec![0usize; n];
-    let mut scope_levels = vec![base_level; n];
-    let mut next_scope_id = 1usize;
-    let base_entry = IsolateEntry {
-        scope_id: 0,
-        level: base_level,
-    };
-    let mut stack: Vec<IsolateEntry> = vec![base_entry];
-
-    for (i, &cls) in classes.iter().enumerate() {
-        let cur = stack.last().copied().unwrap_or(base_entry);
-        scope_ids[i] = cur.scope_id;
-        scope_levels[i] = cur.level;
-        match cls {
-            BidiClass::Lri | BidiClass::Rli | BidiClass::Fsi => {
-                levels[i] = cur.level;
-                if stack.len() < 125 {
-                    let dir = match cls {
-                        BidiClass::Lri => TextDirection::Ltr,
-                        BidiClass::Rli => TextDirection::Rtl,
-                        _ => detect_fsi_dir(classes, i + 1),
-                    };
-                    stack.push(IsolateEntry {
-                        scope_id: next_scope_id,
-                        level: next_isolate_level(cur.level, dir),
-                    });
-                    next_scope_id = next_scope_id.saturating_add(1);
-                }
-            }
-            BidiClass::Pdi => {
-                if stack.len() > 1 {
-                    stack.pop();
-                }
-                let parent = stack.last().copied().unwrap_or(base_entry);
-                scope_ids[i] = parent.scope_id;
-                scope_levels[i] = parent.level;
-                levels[i] = parent.level;
-            }
-            BidiClass::StrongR => {
-                levels[i] = if cur.level % 2 == 1 {
-                    cur.level
-                } else {
-                    cur.level.saturating_add(1).min(125)
-                };
-            }
-            BidiClass::StrongL | BidiClass::Numeric => {
-                levels[i] = if cur.level % 2 == 0 {
-                    cur.level
-                } else {
-                    cur.level.saturating_add(1).min(126)
-                };
-            }
-            BidiClass::Neutral => {
-                levels[i] = cur.level;
-            }
-        }
-    }
-    resolve_neutral_levels(
-        classes,
-        &mut levels,
-        &scope_ids,
-        &scope_levels,
-        next_scope_id,
-    );
-    levels
-}
-
-fn resolve_neutral_levels(
-    classes: &[BidiClass],
-    levels: &mut [u8],
-    scope_ids: &[usize],
-    scope_levels: &[u8],
-    scope_count: usize,
-) {
-    let n = classes.len();
-    let mut prev_strong = vec![None; n];
-    let mut last_in_scope: Vec<Option<u8>> = vec![None; scope_count];
-    for (i, &cls) in classes.iter().enumerate() {
-        let sid = scope_ids[i];
-        prev_strong[i] = last_in_scope[sid];
-        if !is_isolate_control(cls)
-            && matches!(
-                cls,
-                BidiClass::StrongL | BidiClass::StrongR | BidiClass::Numeric
-            )
-        {
-            last_in_scope[sid] = Some(levels[i]);
-        }
-    }
-    let mut next_strong = vec![None; n];
-    let mut next_in_scope: Vec<Option<u8>> = vec![None; scope_count];
-    for (i, &cls) in classes.iter().enumerate().rev() {
-        let sid = scope_ids[i];
-        next_strong[i] = next_in_scope[sid];
-        if !is_isolate_control(cls)
-            && matches!(
-                cls,
-                BidiClass::StrongL | BidiClass::StrongR | BidiClass::Numeric
-            )
-        {
-            next_in_scope[sid] = Some(levels[i]);
-        }
-    }
-    for i in 0..n {
-        if classes[i] != BidiClass::Neutral || is_isolate_control(classes[i]) {
-            continue;
-        }
-        levels[i] = match (prev_strong[i], next_strong[i]) {
-            (Some(p), Some(nx)) if p == nx => p,
-            _ => scope_levels[i],
-        };
-    }
-}
-
-fn group_runs(
-    chars: &[char],
-    scripts: &[ScriptKind],
-    levels: &[u8],
-    classes: &[BidiClass],
-) -> Vec<RawRun> {
-    let mut runs: Vec<RawRun> = Vec::new();
-    for (((&ch, &script), &level), &cls) in chars
-        .iter()
-        .zip(scripts.iter())
-        .zip(levels.iter())
-        .zip(classes.iter())
-    {
-        if is_isolate_control(cls) {
-            continue;
-        }
-        let is_joiner = matches!(ch, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}');
-        let effective_script = if script == ScriptKind::Common {
-            if let Some(last) = runs.last() {
-                if last.level == level || is_joiner {
-                    last.script
-                } else {
-                    ScriptKind::Common
-                }
-            } else {
-                ScriptKind::Common
-            }
-        } else {
-            script
-        };
-
-        let merge = runs.last().is_some_and(|last| {
-            last.level == level
-                && (last.script == effective_script
-                    || (last.script == ScriptKind::Common
-                        && effective_script != ScriptKind::Common)
-                    || is_joiner)
-        });
-
-        if merge && let Some(last) = runs.last_mut() {
-            if last.script == ScriptKind::Common && effective_script != ScriptKind::Common {
-                last.script = effective_script;
-            }
-            last.chars.push(ch);
-            continue;
-        }
-
-        runs.push(RawRun {
-            chars: vec![ch],
-            level,
-            script: effective_script,
-        });
-    }
-    runs
-}
-
-/// Apply UAX #9 L2 visual reordering across contiguous level slices.
-fn reorder_visual(runs: &mut [RawRun]) {
-    let max_level = runs.iter().map(|r| r.level).max().unwrap_or(0);
-    let min_odd = runs
-        .iter()
-        .map(|r| r.level)
-        .filter(|&l| l % 2 == 1)
-        .min()
-        .unwrap_or(max_level.saturating_add(1));
-
-    let mut level = max_level;
-    while level >= min_odd {
-        let mut i = 0;
-        while i < runs.len() {
-            if runs[i].level < level {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < runs.len() && runs[i].level >= level {
-                i += 1;
-            }
-            runs[start..i].reverse();
-        }
-        if level == 0 {
-            break;
-        }
-        level -= 1;
-    }
-}
-
 fn find_arabic_form(ch: char) -> Option<(char, char, char, char)> {
     ARABIC_FORMS
         .iter()
@@ -600,6 +303,14 @@ pub(crate) fn is_combining_mark(ch: char) -> bool {
 pub(crate) fn unshape_arabic_to_base(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
+        if let Some(&(alef, ..)) = LAM_ALEF_LIGATURES
+            .iter()
+            .find(|&&(_, iso, fin)| ch == iso || ch == fin)
+        {
+            out.push('\u{0644}');
+            out.push(alef);
+            continue;
+        }
         let base = ARABIC_FORMS
             .iter()
             .find(|&&(_, iso, fin, ini, med)| ch == iso || ch == fin || ch == ini || ch == med)
@@ -607,6 +318,13 @@ pub(crate) fn unshape_arabic_to_base(text: &str) -> String {
         out.push(base);
     }
     out
+}
+
+fn find_lam_alef_ligature(alef: char) -> Option<(char, char)> {
+    LAM_ALEF_LIGATURES
+        .iter()
+        .find(|&&(base, ..)| base == alef)
+        .map(|&(_, iso, fin)| (iso, fin))
 }
 
 fn shape_arabic_chars(chars: &[char]) -> String {
@@ -629,9 +347,30 @@ fn shape_arabic_chars(chars: &[char]) -> String {
     }
 
     let mut out = String::with_capacity(n * 3);
-    for (idx, &ch) in chars.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < n {
+        let ch = chars[idx];
+        // Mandatory Lam-Alef ligature (skipping intervening combining marks).
+        if ch == '\u{0644}' {
+            let mut look = idx + 1;
+            while look < n && is_arabic_mark(chars[look]) {
+                look += 1;
+            }
+            if look < n
+                && let Some((iso, fin)) = find_lam_alef_ligature(chars[look])
+            {
+                let join_prev = prev_non_mark[idx].is_some_and(can_join_after);
+                out.push(if join_prev { fin } else { iso });
+                for &mark in &chars[idx + 1..look] {
+                    out.push(mark);
+                }
+                idx = look + 1;
+                continue;
+            }
+        }
         let Some((iso, fin, ini, med)) = find_arabic_form(ch) else {
             out.push(ch);
+            idx += 1;
             continue;
         };
         let join_prev = prev_non_mark[idx].is_some_and(can_join_after);
@@ -650,8 +389,68 @@ fn shape_arabic_chars(chars: &[char]) -> String {
             (false, false) => iso,
         };
         out.push(shaped);
+        idx += 1;
     }
     out
+}
+
+fn is_devanagari_consonant(ch: char) -> bool {
+    matches!(ch, '\u{0915}'..='\u{0939}' | '\u{0958}'..='\u{095F}')
+}
+
+fn is_devanagari_matra_or_sign(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0900}'..='\u{0903}'
+            | '\u{093A}'..='\u{094C}'
+            | '\u{094E}'..='\u{094F}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+    )
+}
+
+/// Group `text` into orthographic clusters keeping Devanagari conjuncts and matras intact.
+#[must_use]
+pub fn group_devanagari_clusters(text: &str) -> Vec<&str> {
+    let mut clusters = Vec::new();
+    let indices: Vec<(usize, char)> = text.char_indices().collect();
+    let n = indices.len();
+    let mut i = 0usize;
+    while i < n {
+        let start = indices[i].0;
+        let ch = indices[i].1;
+        i += 1;
+        if is_devanagari_consonant(ch) || matches!(ch, '\u{0904}'..='\u{0914}') {
+            // Optional nukta after base consonant/vowel.
+            if i < n && indices[i].1 == '\u{093C}' {
+                i += 1;
+            }
+            // Conjunct chain: virama + optional ZWJ/ZWNJ + consonant (+ optional nukta).
+            while i < n && indices[i].1 == '\u{094D}' {
+                let mut next = i + 1;
+                if next < n && matches!(indices[next].1, '\u{200C}' | '\u{200D}') {
+                    next += 1;
+                }
+                if next < n && is_devanagari_consonant(indices[next].1) {
+                    i = next + 1;
+                    if i < n && indices[i].1 == '\u{093C}' {
+                        i += 1;
+                    }
+                } else {
+                    // Trailing explicit halant stays with the cluster.
+                    i += 1;
+                    break;
+                }
+            }
+            // Dependent vowel matras, nukta, anusvara, visarga, chandrabindu.
+            while i < n && is_devanagari_matra_or_sign(indices[i].1) {
+                i += 1;
+            }
+        }
+        let end = if i < n { indices[i].0 } else { text.len() };
+        clusters.push(&text[start..end]);
+    }
+    clusters
 }
 
 /// Estimate the horizontal advance of a single character without allocating.
@@ -692,6 +491,18 @@ pub(crate) fn estimate_char_advance(ch: char, font_size: f32) -> f32 {
 fn estimate_run_advance(text: &str, script: ScriptKind, font_size: f32) -> f32 {
     if font_size <= 0.0 {
         return 0.0;
+    }
+    if script == ScriptKind::Devanagari {
+        return group_devanagari_clusters(text)
+            .into_iter()
+            .map(|cluster| {
+                cluster
+                    .chars()
+                    .map(|ch| estimate_char_advance(ch, font_size))
+                    .sum::<f32>()
+                    .max(font_size * 0.58)
+            })
+            .sum();
     }
     let mut advance = 0.0f32;
     for ch in text.chars() {
@@ -767,5 +578,52 @@ mod tests {
         let levels = resolve_levels(&chars, &classes, 0);
         let bang_idx = chars.iter().position(|&c| c == '!').expect("bang");
         assert_eq!(levels[bang_idx], 1);
+    }
+
+    #[test]
+    fn shapes_arabic_lam_alef_ligatures_isolated_and_final() {
+        let cases = [
+            ("\u{0644}\u{0622}", '\u{FEF5}', '\u{FEF6}'), // لآ
+            ("\u{0644}\u{0623}", '\u{FEF7}', '\u{FEF8}'), // لأ
+            ("\u{0644}\u{0625}", '\u{FEF9}', '\u{FEFA}'), // لإ
+            ("\u{0644}\u{0627}", '\u{FEFB}', '\u{FEFC}'), // لا
+        ];
+        for (input, iso, fin) in cases {
+            let shaped_iso = shape_paragraph(input, TextDirection::Rtl, 16.0);
+            assert_eq!(shaped_iso[0].text, iso.to_string(), "isolated {input}");
+            assert_eq!(unshape_arabic_to_base(&shaped_iso[0].text), input);
+
+            // Preceded by dual-joining beh (ب) -> final Lam-Alef form.
+            let joined_input = format!("\u{0628}{input}");
+            let shaped_fin = shape_paragraph(&joined_input, TextDirection::Rtl, 16.0);
+            assert!(
+                shaped_fin[0].text.ends_with(fin),
+                "expected final {fin:?} in {:?}",
+                shaped_fin[0].text
+            );
+            assert_eq!(unshape_arabic_to_base(&shaped_fin[0].text), joined_input);
+        }
+    }
+
+    #[test]
+    fn groups_devanagari_conjunct_and_matra_clusters_intact() {
+        // "क्षत्रिय" = क्ष (क+्+ष) + त्रि (त+्+र+ि) + य
+        let word = "\u{0915}\u{094D}\u{0937}\u{0924}\u{094D}\u{0930}\u{093F}\u{092F}";
+        let clusters = group_devanagari_clusters(word);
+        assert_eq!(
+            clusters,
+            vec![
+                "\u{0915}\u{094D}\u{0937}",
+                "\u{0924}\u{094D}\u{0930}\u{093F}",
+                "\u{092F}",
+            ]
+        );
+        // "हिंदी" = हिं (ह+ि+ं) + दी (द+ी)
+        let hindi = "\u{0939}\u{093F}\u{0902}\u{0926}\u{0940}";
+        let h_clusters = group_devanagari_clusters(hindi);
+        assert_eq!(
+            h_clusters,
+            vec!["\u{0939}\u{093F}\u{0902}", "\u{0926}\u{0940}"]
+        );
     }
 }

@@ -8,14 +8,19 @@ mod dom_ops;
 mod engine;
 mod error;
 mod font_decode;
+mod font_decode_woff2;
 mod font_face;
 mod font_fallback;
 mod fonts;
 mod images;
+mod inner_text;
 mod js;
 mod layout;
 mod line_break;
 mod multipart;
+mod opentype_gpos;
+mod opentype_gsub;
+mod opentype_shaper;
 mod pdf_viewer;
 mod project;
 mod project_budget;
@@ -24,6 +29,8 @@ mod shaping_metrics;
 mod storage_engine;
 mod subresource;
 mod svg;
+mod text_bidi;
+mod text_bidi_classify;
 mod text_shaping;
 mod url_pattern;
 mod webgl2;
@@ -67,6 +74,10 @@ pub use images::{
     DEFAULT_IMAGE_CACHE_BYTES, DecodedImage, DecodedImageCache, ImageDimensions, MAX_IMAGE_DIM,
     decode_image_rgba, probe_image_dimensions,
 };
+#[cfg(feature = "bench-cpu-clock")]
+pub use js::set_performance_cpu_clock_enabled;
+#[cfg(feature = "site-replay")]
+pub use js::set_replay_env;
 pub use js::{
     AutoplayDecision, AutoplayState, EcmarDomOutcome, EcmarEvalReport, FarblingSeed, FrameJsRealm,
     ImportMap, IsolatedWorldOutcome, JsEngineKind, JsLimits, JsPendingFetch, JsRunOutcome,
@@ -85,6 +96,7 @@ pub use line_break::{BreakOpportunity, WhiteSpaceMode, find_line_breaks, wrap_wi
 pub use multipart::{
     MultipartPart, MultipartPayload, encode_multipart, escape_header_param, generate_boundary,
 };
+pub use opentype_shaper::{PositionedGlyph, shape_run_opentype};
 pub use pdf_viewer::{
     MAX_PDF_BYTES, MAX_PDF_PAGES, PdfDocumentSummary, PdfPageSummary, is_pdf_bytes,
     parse_pdf_document, render_pdf_viewer_html,
@@ -111,8 +123,8 @@ pub use svg::{
     parse_svg_transform, parse_viewbox, rasterize_svg_display_list_cpu,
 };
 pub use text_shaping::{
-    ScriptKind, ShapedRun, TextDirection, detect_base_direction, mirror_paired_bracket,
-    needs_shaping, shape_paragraph,
+    ScriptKind, ShapedRun, TextDirection, detect_base_direction, group_devanagari_clusters,
+    mirror_paired_bracket, needs_shaping, shape_paragraph,
 };
 pub use url_pattern::{
     UrlPattern, UrlPatternComponentResult, UrlPatternError, UrlPatternInit, UrlPatternResult,

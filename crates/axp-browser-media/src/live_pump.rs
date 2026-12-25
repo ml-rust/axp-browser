@@ -11,7 +11,7 @@ use crate::audio_video_bridge::{RealtimeAudioBridge, create_audio_ring};
 use crate::demux_bridge::{StreamingDemuxFormat, StreamingDemuxer};
 use crate::eme::{CdmAdapter, ClearKeyCdm};
 use crate::error::MediaError;
-use crate::playback::MediaPlaybackSession;
+use crate::playback::{HwDecodeCapability, MediaPlaybackSession, probe_hw_decode_capabilities};
 use crate::video_frame::VideoPlaneFrame;
 
 /// Maximum number of demuxed packets retained in the pipeline staging queue.
@@ -263,10 +263,28 @@ impl LiveMediaPipeline {
         Ok(())
     }
 
+    /// Return the first available hardware video decode backend, or software fallback.
+    #[must_use]
+    pub fn active_hw_decode_backend(&self) -> HwDecodeCapability {
+        probe_hw_decode_capabilities()
+            .into_iter()
+            .find(|cap| *cap != HwDecodeCapability::SoftwareFallback)
+            .unwrap_or(HwDecodeCapability::SoftwareFallback)
+    }
+
     /// Pop the latest queued [`VideoPlaneFrame`] synchronized to the `AudioHardwareClock`.
     pub fn present_synced_video_frame(&mut self) -> Option<VideoPlaneFrame> {
         let clock_pts = self.audio_clock_pts_us();
         self.session.next_due_video_frame(clock_pts)
+    }
+
+    /// Pop the latest due video frame synchronized to the audio clock and convert it to RGBA8.
+    pub fn present_synced_rgba_frame(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, MediaError> {
+        let Some(frame) = self.present_synced_video_frame() else {
+            return Ok(None);
+        };
+        let rgba = frame.to_rgba8()?;
+        Ok(Some((frame.width, frame.height, rgba)))
     }
 
     /// Pop the next staged demuxed packet produced by [`Self::push_mse_segment`].
@@ -435,4 +453,62 @@ fn ticks_to_us(ticks: u64, num: u32, den: u32) -> u64 {
     }
     let scaled = u128::from(ticks) * u128::from(num) * 1_000_000u128;
     u64::try_from(scaled / u128::from(den)).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eme::aes128_ctr_apply;
+    use crate::video_frame::{ColorMatrix, VideoPixelFormat};
+
+    #[test]
+    fn encrypted_mse_segment_rgba_presentation_and_hw_backend() -> Result<(), MediaError> {
+        let mut pipeline = LiveMediaPipeline::new(
+            StreamingDemuxFormat::FragmentedMp4,
+            1024 * 1024,
+            48_000,
+            2,
+            1024,
+            8,
+        )?;
+
+        let backend = pipeline.active_hw_decode_backend();
+        let caps = probe_hw_decode_capabilities();
+        assert!(caps.contains(&backend));
+
+        // 16-byte kid = 0x00..0x0f, 16-byte key = 0x10..0x1f in base64url.
+        let kid: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let key: [u8; 16] = std::array::from_fn(|i| (i + 16) as u8);
+        let iv: [u8; 16] = [0xAA; 16];
+        let license = br#"{"keys":[{"kty":"oct","kid":"AAECAwQFBgcICQoLDA0ODw","k":"EBESExQVFhcYGRobHB0eHw"}]}"#;
+
+        let mut cdm = ClearKeyCdm::new();
+        let session_id = cdm.create_session(b"cenc-init")?;
+        assert_eq!(cdm.update_license(&session_id, license)?, 1);
+        pipeline.attach_clearkey_cdm(cdm);
+
+        let mut payload = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2".to_vec();
+        aes128_ctr_apply(&key, &iv, &mut payload);
+        let summary = pipeline.push_encrypted_mse_segment(&session_id, &kid, &iv, &payload)?;
+        assert_eq!(summary.bytes_ingested, payload.len());
+        assert!(summary.ready_state >= MediaReadyState::HaveMetadata);
+
+        assert_eq!(pipeline.present_synced_rgba_frame()?, None);
+        let frame = VideoPlaneFrame {
+            width: 2,
+            height: 2,
+            pts_us: 0,
+            format: VideoPixelFormat::Yuv420p,
+            color_matrix: ColorMatrix::Bt601,
+            y_plane: vec![235; 4],
+            u_plane: vec![128],
+            v_plane: vec![128],
+        };
+        pipeline.push_decoded_video_frame(frame)?;
+        let presented = pipeline.present_synced_rgba_frame()?;
+        let (w, h, rgba) = presented.expect("due frame must be returned");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba, [255; 16]);
+        Ok(())
+    }
 }

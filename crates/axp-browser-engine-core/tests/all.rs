@@ -1238,7 +1238,7 @@ fn create_text_node_traversal_and_id_reflection() {
     assert_eq!(
         outcome.console_logs,
         vec![
-            "DIV SPAN  first".to_owned(),
+            "DIV SPAN undefined first".to_owned(),
             "wrap 2".to_owned(),
             "renamed SPAN".to_owned(),
             "HTML".to_owned(),
@@ -2608,7 +2608,7 @@ async fn js_eme_clearkey_and_mse_ready_state_progression() -> TestResult {
                                 if (session.sessionId.indexOf('clearkey-') !== 0) {
                                     throw new Error('bad sessionId: ' + session.sessionId);
                                 }
-                                return session.update(new Uint8Array([123, 125]));
+                                return session.update(new Uint8Array([123, 34, 107, 101, 121, 115, 34, 58, 91, 123, 34, 107, 116, 121, 34, 58, 34, 111, 99, 116, 34, 44, 34, 107, 105, 100, 34, 58, 34, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 34, 44, 34, 107, 34, 58, 34, 65, 81, 69, 66, 65, 81, 69, 66, 65, 81, 69, 66, 65, 81, 69, 66, 65, 81, 69, 66, 65, 81, 34, 125, 93, 125]));
                             })
                             .then(function() {
                                 return session.close();

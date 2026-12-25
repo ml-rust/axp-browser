@@ -15,9 +15,9 @@ use crate::js::dom_index::{
     try_descendants_simple_indexed,
 };
 use crate::js::ecmar_rt::{
-    MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_array, alloc_object, arg, arg_bool, arg_str,
-    define_method, dom_exception, get_vm_data, install_host_data_object, js_bool, js_null, js_num,
-    js_str, js_undef, pin_internal_gc_root, set_vm_data, type_error,
+    MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_bool, arg_str, define_method,
+    dom_exception, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
+    js_undef, pin_internal_gc_root, set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
@@ -468,14 +468,6 @@ fn el_parent_step(vm: &mut Vm, this: JsValue, elements_only: bool) -> EcmaResult
     handle_to_js_or_null(vm, found)
 }
 
-pub(super) fn el_get_parent_node(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    el_parent_step(vm, this, false)
-}
-
 pub(super) fn el_get_parent_element(
     vm: &mut Vm,
     this: JsValue,
@@ -574,7 +566,9 @@ fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<J
     for h in handles {
         vals.push(JsValue::from_handle(make_element_object(h, vm)?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 fn query_selector_handles(

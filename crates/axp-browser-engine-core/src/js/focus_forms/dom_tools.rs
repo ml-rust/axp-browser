@@ -7,15 +7,14 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use super::forms::attach_range_rect_methods;
 use super::node_iterator::{document_create_node_iterator, xml_serializer_ctor};
+pub(super) use super::selection::{SelectionRoot, SelectionState, get_selection};
 use crate::dom::{NO_NODE, NodeKind};
 use crate::js::dom_ranges::{
-    RangeInner, clamp_node_offset, document_create_range, make_range_object, node_handle_to_js,
-    parse_offset_arg,
+    RangeInner, document_create_range, make_range_object, node_handle_to_js,
 };
 use crate::js::ecmar_rt::{
-    alloc_object, arg, define_accessor, define_method, define_readonly_prop, dom_exception,
-    get_prop, get_this_data, get_vm_data, install_host_data_object, js_bool, js_null, js_num,
-    js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data, type_error,
+    alloc_object, arg, define_accessor, define_method, define_readonly_prop, get_prop,
+    get_this_data, install_host_data_object, js_null, js_num, js_undef, set_prop, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
@@ -514,182 +513,6 @@ pub(crate) fn document_create_tree_walker(
     define_method(vm, obj, "parentNode", Box::new(walker_parent_node))?;
     define_method(vm, obj, "nextSibling", Box::new(walker_next_sibling))?;
     define_method(vm, obj, "previousSibling", Box::new(walker_prev_sibling))?;
-    Ok(JsValue::from_handle(obj))
-}
-
-#[derive(Default)]
-pub(super) struct SelectionState {
-    pub(super) ranges: Vec<JsValue>,
-}
-
-impl HostData for SelectionState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &r in &self.ranges {
-            visitor(r);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct SelectionRoot(pub(super) Handle);
-
-fn ensure_selection_root(vm: &mut Vm) -> EcmaResult<Handle> {
-    if let Some(root) = get_vm_data::<SelectionRoot>(vm) {
-        return Ok(root.0);
-    }
-    let holder = vm.heap.alloc_object(None)?;
-    vm.set_host_data(holder, Box::new(SelectionState::default()))?;
-    pin_internal_gc_root(vm, holder);
-    set_vm_data(vm, SelectionRoot(holder));
-    Ok(holder)
-}
-
-fn sel_range_count(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let root = ensure_selection_root(vm)?;
-    let count = vm
-        .host_data::<SelectionState>(root)
-        .map_or(0, |s| s.ranges.len());
-    Ok(js_num(count as f64))
-}
-
-fn sel_is_collapsed(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let root = ensure_selection_root(vm)?;
-    let first = vm
-        .host_data::<SelectionState>(root)
-        .and_then(|s| s.ranges.first().copied());
-    let Some(first_val) = first else {
-        return Ok(js_bool(true));
-    };
-    let collapsed = first_val
-        .as_handle()
-        .and_then(|h| get_prop(vm, h, "collapsed").ok())
-        .is_some_and(|v| vm.is_truthy(v));
-    Ok(js_bool(collapsed))
-}
-
-fn sel_anchor_or_focus(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
-    let root = ensure_selection_root(vm)?;
-    let first = vm
-        .host_data::<SelectionState>(root)
-        .and_then(|s| s.ranges.first().copied());
-    match first.and_then(|v| v.as_handle()) {
-        Some(h) => get_prop(vm, h, key).or_else(|_| Ok(js_null())),
-        None => Ok(js_null()),
-    }
-}
-
-fn sel_anchor_node(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    sel_anchor_or_focus(vm, "startContainer")
-}
-
-fn sel_focus_node(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    sel_anchor_or_focus(vm, "endContainer")
-}
-
-fn sel_add_range(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let range_val = arg(args, 0);
-    if range_val.as_handle().is_none() {
-        return Err(type_error("addRange requires a Range object"));
-    }
-    let root = ensure_selection_root(vm)?;
-    if let Some(st) = vm.host_data_mut::<SelectionState>(root)
-        && !st.ranges.contains(&range_val)
-    {
-        st.ranges.push(range_val);
-    }
-    Ok(js_undef())
-}
-
-fn sel_remove_all_ranges(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let root = ensure_selection_root(vm)?;
-    if let Some(st) = vm.host_data_mut::<SelectionState>(root) {
-        st.ranges.clear();
-    }
-    Ok(js_undef())
-}
-
-fn sel_get_range_at(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let idx = parse_offset_arg(vm, args, 0);
-    let root = ensure_selection_root(vm)?;
-    let found = vm
-        .host_data::<SelectionState>(root)
-        .and_then(|s| s.ranges.get(idx).copied());
-    found.ok_or_else(|| dom_exception("IndexSizeError", "range index out of bounds"))
-}
-
-fn sel_collapse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let node_val = arg(args, 0);
-    let root = ensure_selection_root(vm)?;
-    if node_val.is_nullish() {
-        if let Some(st) = vm.host_data_mut::<SelectionState>(root) {
-            st.ranges.clear();
-        }
-        return Ok(js_undef());
-    }
-    let node = require_live_handle(vm, node_val)?;
-    let offset = clamp_node_offset(vm, &node, parse_offset_arg(vm, args, 1));
-    let range = make_range_object(
-        vm,
-        RangeInner {
-            start_container: Some(node.clone()),
-            start_offset: offset,
-            end_container: Some(node.clone()),
-            end_offset: offset,
-            doc_id: node.doc_id,
-        },
-    )?;
-    attach_range_rect_methods(vm, range)?;
-    if let Some(st) = vm.host_data_mut::<SelectionState>(root) {
-        st.ranges.clear();
-        st.ranges.push(JsValue::from_handle(range));
-    }
-    Ok(js_undef())
-}
-
-fn sel_to_string(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let root = ensure_selection_root(vm)?;
-    let ranges = vm
-        .host_data::<SelectionState>(root)
-        .map(|s| s.ranges.clone())
-        .unwrap_or_default();
-    let mut out = String::new();
-    for r in ranges {
-        if let Some(h) = r.as_handle()
-            && let Ok(ts) = get_prop(vm, h, "toString")
-            && let Ok(val) = vm.call_value(ts, r, &[])
-        {
-            out.push_str(&vm.format_value(val));
-        }
-    }
-    js_str(vm, &out)
-}
-
-pub(crate) fn get_selection(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = ensure_selection_root(vm)?;
-    let obj = alloc_object(vm)?;
-    define_accessor(vm, obj, "rangeCount", Some(Box::new(sel_range_count)), None)?;
-    define_accessor(
-        vm,
-        obj,
-        "isCollapsed",
-        Some(Box::new(sel_is_collapsed)),
-        None,
-    )?;
-    define_accessor(vm, obj, "anchorNode", Some(Box::new(sel_anchor_node)), None)?;
-    define_accessor(vm, obj, "focusNode", Some(Box::new(sel_focus_node)), None)?;
-    define_method(vm, obj, "addRange", Box::new(sel_add_range))?;
-    define_method(vm, obj, "removeAllRanges", Box::new(sel_remove_all_ranges))?;
-    define_method(vm, obj, "getRangeAt", Box::new(sel_get_range_at))?;
-    define_method(vm, obj, "collapse", Box::new(sel_collapse))?;
-    define_method(vm, obj, "toString", Box::new(sel_to_string))?;
     Ok(JsValue::from_handle(obj))
 }
 

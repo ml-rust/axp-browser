@@ -17,6 +17,7 @@ ext = ["dep:axp-browser-ext"]
 ai = ["dep:axp-browser-ai"]
 sync = ["dep:axp-browser-sync"]
 webrtc = ["axp-browser-present/webrtc"]
+site-replay = ["axp-browser-net/site-replay"]
 
 [dependencies]
 axp-browser-ai = { workspace = true, optional = true }

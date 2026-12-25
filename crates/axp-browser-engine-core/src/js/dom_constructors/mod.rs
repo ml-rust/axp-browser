@@ -1,8 +1,12 @@
 //! DOM constructor stubs, custom elements registry, and `document`/`window` lifecycle events.
 
+mod interfaces;
 mod registry;
 mod types;
 
+pub(crate) use interfaces::{
+    char_data_after, char_data_before, char_data_replace_with, dom_interface_protos, node_prepend,
+};
 pub(crate) use registry::{
     clear_doc_custom_elements, html_element_ctor, install_custom_elements_api,
     notify_custom_element_attribute_changed, notify_custom_elements_connected,
@@ -10,7 +14,7 @@ pub(crate) use registry::{
 };
 pub(crate) use types::{
     LifecycleListenerStore, NODE_TYPE_CONSTANTS, dispatch_lifecycle_event,
-    dispatch_window_event_obj, document_add_event_listener, document_remove_event_listener,
-    event_target_ctor, illegal_dom_ctor, install_dom_constructors, window_add_event_listener,
-    window_dispatch_event, window_remove_event_listener,
+    dispatch_window_event_obj, document_add_event_listener, document_dispatch_event,
+    document_remove_event_listener, event_target_ctor, illegal_dom_ctor, install_dom_constructors,
+    window_add_event_listener, window_dispatch_event, window_remove_event_listener,
 };

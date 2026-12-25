@@ -231,7 +231,12 @@ fn spawn_control_accept_task(
                         | ShellControlCommand::DeleteCrashReport { .. }
                         | ShellControlCommand::ClearCrashReports
                         | ShellControlCommand::ApplyUpdateOnRestart
-                        | ShellControlCommand::SetDevToolsOpen { .. } => ctrl_tx
+                        | ShellControlCommand::SetDevToolsOpen { .. }
+                        | ShellControlCommand::AgentControl { .. }
+                        | ShellControlCommand::SettingsUpdate { .. }
+                        | ShellControlCommand::SyncConfigure { .. }
+                        | ShellControlCommand::SyncTrigger
+                        | ShellControlCommand::ExtensionSetEnabled { .. } => ctrl_tx
                             .try_send(command)
                             .map_err(|err| format!("control channel unavailable: {err}")),
                         other => Err(format!(
@@ -550,7 +555,7 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
                 Err(_) => break,
             },
             dl_ev = downloads.event_rx.recv(), if dl_open => match dl_ev {
-                Some(ev) => server.send_event(&ev).await.map_err(|err| format!("send event failed: {err}"))?,
+                Some(ev) => forward_download_event(&mut server, state, ev).await?,
                 None => dl_open = false,
             },
             ctrl_cmd = ctrl_rx.recv() => {
@@ -589,6 +594,28 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
         desktop_downloads::apply_pending_update_if_staged(profile_dir).await;
     }
     Ok(())
+}
+
+async fn forward_download_event<A: EngineAdapter + 'static>(
+    server: &mut DesktopSidebandSession,
+    state: &Arc<BrowserServerState<A>>,
+    event: axp_browser_proto::HostEvent,
+) -> Result<(), String> {
+    let event = match event {
+        axp_browser_proto::HostEvent::StateChanged { uri, revision } => {
+            match state.build_state_snapshot(&uri).await {
+                Some(payload_json) => {
+                    axp_browser_proto::state_snapshot_bounded(uri, revision, payload_json)
+                }
+                None => axp_browser_proto::HostEvent::StateChanged { uri, revision },
+            }
+        }
+        other => other,
+    };
+    server
+        .send_event(&event)
+        .await
+        .map_err(|err| format!("send event failed: {err}"))
 }
 
 async fn emit_initial_active_frame<A: EngineAdapter + 'static>(
@@ -2812,6 +2839,8 @@ setTimeout(function(){
             allow_degraded_sandbox: false,
             proxy: None,
             browser_headers: false,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock: false,
         })
         .await
         .expect("bench_url_async");

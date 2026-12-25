@@ -26,11 +26,13 @@ The goal is one live browser session that serves fast, verifiable agent actions 
 
 - **Native AXP `1.0` server:** Serves bounded page observation, semantic search, structured queries, idempotent actions with durable receipts, bounded multi-step batches, event-driven waits, controlled file transfers, visual capture, and human takeover over a local Unix socket.
 - **Site-isolated Linux sandboxing:** Runs one supervised child renderer process per site origin with user namespaces, `pivot_root`, Landlock, capability drops, and seccomp-bpf when `--multiprocess --sandbox` is set.
-- **Embedded pure-Rust web engine:** Parses HTML, open and closed Shadow DOM, CSS cascade (including `direction` and HTML `dir`), and Block/Flexbox/Grid layout; executes scoped JavaScript including ES modules, `fetch` with streaming `Response.body` and streaming `TextDecoder`, `XMLHttpRequest`, `AbortController`, `DOMException`, RFC 6455 `WebSocket`, `localStorage`, `sessionStorage`, persistent origin-partitioned `IndexedDB`, `MutationObserver`, and `Canvas2D` with zero JIT `PROT_EXEC` pages.
-- **Webfont and bundled typography:** Renders vector graphics, images, and text with bundled **Orlo Sans** and **Orlo Mono** fonts (regular, bold, italic, bold italic), `@font-face` webfont decoding (SFNT and WOFF1), CSS `direction`/HTML `dir` handling, and system font fallback for international scripts.
+- **Embedded pure-Rust web engine:** Parses HTML, open and closed Shadow DOM, CSS cascade (including `direction` and HTML `dir`), and Block/Flexbox/Grid layout; executes scoped JavaScript including ES modules, `fetch` with streaming `Response.body` and streaming `TextDecoder`, `XMLHttpRequest`, `AbortController`, `DOMException`, RFC 6455 `WebSocket`, `localStorage`, `sessionStorage`, persistent origin-partitioned `IndexedDB`, origin-partitioned Cache API, `navigator.serviceWorker` registration, `MutationObserver`, expanded Web Worker globals and async scripts, `contenteditable` `execCommand` and `Selection` editing, `FileList`/`DragEvent`, WebAuthn validation, `Canvas2D` (`toDataURL`, `toBlob`, `createImageData`, canvas-to-canvas `drawImage`), WebAudio `OfflineAudioContext` DSP synthesis, WAV/MP4 container metadata probing for MediaSource and media elements, hardware-accelerated video decode backend selection with software fallback and YUV420p/NV12-to-RGBA8 frame conversion, W3C ClearKey JWK license validation with `keyStatuses` and AES-128-CTR CENC decryption, `HTMLMediaElement.srcObject`, and live UDP/ICE/DTLS/SRTP/SCTP WebRTC sessions with audio and video media tracks (`MediaStream`, `MediaStreamTrack`, `RTCPeerConnection.addTrack` / `ontrack`, `RTCDataChannel`, and multi-track SDP negotiation) with zero JIT `PROT_EXEC` pages.
+- **Webfont and bundled typography:** Renders vector graphics, images, and text with bundled **Orlo Sans** and **Orlo Mono** fonts (regular, bold, italic, bold italic), `@font-face` webfont decoding (SFNT, WOFF1, and WOFF2) with async loading, Unicode BiDi (UAX #9) reordering, pure-Rust OpenType `GDEF`/`GSUB`/`GPOS` shaping (ligatures, Arabic positional forms, Devanagari/Indic features, pair kerning, and mark-to-base/mark-to-ligature/mark-to-mark anchor positioning) wired through layout and raster, variable font axis metrics, CSS `direction`/HTML `dir` handling, and system font fallback for international scripts.
+- **Desktop workspace and encrypted sync:** Provides live state hot-refresh across tabs, bookmarks, history, tab groups, workspaces, downloads, settings, profiles, and sync; multi-backend sync (local, WebDAV, self-hosted HTTP, and LAN pairing) with OS keyring token storage; clickable toolbar popovers and modal dialogs; and full 40/40 headless and cross-mode graphical parity verification.
 - **GPU compositing with CPU fallback:** Uses GPU-accelerated compositing when available and automatically falls back to deterministic software/CPU rasterization in headless environments.
 - **Hardened networking and persistent profiles:** Enforces HTTPS/HTTP2 with pinned SSRF filtering, schemeful `SameSite`/`Max-Age`/`Expires` cookies, CORS preflight and `Access-Control-Expose-Headers` filtering, and persistent per-profile cookies, `localStorage`, and origin-partitioned `IndexedDB` via `--data-dir` and `--profile`.
 - **On-demand visual presentation:** Captures redacted visual frames on demand and streams sealed frames over an authenticated local sideband (`axp-browser viewer`).
+- **Cross-OS transport and CI coverage:** Ships cross-OS IPC transport with automated macOS and Windows CI compilation coverage across core workspace crates.
 - **Rust client SDK:** Ships a standalone client crate (`axp-browser-client`) for connecting to a running `axp-browser serve` Unix socket.
 
 ### AXP `1.0` capabilities
@@ -50,13 +52,35 @@ All 40 shipped capabilities are grouped below by domain and exposure class:
 
 These capabilities are planned and not shipped yet:
 
-- Full WOFF2 glyph reconstruction
-- OpenType GSUB/GPOS shaping
-- macOS and Windows desktop support
+- Native macOS and Windows desktop releases
 
 ## Install
 
-Requires Linux x86-64 and Rust `1.95` or later.
+### Quick install (Linux x86-64 / macOS arm64)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ml-rust/axp-browser/main/scripts/install.sh | bash
+```
+
+Pass flags after `bash -s --` to customize the install (for example `--version v0.1.0`, `--dir ~/.local/bin`, or `--headless`).
+
+### Quick install (Windows x86-64)
+
+```powershell
+irm https://raw.githubusercontent.com/ml-rust/axp-browser/main/scripts/install.ps1 | iex
+```
+
+### Prebuilt packages
+
+Download platform packages and `.sha256` checksums from [GitHub Releases](https://github.com/ml-rust/axp-browser/releases):
+
+- **Linux:** `.deb` package, AppImage, or `.tar.gz` archive
+- **macOS (Apple Silicon):** `.dmg` disk image or `.tar.gz` archive
+- **Windows (x86-64):** `.msi` installer or `.zip` archive
+
+### Build from source
+
+Requires Rust `1.95` or later.
 
 ```bash
 cargo build --release

@@ -659,12 +659,14 @@ fn build_child_frame_state(
         module_sources: Arc::new(HashMap::new()),
         module_script_urls: manifest.module_urls,
         pending_script_urls: manifest.external_urls,
+        failed_script_urls: std::collections::HashSet::new(),
         pending_script_order: manifest.entries,
         script_sources: HashMap::new(),
         import_map: Arc::new(manifest.import_map),
         lifecycle_dispatched: !manifest.has_external,
         seen_subresource_urls,
         completed_script_slots: std::collections::HashSet::new(),
+        executed_script_slots: std::collections::HashSet::new(),
         pending_tick_subresources,
         pending_cancelled_fetch_ids: Vec::new(),
         pending_cookie_writes: init.pending_cookie_writes,
@@ -691,6 +693,7 @@ fn build_child_frame_state(
         pending_dialogs: Vec::new(),
         pending_navigation: init.pending_navigation,
         cosmetic_selectors: Vec::new(),
+        font_faces: crate::font_face::FontFaceRegistry::new(),
     }
 }
 

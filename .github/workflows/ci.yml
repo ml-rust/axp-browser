@@ -5,8 +5,6 @@ permissions:
 
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
   workflow_call:
 
@@ -95,9 +93,11 @@ jobs:
         run: cargo clippy -p axp-browser-sandbox --all-targets -- -D warnings
       - name: Test sandbox crate
         run: cargo test -p axp-browser-sandbox
+      - name: Check cross-OS core crates
+        run: cargo check -p axp-browser-ipc -p axp-browser-shell -p axp-browser-host -p axp-browser-bin --lib
       - name: Clippy desktop binary
-        if: runner.os == 'Linux'
-        run: cargo clippy -p axp-browser-bin --features desktop --all-targets -- -D warnings
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        run: cargo clippy -p axp-browser-bin --no-default-features --features desktop --all-targets -- -D warnings
 
   conformance:
     name: AXP Conformance Gate (Linux)

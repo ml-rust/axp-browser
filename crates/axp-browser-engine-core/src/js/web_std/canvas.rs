@@ -20,8 +20,8 @@ use super::helpers::read_str_arg;
 
 const MAX_CANVAS_SURFACES: usize = 32;
 const MAX_LINE_DASH_SEGMENTS: usize = 256;
-const DEFAULT_CANVAS_WIDTH: u32 = 300;
-const DEFAULT_CANVAS_HEIGHT: u32 = 150;
+pub(super) const DEFAULT_CANVAS_WIDTH: u32 = 300;
+pub(super) const DEFAULT_CANVAS_HEIGHT: u32 = 150;
 const IDENTITY_TRANSFORM: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 struct CanvasCtxCacheRoot(Handle);
@@ -216,7 +216,7 @@ fn ensure_canvas_ctx_proto(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(proto)
 }
 
-fn parse_canvas_dim(raw: Option<&str>, default: u32) -> u32 {
+pub(super) fn parse_canvas_dim(raw: Option<&str>, default: u32) -> u32 {
     raw.and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(default)
 }
@@ -290,6 +290,7 @@ fn attach_canvas_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("closePath", c2d_close_path),
         ("fill", c2d_fill),
         ("stroke", c2d_stroke),
+        ("createImageData", c2d_create_image_data),
         ("getImageData", c2d_get_image_data),
         ("putImageData", c2d_put_image_data),
         ("drawImage", c2d_draw_image),
@@ -300,6 +301,20 @@ fn attach_canvas_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     Ok(())
 }
 
+pub(super) fn with_canvas_by_key_mut<R>(
+    vm: &mut Vm,
+    key: (Option<u32>, u32, u32),
+    f: impl FnOnce(&mut Canvas2D) -> EcmaResult<R>,
+) -> EcmaResult<Option<R>> {
+    let Some(store) = get_vm_data_mut::<CanvasStore>(vm) else {
+        return Ok(None);
+    };
+    let Some(canvas) = store.surfaces.get_mut(&key) else {
+        return Ok(None);
+    };
+    f(canvas).map(Some)
+}
+
 pub(super) fn with_canvas_mut<R>(
     vm: &mut Vm,
     this: JsValue,
@@ -308,13 +323,7 @@ pub(super) fn with_canvas_mut<R>(
     let handle = get_this_data::<CanvasCtxHandle>(vm, this)
         .ok_or_else(|| type_error("invalid CanvasRenderingContext2D"))?;
     let key = (handle.doc_id, handle.slot, handle.generation);
-    let store = get_vm_data_mut::<CanvasStore>(vm)
-        .ok_or_else(|| type_error("canvas store not initialized"))?;
-    let canvas = store
-        .surfaces
-        .get_mut(&key)
-        .ok_or_else(|| type_error("canvas surface not found"))?;
-    f(canvas)
+    with_canvas_by_key_mut(vm, key, f)?.ok_or_else(|| type_error("canvas surface not found"))
 }
 
 fn with_canvas_void(
@@ -752,7 +761,7 @@ fn c2d_fill(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
     with_canvas_void(vm, this, Canvas2D::fill)
 }
 
-use super::canvas_image::{c2d_draw_image, c2d_get_image_data};
+use super::canvas_image::{c2d_create_image_data, c2d_draw_image, c2d_get_image_data};
 
 fn c2d_stroke(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     with_canvas_void(vm, this, Canvas2D::stroke)
