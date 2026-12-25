@@ -508,7 +508,7 @@ pub(super) fn document_get_element_by_id(
     wrap_opt_element(vm, found)
 }
 
-pub(super) fn document_query_selector(
+pub(crate) fn document_query_selector(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],

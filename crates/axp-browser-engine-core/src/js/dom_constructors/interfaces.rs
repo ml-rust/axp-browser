@@ -54,6 +54,7 @@ pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
         pin_internal_gc_root(vm, h);
     }
     set_vm_data(vm, protos);
+    crate::js::dom_html_insert::attach_doc_fragment_html_methods(vm);
 }
 
 /// Retrieve cached interface prototypes, if installed.

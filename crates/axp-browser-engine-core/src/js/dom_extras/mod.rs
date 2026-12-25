@@ -36,7 +36,10 @@ pub(crate) use node_ops::{
     node_normalize,
 };
 pub(crate) use style::{camel_to_kebab, evict_doc_style_proxies, set_style_prop};
-pub(crate) use traversal::{el_get_child_nodes, el_replace_child, evict_doc_dataset_proxies};
+pub(crate) use traversal::{
+    el_get_child_nodes, el_query_selector, el_query_selector_all, el_replace_child,
+    evict_doc_dataset_proxies,
+};
 pub(crate) use window::{
     document_close, document_create_element_ns, document_element_from_point,
     document_get_document_element, document_get_title, document_open, document_set_title,

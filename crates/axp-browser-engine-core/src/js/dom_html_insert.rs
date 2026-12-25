@@ -427,18 +427,39 @@ pub(crate) fn range_create_contextual_fragment(
     Ok(JsValue::from_handle(obj))
 }
 
-pub(super) fn attach_doc_fragment_html_methods(vm: &mut Vm) {
+pub(crate) fn attach_doc_fragment_html_methods(vm: &mut Vm) {
+    type M = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
+    if let Some(doc_proto) =
+        crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.document_proto)
+    {
+        for (name, f) in [
+            (
+                "querySelector",
+                crate::js::dom_bridge::document_query_selector as M,
+            ),
+            (
+                "querySelectorAll",
+                crate::js::web_apis::document_query_selector_all,
+            ),
+        ] {
+            let _ = define_stateless_method(vm, doc_proto, name, f);
+        }
+    }
     let Some(proto) =
         crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.doc_fragment_proto)
     else {
         return;
     };
-    type M = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     for (name, f) in [
         ("appendHTML", node_append_html as M),
         ("appendHTMLUnsafe", node_append_html_unsafe),
         ("prependHTML", node_prepend_html),
         ("prependHTMLUnsafe", node_prepend_html_unsafe),
+        ("querySelector", crate::js::dom_extras::el_query_selector),
+        (
+            "querySelectorAll",
+            crate::js::dom_extras::el_query_selector_all,
+        ),
     ] {
         let _ = define_stateless_method(vm, proto, name, f);
     }
@@ -662,5 +683,50 @@ pub(crate) fn parse_xml_into_dom(dom: &mut SlabDom, input: &str) {
         let txt = dom.alloc_slot(NodeKind::Text(msg.to_owned()), Vec::new());
         dom.append_child(err_el, txt);
         dom.append_child(root, err_el);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn document_and_fragment_prototypes_expose_query_selector_methods() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><span class="hit">a</span><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var docHits = Document.prototype.querySelectorAll.call(document, '.hit');
+                var docFirst = Document.prototype.querySelector.call(document, '.hit');
+                var frag = document.createDocumentFragment();
+                var t = document.createElement('template');
+                t.innerHTML = '<b>x</b>';
+                frag.appendChild(t);
+                var fragHits = DocumentFragment.prototype.querySelectorAll.call(frag, 'template');
+                var fragFirst = DocumentFragment.prototype.querySelector.call(frag, 'template');
+                document.getElementById('out').textContent = [
+                    docHits.length,
+                    docFirst && docFirst.textContent,
+                    fragHits.length,
+                    fragFirst && fragFirst.tagName
+                ].join('|');
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval querySelector prototype test");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "1|a|1|TEMPLATE");
     }
 }

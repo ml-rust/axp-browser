@@ -631,7 +631,7 @@ fn query_selector_handles(
     })
 }
 
-pub(super) fn el_query_selector(
+pub(crate) fn el_query_selector(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
@@ -642,7 +642,7 @@ pub(super) fn el_query_selector(
     handle_to_js_or_null(vm, found)
 }
 
-pub(super) fn el_query_selector_all(
+pub(crate) fn el_query_selector_all(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
