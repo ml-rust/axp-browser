@@ -17,6 +17,7 @@ use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
 
 use super::helpers::read_str_arg;
+use super::path2d::{extract_path2d_commands, push_rect_on_canvas, replay_commands_on_canvas};
 
 const MAX_CANVAS_SURFACES: usize = 32;
 const MAX_LINE_DASH_SEGMENTS: usize = 256;
@@ -274,7 +275,7 @@ fn attach_canvas_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("translate", c2d_noop),
         ("rotate", c2d_noop),
         ("scale", c2d_noop),
-        ("clip", c2d_noop),
+        ("clip", c2d_clip),
         ("setLineDash", c2d_set_line_dash),
         ("getLineDash", c2d_get_line_dash),
         ("measureText", c2d_measure_text),
@@ -287,6 +288,7 @@ fn attach_canvas_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("arcTo", c2d_quadratic_curve_to),
         ("ellipse", c2d_ellipse),
         ("rect", c2d_rect),
+        ("roundRect", c2d_round_rect),
         ("closePath", c2d_close_path),
         ("fill", c2d_fill),
         ("stroke", c2d_stroke),
@@ -748,12 +750,39 @@ fn c2d_close_path(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<J
     with_canvas_void(vm, this, Canvas2D::close_path)
 }
 
-fn c2d_fill(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    with_canvas_void(vm, this, Canvas2D::fill)
+fn c2d_round_rect(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (x, y, w, h) = read_rect_args(vm, args);
+    with_canvas_void(vm, this, |c| push_rect_on_canvas(c, x, y, w, h))
+}
+
+fn c2d_clip(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let path_cmds = extract_path2d_commands(vm, arg(args, 0));
+    with_canvas_void(vm, this, |c| {
+        if let Some(cmds) = &path_cmds {
+            replay_commands_on_canvas(c, cmds);
+        }
+        c.clip();
+    })
+}
+
+fn c2d_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let path_cmds = extract_path2d_commands(vm, arg(args, 0));
+    with_canvas_void(vm, this, |c| {
+        if let Some(cmds) = &path_cmds {
+            replay_commands_on_canvas(c, cmds);
+        }
+        c.fill();
+    })
 }
 
 use super::canvas_image::{c2d_draw_image, c2d_get_image_data};
 
-fn c2d_stroke(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    with_canvas_void(vm, this, Canvas2D::stroke)
+fn c2d_stroke(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let path_cmds = extract_path2d_commands(vm, arg(args, 0));
+    with_canvas_void(vm, this, |c| {
+        if let Some(cmds) = &path_cmds {
+            replay_commands_on_canvas(c, cmds);
+        }
+        c.stroke();
+    })
 }

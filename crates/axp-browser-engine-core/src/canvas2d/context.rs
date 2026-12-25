@@ -6,7 +6,7 @@ use crate::error::CoreEngineError;
 
 use super::color::{encode_rgba_png_data_url, format_css_color};
 use super::helpers::{
-    append_arc_subpath, checked_canvas_bytes, copy_region_rgba, normalize_rect,
+    append_arc_subpath, blit_region_rgba, checked_canvas_bytes, copy_region_rgba, normalize_rect,
     normalize_signed_span,
 };
 use super::paint::{
@@ -42,7 +42,7 @@ pub struct Canvas2D {
 impl Canvas2D {
     /// Create a new bounded `Canvas2D` context with the given pixel dimensions.
     ///
-    /// Rejects zero dimensions or sizes exceeding [`MAX_CANVAS_DIM`] / `MAX_CANVAS_BYTES`.
+    /// Zero dimensions produce a valid empty surface; sizes exceeding limits return `Err`.
     pub fn new(width: u32, height: u32) -> Result<Self, CoreEngineError> {
         checked_canvas_bytes(width, height)?;
         Ok(Self {
@@ -464,6 +464,9 @@ impl Canvas2D {
 
     /// Clear a rectangle to transparent black (`rgba(0, 0, 0, 0)`).
     pub fn clear_rect(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
         let Some(rect) = normalize_rect(x, y, width, height) else {
             return;
         };
@@ -596,7 +599,7 @@ impl Canvas2D {
 
     /// Write raw RGBA8 pixel bytes into the canvas buffer at `(dx, dy)`.
     pub fn put_image_data(&mut self, img_w: u32, img_h: u32, data: &[u8], dx: i32, dy: i32) {
-        if img_w == 0 || img_h == 0 {
+        if self.width == 0 || self.height == 0 || img_w == 0 || img_h == 0 {
             return;
         }
         let expected = (img_w as usize)
@@ -610,30 +613,9 @@ impl Canvas2D {
         let Some(dst) = self.pixels.as_mut() else {
             return;
         };
-        let cw = i64::from(self.width);
-        let ch = i64::from(self.height);
-        let dst_x0 = i64::from(dx).max(0);
-        let dst_y0 = i64::from(dy).max(0);
-        let dst_x1 = (i64::from(dx) + i64::from(img_w)).min(cw);
-        let dst_y1 = (i64::from(dy) + i64::from(img_h)).min(ch);
-        if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
-            return;
+        if blit_region_rgba(data, img_w, img_h, dst, self.width, self.height, dx, dy) {
+            self.dirty_since_snapshot = true;
         }
-        let row_bytes = ((dst_x1 - dst_x0) as usize) * 4;
-        let src_x0 = (dst_x0 - i64::from(dx)) as usize;
-        let src_y0 = (dst_y0 - i64::from(dy)) as usize;
-        let rows = (dst_y1 - dst_y0) as usize;
-        for row in 0..rows {
-            let s_idx = ((src_y0 + row) * (img_w as usize) + src_x0) * 4;
-            let d_idx = ((dst_y0 as usize + row) * (self.width as usize) + (dst_x0 as usize)) * 4;
-            if let (Some(s_row), Some(d_row)) = (
-                data.get(s_idx..s_idx + row_bytes),
-                dst.get_mut(d_idx..d_idx + row_bytes),
-            ) {
-                d_row.copy_from_slice(s_row);
-            }
-        }
-        self.dirty_since_snapshot = true;
     }
 
     /// Flush pending draw ops and clone the allocated RGBA8 backing buffer for compositing.
@@ -656,6 +638,9 @@ impl Canvas2D {
     /// Encode the current canvas RGBA8 pixels to a `data:image/png;base64,...` data URL.
     pub fn to_data_url(&mut self, mime_type: &str) -> Result<String, CoreEngineError> {
         self.require_origin_clean()?;
+        if self.width == 0 || self.height == 0 {
+            return Ok("data:,".to_owned());
+        }
         self.flush_pending();
         self.ensure_pixel_buffer();
         let Some(pixels) = self.pixels.as_deref() else {
@@ -759,6 +744,9 @@ impl Canvas2D {
     }
 
     fn push_draw_op(&mut self, op: DrawOp) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
         self.dirty_since_snapshot = true;
         self.pending_ops.push(op);
         if self.pending_ops.len() >= MAX_PENDING_OPS {
@@ -767,7 +755,9 @@ impl Canvas2D {
     }
 
     fn ensure_pixel_buffer(&mut self) {
-        if self.pixels.is_none()
+        if self.width > 0
+            && self.height > 0
+            && self.pixels.is_none()
             && let Ok(byte_len) = checked_canvas_bytes(self.width, self.height)
         {
             self.pixels = Some(vec![0u8; byte_len]);
@@ -807,7 +797,18 @@ mod tests {
             assert!(!c.is_allocated());
             assert!(c.is_origin_clean());
         }
-        assert!(Canvas2D::new(0, 10).is_err());
+        let Ok(mut empty) = Canvas2D::new(0, 10) else {
+            panic!("zero-sized canvas must succeed");
+        };
+        assert!(!empty.is_allocated());
+        assert_eq!(empty.byte_len(), 0);
+        empty.fill_rect(0.0, 0.0, 10.0, 10.0);
+        empty.clear_rect(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(
+            empty.to_data_url("image/png").ok().as_deref(),
+            Some("data:,")
+        );
+        assert!(Canvas2D::new(1280, 0).is_ok());
         assert!(Canvas2D::new(MAX_CANVAS_DIM + 1, 10).is_err());
     }
 

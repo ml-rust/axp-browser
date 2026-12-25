@@ -15,6 +15,7 @@ use super::base64::install_base64_apis;
 use super::canvas::install_canvas_store;
 use super::collections::install_collections;
 use super::eme::install_eme_apis;
+use super::path2d::install_path2d_api;
 use super::url::install_url_apis;
 
 pub(super) const MAX_COLLECTION_ENTRIES: usize = 256;
@@ -22,6 +23,7 @@ pub(super) const MAX_COLLECTION_ENTRIES: usize = 256;
 /// Register all standard Web API globals and stores on `vm` and `window`.
 pub(crate) fn install_web_std_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     install_canvas_store(vm);
+    install_path2d_api(vm, window)?;
     install_media_store(vm);
     install_url_apis(vm, window)?;
     install_media_source_api(vm, window)?;

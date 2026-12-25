@@ -10,6 +10,7 @@ mod channel;
 mod collections;
 mod eme;
 mod helpers;
+mod path2d;
 mod structured_clone;
 mod structured_clone_de;
 mod structured_clone_direct;
