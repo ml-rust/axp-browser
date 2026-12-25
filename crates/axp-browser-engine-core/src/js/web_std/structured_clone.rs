@@ -233,6 +233,104 @@ pub(super) fn call_h(vm: &mut Vm, h: Handle, name: &str, args: &[JsValue]) -> Ec
 pub(super) struct TransferList {
     pub(super) buffers: Vec<Handle>,
     pub(super) ports: Vec<Handle>,
+    pub(super) streams: Vec<Handle>,
+}
+
+enum StreamKind {
+    Readable,
+    Writable,
+    Transform,
+}
+
+fn detect_stream_kind(vm: &mut Vm, h: Handle) -> Option<StreamKind> {
+    let has_host = vm.heap.obj(h).is_some_and(|o| o.has_host_data());
+    if has_host {
+        let locked = vm.get_property(JsValue::from_handle(h), "locked").ok()?;
+        if !locked.is_undefined() {
+            if vm
+                .get_property(JsValue::from_handle(h), "getReader")
+                .is_ok_and(|v| !v.is_undefined())
+            {
+                return Some(StreamKind::Readable);
+            }
+            if vm
+                .get_property(JsValue::from_handle(h), "getWriter")
+                .is_ok_and(|v| !v.is_undefined())
+            {
+                return Some(StreamKind::Writable);
+            }
+        }
+        return None;
+    }
+    let readable = vm
+        .get_property(JsValue::from_handle(h), "readable")
+        .ok()
+        .and_then(|v| v.as_handle());
+    let writable = vm
+        .get_property(JsValue::from_handle(h), "writable")
+        .ok()
+        .and_then(|v| v.as_handle());
+    if let (Some(r), Some(w)) = (readable, writable)
+        && matches!(detect_stream_kind(vm, r), Some(StreamKind::Readable))
+        && matches!(detect_stream_kind(vm, w), Some(StreamKind::Writable))
+    {
+        return Some(StreamKind::Transform);
+    }
+    None
+}
+
+fn is_stream_locked(vm: &mut Vm, h: Handle, kind: &StreamKind) -> bool {
+    match kind {
+        StreamKind::Readable | StreamKind::Writable => vm
+            .get_property(JsValue::from_handle(h), "locked")
+            .ok()
+            .is_some_and(|v| vm.is_truthy(v)),
+        StreamKind::Transform => {
+            let r_locked = vm
+                .get_property(JsValue::from_handle(h), "readable")
+                .ok()
+                .and_then(|v| v.as_handle())
+                .is_some_and(|rh| is_stream_locked(vm, rh, &StreamKind::Readable));
+            let w_locked = vm
+                .get_property(JsValue::from_handle(h), "writable")
+                .ok()
+                .and_then(|v| v.as_handle())
+                .is_some_and(|wh| is_stream_locked(vm, wh, &StreamKind::Writable));
+            r_locked || w_locked
+        }
+    }
+}
+
+fn lock_stream_for_transfer(vm: &mut Vm, h: Handle, kind: &StreamKind) -> EcmaResult<()> {
+    match kind {
+        StreamKind::Readable => {
+            if let Ok(get_reader) = vm.get_property(JsValue::from_handle(h), "getReader") {
+                let _ = vm.call_value(get_reader, JsValue::from_handle(h), &[])?;
+            }
+        }
+        StreamKind::Writable => {
+            if let Ok(get_writer) = vm.get_property(JsValue::from_handle(h), "getWriter") {
+                let _ = vm.call_value(get_writer, JsValue::from_handle(h), &[])?;
+            }
+        }
+        StreamKind::Transform => {
+            if let Some(rh) = vm
+                .get_property(JsValue::from_handle(h), "readable")
+                .ok()
+                .and_then(|v| v.as_handle())
+            {
+                lock_stream_for_transfer(vm, rh, &StreamKind::Readable)?;
+            }
+            if let Some(wh) = vm
+                .get_property(JsValue::from_handle(h), "writable")
+                .ok()
+                .and_then(|v| v.as_handle())
+            {
+                lock_stream_for_transfer(vm, wh, &StreamKind::Writable)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn parse_transfer_list(
@@ -245,11 +343,12 @@ pub(super) fn parse_transfer_list(
         return Ok(TransferList {
             buffers: Vec::new(),
             ports: Vec::new(),
+            streams: Vec::new(),
         });
     }
     let items = collect_iterable(vm, helpers, transfer_val)?;
     let mut seen = HashSet::with_capacity(items.len());
-    let (mut buffers, mut ports) = (Vec::new(), Vec::new());
+    let (mut buffers, mut ports, mut streams) = (Vec::new(), Vec::new(), Vec::new());
     for item in items {
         let Some(th) = item.as_handle() else {
             return Err(clone_err(vm, "Value could not be transferred."));
@@ -273,11 +372,24 @@ pub(super) fn parse_transfer_list(
                 return Err(clone_err(vm, "Duplicate transferable in transfer list."));
             }
             ports.push(th);
+        } else if let Some(kind) = detect_stream_kind(vm, th) {
+            if is_stream_locked(vm, th, &kind) {
+                return Err(clone_err(vm, "Cannot transfer a locked stream."));
+            }
+            if !seen.insert(th) {
+                return Err(clone_err(vm, "Duplicate transferable in transfer list."));
+            }
+            lock_stream_for_transfer(vm, th, &kind)?;
+            streams.push(th);
         } else {
             return Err(clone_err(vm, "Object is not transferable."));
         }
     }
-    Ok(TransferList { buffers, ports })
+    Ok(TransferList {
+        buffers,
+        ports,
+        streams,
+    })
 }
 
 fn collect_iterable(vm: &mut Vm, helpers: Handle, iterable: JsValue) -> EcmaResult<Vec<JsValue>> {
@@ -529,4 +641,53 @@ pub(super) fn read_array_extras(
         }
     }
     Ok((logical_len, resolve_raw_props(vm, h, raw)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::runtime::eval_script_on_dom_with_fetch;
+
+    #[test]
+    fn structured_clone_transfers_unlocked_stream_and_rejects_locked() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const out = [];
+            const rs = new ReadableStream();
+            structuredClone(rs, { transfer: [rs] });
+            out.push('unlocked:' + rs.locked);
+            try {
+                structuredClone(rs, { transfer: [rs] });
+                out.push('locked:no-throw');
+            } catch (e) {
+                out.push('locked:' + e.name);
+            }
+            const rs2 = new ReadableStream();
+            try {
+                structuredClone(rs2, { transfer: [rs2, rs2] });
+                out.push('dup:no-throw');
+            } catch (e) {
+                out.push('dup:' + e.name);
+            }
+            document.getElementById('out').textContent = out.join('|');
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "unlocked:true|locked:DataCloneError|dup:DataCloneError"
+        );
+    }
 }

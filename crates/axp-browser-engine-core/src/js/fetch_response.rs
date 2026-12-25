@@ -437,8 +437,16 @@ fn build_body_value(
         }
         BodyConsumerKind::Json => {
             let text = String::from_utf8_lossy(bytes);
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(parsed) => Ok(Ok(json_value_to_js(vm, &parsed)?)),
+            let Some(json_obj) = vm.get_global("JSON") else {
+                return Ok(Err(js_str(vm, "SyntaxError: JSON global unavailable")?));
+            };
+            let parse_fn = match vm.get_property(json_obj, "parse") {
+                Ok(f) => f,
+                Err(_) => return Ok(Err(js_str(vm, "SyntaxError: JSON.parse unavailable")?)),
+            };
+            let text_val = js_str(vm, &text)?;
+            match vm.call_value(parse_fn, json_obj, &[text_val]) {
+                Ok(parsed) => Ok(Ok(parsed)),
                 Err(err) => Ok(Err(js_str(
                     vm,
                     &format!("SyntaxError: Invalid JSON in fetch response: {err}"),
@@ -721,4 +729,39 @@ fn resp_clone(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     Ok(JsValue::from_handle(build_fetch_response_object(
         cloned, vm,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::runtime::eval_script_on_dom_with_fetch;
+
+    #[test]
+    fn response_json_parses_lone_utf16_surrogate() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const res = new Response('{"s":"\\uD800"}');
+            res.json().then(function(data) {
+                const code = data.s.charCodeAt(0);
+                document.getElementById('out').textContent = code.toString(16);
+            }).catch(function(err) {
+                document.getElementById('out').textContent = 'ERR:' + String(err);
+            });
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out.slot_index), "d800");
+    }
 }
