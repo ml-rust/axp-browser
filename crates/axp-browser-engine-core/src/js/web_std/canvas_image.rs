@@ -1,50 +1,14 @@
-//! Image-data and cross-origin `drawImage` helpers for `CanvasRenderingContext2D`.
+//! Cross-origin `drawImage` helper for `CanvasRenderingContext2D`.
 
-use ecmar::heap::TypedArrayKind;
 use ecmar::{EcmaResult, JsValue, Vm};
 use url::Url;
 
 use crate::js::dom_bridge::with_bridge;
-use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_f64, define_readonly_prop, get_prop, js_num, js_undef, type_error,
-};
+use crate::js::ecmar_rt::{arg, get_prop, js_undef};
 use crate::js::element::read_handle_from_value;
 use crate::js::iframe::with_doc_dom;
 
 use super::canvas::with_canvas_mut;
-use super::helpers::alloc_typed_array;
-
-pub(super) fn c2d_get_image_data(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let sx = arg_f64(vm, args, 0).unwrap_or(0.0) as i32;
-    let sy = arg_f64(vm, args, 1).unwrap_or(0.0) as i32;
-    let sw = arg_f64(vm, args, 2).unwrap_or(0.0) as i32;
-    let sh = arg_f64(vm, args, 3).unwrap_or(0.0) as i32;
-    let img_res = with_canvas_mut(vm, this, |c| Ok(c.get_image_data(sx, sy, sw, sh)))?;
-    let img = match img_res {
-        Ok(img) => img,
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("tainted") || msg.contains("SecurityError") {
-                return Err(crate::js::ecmar_rt::throw_dom_exception(
-                    vm,
-                    "SecurityError",
-                    &msg,
-                ));
-            }
-            return Err(type_error(&msg));
-        }
-    };
-    let data_arr = alloc_typed_array(vm, TypedArrayKind::Uint8Clamped, img.data)?;
-    let obj = alloc_object(vm)?;
-    define_readonly_prop(vm, obj, "width", js_num(f64::from(img.width)))?;
-    define_readonly_prop(vm, obj, "height", js_num(f64::from(img.height)))?;
-    define_readonly_prop(vm, obj, "data", JsValue::from_handle(data_arr))?;
-    Ok(JsValue::from_handle(obj))
-}
 
 pub(super) fn c2d_draw_image(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(src) = extract_image_src(vm, arg(args, 0))?

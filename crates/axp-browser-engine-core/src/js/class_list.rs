@@ -140,6 +140,7 @@ fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         ("entries", class_list_entries),
         ("keys", class_list_keys),
         ("values", class_list_values),
+        ("forEach", class_list_for_each),
     ];
     for &(name, method) in methods {
         define_stateless_method(vm, proto, name, method)?;
@@ -711,6 +712,28 @@ fn class_list_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     )
 }
 
+fn class_list_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let callback = arg(args, 0);
+    let callable = callback.as_handle().is_some_and(|h| {
+        matches!(
+            h.kind(),
+            ecmar::HeapKind::Function | ecmar::HeapKind::NativeFn | ecmar::HeapKind::Proxy
+        )
+    });
+    if !callable {
+        return Err(type_error(
+            "DOMTokenList.prototype.forEach callback must be a function",
+        ));
+    }
+    let this_arg = arg(args, 1);
+    let tokens = class_list_snapshot(vm, this)?;
+    for (idx, token) in tokens.into_iter().enumerate() {
+        let tok_val = js_str(vm, &token)?;
+        let _ = vm.call_value(callback, this_arg, &[tok_val, js_num(idx as f64), this])?;
+    }
+    Ok(js_undef())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::dom::parse_html_chunked;
@@ -755,6 +778,47 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "SyntaxError:true|InvalidCharacterError:true|InvalidCharacterError:true|SyntaxError:true|false|true|c b"
+        );
+    }
+
+    #[test]
+    fn class_list_for_each_iterates_tokens_with_this_arg() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="d" class="alpha beta gamma"></div><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var d = document.getElementById("d");
+                var ctx = { prefix: "tok:" };
+                var seen = [];
+                d.classList.forEach(function(value, index, list) {
+                    seen.push(this.prefix + value + ":" + index + ":" + (list === d.classList));
+                }, ctx);
+                var badErr = "ok";
+                try {
+                    d.classList.forEach(123);
+                } catch (e) {
+                    badErr = e.name;
+                }
+                document.getElementById("out").textContent = seen.join(",") + "|" + badErr;
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval classList.forEach");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "tok:alpha:0:true,tok:beta:1:true,tok:gamma:2:true|TypeError"
         );
     }
 }

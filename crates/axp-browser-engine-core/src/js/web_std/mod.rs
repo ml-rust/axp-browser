@@ -6,6 +6,7 @@ mod abort_sched;
 mod base64;
 mod canvas;
 mod canvas_image;
+mod canvas_image_data;
 mod channel;
 mod collections;
 mod eme;

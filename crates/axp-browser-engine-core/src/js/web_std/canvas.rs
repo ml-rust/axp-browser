@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::canvas2d::{Canvas2D, MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_TOTAL_CANVAS_BYTES};
+use crate::canvas2d::{Canvas2D, MAX_TOTAL_CANVAS_BYTES};
 use crate::js::ecmar_rt::{
     StatelessMethodFn, alloc_array, alloc_object, arg, arg_bool, arg_f64, arg_str, define_method,
     define_readonly_prop, define_stateless_accessor, define_stateless_method, get_prop,
@@ -235,7 +235,7 @@ fn build_canvas_ctx_object(
 }
 
 fn init_canvas_props(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    for (name, val) in [
+    let strs = [
         ("lineCap", "butt"),
         ("lineJoin", "miter"),
         ("font", "10px sans-serif"),
@@ -243,7 +243,8 @@ fn init_canvas_props(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
         ("textBaseline", "alphabetic"),
         ("direction", "ltr"),
         ("shadowColor", "rgba(0, 0, 0, 0)"),
-    ] {
+    ];
+    for (name, val) in strs {
         let s = js_str(vm, val)?;
         set_prop(vm, obj, name, s)?;
     }
@@ -293,6 +294,7 @@ fn attach_canvas_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("fill", c2d_fill),
         ("stroke", c2d_stroke),
         ("getImageData", c2d_get_image_data),
+        ("createImageData", c2d_create_image_data),
         ("putImageData", c2d_put_image_data),
         ("drawImage", c2d_draw_image),
     ];
@@ -421,19 +423,16 @@ fn c2d_measure_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         font_px * 0.2,
     );
     let metrics = alloc_object(vm)?;
-    set_num_props(
-        vm,
-        metrics,
-        &[
-            ("width", width),
-            ("actualBoundingBoxLeft", 0.0),
-            ("actualBoundingBoxRight", width),
-            ("fontBoundingBoxAscent", ascent),
-            ("fontBoundingBoxDescent", descent),
-            ("actualBoundingBoxAscent", ascent),
-            ("actualBoundingBoxDescent", descent),
-        ],
-    )?;
+    let vals = [
+        ("width", width),
+        ("actualBoundingBoxLeft", 0.0),
+        ("actualBoundingBoxRight", width),
+        ("fontBoundingBoxAscent", ascent),
+        ("fontBoundingBoxDescent", descent),
+        ("actualBoundingBoxAscent", ascent),
+        ("actualBoundingBoxDescent", descent),
+    ];
+    set_num_props(vm, metrics, &vals)?;
     Ok(JsValue::from_handle(metrics))
 }
 
@@ -515,13 +514,8 @@ fn c2d_transform(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
 fn c2d_get_transform(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let [a, b, c, d, e, f] = ctx_ref(vm, this)?.transform;
     let obj = alloc_object(vm)?;
-    let pairs = [
-        ("a", a),
-        ("b", b),
-        ("c", c),
-        ("d", d),
-        ("e", e),
-        ("f", f),
+    let p = [("a", a), ("b", b), ("c", c), ("d", d), ("e", e), ("f", f)];
+    let m = [
         ("m11", a),
         ("m12", b),
         ("m21", c),
@@ -529,7 +523,8 @@ fn c2d_get_transform(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         ("m41", e),
         ("m42", f),
     ];
-    set_num_props(vm, obj, &pairs)?;
+    set_num_props(vm, obj, &p)?;
+    set_num_props(vm, obj, &m)?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -659,49 +654,6 @@ fn c2d_arc(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
     with_canvas_void(vm, this, |c| c.arc(x, y, r, start, end, anticlockwise))
 }
 
-fn c2d_put_image_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let img_obj = arg(args, 0)
-        .as_handle()
-        .ok_or_else(|| type_error("putImageData expects ImageData"))?;
-    let dx = arg_f64(vm, args, 1).unwrap_or(0.0) as i32;
-    let dy = arg_f64(vm, args, 2).unwrap_or(0.0) as i32;
-    let w_val = get_prop(vm, img_obj, "width")?;
-    let h_val = get_prop(vm, img_obj, "height")?;
-    let w = vm.to_number(w_val).max(0.0) as u32;
-    let h = vm.to_number(h_val).max(0.0) as u32;
-    if w == 0 || h == 0 {
-        return Err(range_error("ImageData width and height must be non-zero"));
-    }
-    if w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM {
-        return Err(range_error("ImageData dimensions exceed maximum"));
-    }
-    let expected = w
-        .checked_mul(h)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| range_error("ImageData size overflow"))?;
-    if (expected as usize) > MAX_CANVAS_BYTES {
-        return Err(range_error("ImageData byte size exceeds maximum"));
-    }
-    let data_obj = get_prop(vm, img_obj, "data")?
-        .as_handle()
-        .ok_or_else(|| type_error("ImageData.data must be array-like"))?;
-    let len_val = get_prop(vm, data_obj, "length")?;
-    let len = vm.to_number(len_val).max(0.0) as u32;
-    if len < expected {
-        return Err(range_error("ImageData.data length too short"));
-    }
-    let mut bytes = Vec::with_capacity(expected as usize);
-    for idx in 0..expected {
-        let v = get_prop(vm, data_obj, &idx.to_string())?;
-        bytes.push(vm.to_number(v).clamp(0.0, 255.0) as u8);
-    }
-    with_canvas_mut(vm, this, |c| {
-        c.put_image_data(w, h, &bytes, dx, dy);
-        Ok(())
-    })?;
-    Ok(js_undef())
-}
-
 fn read_rect_args(vm: &Vm, args: &[JsValue]) -> (f64, f64, f64, f64) {
     (
         arg_f64(vm, args, 0).unwrap_or(f64::NAN),
@@ -775,7 +727,8 @@ fn c2d_fill(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     })
 }
 
-use super::canvas_image::{c2d_draw_image, c2d_get_image_data};
+use super::canvas_image::c2d_draw_image;
+use super::canvas_image_data::{c2d_create_image_data, c2d_get_image_data, c2d_put_image_data};
 
 fn c2d_stroke(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let path_cmds = extract_path2d_commands(vm, arg(args, 0));
@@ -785,4 +738,55 @@ fn c2d_stroke(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         }
         c.stroke();
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn canvas_create_image_data_dimensions_and_copy() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><canvas id="c" width="8" height="8"></canvas><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var ctx = document.getElementById("c").getContext("2d");
+                var a = ctx.createImageData(3, 2);
+                a.data[0] = 255;
+                var b = ctx.createImageData(a);
+                var c = ctx.createImageData(-4, -1);
+                var zeroErr = "ok";
+                try {
+                    ctx.createImageData(0, 2);
+                } catch (e) {
+                    zeroErr = e.name + ":" + (e instanceof DOMException);
+                }
+                document.getElementById("out").textContent = [
+                    a.width, a.height, a.data.length, a.colorSpace, a.data instanceof Uint8ClampedArray,
+                    b.width, b.height, b.data.length, b.data[0],
+                    c.width, c.height, c.data.length,
+                    zeroErr
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval createImageData");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "3|2|24|srgb|true|3|2|24|0|4|1|16|IndexSizeError:true"
+        );
+    }
 }

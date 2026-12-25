@@ -77,7 +77,29 @@ struct XhrProto(Handle);
 
 /// Install the host-brokered `XMLHttpRequest` constructor onto `window` and globalThis.
 pub(crate) fn install_xml_http_request(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
+    let (xhr_et_ctor, xhr_et_proto) = vm.create_constructor(Box::new(|_vm, _this, _args| {
+        Err(type_error("Illegal constructor"))
+    }))?;
+    let event_target_proto = crate::js::element::dom_prototypes(vm)
+        .map(|p| p.event_target_proto)
+        .or_else(|| {
+            vm.get_global("EventTarget")
+                .and_then(|c| vm.get_property(c, "prototype").ok())
+                .and_then(|v| v.as_handle())
+        });
+    if let Some(et_proto) = event_target_proto
+        && let Some(mut obj) = vm.heap.obj_mut(xhr_et_proto)
+    {
+        obj.set_proto(Some(et_proto));
+    }
+    let xhr_et_val = JsValue::from_handle(xhr_et_ctor);
+    set_prop(vm, window_obj, "XMLHttpRequestEventTarget", xhr_et_val)?;
+    vm.set_global("XMLHttpRequestEventTarget", xhr_et_val);
+
     let (ctor_handle, proto) = vm.create_constructor(Box::new(xhr_ctor))?;
+    if let Some(mut obj) = vm.heap.obj_mut(proto) {
+        obj.set_proto(Some(xhr_et_proto));
+    }
     pin_internal_gc_root(vm, proto);
     set_vm_data(vm, XhrProto(proto));
     define_stateless_accessor(vm, proto, "responseText", Some(xhr_get_response_text), None)?;
@@ -1221,5 +1243,41 @@ mod tests {
         );
         assert!(err.is_none(), "unexpected script error: {err:?}");
         assert_eq!(text_by_id(&dom, "log"), "prop:timeout:4|listener:timeout");
+    }
+
+    #[test]
+    fn xhr_inherits_from_xhr_event_target_and_event_target() {
+        let html = r#"<!doctype html><html><body><div id="out">init</div></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            var x = new XMLHttpRequest();
+            var ctorErr = 'ok';
+            try {
+                new XMLHttpRequestEventTarget();
+            } catch (e) {
+                ctorErr = e.name;
+            }
+            document.getElementById('out').textContent = [
+                x instanceof XMLHttpRequest,
+                x instanceof XMLHttpRequestEventTarget,
+                x instanceof EventTarget,
+                Object.getPrototypeOf(XMLHttpRequest.prototype) === XMLHttpRequestEventTarget.prototype,
+                Object.getPrototypeOf(XMLHttpRequestEventTarget.prototype) === EventTarget.prototype,
+                ctorErr
+            ].join('|');
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(
+            text_by_id(&dom, "out"),
+            "true|true|true|true|true|TypeError"
+        );
     }
 }
