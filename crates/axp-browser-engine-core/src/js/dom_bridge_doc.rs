@@ -137,6 +137,7 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         ("URL", document_get_base_uri),
         ("documentURI", document_get_base_uri),
         ("defaultView", document_get_default_view),
+        ("domain", document_get_domain),
         ("referrer", document_get_referrer),
         ("currentScript", document_get_current_script),
     ] {
@@ -250,6 +251,26 @@ fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
         find_body_slot_fast(dom).and_then(|slot| slot_to_handle(dom, slot, doc_id))
     })?;
     wrap_opt_element(vm, found)
+}
+
+fn document_get_domain(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let domain = with_bridge(vm, |state| {
+        if doc_is_opaque(state, doc_id) {
+            return String::new();
+        }
+        let Some(url) = state.document_base_url_for(doc_id) else {
+            return String::new();
+        };
+        let Ok(parsed) = url::Url::parse(url) else {
+            return String::new();
+        };
+        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss" | "ftp") {
+            return String::new();
+        }
+        parsed.host_str().unwrap_or("").to_ascii_lowercase()
+    })?;
+    js_str(vm, &domain)
 }
 
 fn document_get_current_script(

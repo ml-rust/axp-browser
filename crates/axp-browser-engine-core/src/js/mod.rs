@@ -3,6 +3,7 @@
 mod actor;
 mod actor_events;
 mod actor_ops;
+mod anchor_url;
 mod autoplay;
 mod backend;
 mod blob;

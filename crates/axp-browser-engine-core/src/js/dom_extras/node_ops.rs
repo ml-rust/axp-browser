@@ -7,8 +7,7 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{build_document_object_for, check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef,
-    range_error,
+    arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef, range_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,

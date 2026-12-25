@@ -253,22 +253,32 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         return Ok(cached);
     }
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
-    let (is_shadow, is_media, is_iframe, is_dialog, is_text, is_comment) =
-        with_target_dom(vm, handle.doc_id, |dom, _, _| {
-            dom.get_checked(handle.slot, handle.generation).map(|n| {
-                let t = n.tag();
-                (
-                    matches!(n.kind, NodeKind::ShadowRoot(_)),
-                    t.is_some_and(is_media_tag),
-                    t.is_some_and(is_iframe_tag),
-                    t.is_some_and(|tag| tag.eq_ignore_ascii_case("dialog")),
-                    matches!(n.kind, NodeKind::Text(_)),
-                    matches!(n.kind, NodeKind::Comment(_)),
-                )
-            })
+    let (
+        is_shadow,
+        is_media,
+        is_iframe,
+        is_dialog,
+        is_anchor,
+        is_link_or_base,
+        is_text,
+        is_comment,
+    ) = with_target_dom(vm, handle.doc_id, |dom, _, _| {
+        dom.get_checked(handle.slot, handle.generation).map(|n| {
+            let t = n.tag();
+            (
+                matches!(n.kind, NodeKind::ShadowRoot(_)),
+                t.is_some_and(is_media_tag),
+                t.is_some_and(is_iframe_tag),
+                t.is_some_and(|tag| tag.eq_ignore_ascii_case("dialog")),
+                t.is_some_and(crate::js::anchor_url::is_anchor_tag),
+                t.is_some_and(crate::js::anchor_url::is_link_or_base_tag),
+                matches!(n.kind, NodeKind::Text(_)),
+                matches!(n.kind, NodeKind::Comment(_)),
+            )
         })
-        .unwrap_or(None)
-        .unwrap_or((false, false, false, false, false, false));
+    })
+    .unwrap_or(None)
+    .unwrap_or((false, false, false, false, false, false, false, false));
     if is_shadow {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
@@ -293,6 +303,11 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     }
     if is_media {
         attach_media_element_api(vm, obj)?;
+    }
+    if is_anchor {
+        crate::js::anchor_url::attach_anchor_url_accessors(vm, obj)?;
+    } else if is_link_or_base {
+        crate::js::anchor_url::attach_href_accessor(vm, obj)?;
     }
     cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
     Ok(obj)

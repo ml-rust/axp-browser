@@ -15,9 +15,9 @@ use crate::js::dom_index::{
     try_descendants_simple_indexed,
 };
 use crate::js::ecmar_rt::{
-    MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_bool, arg_str,
-    define_method, dom_exception, get_vm_data, install_host_data_object, js_bool, js_null, js_num,
-    js_str, js_undef, pin_internal_gc_root, set_vm_data, type_error,
+    MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_bool, arg_str, define_method,
+    dom_exception, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
+    js_undef, pin_internal_gc_root, set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
