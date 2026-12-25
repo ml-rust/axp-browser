@@ -86,24 +86,36 @@ pub(crate) fn install_eme_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
         Some(h) if h.kind() == ecmar::HeapKind::Object => h,
         _ => {
             let obj = alloc_object(vm)?;
-            let ua = js_str(
-                vm,
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Browsr/1.0 Safari/537.36",
-            )?;
-            let plat = js_str(vm, "Linux x86_64")?;
-            let lang = js_str(vm, "en-US")?;
-            let vendor = js_str(vm, "Browsr")?;
-            define_readonly_prop(vm, obj, "userAgent", ua)?;
-            define_readonly_prop(vm, obj, "platform", plat)?;
-            define_readonly_prop(vm, obj, "language", lang)?;
-            define_readonly_prop(vm, obj, "vendor", vendor)?;
-            define_readonly_prop(vm, obj, "hardwareConcurrency", js_num(8.0))?;
             let nav_handle_val = JsValue::from_handle(obj);
             set_prop(vm, window, "navigator", nav_handle_val)?;
             vm.set_global("navigator", nav_handle_val);
             obj
         }
     };
+    let default_str_props = [
+        (
+            "userAgent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Browsr/1.0 Safari/537.36",
+        ),
+        ("platform", "Linux x86_64"),
+        ("language", "en-US"),
+        ("vendor", "Browsr"),
+    ];
+    for (name, default_val) in default_str_props {
+        if get_prop(vm, navigator, name)
+            .map(|v| v.is_undefined())
+            .unwrap_or(true)
+        {
+            let val = js_str(vm, default_val)?;
+            define_readonly_prop(vm, navigator, name, val)?;
+        }
+    }
+    if get_prop(vm, navigator, "hardwareConcurrency")
+        .map(|v| v.is_undefined())
+        .unwrap_or(true)
+    {
+        define_readonly_prop(vm, navigator, "hardwareConcurrency", js_num(8.0))?;
+    }
     if get_prop(vm, navigator, "onLine")
         .map(|v| v.is_undefined())
         .unwrap_or(true)
@@ -405,5 +417,37 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "true");
+    }
+
+    #[test]
+    fn navigator_default_identity_props_are_populated() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"document.getElementById("out").textContent = [
+                    typeof navigator.userAgent === "string" && navigator.userAgent.length > 0,
+                    typeof navigator.platform === "string" && navigator.platform.length > 0,
+                    typeof navigator.language === "string" && navigator.language.length > 0,
+                    typeof navigator.vendor === "string" && navigator.vendor.length > 0,
+                    typeof navigator.hardwareConcurrency === "number" && navigator.hardwareConcurrency > 0
+                ].join("|");"#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval navigator defaults");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|true|true|true|true"
+        );
     }
 }
