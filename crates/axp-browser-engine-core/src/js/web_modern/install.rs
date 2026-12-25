@@ -135,8 +135,6 @@ pub(super) fn extract_bytes_from_val(vm: &Vm, val: JsValue) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::js::ecmar_rt::alloc_object;
     use ecmar::Realm;
 
     fn setup() -> Realm {

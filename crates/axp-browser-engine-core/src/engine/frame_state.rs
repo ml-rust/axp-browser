@@ -70,7 +70,7 @@ pub(super) struct FrameState {
     pub(super) pending_script_urls: HashSet<String>,
     pub(super) failed_script_urls: HashSet<String>,
     pub(super) pending_script_order: Vec<PendingScriptEntry>,
-    pub(super) script_sources: HashMap<String, String>,
+    pub(super) script_sources: HashMap<String, Arc<str>>,
     pub(super) import_map: Arc<ImportMap>,
     pub(super) lifecycle_dispatched: bool,
     pub(super) seen_subresource_urls: HashSet<String>,

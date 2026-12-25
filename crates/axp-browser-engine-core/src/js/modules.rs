@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ecmar::{EcmaError, EcmaResult, ModuleLoader, Vm};
 use serde_json::Value;
@@ -19,8 +20,8 @@ pub const MAX_MODULES: usize = 256;
 /// Response returned by a [`ModuleFetcher`] for an external ES module URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleFetchResponse {
-    /// UTF-8 JavaScript module source text.
-    pub source: String,
+    /// UTF-8 JavaScript module source text (shared across caches without duplicating bytes).
+    pub source: Arc<str>,
     /// Optional `Access-Control-Allow-Origin` response header value.
     pub allow_origin: Option<String>,
 }
@@ -48,7 +49,7 @@ impl MapModuleFetcher {
     pub fn insert(
         &mut self,
         url: impl Into<String>,
-        source: impl Into<String>,
+        source: impl Into<Arc<str>>,
         allow_origin: Option<String>,
     ) {
         self.entries.insert(
@@ -380,7 +381,7 @@ impl ImportMapModuleLoader {
     pub(crate) fn register_source_with_cors(
         &self,
         url: impl Into<String>,
-        source: impl Into<String>,
+        source: impl Into<Arc<str>>,
         allow_origin: Option<String>,
     ) {
         if let Ok(mut guard) = self.sources.try_borrow_mut() {
@@ -420,7 +421,7 @@ impl ImportMapModuleLoader {
     }
 
     /// Return source text for `resolved`, enforcing fetch cap and CORS.
-    pub(crate) fn fetch_module_source(&self, resolved: &str) -> Result<String, CoreEngineError> {
+    pub(crate) fn fetch_module_source(&self, resolved: &str) -> Result<Arc<str>, CoreEngineError> {
         if let Some(entry) = self
             .sources
             .try_borrow()
@@ -474,7 +475,7 @@ impl ImportMapModuleLoader {
                 "CORS policy blocked module load: `{resolved}`"
             )));
         }
-        let source = resp.source.clone();
+        let source = Arc::clone(&resp.source);
         if let Ok(mut guard) = self.sources.try_borrow_mut() {
             guard.insert(resolved.to_owned(), resp);
         }
@@ -521,6 +522,7 @@ impl ModuleLoader for ImportMapModuleLoader {
     fn load(&self, resolved: &str, _import_type: Option<&str>) -> EcmaResult<String> {
         let (_, real_resolved) = split_iframe_module_scope(resolved);
         self.fetch_module_source(real_resolved)
+            .map(|src| src.as_ref().to_owned())
             .map_err(|err| EcmaError::TypeError(err.to_string()))
     }
 }
@@ -659,5 +661,24 @@ mod tests {
             .as_deref(),
             Some("https://example.test/scoped/pkg-jsm.js")
         );
+    }
+
+    #[test]
+    fn module_loader_shares_arc_str_allocations() {
+        let shared: Arc<str> = Arc::from("export const answer = 42;");
+        let mut map = HashMap::new();
+        map.insert(
+            "https://example.test/app.js".to_owned(),
+            ModuleFetchResponse {
+                source: Arc::clone(&shared),
+                allow_origin: None,
+            },
+        );
+        let loader = ImportMapModuleLoader::new(Some("https://example.test/".to_owned()));
+        loader.register_sources_from_map(&map);
+        let fetched = loader
+            .fetch_module_source("https://example.test/app.js")
+            .expect("fetch module source");
+        assert!(Arc::ptr_eq(&shared, &fetched));
     }
 }

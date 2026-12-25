@@ -1,5 +1,7 @@
 //! Lightweight CSS string interner (`CssAtom`) and pre-interned selector matching.
 
+use std::sync::Arc;
+
 use crate::dom::NodeSlot;
 
 use super::selector::{AttrSelector, Combinator, CompoundSelector, PseudoClass, Selector};
@@ -20,8 +22,8 @@ impl CssAtom {
 /// String interner for CSS selector and element tag, `id`, and class tokens.
 #[derive(Debug, Default)]
 pub(super) struct CssInterner {
-    strings: Vec<String>,
-    map: FxHashMap<String, CssAtom>,
+    strings: Vec<Arc<str>>,
+    map: FxHashMap<Arc<str>, CssAtom>,
 }
 
 impl CssInterner {
@@ -41,9 +43,9 @@ impl CssInterner {
             return CssAtom::UNKNOWN;
         }
         let atom = CssAtom(id);
-        let owned = s.to_owned();
-        self.strings.push(owned.clone());
-        self.map.insert(owned, atom);
+        let shared: Arc<str> = Arc::from(s);
+        self.strings.push(Arc::clone(&shared));
+        self.map.insert(shared, atom);
         atom
     }
 
@@ -84,7 +86,7 @@ impl CssInterner {
     /// Return the string associated with `atom`, if valid.
     #[cfg(test)]
     pub(super) fn resolve(&self, atom: CssAtom) -> Option<&str> {
-        self.strings.get(atom.0 as usize).map(String::as_str)
+        self.strings.get(atom.0 as usize).map(Arc::as_ref)
     }
 }
 

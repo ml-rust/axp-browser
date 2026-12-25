@@ -1,5 +1,7 @@
 //! Core CSS style value types and `ComputedStyle` record.
 
+use std::sync::Arc;
+
 use super::at_rules_ext::{ContainerQuery, ScopeRule};
 use super::selector::Selector;
 
@@ -777,17 +779,17 @@ pub(super) struct InheritedFlags {
 
 #[derive(Debug, Clone)]
 pub(super) struct Declaration {
-    pub(super) property: String,
-    pub(super) value: String,
-    pub(super) normalized_value: String,
+    pub(super) property: Arc<str>,
+    pub(super) value: Arc<str>,
+    pub(super) normalized_value: Arc<str>,
     pub(super) important: bool,
     pub(super) has_var: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct StyleRule {
-    pub(super) selector: Selector,
-    pub(super) declarations: Vec<Declaration>,
+    pub(super) selector: Arc<Selector>,
+    pub(super) declarations: Arc<[Declaration]>,
     pub(super) layer_rank: Option<usize>,
     pub(super) container_query: Option<ContainerQuery>,
     pub(super) scope: Option<ScopeRule>,

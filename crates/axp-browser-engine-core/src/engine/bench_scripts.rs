@@ -68,9 +68,9 @@ pub(super) fn run_ordered_script_phases(
                         .is_none()
                     {
                         if matches!(entry, PendingScriptEntry::ExternalClassic { .. }) {
-                            classic_items.push((code.clone(), slot));
+                            classic_items.push((code.to_string(), slot));
                         } else {
-                            defer_items.push((code.clone(), slot));
+                            defer_items.push((code.to_string(), slot));
                         }
                     }
                 }
@@ -88,7 +88,7 @@ pub(super) fn run_ordered_script_phases(
                     .or_else(|| frame.module_sources.get(raw_url))
                     .map(|m| m.source.clone());
                 if let Some(source) = src {
-                    module_phase.push((resolved_url.clone(), source));
+                    module_phase.push((resolved_url.clone(), source.to_string()));
                 }
             }
         }

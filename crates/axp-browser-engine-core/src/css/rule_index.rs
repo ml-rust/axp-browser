@@ -19,7 +19,7 @@ use super::types::StyleRule;
 
 const MAX_CACHED_SHEETS: usize = 256;
 const MAX_CACHED_SHEET_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CACHED_RULESETS: usize = 32;
+const MAX_CACHED_RULESETS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SheetCacheKey {
@@ -261,6 +261,7 @@ pub(super) fn parse_stylesheet_cached(css: &str, env: &MediaEnv, env_key: u64) -
         imports: &mut imports,
         out: &mut rules,
         next_order: &mut next_order,
+        string_pool: FxHashMap::default(),
     };
     parse_stylesheet(css, &mut pctx);
 
@@ -524,6 +525,50 @@ mod tests {
                 b: 0x02,
                 a: 255
             })
+        );
+    }
+
+    #[test]
+    fn rules_share_declarations_and_custom_prop_values_and_bound_ruleset_cache() {
+        let css = r#"
+            .a, .b, .c {
+                --shared: #112233;
+                color: #112233;
+            }
+            .d {
+                --other: #112233;
+            }
+        "#;
+        let env = MediaEnv::default();
+        let sheet = parse_stylesheet_cached(css, &env, media_env_key(&env));
+        assert_eq!(sheet.rules.len(), 4);
+        assert!(Arc::ptr_eq(
+            &sheet.rules[0].declarations,
+            &sheet.rules[1].declarations
+        ));
+        assert!(Arc::ptr_eq(
+            &sheet.rules[1].declarations,
+            &sheet.rules[2].declarations
+        ));
+        assert!(Arc::ptr_eq(
+            &sheet.rules[0].declarations[0].value,
+            &sheet.rules[3].declarations[0].value
+        ));
+
+        RULESET_CACHE.with(|cache| cache.borrow_mut().entries.clear());
+        RULESET_CACHE.with(|cache| cache.borrow_mut().order.clear());
+        let dom = parse_html_chunked("<!doctype html><html><body><div></div></body></html>");
+        let sheets: Vec<String> = (0..12)
+            .map(|i| format!(".item-{i} {{ color: #123456; }}"))
+            .collect();
+        for i in 1..=sheets.len() {
+            let refs: Vec<&str> = sheets[..i].iter().map(String::as_str).collect();
+            let _ = get_or_compile_ruleset(&dom, &env, &refs);
+        }
+        let cached_count = RULESET_CACHE.with(|cache| cache.borrow().entries.len());
+        assert!(
+            cached_count <= MAX_CACHED_RULESETS,
+            "expected <= {MAX_CACHED_RULESETS} cached rulesets, got {cached_count}"
         );
     }
 }

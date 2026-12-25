@@ -1,6 +1,7 @@
 //! CSS rule, selector, declaration, and value parsing backed by `cssparser`.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use cssparser::{ParseError, Parser, Token};
 
@@ -11,13 +12,15 @@ use super::at_rules_ext::{
     ContainerQuery, ImportRule, ScopeRule, eval_supports_query, parse_container_prelude,
     parse_import_rule, parse_scope_prelude,
 };
+use super::color::parse_color;
 use super::flex_grid::{apply_flex_grid_declaration, split_top_level_whitespace};
 use super::nesting::{resolve_nested_selector, split_style_block};
 use super::property_registry::PropertyRegistry;
 use super::selector::parse_selector_list;
+use super::style_map::FxHashMap;
 use super::types::{
-    BoxEdges, Color, ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length,
-    Position, StyleRule, TextTransform, Visibility, WhiteSpace,
+    BoxEdges, ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length, Position,
+    StyleRule, TextTransform, Visibility, WhiteSpace,
 };
 use super::values::{
     parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length, parse_transform,
@@ -34,6 +37,16 @@ pub(super) struct ParseContext<'a> {
     pub(super) imports: &'a mut Vec<ImportRule>,
     pub(super) out: &'a mut Vec<StyleRule>,
     pub(super) next_order: &'a mut usize,
+    pub(super) string_pool: FxHashMap<Arc<str>, ()>,
+}
+
+fn intern_arc_str(pool: &mut FxHashMap<Arc<str>, ()>, s: &str) -> Arc<str> {
+    if let Some((existing, ())) = pool.get_key_value(s) {
+        return Arc::clone(existing);
+    }
+    let shared: Arc<str> = Arc::from(s);
+    pool.insert(Arc::clone(&shared), ());
+    shared
 }
 
 #[derive(Clone)]
@@ -140,13 +153,14 @@ fn emit_style_rule(
     rule_ctx: &RuleContext,
 ) {
     let (direct_decls, nested_blocks) = split_style_block(block_text);
-    let decls = parse_declaration_list(&direct_decls);
+    let decls = parse_declaration_list_pooled(&direct_decls, &mut ctx.string_pool);
     if !decls.is_empty() {
+        let decls: Arc<[Declaration]> = Arc::from(decls);
         let selector_list = parse_selector_list(selector_str);
         for selector in selector_list.selectors {
             ctx.out.push(StyleRule {
-                selector,
-                declarations: decls.clone(),
+                selector: Arc::new(selector),
+                declarations: Arc::clone(&decls),
                 layer_rank: rule_ctx.layer_rank,
                 container_query: rule_ctx.container_query.clone(),
                 scope: rule_ctx.scope.clone(),
@@ -253,6 +267,14 @@ fn strip_at_keyword<'a>(prelude: &'a str, kw: &str) -> &'a str {
 }
 
 pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
+    let mut pool = FxHashMap::default();
+    parse_declaration_list_pooled(css, &mut pool)
+}
+
+pub(super) fn parse_declaration_list_pooled(
+    css: &str,
+    pool: &mut FxHashMap<Arc<str>, ()>,
+) -> Vec<Declaration> {
     let mut parser = Parser::new(css);
     let mut decls = Vec::new();
 
@@ -263,9 +285,11 @@ pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
             continue;
         };
         let property = if name.starts_with("--") {
-            name.to_string()
+            intern_arc_str(pool, name)
+        } else if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            intern_arc_str(pool, &name.to_ascii_lowercase())
         } else {
-            name.to_ascii_lowercase()
+            intern_arc_str(pool, name)
         };
         if !matches!(parser.next(), Ok(Token::Colon)) {
             consume_until_semicolon(&mut parser);
@@ -282,18 +306,20 @@ pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
         let (cleaned, important) = strip_important(raw_val.trim_end_matches(';').trim());
         if !cleaned.is_empty() {
             let has_var = super::custom_props::contains_var_call(cleaned);
+            let value = intern_arc_str(pool, cleaned);
             let normalized_value = if has_var || property.starts_with("--") {
-                String::new()
+                intern_arc_str(pool, "")
             } else if cleaned.contains("env(") || cleaned.contains("ENV(") {
-                resolve_env_references(cleaned, SafeAreaInsets::default())
-                    .trim()
-                    .to_ascii_lowercase()
+                let resolved = resolve_env_references(cleaned, SafeAreaInsets::default());
+                intern_arc_str(pool, &resolved.trim().to_ascii_lowercase())
+            } else if cleaned.bytes().any(|b| b.is_ascii_uppercase()) {
+                intern_arc_str(pool, &cleaned.trim().to_ascii_lowercase())
             } else {
-                cleaned.trim().to_ascii_lowercase()
+                Arc::clone(&value)
             };
             decls.push(Declaration {
                 property,
-                value: cleaned.to_owned(),
+                value,
                 normalized_value,
                 important,
                 has_var,
@@ -699,97 +725,4 @@ fn apply_border_shorthand(style: &mut ComputedStyle, value: &str) {
             style.border_width = parse_px(token).max(0.0);
         }
     }
-}
-
-fn parse_color(value: &str) -> Option<Color> {
-    let v = value.trim();
-    if let Some(hex) = v.strip_prefix('#') {
-        return parse_hex_color(hex);
-    }
-    if let Some(inner) = v
-        .strip_prefix("rgba(")
-        .or_else(|| v.strip_prefix("rgb("))
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return parse_rgb_color(inner);
-    }
-    parse_named_color(v)
-}
-
-fn parse_hex_color(hex: &str) -> Option<Color> {
-    let bytes = hex.as_bytes();
-    let nibble = |b: u8| -> Option<u8> {
-        let ch = b as char;
-        ch.to_digit(16).map(|d| d as u8)
-    };
-    let pair = |hi: u8, lo: u8| -> Option<u8> { Some((nibble(hi)? << 4) | nibble(lo)?) };
-    match bytes {
-        [r, g, b] => Some(Color {
-            r: pair(*r, *r)?,
-            g: pair(*g, *g)?,
-            b: pair(*b, *b)?,
-            a: 255,
-        }),
-        [r, g, b, a] => Some(Color {
-            r: pair(*r, *r)?,
-            g: pair(*g, *g)?,
-            b: pair(*b, *b)?,
-            a: pair(*a, *a)?,
-        }),
-        [r1, r2, g1, g2, b1, b2] => Some(Color {
-            r: pair(*r1, *r2)?,
-            g: pair(*g1, *g2)?,
-            b: pair(*b1, *b2)?,
-            a: 255,
-        }),
-        [r1, r2, g1, g2, b1, b2, a1, a2] => Some(Color {
-            r: pair(*r1, *r2)?,
-            g: pair(*g1, *g2)?,
-            b: pair(*b1, *b2)?,
-            a: pair(*a1, *a2)?,
-        }),
-        _ => None,
-    }
-}
-
-fn parse_rgb_color(inner: &str) -> Option<Color> {
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    let parse_chan = |idx: usize, max: f32| -> Option<f32> {
-        let n = parts.get(idx)?.parse::<f32>().ok()?;
-        n.is_finite().then_some(n.clamp(0.0, max))
-    };
-    let r = parse_chan(0, 255.0)? as u8;
-    let g = parse_chan(1, 255.0)? as u8;
-    let b = parse_chan(2, 255.0)? as u8;
-    let a = if parts.len() > 3 {
-        (parse_chan(3, 1.0)? * 255.0).round() as u8
-    } else {
-        255
-    };
-    Some(Color { r, g, b, a })
-}
-
-fn parse_named_color(name: &str) -> Option<Color> {
-    let (r, g, b, a) = match name {
-        "transparent" => (0, 0, 0, 0),
-        "black" => (0, 0, 0, 255),
-        "white" => (255, 255, 255, 255),
-        "red" => (255, 0, 0, 255),
-        "green" => (0, 128, 0, 255),
-        "blue" => (0, 0, 255, 255),
-        "gray" | "grey" => (128, 128, 128, 255),
-        "silver" => (192, 192, 192, 255),
-        "yellow" => (255, 255, 0, 255),
-        "orange" => (255, 165, 0, 255),
-        "purple" => (128, 0, 128, 255),
-        "cyan" | "aqua" => (0, 255, 255, 255),
-        "magenta" | "fuchsia" => (255, 0, 255, 255),
-        "navy" => (0, 0, 128, 255),
-        "teal" => (0, 128, 128, 255),
-        "lime" => (0, 255, 0, 255),
-        "maroon" => (128, 0, 0, 255),
-        "olive" => (128, 128, 0, 255),
-        _ => return None,
-    };
-    Some(Color { r, g, b, a })
 }

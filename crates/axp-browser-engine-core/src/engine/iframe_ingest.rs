@@ -313,7 +313,7 @@ fn queue_iframe_module_imports(
     hint_budget: usize,
 ) {
     let mut visited = HashSet::new();
-    let mut stack = vec![(root_url.to_owned(), root_source.to_owned())];
+    let mut stack: Vec<(String, Arc<str>)> = vec![(root_url.to_owned(), Arc::from(root_source))];
     while let Some((mod_url, src)) = stack.pop() {
         if !visited.insert(mod_url.clone()) {
             continue;
@@ -324,7 +324,7 @@ fn queue_iframe_module_imports(
             };
             if let Some(cached) = module_sources.get(&resolved) {
                 if !visited.contains(&resolved) {
-                    stack.push((resolved, cached.source.clone()));
+                    stack.push((resolved, Arc::clone(&cached.source)));
                 }
                 continue;
             }
@@ -368,7 +368,7 @@ pub(super) fn collect_iframe_scripts(
                     .get(&resolved_url)
                     .or_else(|| frame.script_sources.get(&raw_url))
                 {
-                    classic.push(src.clone());
+                    classic.push(src.as_ref().to_owned());
                 }
             }
             PendingScriptEntry::ExternalModule {
@@ -379,7 +379,7 @@ pub(super) fn collect_iframe_scripts(
                     .module_sources
                     .get(&resolved_url)
                     .or_else(|| frame.module_sources.get(&raw_url))
-                    .map(|m| m.source.clone())
+                    .map(|m| m.source.as_ref().to_owned())
                 {
                     modules.push((resolved_url, src));
                 }
@@ -505,27 +505,26 @@ pub(super) fn register_ingested_script_source(
         || frame.module_script_urls.contains(&resolved)
         || (frame.pending_script_urls.contains(&resolved)
             && !super::bench::is_tracked_script_url(frame, raw_url));
+    let shared: Arc<str> = Arc::from(source);
     let module_sources = Arc::make_mut(&mut frame.module_sources);
     module_sources.insert(
         resolved.clone(),
         crate::js::ModuleFetchResponse {
-            source: source.to_owned(),
+            source: Arc::clone(&shared),
             allow_origin: allow_origin.clone(),
         },
     );
     module_sources.insert(
         raw_url.to_owned(),
         crate::js::ModuleFetchResponse {
-            source: source.to_owned(),
+            source: Arc::clone(&shared),
             allow_origin,
         },
     );
     frame
         .script_sources
-        .insert(resolved.clone(), source.to_owned());
-    frame
-        .script_sources
-        .insert(raw_url.to_owned(), source.to_owned());
+        .insert(resolved.clone(), Arc::clone(&shared));
+    frame.script_sources.insert(raw_url.to_owned(), shared);
     let tracked = super::bench::is_tracked_script_url(frame, raw_url)
         || frame.pending_script_urls.contains(&resolved);
     frame.pending_script_urls.remove(&resolved);
@@ -535,4 +534,46 @@ pub(super) fn register_ingested_script_source(
         super::bench::queue_module_static_imports(frame, &resolved, source, max_hints);
     }
     (is_dom_mod, is_mod, tracked || iframe_tracked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::CoreRenderer;
+
+    #[test]
+    fn ingested_script_shares_single_arc_str_across_frame_and_module_loader() {
+        let mut renderer = CoreRenderer::new();
+        let axp_browser_ipc::RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(
+                1,
+                "https://example.test/index.html",
+                Some("<!doctype html><html><body></body></html>"),
+                Vec::new(),
+            )
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let frame = renderer.frames.get_mut(&frame_id).expect("frame");
+        let raw_url = "/assets/app.js";
+        let resolved = "https://example.test/assets/app.js";
+        let _ =
+            register_ingested_script_source(frame, raw_url, "export const value = 7;", None, 16);
+        let mod_resolved = frame.module_sources.get(resolved).expect("mod resolved");
+        let mod_raw = frame.module_sources.get(raw_url).expect("mod raw");
+        let scr_resolved = frame.script_sources.get(resolved).expect("script resolved");
+        let scr_raw = frame.script_sources.get(raw_url).expect("script raw");
+        assert!(Arc::ptr_eq(&mod_resolved.source, &mod_raw.source));
+        assert!(Arc::ptr_eq(&mod_resolved.source, scr_resolved));
+        assert!(Arc::ptr_eq(&mod_resolved.source, scr_raw));
+
+        let loader =
+            crate::js::ImportMapModuleLoader::new(Some("https://example.test/".to_owned()));
+        loader.register_sources_from_map(&frame.module_sources);
+        let loaded = loader
+            .fetch_module_source(resolved)
+            .expect("fetch from loader");
+        assert!(Arc::ptr_eq(&mod_resolved.source, &loaded));
+    }
 }

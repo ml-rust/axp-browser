@@ -22,7 +22,7 @@ pub struct CustomPropScope {
     parent: Option<Arc<CustomPropScope>>,
     /// Element-local overrides. `None` shadows a non-inherited `@property`
     /// that has no `initial-value`.
-    own: FxHashMap<String, Option<String>>,
+    own: FxHashMap<Arc<str>, Option<Arc<str>>>,
 }
 
 impl CustomPropScope {
@@ -30,7 +30,7 @@ impl CustomPropScope {
     #[must_use]
     pub(super) fn new(
         parent: Option<Arc<CustomPropScope>>,
-        own: FxHashMap<String, Option<String>>,
+        own: FxHashMap<Arc<str>, Option<Arc<str>>>,
     ) -> Arc<Self> {
         Arc::new(Self { parent, own })
     }
@@ -59,10 +59,10 @@ impl CustomPropScope {
         let mut current = Some(self);
         while let Some(scope) = current {
             for (k, v) in &scope.own {
-                if seen.insert(k.as_str(), ()).is_none()
+                if seen.insert(k.as_ref(), ()).is_none()
                     && let Some(val) = v.as_deref()
                 {
-                    out.push((k.as_str(), val));
+                    out.push((k.as_ref(), val));
                 }
             }
             current = scope.parent.as_deref();
@@ -77,8 +77,8 @@ impl CustomPropScope {
         let mut current = Some(self);
         while let Some(scope) = current {
             for (k, v) in &scope.own {
-                if seen.insert(k.as_str(), ()).is_none() && v.is_some() {
-                    f(k.as_str());
+                if seen.insert(k.as_ref(), ()).is_none() && v.is_some() {
+                    f(k.as_ref());
                 }
             }
             current = scope.parent.as_deref();
@@ -275,7 +275,7 @@ mod tests {
     fn props(pairs: &[(&str, &str)]) -> Arc<CustomPropScope> {
         let mut own = FxHashMap::default();
         for (k, v) in pairs {
-            own.insert((*k).to_owned(), Some((*v).to_owned()));
+            own.insert(Arc::from(*k), Some(Arc::from(*v)));
         }
         CustomPropScope::new(None, own)
     }
@@ -284,8 +284,8 @@ mod tests {
     fn custom_prop_scope_inherits_and_overrides_without_mutating_parent() {
         let parent = props(&[("--a", "10px"), ("--b", "var(--a)")]);
         let mut child_own = FxHashMap::default();
-        child_own.insert("--a".to_owned(), Some("24px".to_owned()));
-        child_own.insert("--c".to_owned(), Some("red".to_owned()));
+        child_own.insert(Arc::from("--a"), Some(Arc::from("24px")));
+        child_own.insert(Arc::from("--c"), Some(Arc::from("red")));
         let child = CustomPropScope::new(Some(Arc::clone(&parent)), child_own);
 
         assert_eq!(parent.get("--a"), Some("10px"));
@@ -303,7 +303,7 @@ mod tests {
         );
 
         let mut grand_own = FxHashMap::default();
-        grand_own.insert("--c".to_owned(), None);
+        grand_own.insert(Arc::from("--c"), None);
         let grand = CustomPropScope::new(Some(Arc::clone(&child)), grand_own);
         assert_eq!(grand.get("--c"), None);
         assert_eq!(child.get("--c"), Some("red"));
@@ -341,22 +341,22 @@ mod tests {
         assert_eq!(resolve_var_references("var(--a)", Some(&cycle)), None);
 
         let mut bomb_own = FxHashMap::default();
-        bomb_own.insert("--x0".to_owned(), Some("0123456789abcdef".to_owned()));
+        bomb_own.insert(Arc::from("--x0"), Some(Arc::from("0123456789abcdef")));
         for i in 1..=12 {
             bomb_own.insert(
-                format!("--x{i}"),
-                Some(format!("var(--x{}) var(--x{})", i - 1, i - 1)),
+                Arc::from(format!("--x{i}")),
+                Some(Arc::from(format!("var(--x{}) var(--x{})", i - 1, i - 1))),
             );
         }
         let bomb = CustomPropScope::new(None, bomb_own);
         assert_eq!(resolve_var_references("var(--x12)", Some(&bomb)), None);
 
         let mut empty_own = FxHashMap::default();
-        empty_own.insert("--e0".to_owned(), Some(String::new()));
+        empty_own.insert(Arc::from("--e0"), Some(Arc::from("")));
         for i in 1..=10 {
             empty_own.insert(
-                format!("--e{i}"),
-                Some(format!("var(--e{})var(--e{})", i - 1, i - 1)),
+                Arc::from(format!("--e{i}")),
+                Some(Arc::from(format!("var(--e{})var(--e{})", i - 1, i - 1))),
             );
         }
         let empty_bomb = CustomPropScope::new(None, empty_own);

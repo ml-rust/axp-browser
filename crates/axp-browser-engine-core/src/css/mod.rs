@@ -3,6 +3,7 @@
 mod at_rules;
 mod at_rules_ext;
 mod cascade;
+mod color;
 mod custom_props;
 mod flex_grid;
 mod incremental;

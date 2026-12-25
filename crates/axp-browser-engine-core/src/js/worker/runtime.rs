@@ -4,6 +4,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use axp_browser_ipc::WireCredentialsMode;
@@ -126,7 +127,7 @@ struct WorkerEnv {
     max_string_bytes: usize,
     imports_used: Cell<usize>,
     import_bytes_used: Cell<usize>,
-    scripts: Rc<HashMap<String, String>>,
+    scripts: Rc<HashMap<String, Arc<str>>>,
     listeners_holder: Handle,
     fetches_holder: Handle,
 }
@@ -143,7 +144,7 @@ pub(super) fn is_callable(val: JsValue) -> bool {
 pub(super) fn build_worker_realm(
     limits: JsLimits,
     base_url: Option<String>,
-    scripts: Rc<HashMap<String, String>>,
+    scripts: Rc<HashMap<String, Arc<str>>>,
     outbox: Rc<RefCell<WorkerOutbox>>,
 ) -> EcmaResult<Realm> {
     let mut realm = Realm::with_config(make_vm_config(limits))?;
@@ -362,16 +363,18 @@ fn worker_self_import_scripts(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsVal
     Ok(js_undef())
 }
 
-fn lookup_worker_import_script(env: &WorkerEnv, raw_url: &str) -> Option<String> {
+fn lookup_worker_import_script(env: &WorkerEnv, raw_url: &str) -> Option<Arc<str>> {
     if raw_url
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
     {
         let resp = decode_data_url(raw_url, MAX_WORKER_SCRIPT_BYTES)?;
-        return Some(String::from_utf8_lossy(&resp.body_bytes).into_owned());
+        return Some(Arc::from(
+            String::from_utf8_lossy(&resp.body_bytes).as_ref(),
+        ));
     }
     if let Some(code) = env.scripts.get(raw_url) {
-        return Some(code.clone());
+        return Some(Arc::clone(code));
     }
     let resolved = env
         .base_url
@@ -379,7 +382,7 @@ fn lookup_worker_import_script(env: &WorkerEnv, raw_url: &str) -> Option<String>
         .and_then(|b| Url::parse(b).ok())
         .and_then(|b| b.join(raw_url).ok())
         .map(|u| u.to_string())?;
-    env.scripts.get(&resolved).cloned()
+    env.scripts.get(&resolved).map(Arc::clone)
 }
 
 fn update_self_listener(vm: &mut Vm, args: &[JsValue], add: bool) -> EcmaResult<JsValue> {

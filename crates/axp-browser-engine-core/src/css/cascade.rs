@@ -463,7 +463,7 @@ fn partition_rule_decls(rules: &[StyleRule], scratch: &mut CascadeScratch) {
         let i_key = important_sort_key(rule);
         if rule.selector.is_after_pseudo {
             for (decl_idx, decl) in rule.declarations.iter().enumerate() {
-                if decl.property != "content" {
+                if decl.property.as_ref() != "content" {
                     continue;
                 }
                 if decl.important {
@@ -514,7 +514,7 @@ fn resolve_after_ends_with_space(
             resolved = v;
             resolved.as_str()
         } else {
-            decl.value.as_str()
+            decl.value.as_ref()
         };
         if let Some(flag) = content_ends_with_collapsible_ws(value) {
             ends_with_space = flag;
@@ -592,7 +592,7 @@ fn collect_custom_props<'a>(
     important_inline: impl Iterator<Item = &'a Declaration>,
 ) -> Option<Arc<CustomPropScope>> {
     let parent_scope = parent_props.map(Arc::as_ref);
-    let mut own: Option<FxHashMap<String, Option<String>>> = None;
+    let mut own: Option<FxHashMap<Arc<str>, Option<Arc<str>>>> = None;
 
     let mut record = |decl: &'a Declaration| {
         if !decl.property.starts_with("--") {
@@ -604,7 +604,7 @@ fn collect_custom_props<'a>(
             return;
         }
         let map = own.get_or_insert_with(FxHashMap::default);
-        map.insert(decl.property.clone(), Some(decl.value.clone()));
+        map.insert(Arc::clone(&decl.property), Some(Arc::clone(&decl.value)));
     };
     for decl in normal_sheet {
         record(decl);
@@ -634,7 +634,7 @@ fn collect_custom_props<'a>(
 fn apply_registry_custom_props(
     parent_scope: Option<&CustomPropScope>,
     registry: &PropertyRegistry,
-    own: &mut Option<FxHashMap<String, Option<String>>>,
+    own: &mut Option<FxHashMap<Arc<str>, Option<Arc<str>>>>,
 ) {
     if let Some(parent) = parent_scope {
         let mut non_inherited: Vec<String> = Vec::new();
@@ -646,17 +646,22 @@ fn apply_registry_custom_props(
             }
         });
         for key in non_inherited {
-            let init = registry.get(&key).and_then(|def| def.initial_value.clone());
-            own.get_or_insert_with(FxHashMap::default).insert(key, init);
+            let init = registry
+                .get(&key)
+                .and_then(|def| def.initial_value.as_deref().map(Arc::from));
+            own.get_or_insert_with(FxHashMap::default)
+                .insert(Arc::from(key), init);
         }
     }
     for (name, def) in registry.iter() {
         if def.initial_value.is_some()
-            && own.as_ref().is_none_or(|m| !m.contains_key(name))
+            && own.as_ref().is_none_or(|m| !m.contains_key(name.as_str()))
             && parent_scope.and_then(|p| p.get(name)).is_none()
         {
-            own.get_or_insert_with(FxHashMap::default)
-                .insert(name.clone(), def.initial_value.clone());
+            own.get_or_insert_with(FxHashMap::default).insert(
+                Arc::from(name.as_str()),
+                def.initial_value.as_deref().map(Arc::from),
+            );
         }
     }
 }
