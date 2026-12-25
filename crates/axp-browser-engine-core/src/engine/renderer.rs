@@ -320,7 +320,7 @@ impl CoreRenderer {
     }
 
     #[cfg(test)]
-    pub(super) fn open_url(
+    pub(crate) fn open_url(
         &mut self,
         tab_id: u64,
         url: &str,

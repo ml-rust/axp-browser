@@ -74,6 +74,8 @@ mod runtime;
 mod shadow;
 mod stop_timer;
 mod streams;
+#[cfg(test)]
+mod task_microtask_order_tests;
 mod wasm;
 mod web_apis;
 mod web_modern;

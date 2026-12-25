@@ -376,7 +376,7 @@ fn ro_observe(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             queue.entries.push((this, target));
         }
         let cb = vm.alloc_host_method(Box::new(deliver_next_resize_observer))?;
-        vm.enqueue_microtask(cb);
+        crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
     }
     Ok(js_undef())
 }

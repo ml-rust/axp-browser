@@ -26,7 +26,7 @@ type SubresourceWrites = (
 );
 
 impl CoreRenderer {
-    pub(super) fn ingest_completed_subresource(
+    pub(crate) fn ingest_completed_subresource(
         &mut self,
         completed: CompletedSubresource,
     ) -> SubresourceWrites {

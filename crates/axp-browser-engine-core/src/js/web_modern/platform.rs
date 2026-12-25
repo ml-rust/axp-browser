@@ -27,6 +27,7 @@ pub(super) struct CookieStoreState {
 #[derive(Default)]
 pub(super) struct BroadcastRegistry {
     channels: HashMap<(String, String), Vec<Handle>>,
+    pending: Vec<(Handle, JsValue)>,
 }
 
 impl HostData for BroadcastRegistry {
@@ -43,6 +44,10 @@ impl HostData for BroadcastRegistry {
             for &h in list {
                 visitor(JsValue::from_handle(h));
             }
+        }
+        for &(peer, data) in &self.pending {
+            visitor(JsValue::from_handle(peer));
+            visitor(data);
         }
     }
 }
@@ -332,6 +337,44 @@ pub(super) fn broadcast_channel_ctor(
     Ok(JsValue::from_handle(obj))
 }
 
+fn deliver_next_bc_message(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let next = broadcast_registry_root(vm)
+        .and_then(|root| vm.host_data_mut::<BroadcastRegistry>(root))
+        .and_then(|r| {
+            if r.pending.is_empty() {
+                None
+            } else {
+                Some(r.pending.remove(0))
+            }
+        });
+    let Some((peer, data)) = next else {
+        return Ok(js_undef());
+    };
+    let Some((false, doc_id, onmsg, listeners)) = vm.host_data::<BcData>(peer).map(|d| {
+        (
+            d.closed.get(),
+            d.doc_id,
+            *d.onmessage.borrow(),
+            d.listeners.borrow().clone(),
+        )
+    }) else {
+        return Ok(js_undef());
+    };
+    let ev = alloc_object(vm)?;
+    let kind = js_str(vm, "message")?;
+    set_prop(vm, ev, "type", kind)?;
+    set_prop(vm, ev, "data", data)?;
+    set_prop(vm, ev, "target", JsValue::from_handle(peer))?;
+    let ev_v = JsValue::from_handle(ev);
+    if let Some(cb) = onmsg {
+        let _ = call_in_doc(vm, doc_id, cb, JsValue::from_handle(peer), &[ev_v])?;
+    }
+    for cb in listeners {
+        let _ = call_in_doc(vm, doc_id, cb, JsValue::from_handle(peer), &[ev_v])?;
+    }
+    Ok(js_undef())
+}
+
 fn bc_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let sender = this
         .as_handle()
@@ -353,29 +396,15 @@ fn bc_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         .and_then(|r| r.channels.get(&key))
         .map(|l| l.iter().copied().filter(|&h| h != sender).collect())
         .unwrap_or_default();
+    let data = arg(args, 0);
     for peer in peers {
-        let Some((false, doc_id, onmsg, listeners)) = vm.host_data::<BcData>(peer).map(|d| {
-            (
-                d.closed.get(),
-                d.doc_id,
-                *d.onmessage.borrow(),
-                d.listeners.borrow().clone(),
-            )
-        }) else {
-            continue;
-        };
-        let ev = alloc_object(vm)?;
-        let kind = js_str(vm, "message")?;
-        set_prop(vm, ev, "type", kind)?;
-        set_prop(vm, ev, "data", arg(args, 0))?;
-        set_prop(vm, ev, "target", JsValue::from_handle(peer))?;
-        let ev_v = JsValue::from_handle(ev);
-        if let Some(cb) = onmsg {
-            let _ = call_in_doc(vm, doc_id, cb, JsValue::from_handle(peer), &[ev_v])?;
+        if let Some(root) = broadcast_registry_root(vm)
+            && let Some(reg) = vm.host_data_mut::<BroadcastRegistry>(root)
+        {
+            reg.pending.push((peer, data));
         }
-        for cb in listeners {
-            let _ = call_in_doc(vm, doc_id, cb, JsValue::from_handle(peer), &[ev_v])?;
-        }
+        let cb = vm.alloc_host_method(Box::new(deliver_next_bc_message))?;
+        crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
     }
     Ok(js_undef())
 }

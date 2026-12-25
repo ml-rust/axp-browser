@@ -612,17 +612,46 @@ fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 
     match lookup {
         Ok(Some(resp)) if resp.timed_out => {
-            complete_xhr_failure(vm, this_handle, &inner_rc, "ontimeout", "timeout")?;
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                    prop_name: "ontimeout",
+                    event_type: "timeout",
+                },
+            )?;
         }
         Ok(Some(resp)) if resp.status != 0 => {
-            complete_xhr_success(vm, this_handle, &inner_rc, resp, &method)?;
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Success { resp, method },
+            )?;
         }
         Ok(_) => {
-            complete_xhr_failure(vm, this_handle, &inner_rc, "onerror", "error")?;
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                    prop_name: "onerror",
+                    event_type: "error",
+                },
+            )?;
         }
         Err(request_id) => {
             if !enqueue_pending_xhr(vm, request_id, this_handle, inner_rc.clone(), method)? {
-                complete_xhr_failure(vm, this_handle, &inner_rc, "onerror", "error")?;
+                crate::js::xhr_pending::schedule_xhr_completion(
+                    vm,
+                    this_handle,
+                    inner_rc,
+                    crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                        prop_name: "onerror",
+                        event_type: "error",
+                    },
+                )?;
             }
         }
     }
@@ -952,12 +981,12 @@ mod tests {
                     x.response.byteLength + '|' +
                     bytes[0] + ',' + bytes[4] + '|' +
                     x.responseURL;
+                x.abort();
+                document.getElementById('props').textContent =
+                    initProps + '|' + updatedProps + '|' + afterCreds + '|' + x.responseURL;
             });
             x.send();
             var afterCreds = x.withCredentials;
-            x.abort();
-            document.getElementById('props').textContent =
-                initProps + '|' + updatedProps + '|' + afterCreds + '|' + x.responseURL;
         "#;
         let (_outcome, err) = eval_script_on_dom_with_fetch(
             &mut dom,

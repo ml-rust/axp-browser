@@ -296,6 +296,7 @@ pub(crate) fn deliver_realtime_events(vm: &mut Vm, events: Vec<RealtimeEvent>) -
             } => deliver_sse_event(vm, id, event_type, data, last_event_id)?,
             RealtimeEvent::SseError { id, message } => deliver_error(vm, id, false, message)?,
         }
+        let _ = vm.drain_microtasks();
     }
     Ok(())
 }

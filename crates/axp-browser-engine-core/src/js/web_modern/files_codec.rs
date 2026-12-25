@@ -7,8 +7,9 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use crate::js::blob::BlobData;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_method, define_readonly_prop, dom_exception, get_prop,
-    get_this_data, install_host_data_object, js_bool, js_null, js_num, js_str, js_undef,
-    make_resolved_promise, range_error, set_prop, type_error,
+    get_this_data, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
+    js_undef, make_resolved_promise, pin_internal_gc_root, range_error, set_prop, set_vm_data,
+    type_error,
 };
 use crate::js::fetch_response::{alloc_array_buffer, alloc_uint8_array};
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
@@ -249,11 +250,69 @@ fn fire_fr_event(vm: &mut Vm, obj: Handle, prop: &str) -> EcmaResult<()> {
     Ok(())
 }
 
-fn finish_fr(vm: &mut Vm, obj: Handle, result: JsValue) -> EcmaResult<JsValue> {
+#[derive(Default)]
+struct FileReaderQueue {
+    entries: Vec<(Handle, JsValue)>,
+}
+
+impl HostData for FileReaderQueue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &(obj, result) in &self.entries {
+            visitor(JsValue::from_handle(obj));
+            visitor(result);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FileReaderQueueRoot(Handle);
+
+fn ensure_file_reader_queue(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<FileReaderQueueRoot>(vm).copied() {
+        return Ok(root.0);
+    }
+    let holder = vm.heap.alloc_object(None)?;
+    vm.set_host_data(holder, Box::new(FileReaderQueue::default()))?;
+    pin_internal_gc_root(vm, holder);
+    set_vm_data(vm, FileReaderQueueRoot(holder));
+    Ok(holder)
+}
+
+fn deliver_next_file_reader(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let next = get_vm_data::<FileReaderQueueRoot>(vm)
+        .copied()
+        .and_then(|root| vm.host_data_mut::<FileReaderQueue>(root.0))
+        .and_then(|q| {
+            if q.entries.is_empty() {
+                None
+            } else {
+                Some(q.entries.remove(0))
+            }
+        });
+    let Some((obj, result)) = next else {
+        return Ok(js_undef());
+    };
     set_prop(vm, obj, "readyState", js_num(2.0))?;
     set_prop(vm, obj, "result", result)?;
     fire_fr_event(vm, obj, "onload")?;
     fire_fr_event(vm, obj, "onloadend")?;
+    Ok(js_undef())
+}
+
+fn finish_fr(vm: &mut Vm, obj: Handle, result: JsValue) -> EcmaResult<JsValue> {
+    set_prop(vm, obj, "readyState", js_num(1.0))?;
+    let root = ensure_file_reader_queue(vm)?;
+    if let Some(q) = vm.host_data_mut::<FileReaderQueue>(root) {
+        q.entries.push((obj, result));
+    }
+    let cb = vm.alloc_host_method(Box::new(deliver_next_file_reader))?;
+    crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
     Ok(js_undef())
 }
 

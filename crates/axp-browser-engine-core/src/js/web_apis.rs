@@ -158,6 +158,32 @@ pub(crate) fn push_host_timer(
     Ok(true)
 }
 
+/// Schedule a zero-delay macrotask callback in the host timer queue.
+pub(crate) fn push_zero_delay_task(
+    vm: &mut Vm,
+    callback: JsValue,
+    doc_id: Option<u32>,
+) -> EcmaResult<()> {
+    let (id, max_timers) = with_bridge(vm, |state| {
+        let next = state.next_timer_id;
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (next, state.limits.max_timers)
+    })?;
+    let _ = push_host_timer(
+        vm,
+        TimerEntry {
+            id,
+            delay_ms: 0,
+            interval_ms: None,
+            nesting_level: 0,
+            callback,
+            doc_id,
+        },
+        max_timers,
+    )?;
+    Ok(())
+}
+
 fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|handle| {
         matches!(
@@ -593,7 +619,9 @@ fn invoke_timer_callback(
         report_timer_error(vm, entry.doc_id, &err.to_string());
     }
     drain_unhandled_rejections(vm, entry.doc_id);
+    let _ = vm.drain_microtasks();
     let call_res = drain_mutation_observers(vm, watchdog);
+    let _ = vm.drain_microtasks();
     restore_gc_roots(vm, mark);
     call_res
 }

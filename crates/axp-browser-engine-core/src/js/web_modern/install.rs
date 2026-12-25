@@ -141,25 +141,24 @@ mod tests {
 
     fn setup() -> Realm {
         let mut realm = Realm::new().unwrap();
-        let (win, doc) = (
-            alloc_object(realm.vm_mut()).unwrap(),
-            alloc_object(realm.vm_mut()).unwrap(),
-        );
-        crate::js::streams::install_streams_apis(realm.vm_mut(), win).unwrap();
-        install_modern_web_apis(realm.vm_mut(), win, doc).unwrap();
-        realm
-            .vm_mut()
-            .set_global("window", JsValue::from_handle(win));
-        realm
-            .vm_mut()
-            .set_global("document", JsValue::from_handle(doc));
+        let state = std::rc::Rc::new(std::cell::RefCell::new(
+            crate::js::dom_bridge::DomBridgeState::new(
+                crate::dom::SlabDom::new(),
+                crate::js::JsLimits::default(),
+                Some("https://example.com/".to_owned()),
+                crate::js::FetchCacheMap::default(),
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            ),
+        ));
+        crate::js::dom_bridge_install::install_dom_globals(realm.vm_mut(), state).unwrap();
         realm
     }
 
     #[test]
     fn url_pattern_text_codec_and_broadcast_channel() {
         let mut realm = setup();
-        let res = realm.eval(r#"
+        let _ = realm.eval(r#"
             const p = new URLPattern({ pathname: '/users/:id' });
             const match = p.exec('https://example.com/users/42');
             const roundtrip = new TextDecoder('utf-8').decode(new TextEncoder().encode('axp-ok'));
@@ -168,8 +167,10 @@ mod tests {
             const b = new BroadcastChannel('ch');
             b.onmessage = e => { received = e.data; };
             a.postMessage('ping');
-            match.pathname.groups.id + '|' + roundtrip + '|' + received + '|' + window.crossOriginIsolated;
+            globalThis.bcOut = () => match.pathname.groups.id + '|' + roundtrip + '|' + received + '|' + window.crossOriginIsolated;
         "#).unwrap();
+        crate::js::web_apis::drain_due_timers(realm.vm_mut(), 0, None).unwrap();
+        let res = realm.eval("bcOut()").unwrap();
         assert_eq!(realm.format_value(res), "42|axp-ok|ping|false");
     }
 
@@ -290,10 +291,11 @@ mod tests {
             )
             .unwrap();
         let _ = realm.drain_microtasks();
+        crate::js::web_apis::drain_due_timers(realm.vm_mut(), 0, None).unwrap();
         let res = realm.eval("out.join('|')").unwrap();
         assert_eq!(
             realm.format_value(res),
-            "tee:t1|w:w1|bc:alive|ts1:x!|ts2:flush"
+            "tee:t1|w:w1|ts1:x!|ts2:flush|bc:alive"
         );
     }
 }

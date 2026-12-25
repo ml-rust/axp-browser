@@ -237,7 +237,7 @@ fn schedule_request_resolution(
         });
     }
     let cb = vm.alloc_host_method(Box::new(fire_next_idb_callback))?;
-    vm.enqueue_microtask(cb);
+    crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
     Ok(())
 }
 

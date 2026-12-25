@@ -704,7 +704,7 @@ pub(super) fn tx_abort(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
     Ok(js_undef())
 }
 
-/// Schedule an `oncomplete` (or skipped if aborted) event on `tx_obj` as a microtask.
+/// Schedule an `oncomplete` (or skipped if aborted) event on `tx_obj` as a macrotask.
 pub(super) fn schedule_tx_complete(vm: &mut Vm, tx_obj: Handle) -> EcmaResult<()> {
     let doc_id = active_doc_id(vm);
     let cb = vm.alloc_host_method(Box::new(move |vm: &mut Vm, _this, _args| {
@@ -716,7 +716,7 @@ pub(super) fn schedule_tx_complete(vm: &mut Vm, tx_obj: Handle) -> EcmaResult<()
         }
         Ok(js_undef())
     }))?;
-    vm.enqueue_microtask(cb);
+    crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
     Ok(())
 }
 
