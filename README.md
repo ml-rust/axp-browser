@@ -57,7 +57,31 @@ These capabilities are planned and not shipped yet:
 
 ## Install
 
-Requires Linux x86-64 and Rust `1.95` or later.
+### Quick install (Linux x86-64 / macOS arm64)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ml-rust/axp-browser/main/scripts/install.sh | bash
+```
+
+Pass flags after `bash -s --` to customize the install (for example `--version v0.1.0`, `--dir ~/.local/bin`, or `--headless`).
+
+### Quick install (Windows x86-64)
+
+```powershell
+irm https://raw.githubusercontent.com/ml-rust/axp-browser/main/scripts/install.ps1 | iex
+```
+
+### Prebuilt packages
+
+Download platform packages and `.sha256` checksums from [GitHub Releases](https://github.com/ml-rust/axp-browser/releases):
+
+- **Linux:** `.deb` package, AppImage, or `.tar.gz` archive
+- **macOS (Apple Silicon):** `.dmg` disk image or `.tar.gz` archive
+- **Windows (x86-64):** `.msi` installer or `.zip` archive
+
+### Build from source
+
+Requires Rust `1.95` or later.
 
 ```bash
 cargo build --release
