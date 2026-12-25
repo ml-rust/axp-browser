@@ -116,7 +116,8 @@ function parseArgs(argv) {
     outMd: path.join(DEFAULT_OUT_DIR, `baseline-${DEFAULT_TAG}.md`),
     onlyDirs: null,
     limitPerDir: null,
-    timeoutSecs: 6,
+    timeoutSecs: 10,
+    longTimeoutSecs: 60,
     concurrency: 10,
     chromeConcurrency: 10,
     skipChrome: false,
@@ -134,7 +135,8 @@ function parseArgs(argv) {
   --md-out <path>          Output Markdown path
   --dirs d1,d2             Comma-separated subset of directories
   --limit-per-dir <n>      Run at most n test files per directory
-  --timeout-secs <n>       Per-test timeout in seconds (default: 6)
+  --timeout-secs <n>       Per-test timeout in seconds (default: 10)
+  --long-timeout-secs <n>  Timeout for <meta name="timeout" content="long"> (default: 60)
   --concurrency <n>        axp-browser parallel workers (default: 10)
   --chrome-concurrency <n> Chrome parallel workers (default: 10)
   --skip-chrome            Skip Chrome run
@@ -150,6 +152,7 @@ function parseArgs(argv) {
       opts.onlyDirs = new Set(argv[++i].split(",").map((s) => s.trim()).filter(Boolean));
     } else if (a === "--limit-per-dir") opts.limitPerDir = Number(argv[++i]);
     else if (a === "--timeout-secs") opts.timeoutSecs = Number(argv[++i]);
+    else if (a === "--long-timeout-secs") opts.longTimeoutSecs = Number(argv[++i]);
     else if (a === "--concurrency") opts.concurrency = Number(argv[++i]);
     else if (a === "--chrome-concurrency") opts.chromeConcurrency = Number(argv[++i]);
     else if (a === "--skip-chrome") opts.skipChrome = true;
@@ -315,6 +318,17 @@ function startWptServer(wptRoot) {
   });
 }
 
+function hasLongTimeoutMeta(htmlHead) {
+  return (
+    /<meta\b[^>]*\bname\s*=\s*["']?timeout["']?[^>]*\bcontent\s*=\s*["']?long["']?/i.test(
+      htmlHead
+    ) ||
+    /<meta\b[^>]*\bcontent\s*=\s*["']?long["']?[^>]*\bname\s*=\s*["']?timeout["']?/i.test(
+      htmlHead
+    )
+  );
+}
+
 function discoverTests(wptRoot, onlyDirs, limitPerDir) {
   const dirs = FIXED_DIRS.filter((d) => !onlyDirs || onlyDirs.has(d));
   const tests = [];
@@ -361,7 +375,7 @@ function discoverTests(wptRoot, onlyDirs, limitPerDir) {
               }
               if (head.includes("testharness.js")) {
                 const rel = path.relative(wptRoot, full).split(path.sep).join("/");
-                dirTests.push({ dir, rel });
+                dirTests.push({ dir, rel, isLong: hasLongTimeoutMeta(head) });
               }
             }
           }
@@ -562,7 +576,7 @@ async function runPool(items, concurrency, workerFn, label) {
   return results;
 }
 
-async function runChromeSuite(tests, baseUrl, timeoutSecs, concurrency) {
+async function runChromeSuite(tests, baseUrl, timeoutSecs, longTimeoutSecs, concurrency) {
   const executablePath = fs.existsSync("/usr/bin/google-chrome")
     ? "/usr/bin/google-chrome"
     : undefined;
@@ -582,6 +596,7 @@ async function runChromeSuite(tests, baseUrl, timeoutSecs, concurrency) {
       concurrency,
       async (t) => {
         const url = `${baseUrl}/${t.rel}`;
+        const fileTimeoutSecs = t.isLong ? longTimeoutSecs : timeoutSecs;
         const startMs = Date.now();
         let context = null;
         try {
@@ -601,15 +616,15 @@ async function runChromeSuite(tests, baseUrl, timeoutSecs, concurrency) {
             return route.abort("failed");
           });
           const page = await context.newPage();
-          page.setDefaultTimeout(timeoutSecs * 1000);
-          await page.goto(url, { waitUntil: "commit", timeout: timeoutSecs * 1000 });
+          page.setDefaultTimeout(fileTimeoutSecs * 1000);
+          await page.goto(url, { waitUntil: "commit", timeout: fileTimeoutSecs * 1000 });
           await page.waitForFunction(
             () => {
               if (window.__wptResults) return true;
               const el = document.getElementById("wpt-results-json");
               return !!(el && el.textContent && el.textContent.trim().length > 0);
             },
-            { timeout: timeoutSecs * 1000 }
+            { timeout: fileTimeoutSecs * 1000 }
           );
           const payload = await page.evaluate(() => {
             if (window.__wptResults) return window.__wptResults;
@@ -710,8 +725,8 @@ function buildReport(wptCommit, binary, dirs, metaByDir, tests, browsrResults, c
       dir: d,
       files: 0,
       meta: metaByDir[d],
-      browsr: { pass: 0, fail: 0, timeout: 0, other: 0, total: 0, fileOk: 0, fileTimeout: 0, fileError: 0 },
-      chrome: { pass: 0, fail: 0, timeout: 0, other: 0, total: 0, fileOk: 0, fileTimeout: 0, fileError: 0 },
+      browsr: { pass: 0, fail: 0, timeout: 0, other: 0, total: 0, fileOk: 0, fileTimeout: 0, fileTimeoutSubtests: 0, fileError: 0 },
+      chrome: { pass: 0, fail: 0, timeout: 0, other: 0, total: 0, fileOk: 0, fileTimeout: 0, fileTimeoutSubtests: 0, fileError: 0 },
     };
   }
 
@@ -786,6 +801,9 @@ function buildReport(wptCommit, binary, dirs, metaByDir, tests, browsrResults, c
         if (ct.status !== 0) continue; // only subtests Chrome passes
         if (!br.ok) {
           chromePassBrowsrFailSubtests += 1;
+          if (br.fileStatus === "timeout") {
+            row.browsr.fileTimeoutSubtests += 1;
+          }
           const sig =
             br.fileStatus === "timeout"
               ? `FILE_TIMEOUT: ${normalizeFailureSignature(br.error || "wait-for timeout")}`
@@ -811,8 +829,8 @@ function buildReport(wptCommit, binary, dirs, metaByDir, tests, browsrResults, c
 
   const totals = {
     files: tests.length,
-    browsr: { pass: 0, fail: 0, timeout: 0, other: 0, total: 0, fileOk: 0, fileTimeout: 0, fileError: 0 },
-    chrome: { pass: 0, fail: 0, timeout: 0, other: 0, total: 0, fileOk: 0, fileTimeout: 0, fileError: 0 },
+    browsr: { pass: 0, fail: 0, timeout: 0, other: 0, total: 0, fileOk: 0, fileTimeout: 0, fileTimeoutSubtests: 0, fileError: 0 },
+    chrome: { pass: 0, fail: 0, timeout: 0, other: 0, total: 0, fileOk: 0, fileTimeout: 0, fileTimeoutSubtests: 0, fileError: 0 },
   };
   for (const d of dirs) {
     const r = perDir[d];
@@ -864,19 +882,19 @@ function renderMarkdown(report) {
   lines.push("## Per-Directory Results");
   lines.push("");
   lines.push(
-    "| Directory | Files | Browsr Pass | Browsr Fail | Browsr Timeout | Browsr Total | Chrome Pass | Chrome Fail | Chrome Timeout | Chrome Total |"
+    "| Directory | Files | Browsr Pass | Browsr Fail | Browsr Subtest TO | Browsr File TO | Browsr File TO Subtests | Browsr Total | Chrome Pass | Chrome Fail | Chrome Subtest TO | Chrome Total |"
   );
   lines.push(
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
   );
   for (const r of report.perDir) {
     lines.push(
-      `| \`${r.dir}\` | ${r.files} | ${r.browsr.pass} | ${r.browsr.fail} | ${r.browsr.timeout} | ${r.browsr.total} | ${r.chrome.pass} | ${r.chrome.fail} | ${r.chrome.timeout} | ${r.chrome.total} |`
+      `| \`${r.dir}\` | ${r.files} | ${r.browsr.pass} | ${r.browsr.fail} | ${r.browsr.timeout} | ${r.browsr.fileTimeout} | ${r.browsr.fileTimeoutSubtests} | ${r.browsr.total} | ${r.chrome.pass} | ${r.chrome.fail} | ${r.chrome.timeout} | ${r.chrome.total} |`
     );
   }
   const t = report.totals;
   lines.push(
-    `| **TOTAL** | **${t.files}** | **${t.browsr.pass}** | **${t.browsr.fail}** | **${t.browsr.timeout}** | **${t.browsr.total}** | **${t.chrome.pass}** | **${t.chrome.fail}** | **${t.chrome.timeout}** | **${t.chrome.total}** |`
+    `| **TOTAL** | **${t.files}** | **${t.browsr.pass}** | **${t.browsr.fail}** | **${t.browsr.timeout}** | **${t.browsr.fileTimeout}** | **${t.browsr.fileTimeoutSubtests}** | **${t.browsr.total}** | **${t.chrome.pass}** | **${t.chrome.fail}** | **${t.chrome.timeout}** | **${t.chrome.total}** |`
   );
   lines.push("");
   lines.push("## File-Level Outcomes");
@@ -941,15 +959,15 @@ async function main() {
 
   try {
     if (!opts.skipChrome) {
-      console.log(`Running Chrome suite (concurrency=${opts.chromeConcurrency}, timeout=${opts.timeoutSecs}s)...`);
-      chromeResults = await runChromeSuite(tests, baseUrl, opts.timeoutSecs, opts.chromeConcurrency);
+      console.log(`Running Chrome suite (concurrency=${opts.chromeConcurrency}, timeout=${opts.timeoutSecs}s, long=${opts.longTimeoutSecs}s)...`);
+      chromeResults = await runChromeSuite(tests, baseUrl, opts.timeoutSecs, opts.longTimeoutSecs, opts.chromeConcurrency);
     }
     if (!opts.skipBrowsr) {
-      console.log(`Running axp-browser suite (concurrency=${opts.concurrency}, timeout=${opts.timeoutSecs}s)...`);
+      console.log(`Running axp-browser suite (concurrency=${opts.concurrency}, timeout=${opts.timeoutSecs}s, long=${opts.longTimeoutSecs}s)...`);
       browsrResults = await runPool(
         tests,
         opts.concurrency,
-        (t) => runAxpSingle(opts.binary, `${baseUrl}/${t.rel}`, opts.timeoutSecs),
+        (t) => runAxpSingle(opts.binary, `${baseUrl}/${t.rel}`, t.isLong ? opts.longTimeoutSecs : opts.timeoutSecs),
         "browsr"
       );
     }
