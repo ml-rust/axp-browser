@@ -421,10 +421,27 @@ pub fn make_pending_promise(vm: &mut Vm) -> EcmaResult<(Handle, JsValue, JsValue
 
 /// Return the formatted rejection reason if `val` is a rejected `Promise`.
 #[must_use]
-pub fn rejected_promise_reason(vm: &Vm, val: JsValue) -> Option<String> {
+pub fn rejected_promise_reason(vm: &mut Vm, val: JsValue) -> Option<String> {
     match vm.heap.promise(val.as_handle()?) {
         Some(p) => match p.state {
-            PromiseState::Rejected(reason) => Some(vm.format_value(reason)),
+            PromiseState::Rejected(reason) => {
+                if let Some(h) = reason.as_handle()
+                    && let Ok(msg_val) = get_prop(vm, h, "message")
+                    && !msg_val.is_undefined()
+                {
+                    let msg = vm.format_value(msg_val);
+                    let name = get_prop(vm, h, "name")
+                        .ok()
+                        .filter(|v| !v.is_undefined())
+                        .map(|v| vm.format_value(v));
+                    return Some(match name {
+                        Some(n) if !n.is_empty() && !msg.is_empty() => format!("{n}: {msg}"),
+                        Some(n) if !n.is_empty() => n,
+                        _ => msg,
+                    });
+                }
+                Some(vm.format_value(reason))
+            }
             PromiseState::Pending | PromiseState::Fulfilled(_) => None,
         },
         None => None,

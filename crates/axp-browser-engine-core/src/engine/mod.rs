@@ -30,6 +30,8 @@ mod navigation;
 mod oopif_grandchild;
 mod oopif_routing;
 mod oopif_wire;
+#[cfg(test)]
+mod plan19_async_modules_tests;
 mod port_table;
 mod renderer;
 mod renderer_ops;

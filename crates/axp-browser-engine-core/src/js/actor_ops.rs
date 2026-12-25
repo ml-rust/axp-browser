@@ -308,6 +308,18 @@ fn execute_bench_command(
     cmd: RealmCommand,
 ) -> TurnReply {
     match cmd {
+        RealmCommand::FinishModuleLoad {
+            state, resolved_url, result, allow_origin, limits, base_url,
+            fetch_cache, module_sources, raf_mode, farbling_seed,
+        } => run_guarded_turn(realm, *epoch, state, |r, s| {
+            apply_turn_config(r, raf_mode, module_sources, farbling_seed);
+            let st = Some((&mut s.local_storage, &mut s.session_storage));
+            let (out, err) = r.finish_module_load(
+                &mut s.dom, &resolved_url, result, allow_origin,
+                limits, base_url.as_deref(), st, &fetch_cache,
+            );
+            (out, None, err)
+        }),
         RealmCommand::EvalModuleGraph {
             state,
             entry_url,

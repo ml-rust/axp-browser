@@ -69,6 +69,18 @@ pub(super) enum RealmCommand {
         raf_mode: RafMode,
         farbling_seed: Option<FarblingSeed>,
     },
+    FinishModuleLoad {
+        state: TurnState,
+        resolved_url: String,
+        result: Result<Arc<str>, String>,
+        allow_origin: Option<String>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    },
     DispatchLifecycle {
         state: TurnState,
         limits: JsLimits,
@@ -211,6 +223,7 @@ impl RealmCommand {
             Self::EvalDocumentScripts { state, .. }
             | Self::EvalScript { state, .. }
             | Self::EvalModuleGraph { state, .. }
+            | Self::FinishModuleLoad { state, .. }
             | Self::DispatchLifecycle { state, .. }
             | Self::RunChildIframe { state, .. }
             | Self::DeliverRemoteMessage { state, .. }

@@ -114,9 +114,13 @@ pub(super) fn append_missing_module_hints(
             break;
         }
         let resolved = resolve_url_against_base(&frame.url, raw_url);
-        if frame.module_sources.contains_key(&resolved)
-            || !frame.seen_subresource_urls.insert(resolved.clone())
-        {
+        if frame.module_sources.contains_key(&resolved) {
+            continue;
+        }
+        if frame.failed_script_urls.remove(&resolved) {
+            frame.seen_subresource_urls.remove(&resolved);
+        }
+        if !frame.seen_subresource_urls.insert(resolved.clone()) {
             continue;
         }
         frame.module_script_urls.insert(resolved.clone());

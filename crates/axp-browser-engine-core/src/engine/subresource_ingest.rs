@@ -324,6 +324,7 @@ impl CoreRenderer {
     ) -> Vec<(String, Option<String>)> {
         let mut is_tracked = false;
         if let Some(raw_url) = url_opt {
+            let mut failed_resolved = None;
             if let Some(frame) = self.frames.get_mut(&frame_id) {
                 let resolved = resolve_url_against_base(&frame.url, raw_url);
                 is_tracked = is_tracked_script_url(frame, raw_url)
@@ -342,6 +343,19 @@ impl CoreRenderer {
                     &self.fetch_cache,
                     &mut self.local_storage_by_origin,
                     &mut self.pending_fetch_meta,
+                );
+                failed_resolved = Some(resolved);
+            }
+            if let Some(resolved) = failed_resolved {
+                let err_msg =
+                    format!("TypeError: Failed to fetch dynamically imported module: {resolved}");
+                self.finish_module_load_on_frame(
+                    frame_id,
+                    &resolved,
+                    Err(err_msg),
+                    None,
+                    limits,
+                    max_hints,
                 );
             }
             self.dispatch_dynamic_script_event(frame_id, raw_url, "error", limits);
@@ -384,10 +398,33 @@ impl CoreRenderer {
                 .then(|| value.trim().to_owned())
         });
         let (is_dom_module_script, is_module_url, is_tracked) = match url_opt.as_deref() {
-            Some(raw_url) => {
-                register_ingested_script_source(frame, raw_url, source, allow_origin, max_hints)
-            }
+            Some(raw_url) => register_ingested_script_source(
+                frame,
+                raw_url,
+                source,
+                allow_origin.clone(),
+                max_hints,
+            ),
             None => (false, false, false),
+        };
+        if let Some(ref raw_url) = url_opt {
+            let resolved = resolve_url_against_base(&frame.url, raw_url);
+            let shared_src = frame
+                .module_sources
+                .get(&resolved)
+                .map(|m| Arc::clone(&m.source))
+                .unwrap_or_else(|| Arc::from(source));
+            self.finish_module_load_on_frame(
+                frame_id,
+                &resolved,
+                Ok(shared_src),
+                allow_origin.clone(),
+                limits,
+                max_hints,
+            );
+        }
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
         };
         if is_tracked || (is_module_url && !is_dom_module_script) {
             let mut writes = self.try_finalize_pending_scripts(frame_id);
@@ -458,6 +495,54 @@ impl CoreRenderer {
         );
         let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         diff_local_storage(&before_local_storage, local_storage)
+    }
+
+    fn finish_module_load_on_frame(
+        &mut self,
+        frame_id: u64,
+        resolved_url: &str,
+        result: Result<Arc<str>, String>,
+        allow_origin: Option<String>,
+        limits: crate::js::JsLimits,
+        max_hints: usize,
+    ) {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        if frame.js_actor.is_none() {
+            return;
+        }
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let url = frame.url.clone();
+        let raf_mode = frame.js_raf_mode;
+        let farbling_seed = frame.js_farbling_seed;
+        let module_sources = Arc::clone(&frame.module_sources);
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
+        let turn_state = super::bench_subresources::take_turn_state(frame, local_storage);
+        let Some(actor) = frame.js_actor.as_mut() else {
+            return;
+        };
+        let (returned, outcome, err) = actor.finish_module_load(
+            turn_state,
+            resolved_url.to_owned(),
+            result,
+            allow_origin,
+            limits,
+            Some(url),
+            Arc::clone(&self.fetch_cache),
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        );
+        super::bench_subresources::restore_turn_state(frame, local_storage, returned);
+        if let Some(error) = err {
+            frame.last_script_error = Some(error.to_string());
+        }
+        super::frame_state::apply_turn_side_effects(frame, &outcome);
+        super::bench_subresources::record_turn_subresource_hints(frame, &outcome, max_hints);
     }
 
     fn dispatch_dynamic_script_event(

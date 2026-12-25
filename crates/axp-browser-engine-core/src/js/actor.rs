@@ -359,6 +359,36 @@ impl JsRealmActor {
         (reply.state, result)
     }
 
+    /// Complete a previously pending async module load in `ecmar` and drain microtasks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_module_load(
+        &mut self,
+        state: TurnState,
+        resolved_url: String,
+        result: Result<Arc<str>, String>,
+        allow_origin: Option<String>,
+        limits: JsLimits,
+        base_url: Option<String>,
+        fetch_cache: Arc<FetchCacheMap>,
+        module_sources: Arc<HashMap<String, ModuleFetchResponse>>,
+        raf_mode: RafMode,
+        farbling_seed: Option<FarblingSeed>,
+    ) -> (TurnState, JsRunOutcome, Option<CoreEngineError>) {
+        let reply = self.send_or_run(RealmCommand::FinishModuleLoad {
+            state,
+            resolved_url,
+            result,
+            allow_origin,
+            limits,
+            base_url,
+            fetch_cache,
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        });
+        (reply.state, reply.outcome, reply.error)
+    }
+
     /// Evaluate an ES module source graph using pre-fetched `module_sources`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn eval_module_graph(

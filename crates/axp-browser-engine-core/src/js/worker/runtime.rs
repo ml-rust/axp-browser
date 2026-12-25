@@ -151,6 +151,12 @@ pub(super) fn build_worker_realm(
     if !limits.allow_jit {
         realm.set_jit_enabled(false);
     }
+    let worker_loader = crate::js::modules::ImportMapModuleLoader::new(base_url.clone());
+    for (url, src) in scripts.as_ref() {
+        worker_loader.register_source_with_cors(url.clone(), Arc::clone(src), None);
+    }
+    realm.set_module_loader(Some(Box::new(worker_loader)));
+
     let vm = realm.vm_mut();
 
     let listeners_holder = alloc_object(vm)?;

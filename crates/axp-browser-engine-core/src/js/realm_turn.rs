@@ -48,6 +48,7 @@ impl FrameJsRealm {
         }
         let shared = Rc::new(RefCell::new(bridge));
         let loader = ImportMapModuleLoader::new(base_url.map(str::to_owned));
+        loader.set_async_mode(true);
         if !self.import_map.is_empty() {
             loader.merge_import_map(&self.import_map);
         }
@@ -310,6 +311,98 @@ pub(super) fn drain_queues(
     drain_mutation_observers(vm, Some(watchdog))?;
     drain_all_microtasks_watched(state, vm, Some(watchdog))?;
     Ok(())
+}
+
+impl FrameJsRealm {
+    /// Complete a previously pending async module load in `ecmar` and explicitly drain microtasks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_module_load(
+        &mut self,
+        dom: &mut SlabDom,
+        resolved_url: &str,
+        result: Result<std::sync::Arc<str>, String>,
+        allow_origin: Option<String>,
+        limits: JsLimits,
+        base_url: Option<&str>,
+        mut storage: Option<StoragePair<'_>>,
+        fetch_cache: &FetchCacheMap,
+    ) -> (JsRunOutcome, Option<CoreEngineError>) {
+        let Some(loader) = self.module_loader.as_ref().cloned() else {
+            return (JsRunOutcome::default(), None);
+        };
+        let matching = loader.take_matching_pending_requests(resolved_url);
+        if matching.is_empty() {
+            return (JsRunOutcome::default(), None);
+        }
+        let watchdog = WatchdogTimer::new(limits);
+        if let Err(err) = watchdog.check() {
+            return (JsRunOutcome::default(), Some(err));
+        }
+        if let Err(err) = self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache) {
+            return (JsRunOutcome::default(), Some(err));
+        }
+        let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
+            self.restore_dom_and_storage(dom, &mut storage);
+            return (JsRunOutcome::default(), None);
+        };
+        let effective_result = match result {
+            Ok(ref source)
+                if !crate::js::modules::same_origin_or_cors(
+                    base_url.or(self.origin_url.as_deref()),
+                    resolved_url,
+                    allow_origin.as_deref(),
+                ) =>
+            {
+                Err(format!("CORS policy blocked module load: `{resolved_url}`"))
+            }
+            Ok(source) => {
+                loader.register_source_with_cors(
+                    resolved_url.to_owned(),
+                    std::sync::Arc::clone(&source),
+                    allow_origin,
+                );
+                Ok(source.as_ref().to_owned())
+            }
+            Err(err) => Err(err),
+        };
+        let res = crate::js::stop_timer::with_turn_stop(realm.vm_mut(), limits, |vm| {
+            let mut first_err: Option<CoreEngineError> = None;
+            for (full_key, import_type) in matching {
+                let ecma_res = effective_result
+                    .clone()
+                    .map_err(ecmar::EcmaError::TypeError);
+                if let Err(err) =
+                    vm.finish_module_load(&full_key, import_type.as_deref(), ecma_res)
+                    && first_err.is_none()
+                {
+                    first_err = Some(CoreEngineError::Script(err.to_string()));
+                }
+                if let Err(err) = drain_all_microtasks_watched(shared, vm, Some(&watchdog))
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                if let Err(err) = drain_mutation_observers(vm, Some(&watchdog))
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                if let Err(err) = drain_all_microtasks_watched(shared, vm, Some(&watchdog))
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        });
+        match self.take_turn_outcome(dom, &mut storage, 0, false) {
+            Ok(outcome) => (outcome, res.err()),
+            Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
+        }
+    }
 }
 
 pub(super) fn run_turn_with_watchdog(
