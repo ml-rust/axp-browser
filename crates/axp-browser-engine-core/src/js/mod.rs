@@ -14,6 +14,7 @@ mod crypto;
 mod css_api;
 mod cssom_sheet;
 mod data_url;
+mod doc_layout_cache;
 mod dom_bridge;
 mod dom_bridge_cookie;
 pub(crate) mod dom_bridge_doc;

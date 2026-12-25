@@ -4,30 +4,26 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::css::{ColorScheme, MediaEnv, compute_styles_with_media_and_extra};
+use crate::css::MediaEnv;
+use crate::js::doc_layout_cache::{compute_doc_layout, invalidate_doc_layout_cache};
 use crate::dom::SlabDom;
 use crate::font_face::{FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_extras::current_media_env;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut,
+    dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data,
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise,
     pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
-use crate::layout::{LayoutTree, Viewport, compute_layout};
 
 const MAX_CSS_RULES: usize = 4_096;
 const MAX_ADOPTED_SHEETS: usize = 64;
-const MAX_LAYOUT_CACHE_DOCS: usize = 16;
 
 /// Host data attached to each `CSSStyleSheet` JS object.
 #[derive(Debug, Default)]
@@ -151,9 +147,7 @@ pub(crate) fn cleanup_doc_cssom(vm: &mut Vm, doc_id: u32) {
     {
         gc.sheets.remove(&Some(doc_id));
     }
-    if let Some(cache) = get_vm_data_mut::<DocLayoutCache>(vm) {
-        cache.entries.remove(&Some(doc_id));
-    }
+    invalidate_doc_layout_cache(vm, doc_id);
 }
 
 fn ensure_adopted_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
@@ -394,93 +388,6 @@ fn doc_set_adopted_sheets(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         gc.sheets.insert(doc_id, sheets);
     }
     Ok(js_undef())
-}
-
-#[derive(PartialEq, Eq)]
-struct LayoutCacheKey {
-    epoch: u64,
-    vw: u32,
-    vh: u32,
-    media: u64,
-    adopted: u64,
-}
-
-#[derive(Default)]
-struct DocLayoutCache {
-    entries: HashMap<Option<u32>, (LayoutCacheKey, Arc<LayoutTree>)>,
-}
-
-fn layout_cache_key(env: &MediaEnv, adopted: &[String], epoch: u64) -> LayoutCacheKey {
-    let mut mh = DefaultHasher::new();
-    env.viewport_width.to_bits().hash(&mut mh);
-    env.viewport_height.to_bits().hash(&mut mh);
-    u8::from(matches!(env.color_scheme, ColorScheme::Dark)).hash(&mut mh);
-    let mut ah = DefaultHasher::new();
-    adopted.hash(&mut ah);
-    LayoutCacheKey {
-        epoch,
-        vw: env.viewport_width.to_bits(),
-        vh: env.viewport_height.to_bits(),
-        media: mh.finish(),
-        adopted: ah.finish(),
-    }
-}
-
-fn store_doc_layout_cache(
-    vm: &mut Vm,
-    doc_id: Option<u32>,
-    key: LayoutCacheKey,
-    layout: Arc<LayoutTree>,
-) {
-    if let Some(cache) = get_vm_data_mut::<DocLayoutCache>(vm) {
-        if cache.entries.len() >= MAX_LAYOUT_CACHE_DOCS
-            && !cache.entries.contains_key(&doc_id)
-            && let Some(evict) = cache.entries.keys().next().copied()
-        {
-            cache.entries.remove(&evict);
-        }
-        cache.entries.insert(doc_id, (key, layout));
-        return;
-    }
-    let mut cache = DocLayoutCache::default();
-    cache.entries.insert(doc_id, (key, layout));
-    set_vm_data(vm, cache);
-}
-
-fn compute_doc_layout<R>(
-    vm: &mut Vm,
-    doc_id: Option<u32>,
-    f: impl FnOnce(&SlabDom, &LayoutTree) -> R,
-) -> EcmaResult<R> {
-    let env = current_media_env(vm);
-    let adopted = active_adopted_css_for_doc(vm, doc_id);
-    let hit_or_miss = with_doc_dom(vm, doc_id, |state| {
-        let key = layout_cache_key(&env, &adopted, state.dom.mutation_epoch());
-        if let Some((_, tree)) = get_vm_data::<DocLayoutCache>(vm)
-            .and_then(|c| c.entries.get(&doc_id))
-            .filter(|(k, _)| *k == key)
-        {
-            return Ok(f(&state.dom, tree));
-        }
-        let vp = Viewport {
-            width: env.viewport_width,
-            height: env.viewport_height,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-        };
-        let extra: Vec<&str> = adopted.iter().map(String::as_str).collect();
-        let styles = compute_styles_with_media_and_extra(&state.dom, &env, &extra);
-        let tree = Arc::new(compute_layout(&state.dom, &styles, vp));
-        let out = f(&state.dom, &tree);
-        Err((key, tree, out))
-    })?;
-    match hit_or_miss {
-        Ok(out) => Ok(out),
-        Err((key, tree, out)) => {
-            store_doc_layout_cache(vm, doc_id, key, tree);
-            Ok(out)
-        }
-    }
 }
 
 fn install_geometry_apis(vm: &mut Vm, doc: Handle, el_proto: Handle) -> EcmaResult<()> {

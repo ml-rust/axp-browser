@@ -8,13 +8,13 @@ use crate::dom::{NO_NODE, NodeKind, ShadowMode, SlabDom};
 use super::at_rules::MediaEnv;
 use super::at_rules_ext::ContainerSize;
 use super::cascade::{
-    CascadeContext, CascadeScratch, compute_container_size, compute_styles_with_state,
+    CascadeContext, CascadeScratch, compute_container_size, compute_styles_with_state_and_extra,
     resolve_element_style, text_child_style,
 };
 use super::rule_index::{CompiledRuleSet, get_or_compile_ruleset};
 use super::selector::{SelectorList, parse_selector_list_strict, selector_list_matches};
 use super::single_style::build_ancestor_chain;
-use super::style_map::{FxHashMap, StyleMap};
+use super::style_map::{FxHashMap, StyleMap, style_eq_bits};
 use super::types::{ComputedStyle, Display, InteractionState};
 
 /// Incrementally restyle only `dirty_roots` and their descendants in `styles`, reusing
@@ -33,22 +33,51 @@ pub fn recompute_styles_incremental(
     cosmetic_selectors: &[String],
     state: &InteractionState,
 ) -> bool {
+    recompute_styles_incremental_with_extra(
+        dom,
+        styles,
+        dirty_roots,
+        full_restyle,
+        env,
+        cosmetic_selectors,
+        state,
+        &[],
+    )
+}
+
+/// Incrementally restyle only `dirty_roots` and their descendants in `styles`, also
+/// incorporating `extra_css` stylesheets (such as adopted stylesheets).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recompute_styles_incremental_with_extra(
+    dom: &SlabDom,
+    styles: &mut StyleMap,
+    dirty_roots: &[u32],
+    full_restyle: bool,
+    env: &MediaEnv,
+    cosmetic_selectors: &[String],
+    state: &InteractionState,
+    extra_css: &[&str],
+) -> bool {
     if full_restyle || styles.is_empty() {
-        *styles = compute_styles_with_state(dom, env, cosmetic_selectors, state);
+        *styles =
+            compute_styles_with_state_and_extra(dom, env, cosmetic_selectors, state, extra_css);
         return true;
     }
     if dirty_roots.is_empty() {
         return false;
     }
 
-    let compiled = get_or_compile_ruleset(dom, env, &[]);
+    let compiled = get_or_compile_ruleset(dom, env, extra_css);
     if compiled.rule_set.invalidation.has_has_pseudo
         || dirty_requires_full_restyle(dom, dirty_roots)
     {
-        *styles = compute_styles_with_state(dom, env, cosmetic_selectors, state);
+        *styles =
+            compute_styles_with_state_and_extra(dom, env, cosmetic_selectors, state, extra_css);
         return true;
     }
 
+    let direct_dirty: FxHashMap<u32, ()> = dirty_roots.iter().map(|&r| (r, ())).collect();
+    let dirty_ancestors = collect_dirty_ancestors(dom, dirty_roots);
     let effective_roots = expand_dirty_roots(dom, dirty_roots, &compiled);
     if effective_roots.is_empty() {
         return false;
@@ -96,6 +125,9 @@ pub fn recompute_styles_incremental(
             &parent_style,
             parent_props.as_ref(),
             &cctx,
+            compiled.has_custom_props,
+            &direct_dirty,
+            &dirty_ancestors,
             &mut containers,
             &mut scratch,
             &cosmetic_parsed,
@@ -170,6 +202,22 @@ fn expand_dirty_roots(dom: &SlabDom, dirty_roots: &[u32], compiled: &CompiledRul
     }
     roots.sort_unstable();
     roots
+}
+
+fn collect_dirty_ancestors(dom: &SlabDom, dirty_roots: &[u32]) -> FxHashMap<u32, ()> {
+    let mut ancestors: FxHashMap<u32, ()> = FxHashMap::default();
+    for &root in dirty_roots {
+        let mut cur = dom.get(root).map_or(NO_NODE, |s| s.parent);
+        let mut steps = 0usize;
+        while cur != NO_NODE && steps < 256 {
+            if ancestors.insert(cur, ()).is_some() {
+                break;
+            }
+            cur = dom.get(cur).map_or(NO_NODE, |s| s.parent);
+            steps = steps.saturating_add(1);
+        }
+    }
+    ancestors
 }
 
 fn has_dirty_ancestor(dom: &SlabDom, slot_idx: u32, dirty_set: &FxHashMap<u32, ()>) -> bool {
@@ -247,6 +295,9 @@ fn walk_subtree_incremental(
     parent_style: &ComputedStyle,
     parent_props: Option<&Arc<HashMap<String, String>>>,
     cctx: &CascadeContext<'_>,
+    has_custom_props: bool,
+    direct_dirty: &FxHashMap<u32, ()>,
+    dirty_ancestors: &FxHashMap<u32, ()>,
     containers: &mut Vec<ContainerSize>,
     scratch: &mut CascadeScratch,
     cosmetic_parsed: &[SelectorList],
@@ -264,7 +315,13 @@ fn walk_subtree_incremental(
         NodeKind::Document | NodeKind::ShadowRoot(_) => (ComputedStyle::default(), None),
         NodeKind::Comment(_) => return,
         NodeKind::Text(_) => {
-            out.insert(slot_idx, text_child_style(parent_style));
+            let new_st = text_child_style(parent_style);
+            if out
+                .get(&slot_idx)
+                .is_none_or(|old| !style_eq_bits(old, &new_st))
+            {
+                out.insert(slot_idx, new_st);
+            }
             return;
         }
         NodeKind::Element { tag } => resolve_element_style(
@@ -288,12 +345,26 @@ fn walk_subtree_incremental(
         style.display = Display::None;
     }
 
+    let style_unchanged = out
+        .get(&slot_idx)
+        .is_some_and(|old| style_eq_bits(old, &style));
+
     let open_shadow = slot.shadow_root.filter(|&sr_slot| {
         dom.get(sr_slot)
             .is_some_and(|sr| matches!(sr.kind, NodeKind::ShadowRoot(ShadowMode::Open)))
     });
     if slot.children.is_empty() && open_shadow.is_none() {
-        out.insert(slot_idx, style);
+        if !style_unchanged {
+            out.insert(slot_idx, style);
+        }
+        return;
+    }
+
+    // If this is not a directly mutated root, its own style did not change, and no custom
+    // properties are active in the stylesheet, non-dirty children cannot change style.
+    let is_direct = direct_dirty.contains_key(&slot_idx);
+    let bail_children = style_unchanged && !is_direct && !has_custom_props;
+    if bail_children && !dirty_ancestors.contains_key(&slot_idx) {
         return;
     }
 
@@ -305,17 +376,28 @@ fn walk_subtree_incremental(
     };
 
     let child_parent = style.clone();
-    out.insert(slot_idx, style);
+    if !style_unchanged {
+        out.insert(slot_idx, style);
+    }
     let child_props = own_props.as_ref().or(parent_props);
     let next_depth = depth.saturating_add(1);
 
     for &child in &slot.children {
+        if bail_children
+            && !direct_dirty.contains_key(&child)
+            && !dirty_ancestors.contains_key(&child)
+        {
+            continue;
+        }
         walk_subtree_incremental(
             dom,
             child,
             &child_parent,
             child_props,
             cctx,
+            has_custom_props,
+            direct_dirty,
+            dirty_ancestors,
             containers,
             scratch,
             cosmetic_parsed,
@@ -325,6 +407,9 @@ fn walk_subtree_incremental(
     }
     if matches!(slot.kind, NodeKind::Element { .. })
         && let Some(sr_slot) = open_shadow
+        && (!bail_children
+            || direct_dirty.contains_key(&sr_slot)
+            || dirty_ancestors.contains_key(&sr_slot))
     {
         walk_subtree_incremental(
             dom,
@@ -332,6 +417,9 @@ fn walk_subtree_incremental(
             &child_parent,
             child_props,
             cctx,
+            has_custom_props,
+            direct_dirty,
+            dirty_ancestors,
             containers,
             scratch,
             cosmetic_parsed,
@@ -379,7 +467,7 @@ mod tests {
         );
         let env = MediaEnv::default();
         let state = InteractionState::default();
-        let mut styles = compute_styles_with_state(&dom, &env, &[], &state);
+        let mut styles = compute_styles_with_state_and_extra(&dom, &env, &[], &state, &[]);
         dom.clear_style_dirty();
 
         let sub = find_slot_by_id(&dom, "sub");
@@ -437,7 +525,7 @@ mod tests {
         );
         let env = MediaEnv::default();
         let state = InteractionState::default();
-        let mut styles = compute_styles_with_state(&dom, &env, &[], &state);
+        let mut styles = compute_styles_with_state_and_extra(&dom, &env, &[], &state, &[]);
         dom.clear_style_dirty();
 
         let a = find_slot_by_id(&dom, "a");
@@ -461,6 +549,62 @@ mod tests {
     }
 
     #[test]
+    fn incremental_restyle_stays_incremental_past_128_dirty_roots_and_updates_descendants() {
+        use std::fmt::Write as _;
+        let mut html = String::from(
+            r#"<!doctype html><html><head><style>
+                .item { color: #111111; }
+                .item.done { color: #888888; }
+                .open > .panel { display: block; }
+                .panel { display: none; }
+            </style></head><body>"#,
+        );
+        html.push_str(r#"<div id="gate"><div id="panel" class="panel">P</div></div>"#);
+        for i in 0..260 {
+            let _ = write!(html, r#"<div id="i{i}" class="item">Item {i}</div>"#);
+        }
+        html.push_str("</body></html>");
+
+        let mut dom = parse_html_chunked(&html);
+        let env = MediaEnv::default();
+        let state = InteractionState::default();
+        let mut styles = compute_styles_with_state_and_extra(&dom, &env, &[], &state, &[]);
+        dom.clear_style_dirty();
+
+        for i in 0..220 {
+            let slot = find_slot_by_id(&dom, &format!("i{i}"));
+            dom.get_mut(slot)
+                .expect("item")
+                .set_attr("class", "item done".to_owned());
+        }
+        // Directly mutate gate whose own computed style does not change, only its child .panel.
+        let gate = find_slot_by_id(&dom, "gate");
+        let panel = find_slot_by_id(&dom, "panel");
+        dom.get_mut(gate)
+            .expect("gate")
+            .set_attr("class", "open".to_owned());
+
+        let (full, roots) = dom.take_style_dirty();
+        assert!(!full, "221 dirty roots must not trigger full restyle");
+        assert!(roots.len() >= 220);
+
+        let did_full =
+            recompute_styles_incremental(&dom, &mut styles, &roots, full, &env, &[], &state);
+        assert!(!did_full);
+        assert_eq!(styles.get(&panel).map(|s| s.display), Some(Display::Block));
+        let last_dirty = find_slot_by_id(&dom, "i219");
+        let untouched = find_slot_by_id(&dom, "i259");
+        assert_eq!(
+            styles.get(&last_dirty).and_then(|s| s.color),
+            rgb(0x88, 0x88, 0x88)
+        );
+        assert_eq!(
+            styles.get(&untouched).and_then(|s| s.color),
+            rgb(0x11, 0x11, 0x11)
+        );
+    }
+
+    #[test]
     fn stylesheet_mutation_triggers_full_restyle() {
         let mut dom = parse_html_chunked(
             r#"<!doctype html><html><head><style id="st">#x { color: #111111; }</style></head>
@@ -468,7 +612,7 @@ mod tests {
         );
         let env = MediaEnv::default();
         let state = InteractionState::default();
-        let mut styles = compute_styles_with_state(&dom, &env, &[], &state);
+        let mut styles = compute_styles_with_state_and_extra(&dom, &env, &[], &state, &[]);
         dom.clear_style_dirty();
 
         let style_slot = find_slot_by_id(&dom, "st");

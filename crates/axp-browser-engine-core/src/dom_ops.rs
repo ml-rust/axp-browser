@@ -47,21 +47,29 @@ impl SlabDom {
 
     /// Mark `slot_index` as needing an incremental style restyle.
     ///
-    /// When the dirty-root buffer exceeds its cap (`128`), switches to full restyle.
+    /// Switches to full restyle when deduplicated dirty roots reach `2048`.
     pub fn mark_style_dirty(&mut self, slot_index: u32) {
-        const MAX_DIRTY_ROOTS: usize = 128;
-        if self.style_full_dirty {
+        const MAX_DIRTY_ROOTS: usize = 2048;
+        let roots = &mut self.style_dirty_roots;
+        if self.style_full_dirty || roots.last() == Some(&slot_index) {
             return;
         }
-        if self.style_dirty_roots.contains(&slot_index) {
+        if roots.len() <= 32 && roots.contains(&slot_index) {
             return;
         }
-        if self.style_dirty_roots.len() >= MAX_DIRTY_ROOTS {
-            self.style_full_dirty = true;
-            self.style_dirty_roots.clear();
-            return;
+        if roots.len() >= MAX_DIRTY_ROOTS {
+            roots.sort_unstable();
+            roots.dedup();
+            if roots.binary_search(&slot_index).is_ok() {
+                return;
+            }
+            if roots.len() >= MAX_DIRTY_ROOTS {
+                self.style_full_dirty = true;
+                roots.clear();
+                return;
+            }
         }
-        self.style_dirty_roots.push(slot_index);
+        roots.push(slot_index);
     }
 
     /// Force the next style pass to recompute styles for the full document.
@@ -80,7 +88,11 @@ impl SlabDom {
     pub fn take_style_dirty(&mut self) -> (bool, Vec<u32>) {
         let full = self.style_full_dirty;
         self.style_full_dirty = false;
-        let roots = std::mem::take(&mut self.style_dirty_roots);
+        let mut roots = std::mem::take(&mut self.style_dirty_roots);
+        if roots.len() > 1 {
+            roots.sort_unstable();
+            roots.dedup();
+        }
         (full, roots)
     }
 
@@ -765,14 +777,7 @@ fn try_parse_simple_html_fragment(
             if bytes.get(pos.saturating_add(1)) == Some(&b'/') {
                 parse_simple_close_tag(bytes, html, &mut pos, &nodes, &mut open_stack)?;
             } else {
-                parse_simple_open_tag(
-                    bytes,
-                    html,
-                    &mut pos,
-                    &mut nodes,
-                    &mut open_stack,
-                    &mut roots,
-                )?;
+                parse_simple_open_tag(bytes, html, &mut pos, &mut nodes, &mut open_stack, &mut roots)?;
             }
         } else {
             let text_start = pos;

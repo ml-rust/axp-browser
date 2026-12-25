@@ -112,8 +112,18 @@ impl StyleMap {
         self.pool.get(pool_id as usize)
     }
 
-    /// Insert `style` for `slot`, deduplicating against small pools.
+    /// Insert `style` for `slot`, reusing the slot's existing entry if unchanged and
+    /// deduplicating against small pools.
     pub fn insert(&mut self, slot: u32, style: ComputedStyle) {
+        if let Some(&prev_id) = self.slot_to_id.get(slot as usize)
+            && prev_id != ABSENT_STYLE_ID
+            && self
+                .pool
+                .get(prev_id as usize)
+                .is_some_and(|old| style_eq_bits(old, &style))
+        {
+            return;
+        }
         let existing_id = if self.pool.len() <= 64 {
             self.pool
                 .iter()
@@ -415,7 +425,7 @@ fn hash_grid_track_slice<H: Hasher>(tracks: &[GridTrack], h: &mut H) {
     }
 }
 
-fn style_eq_bits(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+pub(crate) fn style_eq_bits(a: &ComputedStyle, b: &ComputedStyle) -> bool {
     box_fields_eq(a, b) && paint_and_text_fields_eq(a, b) && flex_grid_fields_eq(a, b)
 }
 
