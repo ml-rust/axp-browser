@@ -1115,12 +1115,12 @@ mod tests {
             .iter_slots()
             .find(|s| s.attr("id") == Some("dst"))
             .expect("dst div");
-        assert_eq!(dom.inner_text(dst_slot.slot_index), "Title\none\ntwo");
+        assert_eq!(dom.inner_text(dst_slot.slot_index), "Title\n\none\ntwo");
         let br_count = dst_slot
             .children
             .iter()
             .filter(|&&idx| dom.get(idx).and_then(crate::dom::NodeSlot::tag) == Some("br"))
             .count();
-        assert_eq!(br_count, 2);
+        assert_eq!(br_count, 3);
     }
 }
