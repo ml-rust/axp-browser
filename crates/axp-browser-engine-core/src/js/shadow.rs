@@ -505,7 +505,9 @@ fn shadow_query_selector_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     for h in handles {
         vals.push(JsValue::from_handle(make_element_object(h, vm)?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 fn find_in_subtree(

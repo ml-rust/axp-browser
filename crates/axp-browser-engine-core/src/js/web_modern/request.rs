@@ -116,12 +116,27 @@ pub(super) fn request_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
     };
     let url = if let Some(r) = base.as_ref() {
         r.url.clone()
-    } else if let Some(h) = input.as_handle()
-        && let Ok(href_val) = get_prop(vm, h, "href")
-        && let Some(href_h) = href_val.as_handle()
-        && let Some(href_s) = vm.heap.get_string(href_h)
-    {
-        href_s.into_owned()
+    } else if let Some(h) = input.as_handle() {
+        if let Some(s) = vm.heap.get_string(h) {
+            s.into_owned()
+        } else if let Ok(url_val) = get_prop(vm, h, "url")
+            && let Some(url_h) = url_val.as_handle()
+            && let Some(url_s) = vm.heap.get_string(url_h)
+        {
+            url_s.into_owned()
+        } else if let Ok(href_val) = get_prop(vm, h, "href")
+            && let Some(href_h) = href_val.as_handle()
+            && let Some(href_s) = vm.heap.get_string(href_h)
+        {
+            href_s.into_owned()
+        } else if let Ok(to_str) = get_prop(vm, h, "toString")
+            && crate::js::web_std::is_callable(vm, to_str)
+        {
+            let res = vm.call_value(to_str, input, &[])?;
+            vm.format_value(res)
+        } else {
+            vm.format_value(input)
+        }
     } else {
         vm.format_value(input)
     };

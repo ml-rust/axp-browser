@@ -1,0 +1,540 @@
+//! Prototype members for `HTMLDialogElement` and `CharacterData`.
+
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
+
+use crate::dom::{NO_NODE, NodeKind};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
+use crate::js::ecmar_rt::{
+    arg_bool, arg_str, define_accessor, define_method, get_prop, get_vm_data, js_bool, js_num,
+    js_str, js_undef, set_prop, set_vm_data,
+};
+use crate::js::element::{ElementHandle, read_element_handle, require_live_handle};
+use crate::js::events::dispatch_event_on_handle;
+use crate::js::iframe::with_doc_dom;
+
+/// Cached interface prototypes used when wrapping specific DOM node kinds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DomInterfaceProtos {
+    pub(crate) dialog_proto: Option<Handle>,
+    pub(crate) text_proto: Option<Handle>,
+    pub(crate) comment_proto: Option<Handle>,
+}
+
+/// Store interface prototypes installed during `install_dom_constructors`.
+pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
+    set_vm_data(vm, protos);
+}
+
+/// Retrieve cached interface prototypes, if installed.
+pub(crate) fn dom_interface_protos(vm: &Vm) -> Option<DomInterfaceProtos> {
+    get_vm_data::<DomInterfaceProtos>(vm).copied()
+}
+
+/// Install `HTMLDialogElement.prototype` members (`open`, `returnValue`, `show`, `showModal`, `close`).
+pub(super) fn install_dialog_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    define_accessor(
+        vm,
+        proto,
+        "open",
+        Some(Box::new(dialog_get_open)),
+        Some(Box::new(dialog_set_open)),
+    )?;
+    define_accessor(
+        vm,
+        proto,
+        "returnValue",
+        Some(Box::new(dialog_get_return_value)),
+        Some(Box::new(dialog_set_return_value)),
+    )?;
+    define_method(vm, proto, "show", Box::new(dialog_show))?;
+    define_method(vm, proto, "showModal", Box::new(dialog_show_modal))?;
+    define_method(vm, proto, "close", Box::new(dialog_close))?;
+    Ok(())
+}
+
+/// Install `CharacterData.prototype` members (`data`, `length`, `before`, `after`, `replaceWith`, `remove`).
+pub(super) fn install_character_data_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
+    define_accessor(
+        vm,
+        proto,
+        "data",
+        Some(Box::new(char_data_get_data)),
+        Some(Box::new(char_data_set_data)),
+    )?;
+    define_accessor(
+        vm,
+        proto,
+        "length",
+        Some(Box::new(char_data_get_length)),
+        None,
+    )?;
+    define_method(vm, proto, "before", Box::new(char_data_before))?;
+    define_method(vm, proto, "after", Box::new(char_data_after))?;
+    define_method(vm, proto, "replaceWith", Box::new(char_data_replace_with))?;
+    define_method(vm, proto, "remove", Box::new(char_data_remove))?;
+    Ok(())
+}
+
+fn dialog_get_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let open = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(|n| n.attr("open").is_some())
+    })?;
+    Ok(js_bool(open))
+}
+
+fn dialog_set_open(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let open = arg_bool(vm, args, 0);
+    set_dialog_open(vm, &handle, open)?;
+    Ok(js_undef())
+}
+
+fn set_dialog_open(vm: &mut Vm, handle: &ElementHandle, open: bool) -> EcmaResult<bool> {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_mut(handle.slot) else {
+            return false;
+        };
+        if node.generation != handle.generation {
+            return false;
+        }
+        let was_open = node.attr("open").is_some();
+        if open && !was_open {
+            node.set_attr("open", String::new());
+            state.dom_mutated = true;
+        } else if !open && was_open {
+            node.remove_attr("open");
+            state.dom_mutated = true;
+        }
+        was_open
+    })
+}
+
+fn dialog_get_return_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = this.as_handle() else {
+        return js_str(vm, "");
+    };
+    let val = get_prop(vm, h, "__axp_return_value")?;
+    if val.is_undefined() {
+        js_str(vm, "")
+    } else {
+        js_str(vm, &vm.format_value(val))
+    }
+}
+
+fn dialog_set_return_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(h) = this.as_handle() {
+        let rv = arg_str(vm, args, 0);
+        let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+        check_string_limit(&rv, max_bytes, "dialog returnValue")?;
+        let val = js_str(vm, &rv)?;
+        set_prop(vm, h, "__axp_return_value", val)?;
+    }
+    Ok(js_undef())
+}
+
+fn dialog_show(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let _ = set_dialog_open(vm, &handle, true)?;
+    Ok(js_undef())
+}
+
+fn dialog_show_modal(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let _ = set_dialog_open(vm, &handle, true)?;
+    Ok(js_undef())
+}
+
+fn dialog_close(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    if let Some(rv_val) = args.first().copied()
+        && !rv_val.is_undefined()
+        && let Some(h) = this.as_handle()
+    {
+        let rv = vm.format_value(rv_val);
+        let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+        check_string_limit(&rv, max_bytes, "dialog returnValue")?;
+        let s = js_str(vm, &rv)?;
+        set_prop(vm, h, "__axp_return_value", s)?;
+    }
+    let was_open = set_dialog_open(vm, &handle, false)?;
+    if was_open {
+        let _ = dispatch_event_on_handle(handle, "close", vm);
+    }
+    Ok(js_undef())
+}
+
+fn read_char_data(vm: &Vm, handle: &ElementHandle) -> EcmaResult<String> {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return String::new();
+        };
+        match &node.kind {
+            NodeKind::Text(t) | NodeKind::Comment(t) => t.clone(),
+            _ => state.dom.text_content(handle.slot),
+        }
+    })
+}
+
+fn char_data_get_data(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let text = read_char_data(vm, &handle)?;
+    js_str(vm, &text)
+}
+
+fn char_data_set_data(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let text = arg_str(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&text, max_bytes, "CharacterData.data")?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
+        {
+            match &mut node.kind {
+                NodeKind::Text(buf) | NodeKind::Comment(buf) => {
+                    *buf = text;
+                    state.dom_mutated = true;
+                }
+                _ => {}
+            }
+        }
+    })?;
+    Ok(js_undef())
+}
+
+fn char_data_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let text = read_char_data(vm, &handle)?;
+    Ok(js_num(text.encode_utf16().count() as f64))
+}
+
+fn collect_arg_nodes(vm: &mut Vm, doc_id: Option<u32>, args: &[JsValue]) -> EcmaResult<Vec<u32>> {
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let mut slots = Vec::with_capacity(args.len());
+    for &arg_val in args {
+        if let Some(eh) = read_element_handle(vm, arg_val) {
+            slots.push(eh.slot);
+        } else {
+            let text = vm.format_value(arg_val);
+            check_string_limit(&text, max_bytes, "CharacterData text")?;
+            let slot = with_doc_dom(vm, doc_id, |state| {
+                state.dom_mutated = true;
+                state.dom.alloc_slot(NodeKind::Text(text), Vec::new())
+            })?;
+            slots.push(slot);
+        }
+    }
+    Ok(slots)
+}
+
+fn insert_relative_to(
+    vm: &mut Vm,
+    handle: &ElementHandle,
+    args: &[JsValue],
+    after: bool,
+    remove_self: bool,
+) -> EcmaResult<JsValue> {
+    let parent_and_pos = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        if node.parent == NO_NODE {
+            return None;
+        }
+        let parent = node.parent;
+        let pos = state
+            .dom
+            .get(parent)?
+            .children
+            .iter()
+            .position(|&c| c == handle.slot)?;
+        Some((parent, pos))
+    })?;
+    let Some((parent, pos)) = parent_and_pos else {
+        return Ok(js_undef());
+    };
+    let nodes = collect_arg_nodes(vm, handle.doc_id, args)?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let mut insert_at = if after { pos + 1 } else { pos };
+        for child_slot in nodes {
+            if child_slot == handle.slot {
+                continue;
+            }
+            let _ = state.dom.detach(child_slot);
+            let cur_pos = state
+                .dom
+                .get(parent)
+                .and_then(|p| p.children.len().into())
+                .unwrap_or(0);
+            let clamped = insert_at.min(cur_pos);
+            let ref_slot = state
+                .dom
+                .get(parent)
+                .and_then(|p| p.children.get(clamped).copied())
+                .unwrap_or(NO_NODE);
+            if ref_slot == NO_NODE {
+                let _ = state.dom.append_child(parent, child_slot);
+            } else {
+                let _ = state.dom.insert_before(parent, child_slot, ref_slot);
+            }
+            insert_at = insert_at.saturating_add(1);
+        }
+        if remove_self {
+            let _ = state.dom.detach(handle.slot);
+        }
+        state.dom_mutated = true;
+    })?;
+    Ok(js_undef())
+}
+
+fn char_data_before(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    insert_relative_to(vm, &handle, args, false, false)
+}
+
+fn char_data_after(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    insert_relative_to(vm, &handle, args, true, false)
+}
+
+fn char_data_replace_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    insert_relative_to(vm, &handle, args, false, true)
+}
+
+fn char_data_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        if state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(|n| n.parent != NO_NODE)
+        {
+            state.dom.detach(handle.slot);
+            state.dom_mutated = true;
+        }
+    })?;
+    Ok(js_undef())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::runtime::eval_script_on_dom_with_fetch;
+
+    fn text_by_id(dom: &crate::dom::SlabDom, id: &str) -> String {
+        let slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some(id))
+            .expect("element with id");
+        dom.text_content(slot.slot_index)
+    }
+
+    #[test]
+    fn dom_collections_support_item_method() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><head><style>.a { color: red; }</style></head><body>
+                <div id="root" class="foo bar" data-x="1"><span class="a">one</span><span class="a">two</span></div>
+                <div id="out"></div>
+            </body></html>"#,
+        );
+        let script = r#"
+            const root = document.getElementById('root');
+            const qsa = document.querySelectorAll('span.a');
+            const byTag = document.getElementsByTagName('span');
+            const byCls = document.getElementsByClassName('a');
+            const kids = root.children;
+            const nodes = root.childNodes;
+            const attrs = root.attributes;
+            const cl = root.classList;
+            const sheets = document.styleSheets;
+            const rules = sheets.item(0) ? sheets.item(0).cssRules : null;
+            const ok = (
+                qsa.item(0).textContent === 'one' &&
+                qsa.item(1).textContent === 'two' &&
+                qsa.item(2) === null &&
+                qsa.item(-1) === null &&
+                qsa.item(NaN) === null &&
+                byTag.item(0).textContent === 'one' &&
+                byTag.item(9) === null &&
+                byCls.item(1).textContent === 'two' &&
+                kids.item(0).tagName === 'SPAN' &&
+                kids.item(5) === null &&
+                nodes.item(0).textContent === 'one' &&
+                attrs.item(0) !== null &&
+                cl.item(0) === 'foo' &&
+                cl.item(1) === 'bar' &&
+                cl.item(2) === null &&
+                sheets.item(0) !== null &&
+                sheets.item(1) === null &&
+                rules !== null &&
+                rules.item(0) !== null &&
+                rules.item(9) === null
+            );
+            document.getElementById('out').textContent = String(ok);
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(text_by_id(&dom, "out"), "true");
+    }
+
+    #[test]
+    fn html_dialog_element_supports_open_return_value_and_methods() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><dialog id="dlg"></dialog><div id="out"></div></body></html>"#,
+        );
+        let script = r#"
+            const dlg = document.getElementById('dlg');
+            let closed = false;
+            dlg.addEventListener('close', function() { closed = true; });
+            const initClosed = (dlg instanceof HTMLDialogElement) &&
+                (dlg instanceof HTMLElement) &&
+                dlg.open === false &&
+                dlg.returnValue === '';
+            dlg.show();
+            const afterShow = dlg.open === true && dlg.hasAttribute('open');
+            dlg.close('first');
+            const afterClose = dlg.open === false && !dlg.hasAttribute('open') &&
+                dlg.returnValue === 'first' && closed === true;
+            dlg.showModal();
+            const afterModal = dlg.open === true;
+            dlg.open = false;
+            const afterSetOpen = dlg.open === false && !dlg.hasAttribute('open');
+            document.getElementById('out').textContent =
+                [initClosed, afterShow, afterClose, afterModal, afterSetOpen].join(':');
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(text_by_id(&dom, "out"), "true:true:true:true:true");
+    }
+
+    #[test]
+    fn add_event_listener_handles_null_undefined_and_event_listener_objects() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><button id="btn">go</button><div id="out"></div></body></html>"#,
+        );
+        let script = r#"
+            const btn = document.getElementById('btn');
+            const et = new EventTarget();
+            const ac = new AbortController();
+            const xhr = new XMLHttpRequest();
+
+            // null / undefined must be silent no-ops everywhere
+            window.addEventListener('custom-noop', null);
+            window.addEventListener('custom-noop', undefined);
+            document.addEventListener('DOMContentLoaded', null);
+            document.addEventListener('DOMContentLoaded', undefined);
+            btn.addEventListener('click', null);
+            btn.addEventListener('click', undefined);
+            et.addEventListener('ping', null);
+            et.addEventListener('ping', undefined);
+            ac.signal.addEventListener('abort', null);
+            ac.signal.addEventListener('abort', undefined);
+            xhr.addEventListener('load', null);
+            xhr.addEventListener('load', undefined);
+
+            const log = [];
+            const obj = {
+                prefix: 'hit-',
+                handleEvent: function(e) { log.push(this.prefix + e.type); }
+            };
+            btn.addEventListener('click', obj);
+            btn.click();
+            btn.removeEventListener('click', obj);
+            btn.click();
+
+            et.addEventListener('ping', obj);
+            et.dispatchEvent(new Event('ping'));
+            et.removeEventListener('ping', obj);
+            et.dispatchEvent(new Event('ping'));
+
+            window.addEventListener('win-ping', obj);
+            window.dispatchEvent(new Event('win-ping'));
+            window.removeEventListener('win-ping', obj);
+            window.dispatchEvent(new Event('win-ping'));
+
+            ac.signal.addEventListener('abort', obj);
+            ac.abort();
+
+            document.getElementById('out').textContent = log.join(',');
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(
+            text_by_id(&dom, "out"),
+            "hit-click,hit-ping,hit-win-ping,hit-abort"
+        );
+    }
+
+    #[test]
+    fn character_data_inheritance_and_child_node_mutations_work() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        let script = r#"
+            const host = document.getElementById('host');
+            const t = document.createTextNode('hello');
+            const c = document.createComment('note');
+            const protoOk = (
+                typeof CharacterData === 'function' &&
+                (t instanceof CharacterData) &&
+                (t instanceof Text) &&
+                (t instanceof Node) &&
+                (c instanceof CharacterData) &&
+                (c instanceof Comment) &&
+                (c instanceof Node)
+            );
+            host.appendChild(t);
+            const data0 = t.data + ':' + t.length;
+            t.data = 'world!';
+            const data1 = t.data + ':' + t.length;
+            t.before('A');
+            t.after('B');
+            const afterBA = host.textContent;
+            t.replaceWith('X');
+            const afterRep = host.textContent;
+            host.appendChild(c);
+            c.remove();
+            const cRemoved = c.parentNode === null;
+            document.getElementById('out').textContent =
+                [protoOk, data0, data1, afterBA, afterRep, cRemoved].join('|');
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(
+            text_by_id(&dom, "out"),
+            "true|hello:5|world!:6|Aworld!B|AXB|true"
+        );
+    }
+}

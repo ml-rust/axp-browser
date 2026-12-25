@@ -6,7 +6,7 @@ use ecmar::{EcmaResult, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
-use crate::js::ecmar_rt::{alloc_array, arg_str, js_null, js_str, js_undef};
+use crate::js::ecmar_rt::{arg_str, js_null, js_str, js_undef};
 use crate::js::element::{
     ElementHandle, make_element_object, with_live_handle, with_live_handle_mut,
 };
@@ -125,7 +125,9 @@ pub(crate) fn element_get_children(
     for child in handles {
         vals.push(JsValue::from_handle(make_element_object(child, vm)?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 /// Getter for `el.firstElementChild`.

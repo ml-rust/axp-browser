@@ -253,25 +253,38 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         return Ok(cached);
     }
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
-    let (is_shadow, is_media, is_iframe) = with_target_dom(vm, handle.doc_id, |dom, _, _| {
-        dom.get_checked(handle.slot, handle.generation).map(|n| {
-            let t = n.tag();
-            (
-                matches!(n.kind, NodeKind::ShadowRoot(_)),
-                t.is_some_and(is_media_tag),
-                t.is_some_and(is_iframe_tag),
-            )
+    let (is_shadow, is_media, is_iframe, is_dialog, is_text, is_comment) =
+        with_target_dom(vm, handle.doc_id, |dom, _, _| {
+            dom.get_checked(handle.slot, handle.generation).map(|n| {
+                let t = n.tag();
+                (
+                    matches!(n.kind, NodeKind::ShadowRoot(_)),
+                    t.is_some_and(is_media_tag),
+                    t.is_some_and(is_iframe_tag),
+                    t.is_some_and(|tag| tag.eq_ignore_ascii_case("dialog")),
+                    matches!(n.kind, NodeKind::Text(_)),
+                    matches!(n.kind, NodeKind::Comment(_)),
+                )
+            })
         })
-    })
-    .unwrap_or(None)
-    .unwrap_or((false, false, false));
+        .unwrap_or(None)
+        .unwrap_or((false, false, false, false, false, false));
     if is_shadow {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
 
-    let proto = dom_prototypes(vm)
-        .map(|p| p.html_element_proto)
-        .or_else(|| vm.object_proto());
+    let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
+    let proto = if is_text {
+        iface_protos.and_then(|p| p.text_proto)
+    } else if is_comment {
+        iface_protos.and_then(|p| p.comment_proto)
+    } else if is_dialog {
+        iface_protos.and_then(|p| p.dialog_proto)
+    } else {
+        None
+    }
+    .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
+    .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
     vm.set_host_data(obj, Box::new(handle))?;
 

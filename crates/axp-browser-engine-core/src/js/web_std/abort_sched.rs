@@ -558,8 +558,10 @@ fn controller_abort(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         define_readonly_prop(vm, ev, "type", type_val)?;
         define_readonly_prop(vm, ev, "target", signal_val)?;
         for cb in callbacks {
-            if is_callable(vm, cb) {
-                let _ = call_in_doc(vm, doc_id, cb, signal_val, &[event_val])?;
+            if crate::js::events::is_valid_listener(cb) {
+                crate::js::events::invoke_event_listener_in_doc(
+                    vm, doc_id, cb, signal_val, event_val,
+                )?;
             }
         }
         Ok(())
@@ -616,7 +618,10 @@ fn signal_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         return Ok(js_undef());
     }
     let cb = arg(args, 1);
-    if !is_callable(vm, cb) {
+    if cb.is_nullish() {
+        return Ok(js_undef());
+    }
+    if !crate::js::events::is_valid_listener(cb) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
     let store =

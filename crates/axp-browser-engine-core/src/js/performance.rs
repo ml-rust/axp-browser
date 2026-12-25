@@ -86,11 +86,52 @@ pub(crate) fn install_performance_api(vm: &mut Vm, window_obj: Handle) -> EcmaRe
         "getEntriesByType",
         Box::new(perf_get_entries_by_type),
     )?;
+    let timing_obj = build_performance_timing(vm)?;
+    define_readonly_prop(vm, perf_obj, "timing", JsValue::from_handle(timing_obj))?;
 
     let val = JsValue::from_handle(perf_obj);
     set_prop(vm, window_obj, "performance", val)?;
     vm.set_global("performance", val);
     Ok(())
+}
+
+const TIMING_ORIGIN_FIELDS: &[&str] = &[
+    "navigationStart",
+    "fetchStart",
+    "domainLookupStart",
+    "domainLookupEnd",
+    "connectStart",
+    "connectEnd",
+    "requestStart",
+    "responseStart",
+    "responseEnd",
+    "domLoading",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
+];
+
+const TIMING_ZERO_FIELDS: &[&str] = &[
+    "unloadEventStart",
+    "unloadEventEnd",
+    "redirectStart",
+    "redirectEnd",
+    "secureConnectionStart",
+];
+
+fn build_performance_timing(vm: &mut Vm) -> EcmaResult<Handle> {
+    let origin = with_bridge(vm, |state| state.time_origin_ms().floor()).unwrap_or(0.0);
+    let obj = alloc_object(vm)?;
+    for &field in TIMING_ORIGIN_FIELDS {
+        define_readonly_prop(vm, obj, field, js_num(origin))?;
+    }
+    for &field in TIMING_ZERO_FIELDS {
+        define_readonly_prop(vm, obj, field, js_num(0.0))?;
+    }
+    Ok(obj)
 }
 
 fn perf_get_time_origin(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -316,6 +357,52 @@ mod tests {
         );
         assert!(err.is_none(), "unexpected error: {err:?}");
         assert_eq!(text_by_id(&dom, "out"), "true:true");
+    }
+
+    #[test]
+    fn performance_timing_exposes_navigation_start_and_standard_fields() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="out"></div></body></html>"#);
+        let script = r#"
+            const t = performance.timing;
+            const origin = Math.floor(performance.timeOrigin);
+            const ok = (
+                t !== null &&
+                typeof t === 'object' &&
+                t.navigationStart === origin &&
+                t.navigationStart > 0 &&
+                t.fetchStart === origin &&
+                t.domainLookupStart === origin &&
+                t.domainLookupEnd === origin &&
+                t.connectStart === origin &&
+                t.connectEnd === origin &&
+                t.requestStart === origin &&
+                t.responseStart === origin &&
+                t.responseEnd === origin &&
+                t.domLoading === origin &&
+                t.domInteractive === origin &&
+                t.domContentLoadedEventStart === origin &&
+                t.domContentLoadedEventEnd === origin &&
+                t.domComplete === origin &&
+                t.loadEventStart === origin &&
+                t.loadEventEnd === origin &&
+                t.unloadEventStart === 0 &&
+                t.unloadEventEnd === 0 &&
+                t.redirectStart === 0 &&
+                t.redirectEnd === 0 &&
+                t.secureConnectionStart === 0
+            );
+            document.getElementById('out').textContent = String(ok);
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(text_by_id(&dom, "out"), "true");
     }
 
     #[test]

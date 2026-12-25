@@ -270,7 +270,7 @@ fn xhr_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     let event_type = arg_str(vm, args, 0);
     check_string_limit(&event_type, max_bytes, "XMLHttpRequest event type")?;
     let callback = arg(args, 1);
-    if !is_callable(vm, callback) {
+    if callback.is_nullish() || !crate::js::events::is_valid_listener(callback) {
         return Ok(js_undef());
     }
     let data = get_this_data::<XhrData>(vm, this)
@@ -341,7 +341,7 @@ fn dispatch_xhr_event(
         let _ = call_in_doc(vm, doc_id, callback, receiver, &[ev_val])?;
     }
     for callback in listeners {
-        let _ = call_in_doc(vm, doc_id, callback, receiver, &[ev_val])?;
+        crate::js::events::invoke_event_listener_in_doc(vm, doc_id, callback, receiver, ev_val)?;
     }
     Ok(())
 }

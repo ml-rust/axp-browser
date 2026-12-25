@@ -16,7 +16,7 @@ use crate::font_face::{FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFa
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_extras::current_media_env;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
     dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut,
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise,
     pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
@@ -295,7 +295,7 @@ fn sheet_get_rules(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
         define_readonly_prop(vm, obj, "selectorText", sel_val)?;
         items.push(JsValue::from_handle(obj));
     }
-    let arr = alloc_array(vm, items)?;
+    let arr = crate::js::class_list::alloc_dom_collection(vm, items)?;
     Ok(JsValue::from_handle(arr))
 }
 
@@ -345,7 +345,9 @@ fn doc_get_stylesheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             split_top_level_rules(&css),
         )?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 fn doc_get_adopted_sheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -355,7 +357,9 @@ fn doc_get_adopted_sheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
         .cloned()
         .unwrap_or_default();
     let vals = handles.into_iter().map(JsValue::from_handle).collect();
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 fn doc_set_adopted_sheets(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -645,7 +649,9 @@ fn doc_elements_from_point(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     for h in hits {
         vals.push(JsValue::from_handle(make_element_object(h, vm)?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 fn install_font_apis(vm: &mut Vm, window: Handle, doc: Handle) -> EcmaResult<()> {

@@ -1,8 +1,10 @@
 //! DOM constructor stubs, custom elements registry, and `document`/`window` lifecycle events.
 
+mod interfaces;
 mod registry;
 mod types;
 
+pub(crate) use interfaces::dom_interface_protos;
 pub(crate) use registry::{
     clear_doc_custom_elements, html_element_ctor, install_custom_elements_api,
     notify_custom_element_attribute_changed, notify_custom_elements_connected,

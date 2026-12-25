@@ -122,7 +122,7 @@ pub(crate) fn install_css_stylesheet_api(vm: &mut Vm, window: Handle) -> EcmaRes
 }
 
 fn css_stylesheet_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let rules = alloc_array(vm, Vec::new())?;
+    let rules = crate::js::class_list::alloc_dom_collection(vm, Vec::new())?;
     let obj = install_host_data_object(vm, vm.object_proto(), CssStyleSheetData::default())?;
     define_method(vm, obj, "replaceSync", Box::new(css_sheet_replace_sync))?;
     define_method(vm, obj, "replace", Box::new(css_sheet_replace))?;

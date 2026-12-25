@@ -437,11 +437,11 @@ fn snapshot_listeners(
     out
 }
 
-pub(super) fn is_valid_listener(v: JsValue) -> bool {
+pub(crate) fn is_valid_listener(v: JsValue) -> bool {
     is_callable(v) || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Object)
 }
 
-fn invoke_event_listener(
+pub(crate) fn invoke_event_listener(
     vm: &mut Vm,
     listener: JsValue,
     target: JsValue,
@@ -453,6 +453,26 @@ fn invoke_event_listener(
         let he = get_prop(vm, h, "handleEvent")?;
         if is_callable(he) {
             let _ = vm.call_value(he, listener, &[event_val])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn invoke_event_listener_in_doc(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    listener: JsValue,
+    target: JsValue,
+    event_val: JsValue,
+) -> EcmaResult<()> {
+    if is_callable(listener) {
+        let _ =
+            crate::js::iframe_lifecycle::call_in_doc(vm, doc_id, listener, target, &[event_val])?;
+    } else if let Some(h) = listener.as_handle() {
+        let he = get_prop(vm, h, "handleEvent")?;
+        if is_callable(he) {
+            let _ =
+                crate::js::iframe_lifecycle::call_in_doc(vm, doc_id, he, listener, &[event_val])?;
         }
     }
     Ok(())

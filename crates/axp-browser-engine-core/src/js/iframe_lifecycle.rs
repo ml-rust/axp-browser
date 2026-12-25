@@ -56,7 +56,10 @@ pub(crate) fn child_window_add_event_listener(
     let (slot, generation) = require_child_window_key(vm, this)?;
     let event_type = arg_str(vm, args, 0).to_ascii_lowercase();
     let callback = arg(args, 1);
-    if !is_callable(callback) {
+    if callback.is_nullish() {
+        return Ok(js_undef());
+    }
+    if !crate::js::events::is_valid_listener(callback) {
         return Err(type_error("addEventListener requires a callable listener"));
     }
     record_child_listener_for_key(vm, (slot, generation), false, event_type, callback);
@@ -118,7 +121,7 @@ pub(crate) fn child_window_dispatch_event(
         })
         .unwrap_or_default();
     for cb in callbacks {
-        let _ = call_in_doc(vm, Some(key.0), cb, this, &[event_val])?;
+        crate::js::events::invoke_event_listener_in_doc(vm, Some(key.0), cb, this, event_val)?;
     }
     let prevented = get_prop(vm, event_obj, "defaultPrevented").is_ok_and(|v| vm.is_truthy(v));
     Ok(js_bool(!prevented))

@@ -7,7 +7,7 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom, parse_html_chunked};
 use crate::js::dom_bridge::{build_document_object_for, check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::ecmar_rt::{
-    alloc_array, arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef,
+    arg, arg_bool, arg_str, dom_exception, js_bool, js_null, js_num, js_str, js_undef,
     range_error,
 };
 use crate::js::element::{
@@ -34,7 +34,9 @@ fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<J
     for handle in handles {
         vals.push(JsValue::from_handle(make_element_object(handle, vm)?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+    ))
 }
 
 /// Implementation of the `document.head` getter.
@@ -109,7 +111,9 @@ pub(crate) fn document_get_elements_by_class_name(
     check_string_limit(&raw, max_bytes, "class name")?;
     let wanted: Vec<&str> = raw.split_ascii_whitespace().collect();
     if wanted.is_empty() {
-        return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
+        return Ok(JsValue::from_handle(
+            crate::js::class_list::alloc_dom_collection(vm, Vec::new())?,
+        ));
     }
     let handles = with_doc_dom(vm, doc_id, |state| {
         if let [single] = wanted.as_slice()

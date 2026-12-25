@@ -313,7 +313,13 @@ pub(crate) fn notify_media_query_changes(vm: &mut Vm) -> EcmaResult<()> {
         }
         for cb in listeners {
             if is_callable(cb) {
-                let _ = call_in_doc(vm, doc_id, cb, this_val, &[JsValue::from_handle(ev)])?;
+                crate::js::events::invoke_event_listener_in_doc(
+                    vm,
+                    doc_id,
+                    cb,
+                    this_val,
+                    JsValue::from_handle(ev),
+                )?;
             }
         }
     }
@@ -478,7 +484,7 @@ fn mql_get_matches(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
 }
 
 fn add_mql_cb(vm: &mut Vm, this: JsValue, cb: JsValue) {
-    if !is_callable(cb) {
+    if cb.is_nullish() || !crate::js::events::is_valid_listener(cb) {
         return;
     }
     let Some(id) = get_this_data::<MqlHandle>(vm, this).map(|h| h.id) else {

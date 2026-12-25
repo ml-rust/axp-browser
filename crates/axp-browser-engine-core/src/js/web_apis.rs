@@ -16,7 +16,7 @@ pub(crate) use crate::js::class_list::element_get_class_list;
 use crate::js::dom_bridge::{check_string_limit, dispatch_window_event_obj, with_bridge};
 use crate::js::dom_exception::install_dom_exception;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_f64, arg_str, define_method, define_readonly_prop,
+    alloc_object, arg, arg_f64, arg_str, define_method, define_readonly_prop,
     get_prop, get_vm_data, js_num, js_str, js_undef, pin_internal_gc_root, range_error, set_prop,
     set_vm_data, throw_dom_exception, type_error,
 };
@@ -357,7 +357,9 @@ pub(crate) fn document_query_selector_all(
     for handle in handles {
         elements.push(JsValue::from_handle(make_element_object(handle, vm)?));
     }
-    Ok(JsValue::from_handle(alloc_array(vm, elements)?))
+    Ok(JsValue::from_handle(
+        crate::js::class_list::alloc_dom_collection(vm, elements)?,
+    ))
 }
 
 /// Implementation of `el.removeAttribute(name)`.
