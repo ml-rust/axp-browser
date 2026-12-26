@@ -397,3 +397,36 @@ D.getElementById('out').textContent=R.join('\n');
         );
     }
 }
+
+#[test]
+fn get_elements_by_class_name_numeric_ids_map() {
+    let html = r#"<!doctype html><html><body>
+        <div class="df-article" id="1"></div>
+        <div class="df-article" id="2"></div>
+        <div class="df-article" id="3"></div>
+        <div id="out"></div>
+    </body></html>"#;
+    let mut dom = parse_html_chunked(html);
+    let mut realm = FrameJsRealm::new(1);
+    let cache = FetchCacheMap::default();
+    realm
+        .eval_script(
+            &mut dom,
+            r#"
+            const els = document.getElementsByClassName("df-article");
+            const ids = Array.prototype.map.call(els, el => el.id);
+            const has0 = 0 in ids;
+            document.getElementById("out").textContent = els.length + "|" + has0 + "|" + ids.join(",");
+            "#,
+            JsLimits::default(),
+            Some("https://example.test/"),
+            None,
+            &cache,
+        )
+        .expect("eval numeric ids map");
+    let out = dom
+        .iter_slots()
+        .find(|s| s.attr("id") == Some("out"))
+        .expect("out div");
+    assert_eq!(dom.text_content(out.slot_index), "3|true|1,2,3");
+}
