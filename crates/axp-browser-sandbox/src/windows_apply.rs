@@ -65,8 +65,13 @@ pub fn apply_windows_job_object_to_process(
 
 /// Enforce fail-closed Windows Job Object limits on the current renderer process
 /// and report AppContainer token status.
+///
+/// Never reports [`SandboxStatus::Enforced`] when the process is not running inside
+/// an AppContainer token: returns [`SandboxStatus::Degraded`] when `allow_degraded`
+/// is `true`, and fails closed with [`SandboxError::Seccomp`] when `false`.
 pub(crate) fn apply_windows_self_sandbox(
     config: &WindowsSandboxConfig,
+    allow_degraded: bool,
 ) -> Result<SandboxReport, SandboxError> {
     validate_windows_config(config)?;
     let job = create_configured_job(config)?;
@@ -89,6 +94,7 @@ pub(crate) fn apply_windows_self_sandbox(
     }
 
     let appcontainer_enforced = query_current_process_is_appcontainer();
+    let status = classify_windows_sandbox_status(appcontainer_enforced, allow_degraded)?;
     Ok(SandboxReport {
         os: std::env::consts::OS,
         backend: "windows-appcontainer",
@@ -97,8 +103,26 @@ pub(crate) fn apply_windows_self_sandbox(
         namespaces_enforced: false,
         seatbelt_enforced: false,
         appcontainer_enforced,
-        status: SandboxStatus::Enforced,
+        status,
     })
+}
+
+fn classify_windows_sandbox_status(
+    appcontainer_enforced: bool,
+    allow_degraded: bool,
+) -> Result<SandboxStatus, SandboxError> {
+    if appcontainer_enforced {
+        return Ok(SandboxStatus::Enforced);
+    }
+    if allow_degraded {
+        return Ok(SandboxStatus::Degraded(
+            "Windows renderer is not running inside an AppContainer token".to_owned(),
+        ));
+    }
+    Err(SandboxError::Seccomp(
+        "Windows renderer sandbox requires AppContainer isolation and degraded mode is disabled"
+            .to_owned(),
+    ))
 }
 
 /// Probe Windows sandbox capabilities without mutating the current process.
@@ -189,4 +213,22 @@ fn query_current_process_is_appcontainer() -> bool {
         )
     };
     ok != 0 && is_appcontainer != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_appcontainer_fails_closed_unless_degraded_allowed() {
+        assert_eq!(
+            classify_windows_sandbox_status(true, false),
+            Ok(SandboxStatus::Enforced)
+        );
+        assert!(classify_windows_sandbox_status(false, false).is_err());
+        assert!(matches!(
+            classify_windows_sandbox_status(false, true),
+            Ok(SandboxStatus::Degraded(_))
+        ));
+    }
 }

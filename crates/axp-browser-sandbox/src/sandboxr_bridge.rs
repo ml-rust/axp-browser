@@ -113,11 +113,13 @@ pub fn apply_cross_os_sandbox(profile: &SandboxProfile) -> Result<SandboxReport,
     #[cfg(target_os = "windows")]
     {
         validate_profile_invariants(profile)?;
+        let policy = build_sandboxr_policy(profile);
         let config = build_windows_sandbox_config(profile);
-        let report = crate::windows_apply::apply_windows_self_sandbox(&config)?;
-        if !report.is_enforced() {
+        let report =
+            crate::windows_apply::apply_windows_self_sandbox(&config, policy.allow_degraded)?;
+        if !policy.allow_degraded && (!report.is_enforced() || !report.appcontainer_enforced) {
             return Err(SandboxError::Seccomp(
-                "Windows sandbox did not report enforced status".to_owned(),
+                "Windows sandbox did not report enforced AppContainer status".to_owned(),
             ));
         }
         Ok(report)

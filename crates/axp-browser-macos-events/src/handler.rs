@@ -7,7 +7,7 @@ mod macos_impl {
 
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
+    use objc2::{AnyThread, define_class, msg_send, sel};
     use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSObject, NSString};
 
     /// Four-character AppleEvent class for internet URL events (`'GURL'`).
@@ -82,14 +82,15 @@ mod macos_impl {
         HANDLER_REGISTERED.get_or_init(|| {
             let handler = OpenUrlHandler::new();
             let manager = NSAppleEventManager::sharedAppleEventManager();
+            let manager_ref: &NSAppleEventManager = &manager;
             let handler_obj: &AnyObject = &handler;
-            // SAFETY: `manager` is the process-global `NSAppleEventManager` singleton,
+            // SAFETY: `manager_ref` is the process-global `NSAppleEventManager` singleton,
             // `handler_obj` implements `handleGetURLEvent:withReplyEvent:`, and leaking
             // `handler` keeps the Objective-C target alive for the process lifetime so
             // `NSAppleEventManager` never invokes a dangling pointer.
             unsafe {
                 let _: () = msg_send![
-                    &manager,
+                    manager_ref,
                     setEventHandler: handler_obj,
                     andSelector: sel!(handleGetURLEvent:withReplyEvent:),
                     forEventClass: K_INTERNET_EVENT_CLASS,

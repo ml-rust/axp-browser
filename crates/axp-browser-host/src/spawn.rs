@@ -340,10 +340,16 @@ fn spawn_platform_renderer(
         .map_err(|err| HostError::Ipc(format!("failed to create inheritable named pipe: {err}")))?;
 
     let pipe_raw = child_pipe.as_raw_handle();
+    if pipe_raw.is_null() {
+        return Err(HostError::Ipc(
+            "inheritable named pipe returned null handle".to_owned(),
+        ));
+    }
+    let pipe_handle_u64 = pipe_raw as usize as u64;
     let mut args = vec![
         "renderer-child".to_owned(),
         "--ipc-fd".to_owned(),
-        (pipe_raw as usize).to_string(),
+        pipe_handle_u64.to_string(),
         "--parent-pid".to_owned(),
         std::process::id().to_string(),
     ];
@@ -364,7 +370,30 @@ fn spawn_platform_renderer(
         start_suspended: config.sandbox,
     };
 
-    let mut child = axp_browser_ipc::spawn_windows_child(&spawn_cfg).map_err(|err| {
+    let app_container_caps = if config.sandbox {
+        match axp_browser_ipc::create_appcontainer_capabilities("org.mlrust.browsr.renderer") {
+            Ok(caps) => Some(caps),
+            Err(err) if config.allow_degraded_sandbox => {
+                eprintln!("WARNING: event=windows_appcontainer_degraded error={err}");
+                None
+            }
+            Err(err) => {
+                return Err(HostError::Server(format!(
+                    "failed to initialize Windows AppContainer capabilities: {err}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut child = match app_container_caps.as_ref() {
+        Some(caps) => {
+            axp_browser_ipc::spawn_windows_child_with_capabilities(&spawn_cfg, Some(caps))
+        }
+        None => axp_browser_ipc::spawn_windows_child(&spawn_cfg),
+    }
+    .map_err(|err| {
         HostError::Server(format!(
             "failed to spawn Windows renderer child {}: {err}",
             config.binary.display()
