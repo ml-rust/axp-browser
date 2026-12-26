@@ -142,7 +142,7 @@ fn viewer_cli_parses_and_rejects_empty_token_or_zero_frames() -> TestResult {
     ])?;
     assert_eq!(
         parsed.command,
-        Command::Viewer {
+        Some(Command::Viewer {
             sideband: PathBuf::from("/tmp/axp-viewer.sock"),
             token: "viewer-token".to_owned(),
             dump_ppm: Some(PathBuf::from("/tmp/axp-viewer.ppm")),
@@ -151,7 +151,7 @@ fn viewer_cli_parses_and_rejects_empty_token_or_zero_frames() -> TestResult {
             send_key: Vec::new(),
             send_text: Vec::new(),
             click: Vec::new(),
-        }
+        })
     );
 
     assert_eq!(
@@ -5138,7 +5138,7 @@ fn sync_cli_parses_and_roundtrips_local_dir() -> TestResult {
         local_sync_dir.to_str().ok_or("non-utf8 local_sync_dir")?,
     ])?;
     match parsed.command {
-        Command::Sync(args) => {
+        Some(Command::Sync(args)) => {
             assert_eq!(args.action, SyncAction::Push);
             assert_eq!(args.profile, "work");
             assert_eq!(args.device, "laptop-1");

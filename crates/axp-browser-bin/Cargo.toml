@@ -29,6 +29,7 @@ axp-browser-compositor = { workspace = true }
 axp-browser-engine-core = { workspace = true, default-features = false }
 axp-browser-host = { workspace = true, default-features = false }
 axp-browser-ipc = { workspace = true }
+axp-browser-macos-events = { workspace = true }
 axp-browser-media = { workspace = true, optional = true }
 axp-browser-net = { workspace = true }
 axp-browser-offscreen = { path = "../axp-browser-offscreen", version = "0.0.0-alpha.1" }

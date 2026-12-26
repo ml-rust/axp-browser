@@ -27,8 +27,33 @@ pub fn run_renderer_child(
     }
 }
 
-/// Reject `renderer-child` on non-Unix platforms.
-#[cfg(not(unix))]
+/// Adopt the inherited Windows Named Pipe handle, optionally apply the cross-OS
+/// Windows sandbox, and serve `CoreRenderer` commands until the host closes the transport.
+#[cfg(windows)]
+pub fn run_renderer_child(
+    ipc_fd: i32,
+    sandbox: bool,
+    allow_degraded_sandbox: bool,
+    allow_jit: bool,
+    parent_pid: Option<u32>,
+) -> ExitCode {
+    match run_renderer_child_windows(
+        ipc_fd,
+        sandbox,
+        allow_degraded_sandbox,
+        allow_jit,
+        parent_pid,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("axp-browser renderer-child failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Reject `renderer-child` on platforms without native IPC adoption support.
+#[cfg(not(any(unix, windows)))]
 pub fn run_renderer_child(
     _ipc_fd: i32,
     _sandbox: bool,
@@ -36,8 +61,60 @@ pub fn run_renderer_child(
     _allow_jit: bool,
     _parent_pid: Option<u32>,
 ) -> ExitCode {
-    eprintln!("axp-browser renderer-child requires a Unix platform");
+    eprintln!("axp-browser renderer-child is unsupported on this platform");
     ExitCode::from(1)
+}
+
+#[cfg(windows)]
+fn run_renderer_child_windows(
+    ipc_handle: i32,
+    sandbox: bool,
+    allow_degraded_sandbox: bool,
+    allow_jit: bool,
+    _parent_pid: Option<u32>,
+) -> Result<(), String> {
+    use axp_browser_engine_core::CoreRenderer;
+    use axp_browser_host::DEFAULT_RENDERER_BUILD_ID;
+    use axp_browser_ipc::{FramedTransport, adopt_inherited_pipe_handle};
+    use axp_browser_sandbox::SandboxProfile;
+
+    if allow_degraded_sandbox && !sandbox {
+        return Err("--allow-degraded-sandbox requires --sandbox".to_owned());
+    }
+    let raw_handle = usize::try_from(ipc_handle)
+        .map_err(|_| format!("invalid inherited Windows pipe handle {ipc_handle}"))?;
+
+    if sandbox {
+        let profile = SandboxProfile {
+            allow_jit,
+            ..SandboxProfile::default()
+        };
+        let report = axp_browser_sandbox::apply_cross_os_sandbox(&profile)
+            .map_err(|err| format!("failed to apply Windows renderer sandbox: {err}"))?;
+        if !report.is_enforced() {
+            return Err(format!(
+                "Windows renderer sandbox did not report enforced status: {:?}",
+                report.status
+            ));
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|err| format!("failed to build renderer Tokio runtime: {err}"))?;
+
+    rt.block_on(async move {
+        let stream = adopt_inherited_pipe_handle(raw_handle)
+            .map_err(|err| format!("failed to adopt inherited pipe handle {raw_handle}: {err}"))?;
+        let mut renderer = CoreRenderer::new();
+        renderer.set_allow_jit(if sandbox { allow_jit } else { true });
+        renderer
+            .serve_loop(FramedTransport::new(stream), DEFAULT_RENDERER_BUILD_ID)
+            .await
+            .map_err(|err| err.to_string())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -180,10 +257,10 @@ fn run_renderer_child_inner(
             let report = axp_browser_sandbox::apply_cross_os_sandbox(&profile)
                 .map_err(|err| format!("failed to apply cross-OS renderer sandbox: {err}"))?;
             if !report.is_enforced() {
-                eprintln!(
-                    "WARNING: event=sandbox_degraded_active backend={} status={:?}",
+                return Err(format!(
+                    "cross-OS renderer sandbox did not report enforced status: backend={} status={:?}",
                     report.backend, report.status
-                );
+                ));
             }
         }
     }

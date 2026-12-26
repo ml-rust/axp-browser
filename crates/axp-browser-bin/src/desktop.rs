@@ -82,6 +82,26 @@ fn run_desktop_with_transport(
         return ExitCode::from(2);
     }
 
+    let (data_dir, _) = desktop_downloads::load_desktop_profile_and_settings(&profile);
+    let initial_handoff_url = (target_url != WELCOME_URL).then_some(target_url.as_str());
+    let (_instance_guard, url_dispatcher) =
+        match crate::desktop_handoff::init_single_instance_and_macos_events(
+            &profile,
+            data_dir.as_deref(),
+            initial_handoff_url,
+        ) {
+            Ok(crate::desktop_handoff::DesktopInstanceState::HandedOff) => {
+                return ExitCode::SUCCESS;
+            }
+            Ok(crate::desktop_handoff::DesktopInstanceState::Primary { _guard, dispatcher }) => {
+                (Some(_guard), Some(dispatcher))
+            }
+            Err(err) => {
+                eprintln!("axp-browser desktop: single-instance init warning: {err}");
+                (None, None)
+            }
+        };
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<DesktopLaunchEndpoints, String>>();
     let (host_url, host_profile) = (target_url.clone(), profile.clone());
@@ -127,8 +147,10 @@ fn run_desktop_with_transport(
         shutdown_tx,
         thread: Some(thread),
     };
+    if let Some(dispatcher) = url_dispatcher {
+        dispatcher.arm(&endpoints);
+    }
 
-    let (data_dir, _) = desktop_downloads::load_desktop_profile_and_settings(&profile);
     let config = ShellLaunchConfig {
         profile,
         initial_url: Some(target_url),
@@ -236,7 +258,9 @@ fn spawn_control_accept_task(
                         | ShellControlCommand::SettingsUpdate { .. }
                         | ShellControlCommand::SyncConfigure { .. }
                         | ShellControlCommand::SyncTrigger
-                        | ShellControlCommand::ExtensionSetEnabled { .. } => ctrl_tx
+                        | ShellControlCommand::ExtensionSetEnabled { .. }
+                        | ShellControlCommand::SetZoom { .. }
+                        | ShellControlCommand::ToggleSplitPane { .. } => ctrl_tx
                             .try_send(command)
                             .map_err(|err| format!("control channel unavailable: {err}")),
                         other => Err(format!(
@@ -801,6 +825,32 @@ mod tests {
         (addr, task)
     }
 
+    async fn recv_next_tcp_frame(
+        client: &mut TcpSidebandClient,
+        context: &str,
+    ) -> (axp_browser_present::SidebandFrameMeta, Vec<u8>) {
+        let mut skipped_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let packet = tokio::time::timeout_at(deadline, client.recv_packet())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{context}: timed out after 10s waiting for frame (skipped events: {skipped_events:?})"
+                    )
+                })
+                .expect(context);
+            match packet {
+                axp_browser_present::TcpSidebandPacket::Frame(meta, rgba) => {
+                    return (meta, rgba);
+                }
+                axp_browser_present::TcpSidebandPacket::Event(ev) => {
+                    skipped_events.push(format!("{ev:?}"));
+                }
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_tcp_transport_streams_live_devtools_and_control() {
         let (addr, http_task) = spawn_fixture_server().await;
@@ -832,7 +882,7 @@ mod tests {
             TcpSidebandClient::connect_authenticated(sideband_addr, &endpoints.surface_token)
                 .await
                 .expect("connect tcp sideband");
-        let (meta1, _rgba1) = client.recv_frame().await.expect("initial frame");
+        let (meta1, _rgba1) = recv_next_tcp_frame(&mut client, "initial frame").await;
         assert_eq!(meta1.frame_id, 1);
         assert!(
             meta1.devtools.is_none(),
@@ -844,10 +894,7 @@ mod tests {
             command: ShellControlCommand::SetDevToolsOpen { open: true },
         };
         send_control_request_endpoint(&control_endpoint, &open_dt).expect("open devtools ok");
-        let (meta_dt, _) = client
-            .recv_frame()
-            .await
-            .expect("frame after open devtools");
+        let (meta_dt, _) = recv_next_tcp_frame(&mut client, "frame after open devtools").await;
         let dt1 = meta_dt.devtools.expect("live devtools snapshot");
         assert_eq!(dt1.title, "Start Page");
         assert!(dt1.perf.dom_nodes > 0);
@@ -861,7 +908,7 @@ mod tests {
             },
         };
         send_control_request_endpoint(&control_endpoint, &req).expect("control ok");
-        let (meta2, _rgba2) = client.recv_frame().await.expect("frame after navigate");
+        let (meta2, _rgba2) = recv_next_tcp_frame(&mut client, "frame after navigate").await;
         assert!(meta2.frame_id > meta_dt.frame_id);
         let dt2 = meta2.devtools.expect("live devtools after nav");
         assert_eq!(dt2.title, "Next Page");
@@ -871,6 +918,33 @@ mod tests {
         drop(client);
         let _ = host_thread.join();
         http_task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn recv_next_unix_frame(
+        client: &mut axp_browser_present::SidebandClient,
+        context: &str,
+    ) -> (axp_browser_present::SidebandFrameMeta, std::os::fd::OwnedFd) {
+        let mut skipped_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let packet = tokio::time::timeout_at(deadline, client.recv_packet())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{context}: timed out after 10s waiting for frame (skipped events: {skipped_events:?})"
+                    )
+                })
+                .expect(context);
+            match packet {
+                axp_browser_present::SidebandReceivedPacket::Frame(meta, fd) => {
+                    return (meta, fd);
+                }
+                axp_browser_present::SidebandReceivedPacket::Event(ev) => {
+                    skipped_events.push(format!("{ev:?}"));
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -898,7 +972,7 @@ mod tests {
                 .await
                 .expect("control ok");
             assert!(resp.ok);
-            let (meta, _) = client.recv_frame().await.expect("frame after control");
+            let (meta, _) = recv_next_unix_frame(client, "frame after control").await;
             assert!(meta.frame_id > last_frame_id);
             last_frame_id = meta.frame_id;
         }
@@ -938,7 +1012,7 @@ mod tests {
         )
         .await
         .expect("connect sideband");
-        let (meta1, _rgba1) = client.recv_frame().await.expect("initial frame");
+        let (meta1, _rgba1) = recv_next_unix_frame(&mut client, "initial frame").await;
         assert_eq!(meta1.frame_id, 1);
         assert!(meta1.devtools.is_none());
 
@@ -950,7 +1024,7 @@ mod tests {
             })
             .await
             .expect("pointer down");
-        let (meta2, _) = client.recv_frame().await.expect("frame after down");
+        let (meta2, _) = recv_next_unix_frame(&mut client, "frame after down").await;
         assert!(meta2.frame_id > meta1.frame_id);
 
         client
@@ -961,14 +1035,14 @@ mod tests {
             })
             .await
             .expect("pointer up");
-        let (meta3, _) = client.recv_frame().await.expect("frame after link click");
+        let (meta3, _) = recv_next_unix_frame(&mut client, "frame after link click").await;
         assert!(meta3.frame_id > meta2.frame_id);
 
         client
             .send_input(&ViewerInputEvent::Wheel { dx: 0.0, dy: 80.0 })
             .await
             .expect("wheel");
-        let (meta4, _) = client.recv_frame().await.expect("frame after wheel");
+        let (meta4, _) = recv_next_unix_frame(&mut client, "frame after wheel").await;
         assert!(meta4.frame_id > meta3.frame_id);
 
         exercise_history_commands(
