@@ -367,3 +367,107 @@ fn unaffected_domain_state_uri_stays_invariant_across_bookmark_mutation() -> Tes
     assert_eq!(settings_json_after, settings_json_before);
     Ok(())
 }
+
+#[tokio::test]
+async fn browsr_internal_urls_create_navigate_and_skip_history() -> TestResult {
+    let state = make_state()?;
+    let provider = BrowserStateProvider::new(Arc::clone(&state));
+
+    let created = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            "browsr://welcome",
+            &ExecOptions::default(),
+        )
+        .await?;
+    assert_eq!(created.url, "browsr://welcome");
+
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let navigated = state
+        .commands()
+        .navigate_cancellable(
+            &ActorContext::Human,
+            created.tab_id,
+            "browsr://settings",
+            false,
+            &ExecOptions::default(),
+            cancel_rx,
+        )
+        .await?
+        .ok_or("expected navigation result for browsr://settings")?;
+    assert_eq!(navigated.url, "browsr://settings");
+
+    let tab = state.get_tab(created.tab_id).await?;
+    assert_eq!(tab.url, "browsr://settings");
+
+    let history = provider
+        .read("state://browser/history")
+        .ok_or("missing state://browser/history")?;
+    assert!(
+        history.value["entries"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "browsr:// visits must not be recorded in history: {}",
+        history.value
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn disallowed_navigation_schemes_remain_rejected() -> TestResult {
+    let state = make_state()?;
+    let tab = state
+        .commands()
+        .create_tab(
+            &ActorContext::Human,
+            1,
+            None,
+            "browsr://welcome",
+            &ExecOptions::default(),
+        )
+        .await?;
+
+    for bad_url in ["file:///etc/passwd", "javascript:alert(1)"] {
+        let create_err = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                1,
+                None,
+                bad_url,
+                &ExecOptions::default(),
+            )
+            .await
+            .expect_err("expected disallowed scheme to be rejected in create_tab");
+        assert!(
+            create_err
+                .to_string()
+                .contains("unsupported navigation scheme"),
+            "unexpected error for create_tab({bad_url}): {create_err}"
+        );
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let nav_err = state
+            .commands()
+            .navigate_cancellable(
+                &ActorContext::Human,
+                tab.tab_id,
+                bad_url,
+                false,
+                &ExecOptions::default(),
+                cancel_rx,
+            )
+            .await
+            .expect_err("expected disallowed scheme to be rejected in navigate");
+        assert!(
+            nav_err
+                .to_string()
+                .contains("unsupported navigation scheme"),
+            "unexpected error for navigate({bad_url}): {nav_err}"
+        );
+    }
+    Ok(())
+}
