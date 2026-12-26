@@ -229,6 +229,11 @@ pub enum ShellControlCommand {
         /// Signed zoom delta in milli-scale units (clamped by host to `[250, 5000]`).
         delta_milli: i32,
     },
+    /// Reset the page zoom level for a tab back to 100% (`1000` milli-scale) (privileged shell only).
+    ResetZoom {
+        /// Target tab identifier.
+        tab_id: u64,
+    },
     /// Toggle split-pane mode for a browser window (privileged shell only).
     ToggleSplitPane {
         /// Target window identifier.
@@ -281,6 +286,7 @@ impl ShellControlCommand {
             Self::AgentControl { .. } => "AgentControl",
             Self::SettingsUpdate { .. } => "SettingsUpdate",
             Self::SetZoom { .. } => "SetZoom",
+            Self::ResetZoom { .. } => "ResetZoom",
             Self::ToggleSplitPane { .. } => "ToggleSplitPane",
         }
     }
@@ -592,6 +598,7 @@ mod tests {
                 tab_id: 4,
                 delta_milli: 100,
             },
+            ShellControlCommand::ResetZoom { tab_id: 4 },
             ShellControlCommand::ToggleSplitPane { window_id: 2 },
         ];
         for cmd in &cmds {

@@ -176,6 +176,19 @@ pub trait UiCommandHandler {
     ) -> Result<Vec<String>, UiError>;
 }
 
+/// Minimum page zoom in milli-scale units (25%).
+pub const MIN_UI_ZOOM_MILLI: u32 = 250;
+/// Default page zoom in milli-scale units (100%).
+pub const DEFAULT_UI_ZOOM_MILLI: u32 = 1000;
+/// Maximum page zoom in milli-scale units (500%).
+pub const MAX_UI_ZOOM_MILLI: u32 = 5000;
+/// Single-step zoom increment in milli-scale units (10%).
+pub const UI_ZOOM_STEP_MILLI: u32 = 100;
+
+const fn default_zoom_milli() -> u32 {
+    DEFAULT_UI_ZOOM_MILLI
+}
+
 /// Deterministic window-independent UI state suitable for headless and differential testing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiState {
@@ -211,6 +224,24 @@ pub struct UiState {
     pub last_internal_page: Option<String>,
     /// Configured home URL.
     pub home_url: String,
+    /// Active page zoom level in milli-scale units (`1000` = 100%).
+    #[serde(default = "default_zoom_milli")]
+    pub zoom_milli: u32,
+    /// Whether the find-in-page bar is open.
+    #[serde(default)]
+    pub find_in_page_open: bool,
+    /// Whether split-pane mode is enabled.
+    #[serde(default)]
+    pub split_pane_open: bool,
+    /// Whether the browser overflow menu popover is open.
+    #[serde(default)]
+    pub menu_open: bool,
+    /// Whether the site identity / security popover is open.
+    #[serde(default)]
+    pub site_identity_open: bool,
+    /// Whether the workspace / space switcher popover is open.
+    #[serde(default)]
+    pub space_switcher_open: bool,
 }
 
 impl Default for UiState {
@@ -232,6 +263,12 @@ impl Default for UiState {
             focused_pane_tab_id: Some(1),
             last_internal_page: None,
             home_url: "about:blank".to_owned(),
+            zoom_milli: DEFAULT_UI_ZOOM_MILLI,
+            find_in_page_open: false,
+            split_pane_open: false,
+            menu_open: false,
+            site_identity_open: false,
+            space_switcher_open: false,
         }
     }
 }
@@ -328,17 +365,72 @@ impl UiCommandHandler for UiState {
             | UiCommand::UiFindInPage
             | UiCommand::UiSplitPaneToggle
             | UiCommand::UiMenuToggle
-            | UiCommand::UiSiteIdentityToggle => vec!["state://browser/ui".to_owned()],
-            UiCommand::UiBookmarkToggle => vec!["state://browser/bookmarks".to_owned()],
-            UiCommand::UiSpaceSwitcherToggle => vec!["state://browser/workspaces".to_owned()],
-            UiCommand::WindowCreate { .. } => vec!["state://browser/ui".to_owned()],
+            | UiCommand::UiSiteIdentityToggle
+            | UiCommand::UiSpaceSwitcherToggle => self.apply_chrome_view_command(command),
+            UiCommand::UiBookmarkToggle | UiCommand::WindowCreate { .. } => Vec::new(),
         };
-        self.revision = self.revision.saturating_add(1);
+        if !changed.is_empty() {
+            self.revision = self.revision.saturating_add(1);
+        }
         Ok(changed)
     }
 }
 
 impl UiState {
+    fn apply_chrome_view_command(&mut self, command: &UiCommand) -> Vec<String> {
+        match command {
+            UiCommand::UiZoomIn => {
+                let next = self
+                    .zoom_milli
+                    .saturating_add(UI_ZOOM_STEP_MILLI)
+                    .min(MAX_UI_ZOOM_MILLI);
+                if next == self.zoom_milli {
+                    return Vec::new();
+                }
+                self.zoom_milli = next;
+                vec!["state://browser/ui".to_owned()]
+            }
+            UiCommand::UiZoomOut => {
+                let next = self
+                    .zoom_milli
+                    .saturating_sub(UI_ZOOM_STEP_MILLI)
+                    .max(MIN_UI_ZOOM_MILLI);
+                if next == self.zoom_milli {
+                    return Vec::new();
+                }
+                self.zoom_milli = next;
+                vec!["state://browser/ui".to_owned()]
+            }
+            UiCommand::UiZoomReset => {
+                if self.zoom_milli == DEFAULT_UI_ZOOM_MILLI {
+                    return Vec::new();
+                }
+                self.zoom_milli = DEFAULT_UI_ZOOM_MILLI;
+                vec!["state://browser/ui".to_owned()]
+            }
+            UiCommand::UiFindInPage => {
+                self.find_in_page_open = !self.find_in_page_open;
+                vec!["state://browser/ui".to_owned()]
+            }
+            UiCommand::UiSplitPaneToggle => {
+                self.split_pane_open = !self.split_pane_open;
+                vec!["state://browser/ui".to_owned()]
+            }
+            UiCommand::UiMenuToggle => {
+                self.menu_open = !self.menu_open;
+                vec!["state://browser/ui".to_owned()]
+            }
+            UiCommand::UiSiteIdentityToggle => {
+                self.site_identity_open = !self.site_identity_open;
+                vec!["state://browser/ui".to_owned()]
+            }
+            UiCommand::UiSpaceSwitcherToggle => {
+                self.space_switcher_open = !self.space_switcher_open;
+                vec!["state://browser/workspaces".to_owned()]
+            }
+            _ => Vec::new(),
+        }
+    }
     fn activate_tab(&mut self, tab_id: u64) -> Result<Vec<String>, UiError> {
         if !self.tabs.contains(&tab_id) {
             return Err(UiError::CommandRejected {
@@ -467,8 +559,8 @@ mod tests {
             UiCommand::NavForward,
             UiCommand::NavReload,
             UiCommand::UiZoomIn,
-            UiCommand::UiZoomOut,
             UiCommand::UiZoomReset,
+            UiCommand::UiZoomOut,
             UiCommand::UiFindInPage,
             UiCommand::UiSplitPaneToggle,
             UiCommand::UiBookmarkToggle,
@@ -491,6 +583,10 @@ mod tests {
         let mut agent = CommandDispatcher::new(initial);
 
         for cmd in command_sequence() {
+            let expected_applied = !matches!(
+                cmd,
+                UiCommand::UiBookmarkToggle | UiCommand::WindowCreate { .. }
+            );
             let h = human
                 .dispatch(cmd.clone(), ActorOrigin::Human)
                 .expect("human dispatch succeeds");
@@ -502,7 +598,7 @@ mod tests {
             assert_eq!(a.actor, ActorOrigin::Agent);
             assert_eq!(h.command, a.command);
             assert_eq!(h.applied, a.applied);
-            assert!(h.applied);
+            assert_eq!(h.applied, expected_applied);
             assert_eq!(h.prev_revision, a.prev_revision);
             assert_eq!(h.new_revision, a.new_revision);
             assert_eq!(h.changed_uris, a.changed_uris);
@@ -510,5 +606,31 @@ mod tests {
 
         assert_eq!(human.state(), agent.state());
         assert_eq!(human.state().tabs, vec![1]);
+        assert_eq!(human.state().zoom_milli, 900);
+        assert!(human.state().find_in_page_open);
+        assert!(human.state().split_pane_open);
+        assert!(human.state().menu_open);
+        assert!(human.state().site_identity_open);
+        assert!(human.state().space_switcher_open);
+    }
+
+    #[test]
+    fn unbacked_and_noop_zoom_reset_report_applied_false() {
+        let mut dispatcher = CommandDispatcher::new(UiState::default());
+
+        let reset_at_default = dispatcher
+            .dispatch(UiCommand::UiZoomReset, ActorOrigin::Agent)
+            .expect("zoom reset at 100%");
+        assert!(!reset_at_default.applied);
+        assert_eq!(
+            reset_at_default.prev_revision,
+            reset_at_default.new_revision
+        );
+
+        let bookmark = dispatcher
+            .dispatch(UiCommand::UiBookmarkToggle, ActorOrigin::Agent)
+            .expect("unbacked bookmark toggle");
+        assert!(!bookmark.applied);
+        assert_eq!(bookmark.prev_revision, bookmark.new_revision);
     }
 }

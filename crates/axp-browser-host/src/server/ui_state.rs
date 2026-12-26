@@ -213,21 +213,24 @@ impl HostUiState {
     ) -> LayoutInput {
         let tabs: Vec<TabLayoutItem> = live_tabs
             .iter()
-            .map(|snap| TabLayoutItem {
-                tab_id: snap.tab_id,
-                title: strip_url_credentials(&snap.url),
-                url: snap.url.clone(),
-                active: active_tab_id == Some(snap.tab_id),
-                agent_active: snap.control_owner == ControlOwner::Agent,
+            .map(|snap| {
+                let clean_url = strip_url_credentials(&snap.url);
+                TabLayoutItem {
+                    tab_id: snap.tab_id,
+                    title: clean_url.clone(),
+                    url: clean_url,
+                    active: active_tab_id == Some(snap.tab_id),
+                    agent_active: snap.control_owner == ControlOwner::Agent,
+                }
             })
             .collect();
         let active_url = active_tab_id
             .and_then(|id| live_tabs.iter().find(|s| s.tab_id == id))
-            .map(|s| s.url.clone());
+            .map(|s| strip_url_credentials(&s.url));
         let omnibox_text = if self.ui.omnibox_focused && !self.ui.omnibox_text.is_empty() {
-            self.ui.omnibox_text.clone()
+            strip_url_credentials(&self.ui.omnibox_text)
         } else {
-            active_url.unwrap_or_else(|| self.ui.omnibox_text.clone())
+            active_url.unwrap_or_else(|| strip_url_credentials(&self.ui.omnibox_text))
         };
         LayoutInput {
             window_id: 1,
@@ -672,8 +675,21 @@ mod tests {
         let input = ui.layout_input_with_tabs(&[snap], Some(7));
         assert_eq!(input.tabs.len(), 1);
         assert_eq!(input.tabs[0].title, "https://host.test/dashboard");
+        assert_eq!(input.tabs[0].url, "https://host.test/dashboard");
+        assert_eq!(input.omnibox_text, "https://host.test/dashboard");
         assert!(!input.tabs[0].title.contains("secret_user"));
         assert!(!input.tabs[0].title.contains("secret_pass"));
+        assert!(!input.tabs[0].url.contains("secret_user"));
+        assert!(!input.tabs[0].url.contains("secret_pass"));
+        assert!(!input.omnibox_text.contains("secret_user"));
+        assert!(!input.omnibox_text.contains("secret_pass"));
+
+        let mut focused_ui = HostUiState::default();
+        focused_ui.ui.omnibox_focused = true;
+        focused_ui.ui.omnibox_text =
+            "https://focused_user:focused_pass@host.test/settings".to_owned();
+        let focused_input = focused_ui.layout_input_with_tabs(&[], None);
+        assert_eq!(focused_input.omnibox_text, "https://host.test/settings");
     }
 
     #[test]

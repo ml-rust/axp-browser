@@ -67,6 +67,9 @@ async fn execute_ui_command<A: EngineAdapter + 'static>(
     if let Some(res) = execute_command_service_ui(state, &actor, command, &opts).await? {
         return Ok(res);
     }
+    if !dry_run {
+        sync_host_side_effects(state, &actor, command, &opts).await?;
+    }
     state
         .with_ui_state(|ui| -> Result<Value, AxpError> {
             if dry_run {
@@ -86,6 +89,49 @@ async fn execute_ui_command<A: EngineAdapter + 'static>(
             })
         })
         .map_err(map_host_err)?
+}
+
+async fn sync_host_side_effects<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    actor: &ActorContext,
+    command: &UiCommand,
+    opts: &ExecOptions,
+) -> Result<(), AxpError> {
+    match command {
+        UiCommand::UiThemeToggle => {
+            let cur_dark = state
+                .commands()
+                .get_settings()
+                .map_err(map_host_err)?
+                .theme_dark;
+            let next_dark = !cur_dark;
+            state
+                .commands()
+                .set_setting(actor, "theme_dark", Value::Bool(next_dark), opts)
+                .map_err(map_host_err)?;
+            // `set_setting` already synced `ui.theme_dark = next_dark`; restore `!next_dark`
+            // so the subsequent `UiState::dispatch_command(UiThemeToggle)` lands on `next_dark`
+            // and advances the UI revision cleanly.
+            state
+                .with_ui_state(|ui| ui.set_theme_dark(!next_dark))
+                .map_err(map_host_err)?;
+        }
+        UiCommand::ControlTakeoverHuman => {
+            if let Some(tab_id) = state.active_tab_id(DEFAULT_WINDOW_ID) {
+                let next_gen = state
+                    .mutate_tab(tab_id, |tab| {
+                        let gen_id = tab.arbiter.request_human_control();
+                        tab.arbiter.finish_takeover();
+                        gen_id
+                    })
+                    .await
+                    .map_err(map_host_err)?;
+                let _ = state.adapter().push_control_generation(next_gen).await;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn execute_command_service_ui<A: EngineAdapter + 'static>(
@@ -146,6 +192,41 @@ async fn execute_command_service_ui<A: EngineAdapter + 'static>(
                 .await
                 .map_err(map_host_err)?;
             encode(serde_json::to_value(res))
+        }
+        UiCommand::UiBookmarkToggle => {
+            let Some(active_id) = state.active_tab_id(DEFAULT_WINDOW_ID) else {
+                return Ok(Some(json!({
+                    "command": command.canonical_name(),
+                    "applied": false,
+                    "bookmarked": false,
+                })));
+            };
+            let tab = state.get_tab(active_id).await.map_err(map_host_err)?;
+            let existing = state
+                .commands()
+                .list_bookmarks(None)
+                .map_err(map_host_err)?
+                .into_iter()
+                .find(|bm| bm.url == tab.url);
+            let bookmarked = if let Some(bm) = existing {
+                state
+                    .commands()
+                    .remove_bookmark(actor, &bm.id, opts)
+                    .map_err(map_host_err)?;
+                false
+            } else {
+                state
+                    .commands()
+                    .add_bookmark(actor, &tab.url, None, None, opts)
+                    .map_err(map_host_err)?;
+                true
+            };
+            Ok(Some(json!({
+                "command": command.canonical_name(),
+                "applied": !opts.dry_run,
+                "bookmarked": bookmarked,
+                "url": tab.url,
+            })))
         }
         _ => Ok(None),
     }

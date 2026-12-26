@@ -50,6 +50,12 @@ pub fn validate_shell_control_command(command: &ShellControlCommand) -> Result<(
             }
             Ok(())
         }
+        ShellControlCommand::ResetZoom { tab_id } => {
+            if *tab_id == 0 {
+                return Err("ResetZoom requires non-zero tab_id".to_owned());
+            }
+            Ok(())
+        }
         ShellControlCommand::ToggleSplitPane { window_id } => {
             if *window_id == 0 {
                 return Err("ToggleSplitPane requires non-zero window_id".to_owned());
@@ -409,6 +415,12 @@ mod tests {
                 delta_milli: 0,
             })
             .is_err()
+        );
+        assert!(
+            validate_shell_control_command(&ShellControlCommand::ResetZoom { tab_id: 0 }).is_err()
+        );
+        assert!(
+            validate_shell_control_command(&ShellControlCommand::ResetZoom { tab_id: 1 }).is_ok()
         );
         assert!(
             validate_shell_control_command(&ShellControlCommand::ToggleSplitPane { window_id: 0 })
