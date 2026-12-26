@@ -244,6 +244,7 @@ fn run_host_thread(
         Ok(Err(err)) => eprintln!("axp-browser desktop host error: {err}"),
         Err(err) => eprintln!("axp-browser desktop host panicked: {err}"),
     }
+    runtime.shutdown_timeout(Duration::from_millis(200));
 }
 
 pub(crate) async fn active_tab_frame<A: EngineAdapter + 'static>(
@@ -763,7 +764,7 @@ async fn report_renderer_crash<A: EngineAdapter + 'static>(
 }
 
 async fn shutdown_renderer(task: &mut tokio::task::JoinHandle<()>) {
-    if tokio::time::timeout(Duration::from_secs(2), &mut *task)
+    if tokio::time::timeout(Duration::from_millis(150), &mut *task)
         .await
         .is_err()
     {

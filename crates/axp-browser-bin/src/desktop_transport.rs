@@ -201,7 +201,9 @@ pub(crate) fn spawn_control_accept_task(
             }
             let res = control_server
                 .accept_one(|privilege, command| {
-                    if privilege != ControlPrivilege::PrivilegedShell {
+                    if privilege != ControlPrivilege::PrivilegedShell
+                        && command.requires_privileged_shell()
+                    {
                         return Err("privileged shell token required".to_owned());
                     }
                     if crate::desktop_settings::is_allowed_desktop_control_command(&command) {

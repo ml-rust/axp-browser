@@ -22,7 +22,8 @@ pub(crate) fn is_allowed_desktop_control_command(command: &ShellControlCommand) 
     use ShellControlCommand as C;
     matches!(
         command,
-        C::TakeOver { .. }
+        C::OpenExternalUrl { .. }
+            | C::TakeOver { .. }
             | C::ResumeAgent { .. }
             | C::SwitchWorkspace { .. }
             | C::Navigate { .. }
@@ -179,14 +180,17 @@ impl DesktopControlState {
         if delta_milli == 0 || delta_milli.abs() > MAX_ZOOM_DELTA_MILLI {
             return Err(format!("SetZoom delta_milli {delta_milli} out of bounds"));
         }
-        let cur = self
-            .tab_zoom_milli
-            .get(&tab_id)
-            .copied()
-            .unwrap_or(DEFAULT_TAB_ZOOM_MILLI);
-        let next = cur
-            .saturating_add_signed(delta_milli)
-            .clamp(MIN_TAB_ZOOM_MILLI, MAX_TAB_ZOOM_MILLI);
+        let next = if delta_milli == DEFAULT_TAB_ZOOM_MILLI as i32 {
+            DEFAULT_TAB_ZOOM_MILLI
+        } else {
+            let cur = self
+                .tab_zoom_milli
+                .get(&tab_id)
+                .copied()
+                .unwrap_or(DEFAULT_TAB_ZOOM_MILLI);
+            cur.saturating_add_signed(delta_milli)
+                .clamp(MIN_TAB_ZOOM_MILLI, MAX_TAB_ZOOM_MILLI)
+        };
         self.tab_zoom_milli.insert(tab_id, next);
         Ok(next)
     }

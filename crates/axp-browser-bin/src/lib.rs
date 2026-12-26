@@ -13,6 +13,8 @@ mod desktop_control;
 #[cfg(feature = "desktop")]
 mod desktop_downloads;
 #[cfg(feature = "desktop")]
+mod desktop_frame;
+#[cfg(feature = "desktop")]
 mod desktop_handoff;
 #[cfg(feature = "desktop")]
 mod desktop_permissions;
@@ -20,6 +22,8 @@ mod desktop_permissions;
 mod desktop_settings;
 #[cfg(feature = "desktop")]
 mod desktop_transport;
+#[cfg(feature = "desktop")]
+mod desktop_view_source;
 #[cfg(feature = "ext")]
 mod ext_cli;
 mod extract;
