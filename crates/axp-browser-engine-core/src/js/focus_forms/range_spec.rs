@@ -604,6 +604,13 @@ pub(crate) fn range_surround_contents(
             "Range.surroundContents: range has no container",
         ));
     };
+    if !handles_same_root(vm, start, end) {
+        return Err(throw_dom_exception(
+            vm,
+            "InvalidStateError",
+            "Range.surroundContents: range boundaries are in different trees",
+        ));
+    }
     let invalid_partial = with_doc_dom(vm, start.doc_id, |state| {
         let s_chain = ancestor_chain(&state.dom, start.slot);
         let e_chain = ancestor_chain(&state.dom, end.slot);
@@ -646,29 +653,102 @@ pub(crate) fn range_surround_contents(
             .dom
             .get(new_parent.slot)
             .map_or_else(Vec::new, |n| n.children.clone());
+        let had_children = !children.is_empty();
         for c in children {
             state.dom.detach(c);
         }
-        if !state
-            .dom
-            .get(new_parent.slot)
-            .is_some_and(|n| n.children.is_empty())
-        {
+        if had_children {
             state.dom_mutated = true;
         }
     })?;
     range_insert_node(vm, this, &[new_parent_val])?;
+    let inserted_parent = resolve_node_handle(vm, new_parent_val).unwrap_or(new_parent);
     if let Some(frag_h) = resolve_node_handle(vm, frag) {
-        with_doc_dom(vm, new_parent.doc_id, |state| {
+        with_doc_dom(vm, inserted_parent.doc_id, |state| {
             let kids = state
                 .dom
                 .get(frag_h.slot)
                 .map_or_else(Vec::new, |n| n.children.clone());
             for k in kids {
-                state.dom.append_child(new_parent.slot, k);
+                state.dom.append_child(inserted_parent.slot, k);
             }
             state.dom_mutated = true;
         })?;
     }
     range_select_node_spec(vm, this, &[new_parent_val])
+}
+
+fn validate_doc_insert_child(dom: &SlabDom, parent_slot: u32, node_slot: u32) -> bool {
+    let doc_has_elem = |exclude: Option<u32>| {
+        dom.get(parent_slot).is_some_and(|p| {
+            p.children.iter().any(|&c| {
+                exclude != Some(c)
+                    && dom
+                        .get(c)
+                        .is_some_and(|cn| matches!(cn.kind, NodeKind::Element { .. }))
+                    && !is_doctype_slot(dom, c)
+            })
+        })
+    };
+    let is_elem = |s: u32| {
+        dom.get(s)
+            .is_some_and(|n| matches!(n.kind, NodeKind::Element { .. }))
+            && !is_doctype_slot(dom, s)
+    };
+    if is_fragment_node(dom, node_slot) {
+        let kids = dom
+            .get(node_slot)
+            .map_or(&[][..], |n| n.children.as_slice());
+        let elem_count = kids.iter().filter(|&&k| is_elem(k)).count();
+        return !kids.iter().any(|&k| is_text_slot(dom, k))
+            && elem_count <= 1
+            && !(elem_count == 1 && doc_has_elem(None));
+    }
+    !is_text_slot(dom, node_slot) && !(is_elem(node_slot) && doc_has_elem(Some(node_slot)))
+}
+
+pub(super) fn validate_range_insert_node(
+    dom: &SlabDom,
+    start_slot: u32,
+    start_off: usize,
+    node_slot: u32,
+) -> Result<(u32, Option<u32>, bool), &'static str> {
+    let Some(start_node) = dom.get(start_slot) else {
+        return Err("startContainer is detached");
+    };
+    if matches!(
+        start_node.kind,
+        NodeKind::ProcessingInstruction { .. } | NodeKind::Comment(_)
+    ) {
+        return Err("cannot insert into a ProcessingInstruction or Comment node");
+    }
+    let start_is_text = is_text_slot(dom, start_slot);
+    if start_is_text && start_node.parent == NO_NODE {
+        return Err("cannot insert into a parentless Text node");
+    }
+    if crate::js::focus_forms::range_live::is_inclusive_descendant(dom, start_slot, node_slot) {
+        return Err("cannot insert an ancestor of startContainer");
+    }
+    if dom
+        .get(node_slot)
+        .is_some_and(|n| matches!(n.kind, NodeKind::Document))
+    {
+        return Err("cannot insert a Document node");
+    }
+    let ref_node = if start_is_text {
+        Some(start_slot)
+    } else {
+        start_node.children.get(start_off).copied()
+    };
+    let parent_slot = ref_node.map_or(start_slot, |rf| {
+        dom.get(rf).map_or(start_slot, |n| n.parent)
+    });
+    if dom
+        .get(parent_slot)
+        .is_some_and(|p| matches!(p.kind, NodeKind::Document))
+        && !validate_doc_insert_child(dom, parent_slot, node_slot)
+    {
+        return Err("invalid child for Document node");
+    }
+    Ok((parent_slot, ref_node, start_is_text))
 }

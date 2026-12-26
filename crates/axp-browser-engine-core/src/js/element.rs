@@ -268,40 +268,8 @@ pub(crate) fn with_live_handle_mut<R>(
     .ok_or_else(|| type_error("stale or removed DOM element handle"))
 }
 
+pub(crate) use crate::js::element_proto::{set_text_content, set_text_content_detached};
 pub(crate) use crate::js::observer_proto::reclaim_unwrapped_subtrees;
-
-/// Replace all children of an element node with a single text node.
-///
-/// Rejects the document root, stale handles, and non-element targets.
-pub(crate) fn set_text_content(dom: &mut SlabDom, handle: ElementHandle, text: String) -> bool {
-    set_text_content_detached(dom, handle, text).is_some()
-}
-
-fn set_text_content_detached(
-    dom: &mut SlabDom,
-    handle: ElementHandle,
-    text: String,
-) -> Option<Vec<u32>> {
-    if handle.slot == dom.document_slot() {
-        return None;
-    }
-    let node = dom.get_checked(handle.slot, handle.generation)?;
-    if matches!(node.kind, NodeKind::Text(_)) {
-        return dom.get_mut(handle.slot).map(|slot| {
-            slot.kind = NodeKind::Text(text);
-            Vec::new()
-        });
-    }
-    if !matches!(node.kind, NodeKind::Element { ref tag } if tag != "#doctype") {
-        return None;
-    }
-    let detached = dom.clear_children(handle.slot);
-    if !text.is_empty() {
-        let text_slot = dom.alloc_slot(NodeKind::Text(text), Vec::new());
-        dom.append_child(handle.slot, text_slot);
-    }
-    Some(detached)
-}
 
 pub(crate) fn is_ancestor_or_too_deep(dom: &SlabDom, candidate: u32, node: u32) -> bool {
     let mut current = node;
@@ -520,7 +488,7 @@ pub(super) fn element_set_inner_text(
                 }
             }
             *mutated = true;
-        } else if let Some(detached) = set_text_content_detached(dom, handle, text) {
+        } else if let Some((detached, _)) = set_text_content_detached(dom, handle, text) {
             reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
             *mutated = true;
         }
@@ -534,6 +502,7 @@ pub(super) fn element_set_text(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let text = arg_str(vm, args, 0);
+    let new_len = text.encode_utf16().count();
     let (handle, has_frames) =
         with_live_node_mut(vm, this, |_, _, limits, has_frames, handle| {
             check_string_limit(&text, limits.max_string_bytes, "textContent")?;
@@ -543,12 +512,24 @@ pub(super) fn element_set_text(
         crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
     }
     let doc_id = handle.doc_id;
-    with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
-        if let Some(detached) = set_text_content_detached(dom, handle, text) {
+    let char_data_old_len = with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        if let Some((detached, old_len)) = set_text_content_detached(dom, handle.clone(), text) {
             reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
             *mutated = true;
+            return old_len;
         }
+        None
     })?;
+    if let Some(old_len) = char_data_old_len {
+        crate::js::focus_forms::notify_ranges_replace_data(
+            vm,
+            doc_id,
+            handle.slot,
+            0,
+            old_len,
+            new_len,
+        );
+    }
     Ok(JsValue::undefined())
 }
 

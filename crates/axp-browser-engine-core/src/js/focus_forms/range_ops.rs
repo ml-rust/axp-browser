@@ -5,20 +5,19 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::{
-    append_node_or_fragment, is_fragment_node, make_range_object, read_range, update_range,
-    utf16_offset_to_byte,
+    adopt_node_into_doc, append_node_or_fragment, is_fragment_node, make_range_object, read_range,
+    update_range, utf16_offset_to_byte,
 };
 use crate::js::ecmar_rt::{
     arg, arg_bool, define_readonly_prop, js_num, js_str, js_undef, throw_dom_exception,
 };
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::focus_forms::range_live::{
-    SplitTextInfo, is_inclusive_descendant, notify_ranges_insert, notify_ranges_remove,
-    notify_ranges_split_text,
+    SplitTextInfo, notify_ranges_insert, notify_ranges_remove, notify_ranges_split_text,
 };
 use crate::js::focus_forms::range_spec::{
-    compare_boundary_points_opt, is_doctype_slot, is_text_slot, resolve_node_handle, root_of_slot,
-    to_unsigned_short_arg,
+    compare_boundary_points_opt, is_text_slot, resolve_node_handle, root_of_slot,
+    to_unsigned_short_arg, validate_range_insert_node,
 };
 use crate::js::iframe::with_doc_dom;
 
@@ -372,81 +371,6 @@ pub(crate) fn range_delete_contents(
     Ok(js_undef())
 }
 
-fn validate_doc_insert_child(dom: &SlabDom, parent_slot: u32, node_slot: u32) -> bool {
-    let doc_has_elem = |exclude: Option<u32>| {
-        dom.get(parent_slot).is_some_and(|p| {
-            p.children.iter().any(|&c| {
-                exclude != Some(c)
-                    && dom
-                        .get(c)
-                        .is_some_and(|cn| matches!(cn.kind, NodeKind::Element { .. }))
-                    && !is_doctype_slot(dom, c)
-            })
-        })
-    };
-    let is_elem = |s: u32| {
-        dom.get(s)
-            .is_some_and(|n| matches!(n.kind, NodeKind::Element { .. }))
-            && !is_doctype_slot(dom, s)
-    };
-    if is_fragment_node(dom, node_slot) {
-        let kids = dom
-            .get(node_slot)
-            .map_or(&[][..], |n| n.children.as_slice());
-        let elem_count = kids.iter().filter(|&&k| is_elem(k)).count();
-        return !kids.iter().any(|&k| is_text_slot(dom, k))
-            && elem_count <= 1
-            && !(elem_count == 1 && doc_has_elem(None));
-    }
-    !is_text_slot(dom, node_slot) && !(is_elem(node_slot) && doc_has_elem(Some(node_slot)))
-}
-
-fn validate_range_insert_node(
-    dom: &SlabDom,
-    start_slot: u32,
-    start_off: usize,
-    node_slot: u32,
-) -> Result<(u32, Option<u32>, bool), &'static str> {
-    let Some(start_node) = dom.get(start_slot) else {
-        return Err("startContainer is detached");
-    };
-    if matches!(
-        start_node.kind,
-        NodeKind::ProcessingInstruction { .. } | NodeKind::Comment(_)
-    ) {
-        return Err("cannot insert into a ProcessingInstruction or Comment node");
-    }
-    let start_is_text = is_text_slot(dom, start_slot);
-    if start_is_text && start_node.parent == NO_NODE {
-        return Err("cannot insert into a parentless Text node");
-    }
-    if is_inclusive_descendant(dom, start_slot, node_slot) {
-        return Err("cannot insert an ancestor of startContainer");
-    }
-    if dom
-        .get(node_slot)
-        .is_some_and(|n| matches!(n.kind, NodeKind::Document))
-    {
-        return Err("cannot insert a Document node");
-    }
-    let ref_node = if start_is_text {
-        Some(start_slot)
-    } else {
-        start_node.children.get(start_off).copied()
-    };
-    let parent_slot = ref_node.map_or(start_slot, |rf| {
-        dom.get(rf).map_or(start_slot, |n| n.parent)
-    });
-    if dom
-        .get(parent_slot)
-        .is_some_and(|p| matches!(p.kind, NodeKind::Document))
-        && !validate_doc_insert_child(dom, parent_slot, node_slot)
-    {
-        return Err("invalid child for Document node");
-    }
-    Ok((parent_slot, ref_node, start_is_text))
-}
-
 struct RangeInsertNotify {
     split: Option<SplitTextInfo>,
     removed: Option<(u32, u32, usize)>,
@@ -602,7 +526,8 @@ pub(crate) fn range_insert_node(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let r = read_range(vm, this)?;
-    let node = resolve_node_handle(vm, arg(args, 0)).ok_or_else(|| {
+    let node_val = arg(args, 0);
+    let node = resolve_node_handle(vm, node_val).ok_or_else(|| {
         throw_dom_exception(
             vm,
             "TypeError",
@@ -612,15 +537,40 @@ pub(crate) fn range_insert_node(
     let Some(start) = r.start_container else {
         return Ok(js_undef());
     };
-    if start.doc_id != node.doc_id {
+    let doc_id = start.doc_id;
+    let node_is_doc = with_doc_dom(vm, node.doc_id, |state| {
+        state
+            .dom
+            .get(node.slot)
+            .is_some_and(|n| matches!(n.kind, NodeKind::Document))
+    })?;
+    if node_is_doc {
         return Err(throw_dom_exception(
             vm,
             "HierarchyRequestError",
-            "cross-document insertNode not supported",
+            "cannot insert a Document node",
         ));
     }
+    let start_invalid = with_doc_dom(vm, doc_id, |state| {
+        let Some(start_node) = state.dom.get(start.slot) else {
+            return Some("startContainer is detached");
+        };
+        if matches!(
+            start_node.kind,
+            NodeKind::ProcessingInstruction { .. } | NodeKind::Comment(_)
+        ) {
+            return Some("cannot insert into a ProcessingInstruction or Comment node");
+        }
+        if is_text_slot(&state.dom, start.slot) && start_node.parent == NO_NODE {
+            return Some("cannot insert into a parentless Text node");
+        }
+        None
+    })?;
+    if let Some(msg) = start_invalid {
+        return Err(throw_dom_exception(vm, "HierarchyRequestError", msg));
+    }
+    let node = adopt_node_into_doc(vm, node_val, node, doc_id)?;
     let was_collapsed = r.end_container.as_ref() == Some(&start) && r.start_offset == r.end_offset;
-    let doc_id = start.doc_id;
     let outcome = with_doc_dom(vm, doc_id, |state| {
         let info = execute_range_insert(
             &mut state.dom,

@@ -1083,4 +1083,151 @@ mod tests {
         );
         assert_eq!(got, "true|true|hionetwo");
     }
+
+    #[test]
+    fn range_insert_node_text_split_cross_doc_and_errors() {
+        let got = eval_out(
+            r#"<!doctype html><html><body><p id="p">abcdef</p><div id="out"></div></body></html>"#,
+            r#"
+            var p = document.getElementById("p");
+            var t = p.firstChild;
+            var r = document.createRange();
+            r.setStart(t, 3);
+            r.collapse(true);
+            var b = document.createElement("b");
+            b.textContent = "X";
+            r.insertNode(b);
+            var splitOk = p.childNodes.length === 3 &&
+                p.childNodes[0].textContent === "abc" &&
+                p.childNodes[1] === b &&
+                p.childNodes[2].textContent === "def" &&
+                r.startContainer === t && r.startOffset === 3 &&
+                r.endContainer === p && r.endOffset === 2;
+
+            var otherDoc = document.implementation.createHTMLDocument("other");
+            var foreign = otherDoc.createElement("i");
+            foreign.textContent = "Y";
+            r.setStart(p, 1);
+            r.collapse(true);
+            r.insertNode(foreign);
+            var adoptOk = p.childNodes[1] === foreign && foreign.ownerDocument === document;
+
+            var ancErr = "";
+            r.setStart(p, 0);
+            try { r.insertNode(document.body); } catch (e) { ancErr = e.name; }
+
+            var docErr = "";
+            try { r.insertNode(otherDoc); } catch (e) { docErr = e.name; }
+
+            var orphanText = document.createTextNode("solo");
+            r.setStart(orphanText, 1);
+            var orphanErr = "";
+            try { r.insertNode(document.createElement("u")); } catch (e) { orphanErr = e.name; }
+
+            var cmt = document.createComment("note");
+            p.appendChild(cmt);
+            r.setStart(cmt, 1);
+            var cmtErr = "";
+            try { r.insertNode(document.createElement("u")); } catch (e) { cmtErr = e.name; }
+
+            document.getElementById("out").textContent = [splitOk, adoptOk, ancErr, docErr, orphanErr, cmtErr].join("|");
+            "#,
+        );
+        assert_eq!(
+            got,
+            "true|true|HierarchyRequestError|HierarchyRequestError|HierarchyRequestError|HierarchyRequestError"
+        );
+    }
+
+    #[test]
+    fn range_surround_contents_spec() {
+        let got = eval_out(
+            r#"<!doctype html><html><body><p id="p">hello <b id="b">world</b>!</p><div id="out"></div></body></html>"#,
+            r#"
+            var p = document.getElementById("p");
+            var r = document.createRange();
+            r.setStart(p.firstChild, 2);
+            r.setEnd(p.firstChild, 5);
+            var wrap = document.createElement("em");
+            r.surroundContents(wrap);
+            var wrapOk = wrap.textContent === "llo" && p.textContent === "hello world!";
+
+            var partialErr = "";
+            r.setStart(p.firstChild, 0);
+            r.setEnd(document.getElementById("b").firstChild, 2);
+            try { r.surroundContents(document.createElement("span")); } catch (e) { partialErr = e.name; }
+
+            var docErr = "";
+            r.selectNodeContents(p);
+            try { r.surroundContents(document); } catch (e) { docErr = e.name; }
+
+            var fragErr = "";
+            try { r.surroundContents(document.createDocumentFragment()); } catch (e) { fragErr = e.name; }
+
+            var otherDoc = document.implementation.createHTMLDocument("o");
+            var foreignWrap = otherDoc.createElement("section");
+            r.selectNodeContents(document.getElementById("b"));
+            r.surroundContents(foreignWrap);
+            var crossOk = foreignWrap.parentNode === document.getElementById("b") &&
+                foreignWrap.textContent === "world" &&
+                foreignWrap.ownerDocument === document;
+
+            document.getElementById("out").textContent = [wrapOk, partialErr, docErr, fragErr, crossOk].join("|");
+            "#,
+        );
+        assert_eq!(
+            got,
+            "true|InvalidStateError|InvalidNodeTypeError|InvalidNodeTypeError|true"
+        );
+    }
+
+    #[test]
+    fn live_range_character_data_mutation_offsets() {
+        let got = eval_out(
+            r#"<!doctype html><html><body><p id="p">abcdefghij</p><div id="out"></div></body></html>"#,
+            r#"
+            var t = document.getElementById("p").firstChild;
+            var r = document.createRange();
+
+            r.setStart(t, 2);
+            r.setEnd(t, 6);
+            t.replaceData(1, 3, "ZZ");
+            var rep = r.startOffset + "," + r.endOffset;
+
+            t.appendData("!!");
+            var app = r.startOffset + "," + r.endOffset;
+
+            t.insertData(0, "12");
+            var ins = r.startOffset + "," + r.endOffset;
+
+            t.deleteData(0, 2);
+            var del = r.startOffset + "," + r.endOffset;
+
+            t.data = "newval";
+            var dataSet = r.startOffset + "," + r.endOffset;
+
+            t.data = "abcdefghij";
+            r.setStart(t, 3);
+            r.setEnd(t, 7);
+            t.nodeValue = "xy";
+            var nvSet = r.startOffset + "," + r.endOffset;
+
+            t.data = "abcdefghij";
+            r.setStart(t, 3);
+            r.setEnd(t, 7);
+            t.textContent = "z";
+            var tcSet = r.startOffset + "," + r.endOffset;
+
+            var cmt = document.createComment("abcdef");
+            document.getElementById("p").appendChild(cmt);
+            r.setStart(cmt, 2);
+            r.setEnd(cmt, 5);
+            cmt.textContent = "ok";
+            var cmtSet = r.startOffset + "," + r.endOffset;
+
+            document.getElementById("out").textContent = [rep, app, ins, del, dataSet, nvSet, tcSet, cmtSet].join("|");
+            "#,
+        );
+        assert_eq!(got, "1,5|1,5|3,7|1,5|0,0|0,0|0,0|0,0");
+    }
 }

@@ -537,3 +537,57 @@ pub(crate) fn wrap_form_proxy(vm: &mut Vm, target: Handle) -> EcmaResult<Handle>
             private_bag: None,
         }))
 }
+
+/// Replace all children of an element node with a single text node.
+///
+/// Rejects the document root, stale handles, and non-element targets.
+pub(crate) fn set_text_content(
+    dom: &mut crate::dom::SlabDom,
+    handle: crate::js::element::ElementHandle,
+    text: String,
+) -> bool {
+    set_text_content_detached(dom, handle, text).is_some()
+}
+
+pub(crate) fn set_text_content_detached(
+    dom: &mut crate::dom::SlabDom,
+    handle: crate::js::element::ElementHandle,
+    text: String,
+) -> Option<(Vec<u32>, Option<usize>)> {
+    use crate::dom::NodeKind;
+    if handle.slot == dom.document_slot() {
+        return None;
+    }
+    let node = dom.get_checked(handle.slot, handle.generation)?;
+    if matches!(
+        node.kind,
+        NodeKind::Text(_)
+            | NodeKind::CDataSection(_)
+            | NodeKind::Comment(_)
+            | NodeKind::ProcessingInstruction { .. }
+    ) {
+        return dom.get_mut(handle.slot).and_then(|slot| {
+            let old_len = match &mut slot.kind {
+                NodeKind::Text(buf)
+                | NodeKind::CDataSection(buf)
+                | NodeKind::Comment(buf)
+                | NodeKind::ProcessingInstruction { data: buf, .. } => {
+                    let prev = buf.encode_utf16().count();
+                    *buf = text;
+                    prev
+                }
+                _ => return None,
+            };
+            Some((Vec::new(), Some(old_len)))
+        });
+    }
+    if !matches!(node.kind, NodeKind::Element { ref tag } if tag != "#doctype") {
+        return None;
+    }
+    let detached = dom.clear_children(handle.slot);
+    if !text.is_empty() {
+        let text_slot = dom.alloc_slot(NodeKind::Text(text), Vec::new());
+        dom.append_child(handle.slot, text_slot);
+    }
+    Some((detached, None))
+}
