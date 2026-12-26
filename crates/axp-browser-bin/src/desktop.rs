@@ -428,14 +428,17 @@ async fn host_session_loop(
 
     ctrl_task.abort();
     let _ = ctrl_task.await;
-    let open_tabs = init.state.commands().list_tabs(None).await;
-    for tab in open_tabs {
-        let _ = init
-            .state
-            .commands()
-            .close_tab(&ActorContext::Human, tab.tab_id, &ExecOptions::default())
-            .await;
-    }
+    let _ = tokio::time::timeout(Duration::from_millis(150), async {
+        let open_tabs = init.state.commands().list_tabs(None).await;
+        for tab in open_tabs {
+            let _ = init
+                .state
+                .commands()
+                .close_tab(&ActorContext::Human, tab.tab_id, &ExecOptions::default())
+                .await;
+        }
+    })
+    .await;
     drop(init.state);
     if let Some(mut task) = renderer_slot.take() {
         shutdown_renderer(&mut task).await;

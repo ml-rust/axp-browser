@@ -21,6 +21,8 @@ mod desktop_permissions;
 #[cfg(feature = "desktop")]
 mod desktop_settings;
 #[cfg(feature = "desktop")]
+mod desktop_tab_titles;
+#[cfg(feature = "desktop")]
 mod desktop_transport;
 #[cfg(feature = "desktop")]
 mod desktop_view_source;

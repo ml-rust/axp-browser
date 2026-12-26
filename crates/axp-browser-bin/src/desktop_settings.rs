@@ -53,6 +53,7 @@ pub(crate) fn is_allowed_desktop_control_command(command: &ShellControlCommand) 
             | C::SyncTrigger
             | C::ExtensionSetEnabled { .. }
             | C::SetZoom { .. }
+            | C::ResetZoom { .. }
             | C::ToggleSplitPane { .. }
     )
 }
@@ -180,19 +181,25 @@ impl DesktopControlState {
         if delta_milli == 0 || delta_milli.abs() > MAX_ZOOM_DELTA_MILLI {
             return Err(format!("SetZoom delta_milli {delta_milli} out of bounds"));
         }
-        let next = if delta_milli == DEFAULT_TAB_ZOOM_MILLI as i32 {
-            DEFAULT_TAB_ZOOM_MILLI
-        } else {
-            let cur = self
-                .tab_zoom_milli
-                .get(&tab_id)
-                .copied()
-                .unwrap_or(DEFAULT_TAB_ZOOM_MILLI);
-            cur.saturating_add_signed(delta_milli)
-                .clamp(MIN_TAB_ZOOM_MILLI, MAX_TAB_ZOOM_MILLI)
-        };
+        let cur = self
+            .tab_zoom_milli
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(DEFAULT_TAB_ZOOM_MILLI);
+        let next = cur
+            .saturating_add_signed(delta_milli)
+            .clamp(MIN_TAB_ZOOM_MILLI, MAX_TAB_ZOOM_MILLI);
         self.tab_zoom_milli.insert(tab_id, next);
         Ok(next)
+    }
+
+    /// Reset the zoom level for `tab_id` back to `1000` (100%).
+    pub(crate) fn reset_zoom(&mut self, tab_id: u64) -> Result<u32, String> {
+        if tab_id == 0 {
+            return Err("ResetZoom requires non-zero tab_id".to_owned());
+        }
+        self.tab_zoom_milli.insert(tab_id, DEFAULT_TAB_ZOOM_MILLI);
+        Ok(DEFAULT_TAB_ZOOM_MILLI)
     }
 
     /// Toggle split-pane mode for `window_id` and return the new enabled state.
@@ -412,6 +419,21 @@ pub(crate) fn normalize_setting_for_host(
             enabled: parse_bool_value(key, value)?,
         }));
     }
+    if let Some(&host_key) = [
+        "theme_dark",
+        "search_suggestions",
+        "show_home_button",
+        "check_for_updates",
+        "ask_download_location",
+        "javascript_enabled",
+        "do_not_track",
+        "onboarding_completed",
+    ]
+    .iter()
+    .find(|&&k| k == key)
+    {
+        return host_bool(host_key, value);
+    }
     let lower = value.trim().to_ascii_lowercase();
     match key {
         "theme" => match lower.as_str() {
@@ -420,14 +442,6 @@ pub(crate) fn normalize_setting_for_host(
             "system" => Ok(N::Desktop(M::Theme(ThemePreference::System))),
             _ => Err(format!("unsupported theme value `{value}`")),
         },
-        "theme_dark" => host_bool("theme_dark", value),
-        "search_suggestions" => host_bool("search_suggestions", value),
-        "show_home_button" => host_bool("show_home_button", value),
-        "check_for_updates" => host_bool("check_for_updates", value),
-        "ask_download_location" => host_bool("ask_download_location", value),
-        "javascript_enabled" => host_bool("javascript_enabled", value),
-        "do_not_track" => host_bool("do_not_track", value),
-        "onboarding_completed" => host_bool("onboarding_completed", value),
         "default_zoom_percent" | "default_zoom" => host_u64("default_zoom", value),
         "max_concurrent_downloads" => host_u64("max_concurrent_downloads", value),
         "home_url" => Ok(N::HostCommand {
@@ -436,11 +450,7 @@ pub(crate) fn normalize_setting_for_host(
         }),
         "download_dir" => Ok(N::HostCommand {
             key: "download_dir",
-            value: if value.is_empty() {
-                Value::Null
-            } else {
-                Value::String(value.to_owned())
-            },
+            value: (!value.is_empty()).then(|| value.to_owned()).into(),
         }),
         "search_engine" => Ok(N::Desktop(M::SearchEngine(parse_search_engine(
             &lower, value,
@@ -481,6 +491,17 @@ fn normalize_extra_setting(
 ) -> Result<NormalizedSetting, String> {
     use DesktopSettingMutation as M;
     use NormalizedSetting as N;
+    if let Some(&extra_key) = [
+        "bookmarks_bar",
+        "confirm_before_closing",
+        "show_tab_previews",
+        "restore_pinned_tabs",
+    ]
+    .iter()
+    .find(|&&k| k == key)
+    {
+        return extra_bool(extra_key, value);
+    }
     match key {
         "last_tab_close_behavior" => Ok(N::Desktop(M::LastTabCloseBehavior(match lower {
             "show_home_page" | "showhomepage" | "show home page" => {
@@ -489,10 +510,6 @@ fn normalize_extra_setting(
             "close_window" | "closewindow" | "close window" => LastTabCloseBehavior::CloseWindow,
             _ => return Err(format!("unsupported last_tab_close_behavior `{value}`")),
         }))),
-        "bookmarks_bar" => extra_bool("bookmarks_bar", value),
-        "confirm_before_closing" => extra_bool("confirm_before_closing", value),
-        "show_tab_previews" => extra_bool("show_tab_previews", value),
-        "restore_pinned_tabs" => extra_bool("restore_pinned_tabs", value),
         "sidebar_mode" => Ok(N::Desktop(M::ExtraStr(
             "sidebar_mode",
             match lower {
@@ -711,87 +728,4 @@ pub(crate) fn apply_bookmark_setting<A: EngineAdapter + 'static>(
     }
 }
 
-/// Derive a clean human-readable tab title from the renderer `<title>` and committed URL.
-pub(crate) fn resolve_tab_title(doc_title: &str, url: &str) -> String {
-    let t = doc_title.trim();
-    if !t.is_empty() && !t.eq_ignore_ascii_case("about:blank") {
-        return t.to_owned();
-    }
-    let u = url.trim();
-    if u.is_empty() || u.eq_ignore_ascii_case("about:blank") {
-        return "New Tab".to_owned();
-    }
-    if let Some(route) = u.strip_prefix("browsr://") {
-        let base = route.split(['/', '?', '#']).next().unwrap_or("").trim();
-        let mut ch = base.chars();
-        return match ch.next() {
-            Some(c) if !base.eq_ignore_ascii_case("home") => {
-                format!("{}{}", c.to_uppercase(), ch.as_str())
-            }
-            _ => "New Tab".to_owned(),
-        };
-    }
-    if let Some(rest) = u
-        .strip_prefix("https://")
-        .or_else(|| u.strip_prefix("http://"))
-    {
-        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h).trim();
-        let clean = host
-            .strip_prefix("www.")
-            .or_else(|| host.strip_prefix("WWW."))
-            .unwrap_or(host);
-        if !clean.is_empty() {
-            return clean.to_owned();
-        }
-    }
-    u.strip_prefix("file://")
-        .and_then(|p| p.rsplit('/').find(|s| !s.is_empty()))
-        .unwrap_or(u)
-        .to_owned()
-}
-
-/// Enrich a `state://browser/tabs` JSON snapshot with live titles and `pinned`/`muted` flags.
-pub(crate) async fn enrich_tabs_snapshot_json<A: EngineAdapter + 'static>(
-    state: &BrowserServerState<A>,
-    raw_json: &str,
-) -> String {
-    let Ok(mut root) = serde_json::from_str::<Value>(raw_json) else {
-        return raw_json.to_owned();
-    };
-    let Some(tabs) = root.get_mut("tabs").and_then(Value::as_array_mut) else {
-        return raw_json.to_owned();
-    };
-    for item in tabs.iter_mut() {
-        let Some(obj) = item.as_object_mut() else {
-            continue;
-        };
-        let Some(tab_id) = obj.get("tab_id").and_then(Value::as_u64) else {
-            continue;
-        };
-        let url = obj
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let mut title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if let Ok(tab) = state.get_tab(tab_id).await {
-            if let Ok(snap) = state.adapter().query_devtools(tab.root_frame_id).await
-                && !snap.title.trim().is_empty()
-            {
-                title = snap.title;
-            }
-            obj.insert("pinned".to_owned(), Value::Bool(tab.pinned));
-            obj.insert("muted".to_owned(), Value::Bool(tab.muted));
-        }
-        obj.insert(
-            "title".to_owned(),
-            Value::String(resolve_tab_title(&title, &url)),
-        );
-    }
-    serde_json::to_string(&root).unwrap_or_else(|_| raw_json.to_owned())
-}
+pub(crate) use crate::desktop_tab_titles::{enrich_tabs_snapshot_json, resolve_tab_title};

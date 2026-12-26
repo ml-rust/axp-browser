@@ -144,6 +144,38 @@ fn handle_navigation_control<A: EngineAdapter + 'static>(
     }
 }
 
+/// Validate an external URL handoff, allowing only non-empty `http://` and `https://` URLs
+/// with a non-empty host and no ASCII control characters or embedded whitespace.
+pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return Err(format!(
+            "OpenExternalUrl only permits http:// and https:// URLs (got `{trimmed}`)"
+        ));
+    };
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("OpenExternalUrl URL must not contain whitespace or control bytes".to_owned());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest_v6) = host_port.strip_prefix('[') {
+        rest_v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(format!("OpenExternalUrl URL missing host: `{trimmed}`"));
+    }
+    Ok(trimmed.to_owned())
+}
+
 async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
     command: ShellControlCommand,
     ctx: &mut DesktopControlCtx<'_, A>,
@@ -151,12 +183,13 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
 ) -> Option<(u64, String)> {
     match command {
         ShellControlCommand::OpenExternalUrl { url, .. } => {
-            let trimmed = url.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let resolved =
-                crate::desktop_view_source::resolve_create_tab_url(ctx.state, trimmed).await;
+            let validated = match validate_external_url(&url) {
+                Ok(u) => u,
+                Err(err) => {
+                    eprintln!("axp-browser desktop: rejected external url: {err}");
+                    return None;
+                }
+            };
             match ctx
                 .state
                 .commands()
@@ -164,14 +197,14 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
                     &ActorContext::Human,
                     DESKTOP_WINDOW_ID,
                     Some(ctx.profile_id),
-                    &resolved,
+                    &validated,
                     opts,
                 )
                 .await
             {
                 Ok(t) => Some((t.frame_id, t.url)),
                 Err(err) => {
-                    eprintln!("axp-browser desktop: open_external_url({trimmed}) failed: {err}");
+                    eprintln!("axp-browser desktop: open_external_url({validated}) failed: {err}");
                     None
                 }
             }
@@ -557,6 +590,10 @@ async fn apply_control_command<A: EngineAdapter + 'static>(
             Ok(_) => emit_ui_snapshot(state, control_state, event_tx, Some(tab_id), None),
             Err(err) => eprintln!("axp-browser desktop: SetZoom failed: {err}"),
         },
+        ShellControlCommand::ResetZoom { tab_id } => match control_state.reset_zoom(tab_id) {
+            Ok(_) => emit_ui_snapshot(state, control_state, event_tx, Some(tab_id), None),
+            Err(err) => eprintln!("axp-browser desktop: ResetZoom failed: {err}"),
+        },
         ShellControlCommand::ToggleSplitPane { window_id } => {
             match control_state.toggle_split_pane(window_id) {
                 Ok(_) => emit_ui_snapshot(state, control_state, event_tx, None, Some(window_id)),
@@ -881,7 +918,7 @@ mod tests {
         .await;
         assert_eq!(control_state.tab_zoom_milli.get(&7), Some(&250));
 
-        // Reset check: delta_milli == 1000 resets zoom cleanly back to 1000 (100%).
+        // Delta +1000 is a normal relative delta (no magic reset sentinel): 250 + 1000 = 1250.
         apply_control_command(
             &state,
             &mut control_state,
@@ -890,6 +927,20 @@ mod tests {
                 tab_id: 7,
                 delta_milli: 1000,
             },
+        )
+        .await;
+        assert_eq!(control_state.tab_zoom_milli.get(&7), Some(&1250));
+
+        // Explicit ResetZoom resets zoom cleanly back to 1000 (100%).
+        assert!(crate::desktop_settings::is_allowed_desktop_control_command(
+            &ShellControlCommand::ResetZoom { tab_id: 7 }
+        ));
+        assert!(control_state.reset_zoom(0).is_err());
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::ResetZoom { tab_id: 7 },
         )
         .await;
         assert_eq!(control_state.tab_zoom_milli.get(&7), Some(&1000));
@@ -925,18 +976,51 @@ mod tests {
                 snapshots.push(payload_json);
             }
         }
-        assert_eq!(snapshots.len(), 5);
+        assert_eq!(snapshots.len(), 6);
         let first: serde_json::Value = serde_json::from_str(&snapshots[0]).expect("valid json");
         assert_eq!(first["tab_id"], 7);
         assert_eq!(first["zoom_milli"], 1250);
-        let reset: serde_json::Value = serde_json::from_str(&snapshots[2]).expect("valid json");
+        let plus_thousand: serde_json::Value =
+            serde_json::from_str(&snapshots[2]).expect("valid json");
+        assert_eq!(plus_thousand["tab_id"], 7);
+        assert_eq!(plus_thousand["zoom_milli"], 1250);
+        let reset: serde_json::Value = serde_json::from_str(&snapshots[3]).expect("valid json");
         assert_eq!(reset["tab_id"], 7);
         assert_eq!(reset["zoom_milli"], 1000);
-        let fourth: serde_json::Value = serde_json::from_str(&snapshots[3]).expect("valid json");
-        assert_eq!(fourth["window_id"], 1);
-        assert_eq!(fourth["split_pane_enabled"], true);
         let fifth: serde_json::Value = serde_json::from_str(&snapshots[4]).expect("valid json");
-        assert_eq!(fifth["split_pane_enabled"], false);
+        assert_eq!(fifth["window_id"], 1);
+        assert_eq!(fifth["split_pane_enabled"], true);
+        let sixth: serde_json::Value = serde_json::from_str(&snapshots[5]).expect("valid json");
+        assert_eq!(sixth["split_pane_enabled"], false);
+    }
+
+    #[test]
+    fn open_external_url_allows_http_https_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            validate_external_url("https://example.com/docs?q=1").expect("https allowed"),
+            "https://example.com/docs?q=1"
+        );
+        assert_eq!(
+            validate_external_url("http://example.org:8080/").expect("http allowed"),
+            "http://example.org:8080/"
+        );
+        for rejected in [
+            "",
+            "   ",
+            "view-source:https://example.com/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<h1>x</h1>",
+            "browsr://settings",
+            "https://",
+            "https:///missing-host",
+            "https://example.com/\nnewline",
+        ] {
+            assert!(
+                validate_external_url(rejected).is_err(),
+                "expected OpenExternalUrl rejection for `{rejected}`"
+            );
+        }
     }
 
     #[tokio::test]
