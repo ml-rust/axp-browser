@@ -91,8 +91,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev \
             libfontconfig1-dev \
-            libxkbcommon-dev
+            libxkbcommon-dev \
+            pkg-config
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
