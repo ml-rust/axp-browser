@@ -5,10 +5,68 @@ use std::path::{Path, PathBuf};
 
 use axp_browser_host::{BrowserServerState, EngineAdapter};
 use axp_browser_proto::{
-    AutoplayPolicy, BrowserSettings, FilterListKind, LayoutPreference, SearchEngine, ShieldMode,
-    ThemePreference,
+    AutoplayPolicy, BrowserSettings, FilterListKind, LayoutPreference, SearchEngine,
+    ShellControlCommand, ShieldMode, ThemePreference, WELCOME_URL,
 };
 use serde_json::{Value, json};
+
+/// Default home page URL opened once onboarding has been completed.
+pub(crate) const HOME_URL: &str = "browsr://home";
+
+/// Return `true` if `command` is whitelisted for the privileged desktop shell control channel.
+pub(crate) fn is_allowed_desktop_control_command(command: &ShellControlCommand) -> bool {
+    matches!(
+        command,
+        ShellControlCommand::TakeOver { .. }
+            | ShellControlCommand::ResumeAgent { .. }
+            | ShellControlCommand::SwitchWorkspace { .. }
+            | ShellControlCommand::Navigate { .. }
+            | ShellControlCommand::Back { .. }
+            | ShellControlCommand::Forward { .. }
+            | ShellControlCommand::Reload { .. }
+            | ShellControlCommand::CreateTab { .. }
+            | ShellControlCommand::CloseTab { .. }
+            | ShellControlCommand::ActivateTab { .. }
+            | ShellControlCommand::ApprovePermission { .. }
+            | ShellControlCommand::SetSitePermission { .. }
+            | ShellControlCommand::RevokePermission { .. }
+            | ShellControlCommand::ClearPermissions
+            | ShellControlCommand::PauseDownload { .. }
+            | ShellControlCommand::ResumeDownload { .. }
+            | ShellControlCommand::CancelDownload { .. }
+            | ShellControlCommand::RetryDownload { .. }
+            | ShellControlCommand::ClearDownloads
+            | ShellControlCommand::OpenDownloadFolder { .. }
+            | ShellControlCommand::DeleteCrashReport { .. }
+            | ShellControlCommand::ClearCrashReports
+            | ShellControlCommand::ApplyUpdateOnRestart
+            | ShellControlCommand::SetDevToolsOpen { .. }
+            | ShellControlCommand::AgentControl { .. }
+            | ShellControlCommand::SettingsUpdate { .. }
+            | ShellControlCommand::SyncConfigure { .. }
+            | ShellControlCommand::SyncTrigger
+            | ShellControlCommand::ExtensionSetEnabled { .. }
+            | ShellControlCommand::SetZoom { .. }
+            | ShellControlCommand::ToggleSplitPane { .. }
+    )
+}
+
+/// Resolve the default URL for startup or `CreateTab { url: None }` from persisted settings.
+///
+/// Opens [`WELCOME_URL`] only while `settings.onboarding_completed` is `false`; once onboarding
+/// is completed, opens `settings.home_url` when set to a non-empty non-welcome URL, or
+/// [`HOME_URL`] (`"browsr://home"`).
+pub(crate) fn resolve_default_tab_url(settings: &BrowserSettings) -> String {
+    if !settings.onboarding_completed {
+        return WELCOME_URL.to_owned();
+    }
+    let home = settings.home_url.trim();
+    if !home.is_empty() && home != WELCOME_URL {
+        home.to_owned()
+    } else {
+        HOME_URL.to_owned()
+    }
+}
 
 /// Minimum allowed per-tab zoom in milli-scale units (`25%`).
 pub(crate) const MIN_TAB_ZOOM_MILLI: u32 = 250;
@@ -286,10 +344,15 @@ fn merge_host_settings(dst: &mut BrowserSettings, host: &BrowserSettings) {
     dst.show_home_button = host.show_home_button;
     dst.check_for_updates = host.check_for_updates;
     dst.ask_download_location = host.ask_download_location;
-    dst.onboarding_completed = host.onboarding_completed;
+    dst.onboarding_completed |= host.onboarding_completed;
     dst.max_concurrent_downloads = host.max_concurrent_downloads;
-    dst.home_url = host.home_url.clone();
-    dst.download_dir = host.download_dir.clone();
+    let host_home = host.home_url.trim();
+    if !host_home.is_empty() && host_home != WELCOME_URL {
+        dst.home_url = host.home_url.clone();
+    }
+    if host.download_dir.is_some() {
+        dst.download_dir = host.download_dir.clone();
+    }
 }
 
 /// Parse and validate any [`BrowserSettings`] key/value pair sent by `browsr://settings`.

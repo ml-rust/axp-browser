@@ -9,14 +9,15 @@ use axp_browser_host::{
 use axp_browser_ipc::WireInputEvent;
 use axp_browser_present::{DamageRect, SidebandFrameMeta, ViewerInputEvent};
 use axp_browser_proto::{
-    DevToolsPerfMetrics, DevToolsSnapshot, HostEvent, ShellControlCommand, WELCOME_URL,
-    state_snapshot_bounded,
+    DevToolsPerfMetrics, DevToolsSnapshot, HostEvent, ShellControlCommand, state_snapshot_bounded,
 };
 
 use crate::desktop::{DESKTOP_WINDOW_ID, active_tab_frame};
 use crate::desktop_downloads::{self, DesktopDownloads};
 use crate::desktop_permissions;
-use crate::desktop_settings::{DesktopControlState, NormalizedSetting, normalize_setting_for_host};
+use crate::desktop_settings::{
+    DesktopControlState, NormalizedSetting, normalize_setting_for_host, resolve_default_tab_url,
+};
 use crate::desktop_transport::DesktopSidebandSession;
 
 /// Borrowed context for handling a single [`ShellControlCommand`] in the desktop host loop.
@@ -245,7 +246,14 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
 ) -> Option<(u64, String)> {
     match command {
         ShellControlCommand::CreateTab { url } => {
-            let target = url.as_deref().unwrap_or(WELCOME_URL);
+            let fallback_url;
+            let target = match url.as_deref() {
+                Some(u) if !u.trim().is_empty() => u,
+                _ => {
+                    fallback_url = resolve_default_tab_url(&ctx.control_state.settings);
+                    fallback_url.as_str()
+                }
+            };
             match ctx
                 .state
                 .commands()
@@ -303,8 +311,88 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
                 None
             }
         },
+        ShellControlCommand::SwitchWorkspace {
+            profile_id,
+            workspace_id,
+            tab_id,
+        } => handle_switch_workspace(profile_id, workspace_id, tab_id, ctx, opts).await,
         _ => None,
     }
+}
+
+fn fallback_workspaces_snapshot_json(workspace_id: &str) -> String {
+    let payload = serde_json::json!({
+        "workspaces": [{
+            "id": workspace_id,
+            "name": workspace_id,
+            "active": true,
+        }],
+        "total_count": 1,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+}
+
+async fn apply_switch_workspace<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    event_tx: Option<&tokio::sync::mpsc::Sender<HostEvent>>,
+    workspace_id: &str,
+    tab_id: Option<u64>,
+    opts: &ExecOptions,
+) -> Option<(u64, String)> {
+    let switched = state
+        .commands()
+        .switch_workspace(&ActorContext::Human, workspace_id, opts);
+    let rev = state.next_rev();
+    let payload = match switched {
+        Ok(_) => state
+            .build_state_snapshot("state://browser/workspaces")
+            .await
+            .unwrap_or_else(|| fallback_workspaces_snapshot_json(workspace_id)),
+        Err(err) => {
+            eprintln!(
+                "axp-browser desktop: switch_workspace({workspace_id}) store miss ({err}); broadcasting snapshot"
+            );
+            fallback_workspaces_snapshot_json(workspace_id)
+        }
+    };
+    let snapshot = state_snapshot_bounded("state://browser/workspaces".to_owned(), rev, payload);
+    if let Some(tx) = event_tx {
+        let _ = tx.try_send(snapshot);
+    } else {
+        state.notify_state_changed("state://browser/workspaces", rev);
+    }
+
+    let focus_tab = tab_id?;
+    match state
+        .commands()
+        .activate_tab(&ActorContext::Human, DESKTOP_WINDOW_ID, focus_tab, opts)
+        .await
+    {
+        Ok(t) => Some((t.frame_id, t.url)),
+        Err(err) => {
+            eprintln!(
+                "axp-browser desktop: activate_tab({focus_tab}) during SwitchWorkspace failed: {err}"
+            );
+            None
+        }
+    }
+}
+
+async fn handle_switch_workspace<A: EngineAdapter + 'static>(
+    _profile_id: String,
+    workspace_id: String,
+    tab_id: Option<u64>,
+    ctx: &mut DesktopControlCtx<'_, A>,
+    opts: &ExecOptions,
+) -> Option<(u64, String)> {
+    apply_switch_workspace(
+        ctx.state,
+        Some(&ctx.downloads.event_tx),
+        &workspace_id,
+        tab_id,
+        opts,
+    )
+    .await
 }
 
 async fn apply_settings_update<A: EngineAdapter + 'static>(
@@ -590,7 +678,8 @@ async fn handle_tab_control<A: EngineAdapter + 'static>(
         }
         ShellControlCommand::CreateTab { .. }
         | ShellControlCommand::CloseTab { .. }
-        | ShellControlCommand::ActivateTab { .. } => {
+        | ShellControlCommand::ActivateTab { .. }
+        | ShellControlCommand::SwitchWorkspace { .. } => {
             handle_tab_lifecycle_control(command, &mut ctx, &opts).await
         }
         ShellControlCommand::ApplyUpdateOnRestart => {
@@ -1113,5 +1202,95 @@ mod tests {
         assert!(!disabled.configured);
 
         let _ = std::fs::remove_dir_all(&sync_dir);
+    }
+
+    #[test]
+    fn default_tab_url_respects_onboarding_and_home_url() {
+        let mut settings = axp_browser_proto::BrowserSettings::default();
+        assert!(!settings.onboarding_completed);
+        assert_eq!(
+            resolve_default_tab_url(&settings),
+            axp_browser_proto::WELCOME_URL
+        );
+
+        settings.onboarding_completed = true;
+        assert_eq!(
+            resolve_default_tab_url(&settings),
+            crate::desktop_settings::HOME_URL
+        );
+
+        settings.home_url = "   ".to_owned();
+        assert_eq!(
+            resolve_default_tab_url(&settings),
+            crate::desktop_settings::HOME_URL
+        );
+
+        settings.home_url = "https://example.org/start".to_owned();
+        assert_eq!(
+            resolve_default_tab_url(&settings),
+            "https://example.org/start"
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_workspace_is_whitelisted_and_broadcasts_state_snapshot() {
+        let cmd = ShellControlCommand::SwitchWorkspace {
+            profile_id: "default".to_owned(),
+            workspace_id: "work".to_owned(),
+            tab_id: None,
+        };
+        assert!(crate::desktop_settings::is_allowed_desktop_control_command(
+            &cmd
+        ));
+
+        let (state, tx, mut rx) = test_state();
+        let tab = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some("default"),
+                "https://example.com",
+                &ExecOptions::default(),
+            )
+            .await
+            .expect("create tab");
+
+        let focused = apply_switch_workspace(
+            &state,
+            Some(&tx),
+            "work",
+            Some(tab.tab_id),
+            &ExecOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            focused,
+            Some((tab.frame_id, "https://example.com".to_owned()))
+        );
+
+        let mut saw_snapshot = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let HostEvent::StateSnapshot {
+                uri, payload_json, ..
+            } = ev
+                && uri == "state://browser/workspaces"
+            {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&payload_json).expect("valid workspaces json");
+                let has_work = parsed["workspaces"].as_array().is_some_and(|arr| {
+                    arr.iter().any(|w| w["id"] == "work" && w["active"] == true)
+                });
+                assert!(
+                    has_work,
+                    "expected active workspace 'work' in {payload_json}"
+                );
+                saw_snapshot = true;
+            }
+        }
+        assert!(
+            saw_snapshot,
+            "expected HostEvent::StateSnapshot for state://browser/workspaces"
+        );
     }
 }

@@ -50,7 +50,9 @@ pub use desktop_downloads::{DesktopDownloads, maybe_intercept_navigation_downloa
 #[cfg(feature = "desktop")]
 pub use desktop_permissions::handle_permission_control;
 #[cfg(feature = "desktop")]
-pub use desktop_transport::{DesktopLaunchEndpoints, DesktopTransportConfig};
+pub use desktop_transport::{
+    DESKTOP_TRANSPORT_ENV, DesktopLaunchEndpoints, DesktopTransportConfig,
+};
 #[cfg(feature = "ext")]
 pub use ext_cli::{ExtAction, ExtArgs, run_ext};
 pub use extract::{extract_async, extract_async_with_options, format_observation, run_extract};

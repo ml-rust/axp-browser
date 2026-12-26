@@ -302,6 +302,9 @@ pub enum Command {
         /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
         #[arg(long)]
         allow_degraded_sandbox: bool,
+        /// Presentation sideband and control transport override (`auto`, `unix`, or `loopback-tcp`; falls back to `AXP_DESKTOP_TRANSPORT`).
+        #[arg(long)]
+        transport: Option<String>,
     },
     /// Export a redacted single-page PDF 1.4 capture of a URL.
     Pdf {
@@ -432,7 +435,7 @@ where
     match cli.command {
         Some(cmd) => dispatch_command(cmd),
         #[cfg(feature = "desktop")]
-        None => run_desktop("default".to_owned(), None, 1280, 800, false, false),
+        None => crate::desktop::run_desktop("default".to_owned(), None, 1280, 800, false, false),
         #[cfg(not(feature = "desktop"))]
         None => {
             let _ = <Cli as clap::CommandFactory>::command().print_help();
@@ -549,6 +552,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             dump_ppm,
             gui,
         } => crate::attach::run_attach(session, socket, token, max_frames, dump_ppm, gui),
+        #[cfg(feature = "desktop")]
         Command::Desktop {
             profile,
             url,
@@ -556,14 +560,18 @@ fn dispatch_capture(command: Command) -> ExitCode {
             height,
             allow_loopback,
             allow_degraded_sandbox,
-        } => run_desktop(
+            transport,
+        } => crate::desktop::run_desktop_with_transport_override(
             profile,
             url,
             width,
             height,
             allow_loopback,
             allow_degraded_sandbox,
+            transport,
         ),
+        #[cfg(not(feature = "desktop"))]
+        Command::Desktop { .. } => disabled_feature("desktop"),
         Command::Viewer {
             sideband,
             token,
@@ -783,18 +791,9 @@ fn dispatch_media(command: Command) -> ExitCode {
     }
 }
 
-#[cfg(not(feature = "media"))]
+#[cfg(any(not(feature = "media"), not(feature = "desktop")))]
 fn disabled_feature(feature: &str) -> ExitCode {
     eprintln!("{feature} is disabled in this headless build; rebuild with --features {feature}");
-    ExitCode::from(2)
-}
-
-#[cfg(feature = "desktop")]
-use crate::desktop::run_desktop;
-
-#[cfg(not(feature = "desktop"))]
-fn run_desktop(_: String, _: Option<String>, _: u32, _: u32, _: bool, _: bool) -> ExitCode {
-    eprintln!("desktop shell is disabled in this headless build; rebuild with --features desktop");
     ExitCode::from(2)
 }
 
@@ -1282,6 +1281,7 @@ mod tests {
                 height: 720,
                 allow_loopback: false,
                 allow_degraded_sandbox: false,
+                transport: None,
             })
         );
 
@@ -1297,6 +1297,8 @@ mod tests {
             "--height",
             "900",
             "--allow-loopback",
+            "--transport",
+            "loopback-tcp",
         ])?;
         assert_eq!(
             custom.command,
@@ -1307,6 +1309,7 @@ mod tests {
                 height: 900,
                 allow_loopback: true,
                 allow_degraded_sandbox: false,
+                transport: Some("loopback-tcp".to_owned()),
             })
         );
         Ok(())

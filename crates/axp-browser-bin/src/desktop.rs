@@ -13,17 +13,17 @@ use axp_browser_host::{
 };
 use axp_browser_ipc::FramedTransport;
 use axp_browser_present::{ViewerInputEvent, validate_canvas_budget};
-use axp_browser_proto::{ControlPrivilege, ShellControlCommand, WELCOME_URL};
+use axp_browser_proto::ShellControlCommand;
 use axp_browser_shell::{ShellLaunchConfig, run_desktop_shell};
 
 use crate::desktop_control::{
     DesktopControlCtx, handle_desktop_control, handle_viewer_input, send_captured_frame,
 };
 use crate::desktop_downloads::{self, DesktopDownloads};
-use crate::desktop_settings::DesktopControlState;
+use crate::desktop_settings::{DesktopControlState, resolve_default_tab_url};
 use crate::desktop_transport::{
-    BoundControlServer, BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession,
-    DesktopTransportConfig, bind_desktop_endpoints,
+    BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession, DesktopTransportConfig,
+    bind_desktop_endpoints, spawn_control_accept_task,
 };
 
 const DESKTOP_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
@@ -38,16 +38,42 @@ pub fn run_desktop(
     allow_loopback: bool,
     allow_degraded_sandbox: bool,
 ) -> ExitCode {
-    crate::panic_hook::install_host_panic_hook(crate::panic_hook::default_crashes_dir(None));
-    let target_url = url.unwrap_or_else(|| WELCOME_URL.to_owned());
-    run_desktop_with_transport(
+    run_desktop_with_transport_override(
         profile,
-        target_url,
+        url,
         width,
         height,
         allow_loopback,
         allow_degraded_sandbox,
-        DesktopTransportConfig::platform_default(),
+        None,
+    )
+}
+
+pub(crate) fn run_desktop_with_transport_override(
+    profile: String,
+    url: Option<String>,
+    width: u32,
+    height: u32,
+    allow_loopback: bool,
+    allow_degraded_sandbox: bool,
+    transport_override: Option<String>,
+) -> ExitCode {
+    crate::panic_hook::install_host_panic_hook(crate::panic_hook::default_crashes_dir(None));
+    let transport = match DesktopTransportConfig::resolve(transport_override.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("axp-browser desktop: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    run_desktop_with_transport(
+        profile,
+        url,
+        width,
+        height,
+        allow_loopback,
+        allow_degraded_sandbox,
+        transport,
     )
 }
 
@@ -71,7 +97,7 @@ impl Drop for HostSessionGuard {
 
 fn run_desktop_with_transport(
     profile: String,
-    target_url: String,
+    url: Option<String>,
     width: u32,
     height: u32,
     allow_loopback: bool,
@@ -84,8 +110,10 @@ fn run_desktop_with_transport(
         return ExitCode::from(2);
     }
 
-    let (data_dir, _) = desktop_downloads::load_desktop_profile_and_settings(&profile);
-    let initial_handoff_url = (target_url != WELCOME_URL).then_some(target_url.as_str());
+    let (data_dir, settings) = desktop_downloads::load_desktop_profile_and_settings(&profile);
+    let explicit_url = url.is_some();
+    let target_url = url.unwrap_or_else(|| resolve_default_tab_url(&settings));
+    let initial_handoff_url = explicit_url.then_some(target_url.as_str());
     let (_instance_guard, url_dispatcher) =
         match crate::desktop_handoff::init_single_instance_and_macos_events(
             &profile,
@@ -216,68 +244,6 @@ fn run_host_thread(
         Ok(Err(err)) => eprintln!("axp-browser desktop host error: {err}"),
         Err(err) => eprintln!("axp-browser desktop host panicked: {err}"),
     }
-}
-
-fn spawn_control_accept_task(
-    control_server: BoundControlServer,
-    ctrl_tx: tokio::sync::mpsc::Sender<ShellControlCommand>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            if ctrl_tx.is_closed() {
-                break;
-            }
-            let res = control_server
-                .accept_one(|privilege, command| {
-                    if privilege != ControlPrivilege::PrivilegedShell {
-                        return Err("privileged shell token required".to_owned());
-                    }
-                    match &command {
-                        ShellControlCommand::TakeOver { .. }
-                        | ShellControlCommand::ResumeAgent { .. }
-                        | ShellControlCommand::Navigate { .. }
-                        | ShellControlCommand::Back { .. }
-                        | ShellControlCommand::Forward { .. }
-                        | ShellControlCommand::Reload { .. }
-                        | ShellControlCommand::CreateTab { .. }
-                        | ShellControlCommand::CloseTab { .. }
-                        | ShellControlCommand::ActivateTab { .. }
-                        | ShellControlCommand::ApprovePermission { .. }
-                        | ShellControlCommand::SetSitePermission { .. }
-                        | ShellControlCommand::RevokePermission { .. }
-                        | ShellControlCommand::ClearPermissions
-                        | ShellControlCommand::PauseDownload { .. }
-                        | ShellControlCommand::ResumeDownload { .. }
-                        | ShellControlCommand::CancelDownload { .. }
-                        | ShellControlCommand::RetryDownload { .. }
-                        | ShellControlCommand::ClearDownloads
-                        | ShellControlCommand::OpenDownloadFolder { .. }
-                        | ShellControlCommand::DeleteCrashReport { .. }
-                        | ShellControlCommand::ClearCrashReports
-                        | ShellControlCommand::ApplyUpdateOnRestart
-                        | ShellControlCommand::SetDevToolsOpen { .. }
-                        | ShellControlCommand::AgentControl { .. }
-                        | ShellControlCommand::SettingsUpdate { .. }
-                        | ShellControlCommand::SyncConfigure { .. }
-                        | ShellControlCommand::SyncTrigger
-                        | ShellControlCommand::ExtensionSetEnabled { .. }
-                        | ShellControlCommand::SetZoom { .. }
-                        | ShellControlCommand::ToggleSplitPane { .. } => ctrl_tx
-                            .try_send(command)
-                            .map_err(|err| format!("control channel unavailable: {err}")),
-                        other => Err(format!(
-                            "unsupported desktop control command: {}",
-                            other.kind_name()
-                        )),
-                    }
-                })
-                .await;
-            if let Err(err) = res {
-                eprintln!("axp-browser desktop control error: {err}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-    })
 }
 
 pub(crate) async fn active_tab_frame<A: EngineAdapter + 'static>(
@@ -578,7 +544,10 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
                 Ok(event) => Box::pin(process_viewer_input(
                     &mut server, state, &mut scheduler, event, (width, height), &mut frame_seq, devtools_open,
                 )).await?,
-                Err(_) => break,
+                Err(err) => {
+                    eprintln!("axp-browser desktop: sideband recv_input ended: {err}");
+                    break;
+                }
             },
             dl_ev = downloads.event_rx.recv(), if dl_open => match dl_ev {
                 Some(ev) => forward_download_event(&mut server, state, &control_state, ev).await?,
