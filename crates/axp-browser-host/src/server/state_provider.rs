@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 
 use axp_browser_proto::ControlOwner;
@@ -70,6 +70,32 @@ impl<A: EngineAdapter + 'static> BrowserStateProvider<A> {
     #[must_use]
     pub fn new(state: Arc<BrowserServerState<A>>) -> Self {
         Self { state }
+    }
+}
+
+/// [`BrowserStateProvider`] registered with the runtime, without keeping the server state alive.
+///
+/// The server state holds the runtime's state store. A strong reference back from that store
+/// would mean neither is ever dropped, and with them the renderers and temporary directories.
+pub(super) struct RegisteredStateProvider<A: EngineAdapter + 'static>(
+    pub(super) Weak<BrowserServerState<A>>,
+);
+
+impl<A: EngineAdapter + 'static> RegisteredStateProvider<A> {
+    fn provider(&self) -> Option<BrowserStateProvider<A>> {
+        self.0.upgrade().map(BrowserStateProvider::new)
+    }
+}
+
+impl<A: EngineAdapter + 'static> StateProvider for RegisteredStateProvider<A> {
+    fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
+        self.provider()
+            .map(|provider| provider.list(prefix))
+            .unwrap_or_default()
+    }
+
+    fn read(&self, uri: &str) -> Option<StateEntry> {
+        self.provider()?.read(uri)
     }
 }
 

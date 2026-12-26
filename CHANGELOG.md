@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- `axp-browser serve` now stops cleanly on `SIGTERM`, as it does on Ctrl+C, and removes its temporary directories when it stops.
+
 ## [0.0.0] (alpha-1) - 2026-12-25
 
 First public alpha release of Browsr, a standalone browser built natively for AI agents and humans sharing one live session.

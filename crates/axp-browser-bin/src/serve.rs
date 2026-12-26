@@ -666,8 +666,23 @@ async fn wait_for_shutdown(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) 
     tokio::select! {
         biased;
         _ = tokio::signal::ctrl_c() => {}
+        () = terminate_signal() => {}
         _ = shutdown_rx.changed() => {}
     }
+}
+
+/// Resolve on `SIGTERM`, which service managers and parent processes send to stop a server.
+async fn terminate_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            terminate.recv().await;
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 #[cfg(target_os = "linux")]
