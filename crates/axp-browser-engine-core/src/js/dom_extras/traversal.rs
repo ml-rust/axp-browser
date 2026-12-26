@@ -124,6 +124,105 @@ fn dataset_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     Ok(js_bool(true))
 }
 
+fn attr_to_dataset_key(attr: &str) -> Option<String> {
+    let rest = attr.strip_prefix("data-")?;
+    let mut out = String::with_capacity(rest.len());
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '-'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_lowercase()
+        {
+            out.push(next.to_ascii_uppercase());
+            let _ = chars.next();
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn dataset_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
+    };
+    let attr = data_attr_key(&arg_str(vm, args, 1));
+    let exists = with_doc_dom(vm, h.doc_id, |st| {
+        st.dom
+            .get_checked(h.slot, h.generation)
+            .is_some_and(|n| n.attr(&attr).is_some())
+    })?;
+    Ok(js_bool(exists))
+}
+
+fn dataset_delete(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_bool(false));
+    };
+    let attr = data_attr_key(&arg_str(vm, args, 1));
+    with_doc_dom(vm, h.doc_id, |st| {
+        if let Some(n) = st
+            .dom
+            .get_mut(h.slot)
+            .filter(|n| n.generation == h.generation)
+            && n.remove_attr(&attr)
+        {
+            st.dom_mutated = true;
+        }
+    })?;
+    Ok(js_bool(true))
+}
+
+fn dataset_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(JsValue::from_handle(crate::js::ecmar_rt::alloc_array(
+            vm,
+            Vec::new(),
+        )?));
+    };
+    let names = with_doc_dom(vm, h.doc_id, |st| {
+        st.dom
+            .get_checked(h.slot, h.generation)
+            .map(|n| {
+                n.attrs
+                    .iter()
+                    .filter_map(|(k, _)| attr_to_dataset_key(k))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    })?;
+    let mut keys = Vec::with_capacity(names.len());
+    for name in names {
+        keys.push(js_str(vm, &name)?);
+    }
+    Ok(JsValue::from_handle(crate::js::ecmar_rt::alloc_array(
+        vm, keys,
+    )?))
+}
+
+fn dataset_get_own_prop_desc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+        return Ok(js_undef());
+    };
+    let attr = data_attr_key(&arg_str(vm, args, 1));
+    let val = with_doc_dom(vm, h.doc_id, |st| {
+        st.dom
+            .get_checked(h.slot, h.generation)
+            .and_then(|n| n.attr(&attr))
+            .map(str::to_owned)
+    })?;
+    let Some(v) = val else {
+        return Ok(js_undef());
+    };
+    let desc = alloc_object(vm)?;
+    let js_v = js_str(vm, &v)?;
+    crate::js::ecmar_rt::set_prop(vm, desc, "value", js_v)?;
+    crate::js::ecmar_rt::set_prop(vm, desc, "writable", js_bool(true))?;
+    crate::js::ecmar_rt::set_prop(vm, desc, "enumerable", js_bool(true))?;
+    crate::js::ecmar_rt::set_prop(vm, desc, "configurable", js_bool(true))?;
+    Ok(JsValue::from_handle(desc))
+}
+
 fn ensure_dataset_handler(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<DatasetSharedRoot>(vm).copied() {
         return Ok(root.0);
@@ -131,6 +230,15 @@ fn ensure_dataset_handler(vm: &mut Vm) -> EcmaResult<Handle> {
     let handler = alloc_object(vm)?;
     define_method(vm, handler, "get", Box::new(dataset_get))?;
     define_method(vm, handler, "set", Box::new(dataset_set))?;
+    define_method(vm, handler, "has", Box::new(dataset_has))?;
+    define_method(vm, handler, "deleteProperty", Box::new(dataset_delete))?;
+    define_method(vm, handler, "ownKeys", Box::new(dataset_own_keys))?;
+    define_method(
+        vm,
+        handler,
+        "getOwnPropertyDescriptor",
+        Box::new(dataset_get_own_prop_desc),
+    )?;
     pin_internal_gc_root(vm, handler);
     set_vm_data(vm, DatasetSharedRoot(handler));
     Ok(handler)
