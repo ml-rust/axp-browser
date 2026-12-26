@@ -47,17 +47,16 @@ fn unwrap_proxy_target(vm: &Vm, mut val: JsValue) -> Option<Handle> {
 /// through any `WindowProxy`), so mark-sweep GC traces every pinned handle while scripts observe
 /// zero `__axp_*` properties.
 pub(crate) fn pin_internal_gc_root(vm: &mut Vm, handle: Handle) {
-    let owner = if let Some(existing) = vm.host_state::<VmInternalGcRootsOwner>() {
+    let owner = if let Some(existing) = vm.host_state::<VmInternalGcRootsOwner>()
+        && vm.heap.obj(existing.0).is_some()
+    {
         existing.0
     } else {
         let gt = vm
             .get_global("globalThis")
             .and_then(|v| unwrap_proxy_target(vm, v))
-            .or_else(|| {
-                let obj = vm.heap.alloc_object(vm.object_proto()).ok()?;
-                vm.set_global("globalThis", JsValue::from_handle(obj));
-                Some(obj)
-            });
+            .filter(|&h| vm.heap.obj(h).is_some())
+            .or_else(|| vm.object_proto().filter(|&h| vm.heap.obj(h).is_some()));
         let Some(gt) = gt else {
             return;
         };
