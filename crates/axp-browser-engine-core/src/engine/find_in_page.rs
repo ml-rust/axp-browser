@@ -7,7 +7,7 @@ use axp_browser_ipc::WireRect;
 use crate::css::{Display, MediaEnv, Visibility, compute_styles_with_state};
 use crate::dom::{NodeKind, SlabDom};
 use crate::error::CoreEngineError;
-use crate::layout::{LayoutTree, compute_layout_with_fonts};
+use crate::layout::LayoutTree;
 
 use super::renderer::CoreRenderer;
 
@@ -62,13 +62,8 @@ impl CoreRenderer {
         } else {
             Cow::Borrowed(&frame.styles)
         };
-        let layout = if frame.styles_dirty || frame.layout_dirty {
-            Cow::Owned(compute_layout_with_fonts(
-                &frame.dom,
-                &styles,
-                frame.viewport,
-                &frame.font_faces,
-            ))
+        let layout = if frame.styles_dirty || frame.layout_dirty || frame.layout_partial {
+            Cow::Owned(self.compute_frame_layout_with_resources(frame, &styles))
         } else {
             Cow::Borrowed(&frame.layout)
         };

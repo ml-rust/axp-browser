@@ -7,7 +7,7 @@ use axp_browser_ipc::{RendererToHost, WireInputEvent, WireInputOutcome};
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::NodeSlot;
 use crate::error::CoreEngineError;
-use crate::layout::{HitTestOutcome, compute_layout_with_fonts};
+use crate::layout::HitTestOutcome;
 
 use super::frame_state::{
     FetchCacheMap, FrameState, apply_script_to_frame, dispatch_dom_event_to_frame,
@@ -30,40 +30,58 @@ impl CoreRenderer {
         frame_id: u64,
         event: WireInputEvent,
     ) -> Result<RendererToHost, CoreEngineError> {
-        let frame = self
-            .frames
-            .get_mut(&frame_id)
-            .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
-        let key = (
-            super::frame_state::schemeful_site(&frame.url),
-            normalized_origin(&frame.url),
-        );
-        if let Some(routed) = super::iframe_input::try_route_iframe_input(
-            frame,
-            &event,
-            &self.fetch_cache,
-            &mut self.local_storage_by_origin,
-            &mut self.pending_fetch_meta,
+        if matches!(
+            event,
+            WireInputEvent::PointerMove { .. }
+                | WireInputEvent::PointerDown { .. }
+                | WireInputEvent::PointerUp { .. }
+                | WireInputEvent::Wheel { .. }
         ) {
-            return Ok(RendererToHost::InputOutcome(routed));
+            self.refresh_frame_layout_with_resources(frame_id)?;
         }
-        let local_storage = self.local_storage_by_origin.entry(key).or_default();
-        let outcome = match event {
-            WireInputEvent::PointerMove { x, y } => handle_pointer_move(frame, x, y),
-            WireInputEvent::PointerDown { x, y, button } => {
-                handle_pointer_down(frame, x, y, button)
+        let outcome = {
+            let frame = self
+                .frames
+                .get_mut(&frame_id)
+                .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+            let key = (
+                super::frame_state::schemeful_site(&frame.url),
+                normalized_origin(&frame.url),
+            );
+            if let Some(routed) = super::iframe_input::try_route_iframe_input(
+                frame,
+                &event,
+                &self.fetch_cache,
+                &mut self.local_storage_by_origin,
+                &mut self.pending_fetch_meta,
+            ) {
+                return Ok(RendererToHost::InputOutcome(routed));
             }
-            WireInputEvent::PointerUp { x, y, button } => {
-                handle_pointer_up(frame, x, y, button, &self.fetch_cache, local_storage)
-            }
-            WireInputEvent::Wheel { dx, dy } => handle_wheel(frame, dx, dy),
-            WireInputEvent::TextInput { text } => {
-                handle_text_input(frame, &text, &self.fetch_cache, local_storage)
-            }
-            WireInputEvent::KeyDown { key } => {
-                handle_key_down(frame, &key, &self.fetch_cache, local_storage)
+            let local_storage = self.local_storage_by_origin.entry(key).or_default();
+            match event {
+                WireInputEvent::PointerMove { x, y } => handle_pointer_move(frame, x, y),
+                WireInputEvent::PointerDown { x, y, button } => {
+                    handle_pointer_down(frame, x, y, button)
+                }
+                WireInputEvent::PointerUp { x, y, button } => {
+                    handle_pointer_up(frame, x, y, button, &self.fetch_cache, local_storage)
+                }
+                WireInputEvent::Wheel { dx, dy } => handle_wheel(frame, dx, dy),
+                WireInputEvent::TextInput { text } => {
+                    handle_text_input(frame, &text, &self.fetch_cache, local_storage)
+                }
+                WireInputEvent::KeyDown { key } => {
+                    handle_key_down(frame, &key, &self.fetch_cache, local_storage)
+                }
             }
         };
+        if self
+            .frames
+            .get(&frame_id)
+            .is_some_and(|f| f.styles_dirty || f.layout_dirty || f.layout_partial)
+        {
+            self.refresh_frame_layout_with_resources(frame_id)?;
+        }
         Ok(RendererToHost::InputOutcome(outcome))
     }
 }
@@ -108,10 +126,8 @@ fn restyle_for_interaction(frame: &mut FrameState) {
         &frame.cosmetic_selectors,
         &interaction,
     );
-    frame.layout =
-        compute_layout_with_fonts(&frame.dom, &frame.styles, frame.viewport, &frame.font_faces);
     frame.styles_dirty = false;
-    frame.layout_dirty = false;
+    frame.layout_dirty = true;
     bump_version(frame);
 }
 
@@ -319,8 +335,7 @@ fn handle_wheel(frame: &mut FrameState, dx: f32, dy: f32) -> WireInputOutcome {
     }
     frame.viewport.scroll_x = next_x;
     frame.viewport.scroll_y = next_y;
-    frame.layout =
-        compute_layout_with_fonts(&frame.dom, &frame.styles, frame.viewport, &frame.font_faces);
+    frame.layout_dirty = true;
     bump_version(frame);
     WireInputOutcome {
         applied: true,

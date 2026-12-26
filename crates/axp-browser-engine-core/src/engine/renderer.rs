@@ -365,6 +365,7 @@ impl CoreRenderer {
             layout: prep.built.layout,
             styles_dirty: false,
             layout_dirty: false,
+            layout_partial: false,
             viewport: prep.built.viewport,
             ime_events: Vec::new(),
             ime_seq: 0,

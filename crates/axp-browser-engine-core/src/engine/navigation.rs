@@ -164,6 +164,7 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.layout = commit.built.layout;
     frame.styles_dirty = false;
     frame.layout_dirty = false;
+    frame.layout_partial = false;
     frame.viewport = commit.built.viewport;
     frame.ime_events.clear();
     frame.ime_seq = 0;

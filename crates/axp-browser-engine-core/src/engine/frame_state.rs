@@ -45,6 +45,7 @@ pub(super) struct FrameState {
     pub(super) layout: LayoutTree,
     pub(super) styles_dirty: bool,
     pub(super) layout_dirty: bool,
+    pub(super) layout_partial: bool,
     pub(super) viewport: Viewport,
     pub(super) ime_events: Vec<ImeTraceEvent>,
     pub(super) ime_seq: u64,
@@ -151,6 +152,7 @@ impl FrameState {
             self.layout =
                 compute_layout_with_fonts(&self.dom, &self.styles, self.viewport, &self.font_faces);
             self.layout_dirty = false;
+            self.layout_partial = true;
         }
     }
 }
