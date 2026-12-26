@@ -5,6 +5,7 @@ use skrifa::{FontRef, MetadataProvider};
 
 use skrifa::raw::TableProvider;
 
+use crate::css::WhiteSpace;
 use crate::line_break::{WhiteSpaceMode, wrap_with_uax14};
 use crate::opentype_shaper::shape_run_opentype;
 use crate::shaping_metrics::{VariableAxisConfig, measure_shaped_width};
@@ -21,7 +22,12 @@ const WRAP_SUBPIXEL_EPSILON: f64 = 1.0;
 
 /// Measure the advance width of a single character in CSS pixels.
 #[must_use]
-pub(crate) fn char_advance(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> f32 {
+pub(crate) fn char_advance(
+    font: Option<&FontRef<'_>>,
+    ch: char,
+    font_px: f32,
+    axes: VariableAxisConfig,
+) -> f32 {
     if !font_px.is_finite() || font_px <= 0.0 {
         return 0.0;
     }
@@ -30,7 +36,8 @@ pub(crate) fn char_advance(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -
         return fallback;
     };
     let size = Size::new(font_px);
-    let location = LocationRef::default();
+    let loc = axes.skrifa_location(f);
+    let location = LocationRef::from(&loc);
     let glyph_id = f.charmap().map(ch).unwrap_or_default();
     let adv = f.glyph_metrics(size, location).advance_width(glyph_id);
     match adv {
@@ -39,9 +46,13 @@ pub(crate) fn char_advance(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -
     }
 }
 
-/// Return the scaled line height in CSS pixels for `font_px`.
+/// Return the scaled line height in CSS pixels for `font_px` and variable font `axes`.
 #[must_use]
-pub(crate) fn line_height_px(font: Option<&FontRef<'_>>, font_px: f32) -> f32 {
+pub(crate) fn line_height_px(
+    font: Option<&FontRef<'_>>,
+    font_px: f32,
+    axes: VariableAxisConfig,
+) -> f32 {
     if !font_px.is_finite() || font_px <= 0.0 {
         return 0.0;
     }
@@ -49,7 +60,8 @@ pub(crate) fn line_height_px(font: Option<&FontRef<'_>>, font_px: f32) -> f32 {
     let Some(f) = font else {
         return fallback;
     };
-    let m = f.metrics(Size::new(font_px), LocationRef::default());
+    let loc = axes.skrifa_location(f);
+    let m = f.metrics(Size::new(font_px), LocationRef::from(&loc));
     let computed = m.ascent - m.descent + m.leading;
     if computed.is_finite() && computed > 0.0 {
         computed
@@ -147,7 +159,7 @@ fn shaped_run_width(
     }
     run.text
         .chars()
-        .map(|ch| char_advance(font, ch, font_px))
+        .map(|ch| char_advance(font, ch, font_px, axes))
         .sum()
 }
 
@@ -168,10 +180,11 @@ pub fn wrap_text_lines<'a>(
         font_px,
         max_width,
         VariableAxisConfig::default(),
+        WhiteSpace::Normal,
     )
 }
 
-/// Wrap `text` into borrowed line slices using explicit variable font `axes`.
+/// Wrap `text` into borrowed line slices using explicit variable font `axes` and `white_space`.
 #[must_use]
 pub(crate) fn wrap_text_lines_with_axes<'a>(
     font: Option<&FontRef<'_>>,
@@ -179,8 +192,9 @@ pub(crate) fn wrap_text_lines_with_axes<'a>(
     font_px: f32,
     max_width: f64,
     axes: VariableAxisConfig,
+    white_space: WhiteSpace,
 ) -> Vec<&'a str> {
-    wrap_text_lines_with_widths(font, text, font_px, max_width, false, axes)
+    wrap_text_lines_with_widths(font, text, font_px, max_width, false, axes, white_space)
         .into_iter()
         .map(|(line, _)| line)
         .collect()
@@ -193,12 +207,26 @@ fn wrap_text_lines_with_widths<'a>(
     max_width: f64,
     measure_unbounded: bool,
     axes: VariableAxisConfig,
+    white_space: WhiteSpace,
 ) -> Vec<(&'a str, f32)> {
     if text.is_empty() {
         return Vec::new();
     }
-    let unbounded =
-        !max_width.is_finite() || max_width <= 0.0 || !font_px.is_finite() || font_px <= 0.0;
+    if white_space == WhiteSpace::NoWrap {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let w = if measure_unbounded {
+            measure_line_width(font, trimmed, font_px, axes)
+        } else {
+            0.0
+        };
+        return vec![(trimmed, w)];
+    }
+    let no_soft_wrap = white_space == WhiteSpace::Pre;
+    let unbounded = no_soft_wrap
+        || !max_width.is_finite()
+        || max_width <= 0.0
+        || !font_px.is_finite()
+        || font_px <= 0.0;
     let mut lines = Vec::new();
     for para in text.split('\n') {
         let trimmed_para = para.trim_end_matches('\r');
@@ -220,6 +248,37 @@ fn wrap_text_lines_with_widths<'a>(
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
+fn start_line_with_word<'a>(
+    font: Option<&FontRef<'_>>,
+    para: &'a str,
+    start: usize,
+    word_start: usize,
+    word_end: usize,
+    word_w: Option<f32>,
+    font_px: f32,
+    effective_max: f64,
+    axes: VariableAxisConfig,
+    out: &mut Vec<(&'a str, f32)>,
+) -> (usize, usize, f32) {
+    let w =
+        word_w.unwrap_or_else(|| measure_line_width(font, &para[start..word_end], font_px, axes));
+    if f64::from(w) <= effective_max {
+        (start, word_end, w)
+    } else {
+        split_long_word(
+            font,
+            para,
+            word_start,
+            word_end,
+            font_px,
+            effective_max,
+            axes,
+            out,
+        )
+    }
+}
+
 fn wrap_paragraph<'a>(
     font: Option<&FontRef<'_>>,
     para: &'a str,
@@ -239,6 +298,7 @@ fn wrap_paragraph<'a>(
         return;
     }
 
+    let single_space_w = measure_line_width(font, " ", font_px, axes);
     let mut line_start = 0usize;
     let mut line_end = 0usize;
     let mut line_w = 0.0f32;
@@ -260,61 +320,65 @@ fn wrap_paragraph<'a>(
 
         if line_end == line_start {
             let start = if line_start == 0 { 0 } else { word_start };
-            let w = measure_line_width(font, &trimmed_full[start..word_end], font_px, axes);
-            if f64::from(w) <= effective_max {
-                line_start = start;
-                line_end = word_end;
-                line_w = w;
-            } else {
-                let (s, e, tail_w) = split_long_word(
-                    font,
-                    trimmed_full,
-                    word_start,
-                    word_end,
-                    font_px,
-                    effective_max,
-                    axes,
-                    out,
-                );
-                line_start = s;
-                line_end = e;
-                line_w = tail_w;
-            }
-            continue;
-        }
-
-        let cand_w = measure_line_width(font, &trimmed_full[line_start..word_end], font_px, axes);
-        if f64::from(cand_w) <= effective_max {
-            line_end = word_end;
-            line_w = cand_w;
-            continue;
-        }
-
-        out.push((&trimmed_full[line_start..line_end], line_w));
-        let word_w = measure_line_width(font, &trimmed_full[word_start..word_end], font_px, axes);
-        if f64::from(word_w) <= effective_max {
-            line_start = word_start;
-            line_end = word_end;
-            line_w = word_w;
-        } else {
-            let (s, e, tail_w) = split_long_word(
+            (line_start, line_end, line_w) = start_line_with_word(
                 font,
                 trimmed_full,
+                start,
                 word_start,
                 word_end,
+                None,
                 font_px,
                 effective_max,
                 axes,
                 out,
             );
-            line_start = s;
-            line_end = e;
-            line_w = tail_w;
+            continue;
         }
+
+        let gap = &trimmed_full[line_end..word_start];
+        let gap_w = if gap == " " {
+            single_space_w
+        } else {
+            measure_line_width(font, gap, font_px, axes)
+        };
+        let word_w = measure_line_width(font, &trimmed_full[word_start..word_end], font_px, axes);
+        let est_w = line_w + gap_w + word_w;
+        if f64::from(est_w) <= effective_max {
+            line_end = word_end;
+            line_w = est_w;
+            continue;
+        }
+
+        // Verify exact shaped width once at a potential break in case kerning/ligatures fit.
+        let exact_cand_w =
+            measure_line_width(font, &trimmed_full[line_start..word_end], font_px, axes);
+        if f64::from(exact_cand_w) <= effective_max {
+            line_end = word_end;
+            line_w = exact_cand_w;
+            continue;
+        }
+
+        let exact_line_w =
+            measure_line_width(font, &trimmed_full[line_start..line_end], font_px, axes);
+        out.push((&trimmed_full[line_start..line_end], exact_line_w));
+        (line_start, line_end, line_w) = start_line_with_word(
+            font,
+            trimmed_full,
+            word_start,
+            word_start,
+            word_end,
+            Some(word_w),
+            font_px,
+            effective_max,
+            axes,
+            out,
+        );
     }
 
     if line_end > line_start {
-        out.push((&trimmed_full[line_start..line_end], line_w));
+        let exact_line_w =
+            measure_line_width(font, &trimmed_full[line_start..line_end], font_px, axes);
+        out.push((&trimmed_full[line_start..line_end], exact_line_w));
     }
 }
 
@@ -329,24 +393,45 @@ fn split_long_word<'a>(
     axes: VariableAxisConfig,
     out: &mut Vec<(&'a str, f32)>,
 ) -> (usize, usize, f32) {
-    let mut seg_start = word_start;
-    let mut prev_end = word_start;
-    let mut prev_w = 0.0f32;
+    let mut bounds: Vec<usize> = Vec::with_capacity(word_end.saturating_sub(word_start) + 1);
+    bounds.push(word_start);
     for (rel_idx, ch) in para[word_start..word_end].char_indices() {
-        let abs_idx = word_start + rel_idx;
-        let next_end = abs_idx + ch.len_utf8();
-        let w = measure_line_width(font, &para[seg_start..next_end], font_px, axes);
-        if f64::from(w) > effective_max && prev_end > seg_start {
-            out.push((&para[seg_start..prev_end], prev_w));
-            seg_start = abs_idx;
-            prev_end = next_end;
-            prev_w = measure_line_width(font, &para[seg_start..next_end], font_px, axes);
-        } else {
-            prev_end = next_end;
-            prev_w = w;
-        }
+        bounds.push(word_start + rel_idx + ch.len_utf8());
     }
-    (seg_start, prev_end, prev_w)
+    let char_count = bounds.len().saturating_sub(1);
+    if char_count == 0 {
+        return (word_start, word_start, 0.0);
+    }
+
+    let mut lo_idx = 0usize;
+    while lo_idx < char_count {
+        let seg_start = bounds[lo_idx];
+        let rem_w = measure_line_width(font, &para[seg_start..word_end], font_px, axes);
+        if f64::from(rem_w) <= effective_max || lo_idx + 1 >= char_count {
+            return (seg_start, word_end, rem_w);
+        }
+
+        let mut low = lo_idx + 1;
+        let mut high = char_count;
+        let mut best_idx = low;
+        let mut best_w = measure_line_width(font, &para[seg_start..bounds[low]], font_px, axes);
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            let w = measure_line_width(font, &para[seg_start..bounds[mid]], font_px, axes);
+            if f64::from(w) <= effective_max {
+                best_idx = mid;
+                best_w = w;
+                low = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                high = mid - 1;
+            }
+        }
+        out.push((&para[seg_start..bounds[best_idx]], best_w));
+        lo_idx = best_idx;
+    }
+    (word_end, word_end, 0.0)
 }
 
 /// Render a wrapped line by stripping soft hyphens (`\u{00AD}`) and appending `'-'`
@@ -391,24 +476,43 @@ pub(crate) fn measure_min_content_width(
     text: &str,
     font_px: f32,
 ) -> f32 {
-    measure_min_content_width_with_axes(font, text, font_px, VariableAxisConfig::default())
+    measure_min_content_width_with_axes(
+        font,
+        text,
+        font_px,
+        VariableAxisConfig::default(),
+        WhiteSpace::Normal,
+    )
 }
 
-/// Compute `min-content` width using explicit variable font `axes`.
+/// Compute `min-content` width using explicit variable font `axes` and `white_space`.
 #[must_use]
 pub(crate) fn measure_min_content_width_with_axes(
     font: Option<&FontRef<'_>>,
     text: &str,
     font_px: f32,
     axes: VariableAxisConfig,
+    white_space: WhiteSpace,
 ) -> f32 {
     if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
         return 0.0;
     }
-    let raw = text
-        .split_whitespace()
-        .map(|word| measure_line_width(font, word, font_px, axes))
-        .fold(0.0f32, f32::max);
+    let raw = match white_space {
+        WhiteSpace::NoWrap => {
+            measure_line_width(font, text.trim_end_matches(['\r', '\n']), font_px, axes)
+        }
+        WhiteSpace::Pre => text
+            .split('\n')
+            .map(|line| measure_line_width(font, line.trim_end_matches('\r'), font_px, axes))
+            .fold(0.0f32, f32::max),
+        WhiteSpace::Normal
+        | WhiteSpace::PreWrap
+        | WhiteSpace::PreLine
+        | WhiteSpace::BreakSpaces => text
+            .split_whitespace()
+            .map(|word| measure_line_width(font, word, font_px, axes))
+            .fold(0.0f32, f32::max),
+    };
     if raw > 0.0 { (raw + 0.5).ceil() } else { 0.0 }
 }
 
@@ -426,10 +530,11 @@ pub fn measure_text_block(
         font_px,
         max_width,
         VariableAxisConfig::default(),
+        WhiteSpace::Normal,
     )
 }
 
-/// Measure `(width, height)` in CSS pixels for a text block using explicit variable font `axes`.
+/// Measure `(width, height)` in CSS pixels for a text block using explicit `axes` and `white_space`.
 #[must_use]
 pub(crate) fn measure_text_block_with_axes(
     font: Option<&FontRef<'_>>,
@@ -437,16 +542,17 @@ pub(crate) fn measure_text_block_with_axes(
     font_px: f32,
     max_width: Option<f32>,
     axes: VariableAxisConfig,
+    white_space: WhiteSpace,
 ) -> (f32, f32) {
     if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
         return (0.0, 0.0);
     }
-    let lh = line_height_px(font, font_px);
+    let lh = line_height_px(font, font_px, axes);
     let max_w = match max_width {
         Some(w) if w.is_finite() && w > 0.0 => f64::from(w),
         _ => f64::INFINITY,
     };
-    let lines = wrap_text_lines_with_widths(font, text, font_px, max_w, true, axes);
+    let lines = wrap_text_lines_with_widths(font, text, font_px, max_w, true, axes, white_space);
     if lines.is_empty() {
         return (0.0, lh);
     }
@@ -483,5 +589,34 @@ mod tests {
                 "min_content ({min_w}) must preserve full word width ({measured_w})"
             );
         }
+    }
+
+    #[test]
+    fn white_space_nowrap_and_pre_suppress_soft_wrapping() {
+        let font = FontRef::new(resolve_bundled_orlo_font(None, 400, false)).ok();
+        let axes = VariableAxisConfig::default();
+        let text = "one two three four five";
+        let normal_lines =
+            wrap_text_lines_with_axes(font.as_ref(), text, 16.0, 60.0, axes, WhiteSpace::Normal);
+        assert!(normal_lines.len() > 1, "normal mode should wrap");
+
+        let nowrap_lines =
+            wrap_text_lines_with_axes(font.as_ref(), text, 16.0, 60.0, axes, WhiteSpace::NoWrap);
+        assert_eq!(nowrap_lines, vec![text]);
+
+        let pre_text = "first line here\nsecond line here";
+        let pre_lines =
+            wrap_text_lines_with_axes(font.as_ref(), pre_text, 16.0, 40.0, axes, WhiteSpace::Pre);
+        assert_eq!(pre_lines, vec!["first line here", "second line here"]);
+    }
+
+    #[test]
+    fn split_long_word_binary_search_splits_cleanly() {
+        let font = FontRef::new(resolve_bundled_orlo_font(None, 400, false)).ok();
+        let word = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let lines = wrap_text_lines(font.as_ref(), word, 16.0, 64.0);
+        assert!(lines.len() >= 3);
+        let joined: String = lines.concat();
+        assert_eq!(joined, word);
     }
 }

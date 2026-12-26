@@ -1,5 +1,6 @@
 //! Bridge translating `SlabDom` and `StyleMap` into a `taffy` Block/Flex/Grid layout tree.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use skrifa::FontRef;
@@ -54,6 +55,32 @@ struct Bridge<'a> {
     taffy: TaffyTree<u32>,
     boxes: Vec<LayoutBox>,
     next_paint_order: u32,
+}
+
+pub(super) struct FontRefCache<'f> {
+    entries: Vec<(usize, usize, Option<FontRef<'f>>)>,
+}
+
+impl<'f> FontRefCache<'f> {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub(super) fn get_or_parse(&mut self, bytes: &'f [u8]) -> Option<FontRef<'f>> {
+        let key = (bytes.as_ptr() as usize, bytes.len());
+        if let Some((_, _, cached)) = self
+            .entries
+            .iter()
+            .find(|(ptr, len, _)| *ptr == key.0 && *len == key.1)
+        {
+            return cached.clone();
+        }
+        let parsed = FontRef::new(bytes).ok();
+        self.entries.push((key.0, key.1, parsed.clone()));
+        parsed
+    }
 }
 
 pub(super) fn cached_bundled_font(style: &ComputedStyle) -> Option<&'static FontRef<'static>> {
@@ -173,11 +200,12 @@ pub fn compute_layout_with_resources<'f>(
         width: AvailableSpace::Definite(vp_w),
         height: AvailableSpace::Definite(vp_h),
     };
+    let font_cache = RefCell::new(FontRefCache::new());
     let layout_res = bridge.taffy.compute_layout_with_measure(
         root_id,
         available,
         |inputs, _node_id, node_ctx, _style| {
-            measure_text_node(dom, styles, resolve_font, inputs, node_ctx)
+            measure_text_node(dom, styles, resolve_font, &font_cache, inputs, node_ctx)
         },
     );
     if layout_res.is_err() {
@@ -211,6 +239,7 @@ fn measure_text_node<'f>(
     dom: &SlabDom,
     styles: &StyleMap,
     resolve_font: Option<LayoutFontResolver<'_, 'f>>,
+    font_cache: &RefCell<FontRefCache<'f>>,
     inputs: taffy::LayoutInput,
     node_ctx: Option<&mut u32>,
 ) -> taffy::LayoutOutput {
@@ -233,21 +262,33 @@ fn measure_text_node<'f>(
     let default_style = ComputedStyle::default();
     let node_style = styles.get(&slot_idx).unwrap_or(&default_style);
     let font_px = finite_or(node_style.font_size, 16.0).max(6.0);
-    let axes = VariableAxisConfig::from_css(node_style.font_weight, 100.0)
+    let axes = VariableAxisConfig::from_css(node_style.font_weight, node_style.font_stretch)
         .with_italic(node_style.font_italic)
         .with_optical_size(font_px);
     let custom_font = resolve_font
         .and_then(|resolver| resolver(node_style, text))
-        .and_then(|bytes| FontRef::new(bytes).ok());
+        .and_then(|bytes| font_cache.borrow_mut().get_or_parse(bytes));
     let font_ref = custom_font
         .as_ref()
         .or_else(|| cached_bundled_font(node_style));
     let (measured_w, measured_h) = if inputs.known_dimensions.width.is_none()
         && matches!(inputs.available_space.width, AvailableSpace::MinContent)
     {
-        let min_w = measure_min_content_width_with_axes(font_ref, text, font_px, axes);
-        let (_, h) =
-            measure_text_block_with_axes(font_ref, text, font_px, Some(min_w.max(1.0)), axes);
+        let min_w = measure_min_content_width_with_axes(
+            font_ref,
+            text,
+            font_px,
+            axes,
+            node_style.white_space,
+        );
+        let (_, h) = measure_text_block_with_axes(
+            font_ref,
+            text,
+            font_px,
+            Some(min_w.max(1.0)),
+            axes,
+            node_style.white_space,
+        );
         (min_w, h)
     } else {
         let max_w = inputs
@@ -257,7 +298,7 @@ fn measure_text_node<'f>(
                 AvailableSpace::Definite(w) => Some(w),
                 AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
             });
-        measure_text_block_with_axes(font_ref, text, font_px, max_w, axes)
+        measure_text_block_with_axes(font_ref, text, font_px, max_w, axes, node_style.white_space)
     };
     taffy::LayoutOutput::from_outer_size(Size {
         width: inputs.known_dimensions.width.unwrap_or(measured_w),

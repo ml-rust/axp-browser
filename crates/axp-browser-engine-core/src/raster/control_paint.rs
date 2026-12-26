@@ -4,13 +4,14 @@ use skrifa::FontRef;
 use vello_cpu::RenderContext;
 use vello_cpu::kurbo::Rect as KRect;
 
-use crate::css::{Color, StyleMap};
+use crate::css::{Color, StyleMap, WhiteSpace};
 use crate::dom::{NodeSlot, SlabDom};
 use crate::layout::{LayoutBox, line_height_px};
+use crate::shaping_metrics::VariableAxisConfig;
 
 use super::backend::{MAX_CAPTURE_DIM, draw_raw_rgba_frame};
 use super::scaled::{FontResolver, SceneResources};
-use super::text_paint::paint_text_with_font;
+use super::text_paint::{TextPaintStyle, paint_text_with_font};
 
 const PLACEHOLDER_TEXT_COLOR: Color = Color {
     r: 0x75,
@@ -53,38 +54,22 @@ pub(super) fn paint_text_box(
     resources: &SceneResources<'_, '_, '_>,
 ) {
     let text_style = resources.styles.and_then(|s| s.get(&b.slot_index));
-    let explicit_dir = text_style.and_then(|st| st.direction);
-    let weight = text_style.map_or(400, |st| st.font_weight);
-    let italic = text_style.is_some_and(|st| st.font_italic);
+    let paint_style = TextPaintStyle {
+        explicit_dir: text_style.and_then(|st| st.direction),
+        weight: text_style.map_or(400, |st| st.font_weight),
+        italic: text_style.is_some_and(|st| st.font_italic),
+        stretch: text_style.map_or(100.0, |st| st.font_stretch),
+        white_space: text_style.map_or(WhiteSpace::Normal, |st| st.white_space),
+    };
     if let Some(ref elem_font) = resolve_element_font(
         b.slot_index,
         Some(text),
         resources.styles,
         resources.resolve_font,
     ) {
-        paint_text_with_font(
-            ctx,
-            elem_font,
-            text,
-            b,
-            rect,
-            scale_min,
-            explicit_dir,
-            weight,
-            italic,
-        );
+        paint_text_with_font(ctx, elem_font, text, b, rect, scale_min, paint_style);
     } else if let Some(default_font) = resources.font {
-        paint_text_with_font(
-            ctx,
-            default_font,
-            text,
-            b,
-            rect,
-            scale_min,
-            explicit_dir,
-            weight,
-            italic,
-        );
+        paint_text_with_font(ctx, default_font, text, b, rect, scale_min, paint_style);
     }
 }
 
@@ -117,7 +102,14 @@ pub(super) fn paint_form_control_text(
     }
     if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("input")) {
         let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
-        let lh = f64::from(line_height_px(resources.font, font_px));
+        let text_style = resources.styles.and_then(|s| s.get(&b.slot_index));
+        let axes = VariableAxisConfig::from_css(
+            text_style.map_or(400, |st| st.font_weight),
+            text_style.map_or(100.0, |st| st.font_stretch),
+        )
+        .with_italic(text_style.is_some_and(|st| st.font_italic))
+        .with_optical_size(font_px);
+        let lh = f64::from(line_height_px(resources.font, font_px, axes));
         if text_rect.height() > lh {
             let offset = 0.5 * (text_rect.height() - lh);
             text_rect.y0 += offset;

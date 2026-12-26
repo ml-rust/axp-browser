@@ -625,6 +625,8 @@ pub struct ComputedStyle {
     pub font_weight: u16,
     /// Inherited italic/oblique font style flag (default `false`).
     pub font_italic: bool,
+    /// Inherited CSS font stretch percentage (`50.0..=200.0`, default `100.0`).
+    pub font_stretch: f32,
     /// Inherited `white-space` mode (default `normal`).
     pub white_space: WhiteSpace,
     /// Inherited explicit text direction from CSS `direction` or HTML `dir` (`None` = auto).
@@ -729,6 +731,7 @@ impl Default for ComputedStyle {
             font_family: None,
             font_weight: 400,
             font_italic: false,
+            font_stretch: 100.0,
             white_space: WhiteSpace::Normal,
             direction: None,
             float: Float::None,

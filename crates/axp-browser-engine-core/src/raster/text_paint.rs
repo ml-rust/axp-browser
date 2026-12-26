@@ -5,6 +5,7 @@ use skrifa::{FontRef, MetadataProvider};
 use vello_cpu::RenderContext;
 use vello_cpu::kurbo::{BezPath, Rect as KRect};
 
+use crate::css::WhiteSpace;
 use crate::layout::{LayoutBox, line_height_px, wrap_text_lines_with_axes};
 use crate::opentype_shaper::shape_run_opentype;
 use crate::shaping_metrics::VariableAxisConfig;
@@ -18,6 +19,15 @@ use super::glyphs::{
     append_positioned_glyphs_to_path, append_text_run_advancing_with_fallback, scaled_ascent,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TextPaintStyle {
+    pub(super) explicit_dir: Option<TextDirection>,
+    pub(super) weight: u16,
+    pub(super) italic: bool,
+    pub(super) stretch: f32,
+    pub(super) white_space: WhiteSpace,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_text_with_font(
     ctx: &mut RenderContext,
@@ -26,22 +36,29 @@ pub(super) fn paint_text_with_font(
     b: &LayoutBox,
     rect: KRect,
     scale_min: f32,
-    explicit_dir: Option<TextDirection>,
-    weight: u16,
-    italic: bool,
+    style: TextPaintStyle,
 ) {
     let fg = b.color.unwrap_or(DEFAULT_TEXT_COLOR);
     let Some(paint) = color_with_opacity(fg, b.opacity) else {
         return;
     };
     let font_px = (b.font_size.max(6.0) * scale_min).min(256.0);
-    let ascent = scaled_ascent(font, font_px).min(rect.height());
-    let line_h = f64::from(line_height_px(Some(font), font_px)).max(1.0);
-    let base_dir = explicit_dir.unwrap_or_else(|| detect_base_direction(text));
-    let axes = VariableAxisConfig::from_css(weight, 100.0)
-        .with_italic(italic)
+    let axes = VariableAxisConfig::from_css(style.weight, style.stretch)
+        .with_italic(style.italic)
         .with_optical_size(font_px);
-    let lines = wrap_text_lines_with_axes(Some(font), text, font_px, rect.width(), axes);
+    let ascent = scaled_ascent(font, font_px).min(rect.height());
+    let line_h = f64::from(line_height_px(Some(font), font_px, axes)).max(1.0);
+    let base_dir = style
+        .explicit_dir
+        .unwrap_or_else(|| detect_base_direction(text));
+    let lines = wrap_text_lines_with_axes(
+        Some(font),
+        text,
+        font_px,
+        rect.width(),
+        axes,
+        style.white_space,
+    );
     let paint_max_x = rect.x1 + 1.0;
     let mut path = BezPath::new();
     let mut emitted = false;
@@ -68,8 +85,9 @@ pub(super) fn paint_text_with_font(
                 pen_x,
                 baseline_y,
                 paint_max_x,
-                weight,
-                italic,
+                style.weight,
+                style.italic,
+                axes,
                 &mut path,
             );
             emitted |= run_emitted;
@@ -123,11 +141,9 @@ fn paint_shaped_run(
     max_x: f64,
     weight: u16,
     italic: bool,
+    axes: VariableAxisConfig,
     path: &mut BezPath,
 ) -> (bool, f64) {
-    let axes = VariableAxisConfig::from_css(weight, 100.0)
-        .with_italic(italic)
-        .with_optical_size(font_px);
     if (font.gsub().is_ok() || font.gpos().is_ok()) && !run.text.is_empty() {
         let charmap = font.charmap();
         let all_mapped = run

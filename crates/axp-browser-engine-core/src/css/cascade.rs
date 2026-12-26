@@ -18,7 +18,9 @@ use super::style_map::{StyleInterner, StyleMap};
 use super::types::{
     ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
 };
-use super::ua_defaults::{parse_font_style, parse_font_weight, ua_default_style};
+use super::ua_defaults::{
+    parse_font_stretch, parse_font_style, parse_font_weight, ua_default_style,
+};
 
 pub(super) struct CascadeContext<'a> {
     pub(super) rules: &'a [StyleRule],
@@ -288,6 +290,7 @@ pub(super) fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
         font_family: parent_style.font_family.clone(),
         font_weight: parent_style.font_weight,
         font_italic: parent_style.font_italic,
+        font_stretch: parent_style.font_stretch,
         white_space: parent_style.white_space,
         direction: parent_style.direction,
         text_transform: parent_style.text_transform,
@@ -652,6 +655,11 @@ fn apply_cascaded_declaration_normalized(
                 style.font_italic = italic;
             }
         }
+        "font-stretch" => {
+            if let Some(stretch) = parse_font_stretch(normalized_value) {
+                style.font_stretch = stretch;
+            }
+        }
         "direction" => {
             if let Some(dir) = parse_css_direction(normalized_value) {
                 style.direction = Some(dir);
@@ -682,6 +690,11 @@ fn apply_cascaded_declaration(
         "font-style" => {
             if let Some(italic) = parse_font_style(value) {
                 style.font_italic = italic;
+            }
+        }
+        "font-stretch" => {
+            if let Some(stretch) = parse_font_stretch(value) {
+                style.font_stretch = stretch;
             }
         }
         "direction" => {

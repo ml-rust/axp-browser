@@ -324,13 +324,10 @@ impl FontFaceRegistry {
         italic: bool,
         text: &str,
     ) -> Option<&[u8]> {
-        let mut sample_chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-        if sample_chars.is_empty() {
-            sample_chars.extend(text.chars());
-        }
-        if sample_chars.is_empty() {
+        if text.is_empty() {
             return self.resolve_style_bytes(family, weight, italic);
         }
+        let has_non_ws = text.chars().any(|c| !c.is_whitespace());
         let mut best_key: Option<(usize, u8, u16)> = None;
         let mut best_bytes: Option<&[u8]> = None;
         for face in &self.faces {
@@ -342,20 +339,34 @@ impl FontFaceRegistry {
             let Some(bytes) = face.bytes.as_deref() else {
                 continue;
             };
-            let covered = sample_chars
-                .iter()
-                .filter(|&&ch| face.covers_char(ch))
-                .count();
-            if covered == 0 {
-                continue;
-            }
-            let missing = sample_chars.len().saturating_sub(covered);
+            let missing = if face.unicode_ranges.is_empty() {
+                0
+            } else {
+                let (mut covered, mut missed) = (0usize, 0usize);
+                for ch in text.chars() {
+                    if has_non_ws && ch.is_whitespace() {
+                        continue;
+                    }
+                    if face.covers_char(ch) {
+                        covered += 1;
+                    } else {
+                        missed += 1;
+                    }
+                }
+                if covered == 0 {
+                    continue;
+                }
+                missed
+            };
             let style_rank = u8::from(face.italic != italic);
             let weight_dist = face.weight_distance(weight);
             let key = (missing, style_rank, weight_dist);
             if best_key.is_none_or(|prev| key < prev) {
                 best_key = Some(key);
                 best_bytes = Some(bytes);
+                if key == (0, 0, 0) {
+                    break;
+                }
             }
         }
         best_bytes

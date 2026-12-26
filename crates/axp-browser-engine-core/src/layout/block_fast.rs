@@ -1,7 +1,5 @@
 //! Zero-`taffy::Style` fast-path layout for pure Block/Inline/Table documents.
 
-use skrifa::FontRef;
-
 use crate::css::{ComputedStyle, Display, Length, Position, StyleMap, Visibility};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::images::DecodedImageCache;
@@ -9,7 +7,7 @@ use crate::shaping_metrics::VariableAxisConfig;
 
 use super::intrinsic::intrinsic_media_size;
 use super::taffy_bridge::{
-    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx,
+    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx, FontRefCache,
     LayoutFontResolver, MAX_LAYOUT_DEPTH, build_child_ctx, cached_bundled_font, finite_or,
     is_form_control, is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
     resolve_viewport_origin, should_skip_slot,
@@ -34,6 +32,7 @@ struct FastLayouter<'a, 'f> {
     images: Option<&'a DecodedImageCache>,
     base_url: Option<&'a str>,
     resolve_font: Option<LayoutFontResolver<'a, 'f>>,
+    font_cache: FontRefCache<'f>,
     default_style: &'a ComputedStyle,
     viewport: Viewport,
     visiting: Vec<bool>,
@@ -58,6 +57,7 @@ pub(super) fn compute_block_fast_layout<'f>(
         images,
         base_url,
         resolve_font,
+        font_cache: FontRefCache::new(),
         default_style: &default_style,
         viewport: safe_viewport,
         visiting: vec![false; dom.len().saturating_add(1)],
@@ -170,15 +170,7 @@ impl<'a> FastLayouter<'a, '_> {
                 self.base_url,
             )
         });
-        let explicit_h = resolve_fast_height(
-            slot,
-            style,
-            ctx.container_h,
-            width,
-            self.images,
-            self.base_url,
-            self.resolve_font,
-        );
+        let explicit_h = self.resolve_fast_height(slot, style, ctx.container_h, width);
         let min_h = if is_open_dialog && style.position == Position::Static {
             self.viewport.height
         } else {
@@ -426,47 +418,58 @@ fn resolve_fast_width(
     }
 }
 
-fn resolve_fast_height<'f>(
-    slot: &NodeSlot,
-    style: &ComputedStyle,
-    container_h: f32,
-    avail_w: f32,
-    images: Option<&DecodedImageCache>,
-    base_url: Option<&str>,
-    resolve_font: Option<LayoutFontResolver<'_, 'f>>,
-) -> Option<f32> {
-    match style.height {
-        Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
-        Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
-        Length::Calc { px, pct } => Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0)),
-        Length::Auto => match &slot.kind {
-            NodeKind::Text(t) if !t.trim().is_empty() => {
-                let font_px = finite_or(style.font_size, 16.0).max(6.0);
-                let max_w = (avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
-                let axes = VariableAxisConfig::from_css(style.font_weight, 100.0)
-                    .with_italic(style.font_italic)
-                    .with_optical_size(font_px);
-                let custom_font = resolve_font
-                    .and_then(|resolver| resolver(style, t))
-                    .and_then(|bytes| FontRef::new(bytes).ok());
-                let font_ref = custom_font.as_ref().or_else(|| cached_bundled_font(style));
-                let (_, measured_h) =
-                    measure_text_block_with_axes(font_ref, t, font_px, max_w, axes);
-                Some(finite_or(measured_h, 0.0).max(0.0))
+impl FastLayouter<'_, '_> {
+    fn resolve_fast_height(
+        &mut self,
+        slot: &NodeSlot,
+        style: &ComputedStyle,
+        container_h: f32,
+        avail_w: f32,
+    ) -> Option<f32> {
+        match style.height {
+            Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
+            Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
+            Length::Calc { px, pct } => {
+                Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0))
             }
-            NodeKind::Element { .. } if intrinsic_media_size(slot, images, base_url).is_some() => {
-                intrinsic_media_size(slot, images, base_url).map(|(_, h)| h)
-            }
-            NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
-            _ if slot.children.is_empty()
-                && slot.shadow_root.is_none()
-                && (style.border_width > 0.0
-                    || style.background.is_some()
-                    || style.background_gradient.is_some()) =>
-            {
-                Some(DEFAULT_TEXT_HEIGHT)
-            }
-            _ => None,
-        },
+            Length::Auto => match &slot.kind {
+                NodeKind::Text(t) if !t.trim().is_empty() => {
+                    let font_px = finite_or(style.font_size, 16.0).max(6.0);
+                    let max_w = (avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
+                    let axes = VariableAxisConfig::from_css(style.font_weight, style.font_stretch)
+                        .with_italic(style.font_italic)
+                        .with_optical_size(font_px);
+                    let custom_font = self
+                        .resolve_font
+                        .and_then(|resolver| resolver(style, t))
+                        .and_then(|bytes| self.font_cache.get_or_parse(bytes));
+                    let font_ref = custom_font.as_ref().or_else(|| cached_bundled_font(style));
+                    let (_, measured_h) = measure_text_block_with_axes(
+                        font_ref,
+                        t,
+                        font_px,
+                        max_w,
+                        axes,
+                        style.white_space,
+                    );
+                    Some(finite_or(measured_h, 0.0).max(0.0))
+                }
+                NodeKind::Element { .. }
+                    if intrinsic_media_size(slot, self.images, self.base_url).is_some() =>
+                {
+                    intrinsic_media_size(slot, self.images, self.base_url).map(|(_, h)| h)
+                }
+                NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
+                _ if slot.children.is_empty()
+                    && slot.shadow_root.is_none()
+                    && (style.border_width > 0.0
+                        || style.background.is_some()
+                        || style.background_gradient.is_some()) =>
+                {
+                    Some(DEFAULT_TEXT_HEIGHT)
+                }
+                _ => None,
+            },
+        }
     }
 }

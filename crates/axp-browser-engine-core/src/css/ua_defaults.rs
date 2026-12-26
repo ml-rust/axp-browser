@@ -33,6 +33,24 @@ pub(super) fn parse_font_style(raw_val: &str) -> Option<bool> {
     None
 }
 
+pub(super) fn parse_font_stretch(raw_val: &str) -> Option<f32> {
+    let tok = raw_val.trim();
+    let lower = tok.to_ascii_lowercase();
+    let pct = match lower.as_str() {
+        "ultra-condensed" => 50.0,
+        "extra-condensed" => 62.5,
+        "condensed" => 75.0,
+        "semi-condensed" => 87.5,
+        "normal" => 100.0,
+        "semi-expanded" => 112.5,
+        "expanded" => 125.0,
+        "extra-expanded" => 150.0,
+        "ultra-expanded" => 200.0,
+        other => other.strip_suffix('%')?.trim().parse::<f32>().ok()?,
+    };
+    pct.is_finite().then_some(pct.clamp(50.0, 200.0))
+}
+
 pub(super) fn parse_html_dir_attr(slot: &NodeSlot) -> Option<Option<TextDirection>> {
     let dir = slot.attr("dir")?.trim();
     if dir.eq_ignore_ascii_case("rtl") {
@@ -88,6 +106,7 @@ pub(super) fn ua_default_style(
             font_family: parent_style.font_family.clone(),
             font_weight,
             font_italic,
+            font_stretch: parent_style.font_stretch,
             direction,
             ..ComputedStyle::default()
         },
