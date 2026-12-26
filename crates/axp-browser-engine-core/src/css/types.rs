@@ -581,6 +581,8 @@ pub struct ComputedStyle {
     pub pointer_events_none: bool,
     /// Whether `overflow` clips descendants to the box bounds.
     pub overflow_hidden: bool,
+    /// Whether `text-overflow: ellipsis` truncates overflowing single-line text.
+    pub text_overflow_ellipsis: bool,
     /// Preferred box width.
     pub width: Length,
     /// Preferred box height.
@@ -709,6 +711,7 @@ impl Default for ComputedStyle {
             z_index: None,
             pointer_events_none: false,
             overflow_hidden: false,
+            text_overflow_ellipsis: false,
             width: Length::Auto,
             height: Length::Auto,
             min_width: Length::Auto,

@@ -51,6 +51,39 @@ pub(super) fn parse_font_stretch(raw_val: &str) -> Option<f32> {
     pct.is_finite().then_some(pct.clamp(50.0, 200.0))
 }
 
+pub(super) fn parse_font_size(raw_val: &str, parent_font_size: f32) -> Option<f32> {
+    let base = if parent_font_size.is_finite() && parent_font_size > 0.0 {
+        parent_font_size
+    } else {
+        16.0
+    };
+    let lower = raw_val.trim().to_ascii_lowercase();
+    let px = match lower.as_str() {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 13.0,
+        "medium" => 16.0,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "smaller" => base / 1.2,
+        "larger" => base * 1.2,
+        _ if lower.ends_with("rem") => {
+            lower.strip_suffix("rem")?.trim().parse::<f32>().ok()? * 16.0
+        }
+        _ if lower.ends_with("em") => lower.strip_suffix("em")?.trim().parse::<f32>().ok()? * base,
+        _ if lower.ends_with('%') => {
+            lower.strip_suffix('%')?.trim().parse::<f32>().ok()? * (base / 100.0)
+        }
+        _ if lower.ends_with("pt") => {
+            lower.strip_suffix("pt")?.trim().parse::<f32>().ok()? * (96.0 / 72.0)
+        }
+        _ if lower.ends_with("px") => lower.strip_suffix("px")?.trim().parse::<f32>().ok()?,
+        _ => lower.parse::<f32>().ok()?,
+    };
+    (px.is_finite() && px > 0.0).then_some(px)
+}
+
 pub(super) fn parse_html_dir_attr(slot: &NodeSlot) -> Option<Option<TextDirection>> {
     let dir = slot.attr("dir")?.trim();
     if dir.eq_ignore_ascii_case("rtl") {

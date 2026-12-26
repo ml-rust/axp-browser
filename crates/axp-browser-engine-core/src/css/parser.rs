@@ -379,6 +379,9 @@ pub(super) fn apply_declaration_normalized(
         "overflow" | "overflow-x" | "overflow-y" => {
             style.overflow_hidden = v.contains("hidden") || v.contains("clip");
         }
+        "text-overflow" => {
+            style.text_overflow_ellipsis = v == "ellipsis";
+        }
         "width" => style.width = clamp_non_negative_length(parse_length(v)),
         "height" => style.height = clamp_non_negative_length(parse_length(v)),
         "top" => style.top = parse_length(v),

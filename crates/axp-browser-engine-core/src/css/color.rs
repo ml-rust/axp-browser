@@ -1,15 +1,28 @@
-//! CSS color value parsing (`#hex`, `rgb`/`rgba`, `hsl`/`hsla`, and named colors).
+//! CSS color value parsing (`#hex`, `rgb`/`rgba`, `hsl`/`hsla`, `color()`, `color-mix()`, and named colors).
 
 use super::types::Color;
+
+const MAX_COLOR_MIX_DEPTH: usize = 8;
 
 /// Parse a CSS color token into an RGBA [`Color`].
 ///
 /// Supports 3/4/6/8-digit hex, legacy comma-separated and CSS Color 4 space/slash-separated
-/// `rgb()`/`rgba()` and `hsl()`/`hsla()`, and standard named colors.
+/// `rgb()`/`rgba()` and `hsl()`/`hsla()`, `color(srgb|srgb-linear|display-p3 ...)`,
+/// `color-mix(in srgb|srgb-linear, ...)`, and standard named colors.
 pub(super) fn parse_color(value: &str) -> Option<Color> {
+    parse_color_with_depth(value, 0)
+}
+
+fn parse_color_with_depth(value: &str, depth: usize) -> Option<Color> {
     let v = value.trim();
     if let Some(hex) = v.strip_prefix('#') {
         return parse_hex_color(hex);
+    }
+    if let Some(inner) = strip_color_fn(v, "color-mix(") {
+        return parse_color_mix_fn(inner, depth);
+    }
+    if let Some(inner) = strip_color_fn(v, "color(") {
+        return parse_color_fn(inner);
     }
     if let Some(inner) = strip_color_fn(v, "rgba(").or_else(|| strip_color_fn(v, "rgb(")) {
         return parse_rgb_color(inner);
@@ -175,6 +188,196 @@ fn parse_hsl_color(inner: &str) -> Option<Color> {
         g: ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
         b: ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
         a,
+    })
+}
+
+fn parse_unit_channel(tok: &str) -> Option<f32> {
+    if tok.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    if let Some(pct) = tok.strip_suffix('%') {
+        let n = pct.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(n / 100.0);
+    }
+    let n = tok.parse::<f32>().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let sign = c.signum();
+    let abs = c.abs();
+    if abs <= 0.04045 {
+        c / 12.92
+    } else {
+        sign * ((abs + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let sign = c.signum();
+    let abs = c.abs();
+    if abs <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        sign * (1.055 * abs.powf(1.0 / 2.4) - 0.055)
+    }
+}
+
+fn unit_to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn parse_color_fn(inner: &str) -> Option<Color> {
+    let trimmed = inner.trim();
+    let (lhs, a_tok) = match trimmed.split_once('/') {
+        Some((l, r)) => (l.trim(), Some(r.trim())),
+        None => (trimmed, None),
+    };
+    let parts: Vec<&str> = lhs.split_ascii_whitespace().collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let space = parts[0];
+    let c0 = parse_unit_channel(parts[1])?;
+    let c1 = parse_unit_channel(parts[2])?;
+    let c2 = parse_unit_channel(parts[3])?;
+    let a = match a_tok {
+        Some(tok) => parse_alpha_channel(tok)?,
+        None => 255,
+    };
+    let (sr, sg, sb) = if space.eq_ignore_ascii_case("srgb") {
+        (c0, c1, c2)
+    } else if space.eq_ignore_ascii_case("srgb-linear") {
+        (linear_to_srgb(c0), linear_to_srgb(c1), linear_to_srgb(c2))
+    } else if space.eq_ignore_ascii_case("display-p3") {
+        let (pr, pg, pb) = (srgb_to_linear(c0), srgb_to_linear(c1), srgb_to_linear(c2));
+        let lr = 1.224_940_2 * pr - 0.224_940_2 * pg;
+        let lg = -0.042_056_955 * pr + 1.042_056_9 * pg;
+        let lb = -0.019_637_555 * pr - 0.078_636_05 * pg + 1.098_273_6 * pb;
+        (linear_to_srgb(lr), linear_to_srgb(lg), linear_to_srgb(lb))
+    } else {
+        return None;
+    };
+    Some(Color {
+        r: unit_to_u8(sr),
+        g: unit_to_u8(sg),
+        b: unit_to_u8(sb),
+        a,
+    })
+}
+
+fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            c if depth == 0 && (c == sep || (sep == ' ' && c.is_ascii_whitespace())) => {
+                let piece = s[start..idx].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn parse_mix_percent(tok: &str) -> Option<f32> {
+    let pct = tok.strip_suffix('%')?.trim().parse::<f32>().ok()?;
+    (pct.is_finite() && (0.0..=100.0).contains(&pct)).then_some(pct)
+}
+
+fn parse_mix_item(item: &str, depth: usize) -> Option<(Color, Option<f32>)> {
+    let tokens = split_top_level(item, ' ');
+    match tokens.as_slice() {
+        [only] => Some((parse_color_with_depth(only, depth)?, None)),
+        [a, b] => {
+            if let Some(pct) = parse_mix_percent(b) {
+                Some((parse_color_with_depth(a, depth)?, Some(pct)))
+            } else if let Some(pct) = parse_mix_percent(a) {
+                Some((parse_color_with_depth(b, depth)?, Some(pct)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_color_mix_fn(inner: &str, depth: usize) -> Option<Color> {
+    if depth >= MAX_COLOR_MIX_DEPTH {
+        return None;
+    }
+    let parts = split_top_level(inner, ',');
+    if parts.len() != 3 {
+        return None;
+    }
+    let method = parts[0].trim();
+    let rest = method
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("in "))
+        .and_then(|_| method.get(3..))?
+        .trim();
+    let is_linear = if rest.eq_ignore_ascii_case("srgb") {
+        false
+    } else if rest.eq_ignore_ascii_case("srgb-linear") {
+        true
+    } else {
+        return None;
+    };
+
+    let (c1, p1_opt) = parse_mix_item(parts[1], depth + 1)?;
+    let (c2, p2_opt) = parse_mix_item(parts[2], depth + 1)?;
+    let (p1, p2) = match (p1_opt, p2_opt) {
+        (None, None) => (50.0, 50.0),
+        (Some(a), None) => (a, 100.0 - a),
+        (None, Some(b)) => (100.0 - b, b),
+        (Some(a), Some(b)) => (a, b),
+    };
+    let sum = p1 + p2;
+    if sum <= 0.0 {
+        return None;
+    }
+    let alpha_mult = if sum < 100.0 { sum / 100.0 } else { 1.0 };
+    let w1 = p1 / sum;
+    let w2 = p2 / sum;
+    let a1 = f32::from(c1.a) / 255.0;
+    let a2 = f32::from(c2.a) / 255.0;
+    let mixed_a = a1 * w1 + a2 * w2;
+    let out_a = mixed_a * alpha_mult;
+    if mixed_a <= 0.0 || out_a <= 0.0 {
+        return Some(Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        });
+    }
+    let to_space = |ch: u8| {
+        let u = f32::from(ch) / 255.0;
+        if is_linear { srgb_to_linear(u) } else { u }
+    };
+    let from_space = |u: f32| {
+        let s = if is_linear { linear_to_srgb(u) } else { u };
+        unit_to_u8(s)
+    };
+    let r = (to_space(c1.r) * a1 * w1 + to_space(c2.r) * a2 * w2) / mixed_a;
+    let g = (to_space(c1.g) * a1 * w1 + to_space(c2.g) * a2 * w2) / mixed_a;
+    let b = (to_space(c1.b) * a1 * w1 + to_space(c2.b) * a2 * w2) / mixed_a;
+    Some(Color {
+        r: from_space(r),
+        g: from_space(g),
+        b: from_space(b),
+        a: unit_to_u8(out_a),
     })
 }
 
@@ -417,6 +620,130 @@ mod tests {
                 g: 0,
                 b: 0,
                 a: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_css_color4_srgb_and_display_p3() {
+        assert_eq!(
+            parse_color("color(srgb 0.5 0.25 1)"),
+            Some(Color {
+                r: 128,
+                g: 64,
+                b: 255,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("color(srgb none 50% 100% / 50%)"),
+            Some(Color {
+                r: 0,
+                g: 128,
+                b: 255,
+                a: 128,
+            })
+        );
+        assert_eq!(
+            parse_color("color(display-p3 0.000 0.000 0.000)"),
+            Some(Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("color(display-p3 0.949 0.950 0.949)"),
+            Some(Color {
+                r: 242,
+                g: 242,
+                b: 242,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("color(display-p3 0.197 0.197 0.197 / 0.5)"),
+            Some(Color {
+                r: 50,
+                g: 50,
+                b: 50,
+                a: 128,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_css_color5_color_mix_in_srgb() {
+        assert_eq!(
+            parse_color("color-mix(in srgb, red 70%, transparent)"),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 179,
+            })
+        );
+        assert_eq!(
+            parse_color("color-mix(in srgb, #000000 50%, #ffffff)"),
+            Some(Color {
+                r: 128,
+                g: 128,
+                b: 128,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("color-mix(in srgb, color(display-p3 0.000 0.000 0.000) 60%, white)"),
+            Some(Color {
+                r: 102,
+                g: 102,
+                b: 102,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("color-mix(in srgb, #000000 25%, #ffffff 25%)"),
+            Some(Color {
+                r: 128,
+                g: 128,
+                b: 128,
+                a: 128,
+            })
+        );
+    }
+
+    #[test]
+    fn resolves_var_inside_color_mix_in_cascade() {
+        let html = r#"<!doctype html><html><head><style>
+            :root { --mui-palette-custom-primary: color(display-p3 0.197 0.197 0.197); }
+            #btn {
+                color: color-mix(in srgb, var(--mui-palette-custom-primary) 70%, transparent);
+                background-color: var(--mui-palette-custom-primary);
+            }
+        </style></head><body><div id="btn">Sign In</div></body></html>"#;
+        let dom = crate::dom::parse_html_chunked(html);
+        let styles = crate::css::compute_styles(&dom);
+        let btn_slot = (0..dom.len() as u32)
+            .find(|&idx| dom.get(idx).and_then(|s| s.attr("id")) == Some("btn"))
+            .expect("btn slot");
+        let style = styles.get(&btn_slot).expect("btn style");
+        assert_eq!(
+            style.background,
+            Some(Color {
+                r: 50,
+                g: 50,
+                b: 50,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            style.color,
+            Some(Color {
+                r: 50,
+                g: 50,
+                b: 50,
+                a: 179,
             })
         );
     }

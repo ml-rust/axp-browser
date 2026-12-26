@@ -262,6 +262,7 @@ fn hash_box_fields<H: Hasher>(s: &ComputedStyle, h: &mut H) {
     s.z_index.hash(h);
     s.pointer_events_none.hash(h);
     s.overflow_hidden.hash(h);
+    s.text_overflow_ellipsis.hash(h);
     hash_length(s.width, h);
     hash_length(s.height, h);
     hash_length(s.min_width, h);
@@ -428,6 +429,7 @@ fn box_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && a.z_index == b.z_index
         && a.pointer_events_none == b.pointer_events_none
         && a.overflow_hidden == b.overflow_hidden
+        && a.text_overflow_ellipsis == b.text_overflow_ellipsis
         && length_eq_bits(a.width, b.width)
         && length_eq_bits(a.height, b.height)
         && length_eq_bits(a.min_width, b.min_width)

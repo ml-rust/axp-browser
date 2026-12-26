@@ -19,7 +19,7 @@ use super::types::{
     ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
 };
 use super::ua_defaults::{
-    parse_font_stretch, parse_font_style, parse_font_weight, ua_default_style,
+    parse_font_size, parse_font_stretch, parse_font_style, parse_font_weight, ua_default_style,
 };
 
 pub(super) struct CascadeContext<'a> {
@@ -284,6 +284,7 @@ pub(super) fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
         display: Display::Inline,
         visibility: parent_style.visibility,
         pointer_events_none: parent_style.pointer_events_none,
+        text_overflow_ellipsis: parent_style.text_overflow_ellipsis,
         webkit_text_security: parent_style.webkit_text_security,
         color: parent_style.color,
         font_size: parent_style.font_size,
@@ -390,6 +391,7 @@ pub(super) fn resolve_element_style(
     );
     let effective_props = own_props.as_deref().or(parent_map);
 
+    let parent_font_size = parent_style.font_size;
     apply_non_custom_decls(
         &mut style,
         &mut flags,
@@ -399,8 +401,15 @@ pub(super) fn resolve_element_style(
                 .and_then(|rule| rule.declarations.get(*d))
         }),
         effective_props,
+        parent_font_size,
     );
-    apply_non_custom_decls(&mut style, &mut flags, normal_inline, effective_props);
+    apply_non_custom_decls(
+        &mut style,
+        &mut flags,
+        normal_inline,
+        effective_props,
+        parent_font_size,
+    );
     apply_non_custom_decls(
         &mut style,
         &mut flags,
@@ -410,10 +419,20 @@ pub(super) fn resolve_element_style(
                 .and_then(|rule| rule.declarations.get(*d))
         }),
         effective_props,
+        parent_font_size,
     );
-    apply_non_custom_decls(&mut style, &mut flags, important_inline, effective_props);
+    apply_non_custom_decls(
+        &mut style,
+        &mut flags,
+        important_inline,
+        effective_props,
+        parent_font_size,
+    );
 
     apply_inherited_fallbacks(&mut style, flags, parent_style);
+    if style.display == Display::Inline && parent_style.text_overflow_ellipsis {
+        style.text_overflow_ellipsis = true;
+    }
     (style, own_props)
 }
 
@@ -495,10 +514,11 @@ fn apply_non_custom_decls<'a>(
     flags: &mut InheritedFlags,
     decls: impl IntoIterator<Item = &'a Declaration>,
     props: Option<&HashMap<String, String>>,
+    parent_font_size: f32,
 ) {
     for decl in decls {
         if !decl.property.starts_with("--") {
-            apply_with_vars(style, flags, decl, props);
+            apply_with_vars(style, flags, decl, props, parent_font_size);
         }
     }
 }
@@ -615,12 +635,13 @@ fn apply_with_vars(
     flags: &mut InheritedFlags,
     decl: &Declaration,
     props: Option<&HashMap<String, String>>,
+    parent_font_size: f32,
 ) {
     if decl.has_var {
         let Some(val) = resolve_var_references(&decl.value, props) else {
             return;
         };
-        apply_cascaded_declaration(style, flags, &decl.property, &val);
+        apply_cascaded_declaration(style, flags, &decl.property, &val, parent_font_size);
     } else {
         apply_cascaded_declaration_normalized(
             style,
@@ -628,6 +649,7 @@ fn apply_with_vars(
             &decl.property,
             &decl.value,
             &decl.normalized_value,
+            parent_font_size,
         );
     }
 }
@@ -638,8 +660,15 @@ fn apply_cascaded_declaration_normalized(
     property: &str,
     raw_value: &str,
     normalized_value: &str,
+    parent_font_size: f32,
 ) {
     match property {
+        "font-size" => {
+            if let Some(px) = parse_font_size(normalized_value, parent_font_size) {
+                style.font_size = px;
+                flags.font_size_set = true;
+            }
+        }
         "font-family" => {
             if let Some(family) = parse_font_family_list(raw_value) {
                 style.font_family = Some(family);
@@ -675,8 +704,15 @@ fn apply_cascaded_declaration(
     flags: &mut InheritedFlags,
     property: &str,
     value: &str,
+    parent_font_size: f32,
 ) {
     match property {
+        "font-size" => {
+            if let Some(px) = parse_font_size(value, parent_font_size) {
+                style.font_size = px;
+                flags.font_size_set = true;
+            }
+        }
         "font-family" => {
             if let Some(family) = parse_font_family_list(value) {
                 style.font_family = Some(family);
