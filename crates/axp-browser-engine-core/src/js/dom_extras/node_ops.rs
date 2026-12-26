@@ -333,20 +333,14 @@ pub(super) fn el_clone_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     if is_doc {
         return super::node_std::clone_document_node(vm, &handle, deep);
     }
+    let budget = crate::js::dom_bridge::remaining_dom_node_budget(vm, handle.doc_id)?;
     let cloned = with_doc_dom(vm, handle.doc_id, |state| {
         state.dom.get_checked(handle.slot, handle.generation)?;
-        let budget = state
-            .limits
-            .max_created_elements
-            .saturating_sub(state.created_elements);
         if budget == 0 {
             return None;
         }
         let mut remaining = budget;
         let new_slot = clone_node_same_dom(&mut state.dom, handle.slot, deep, 0, &mut remaining)?;
-        state.created_elements = state
-            .created_elements
-            .saturating_add(budget.saturating_sub(remaining));
         let generation = state.dom.get(new_slot).map_or(0, |n| n.generation);
         state.dom_mutated = true;
         Some(ElementHandle {

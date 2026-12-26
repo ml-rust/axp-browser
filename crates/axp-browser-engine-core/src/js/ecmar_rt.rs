@@ -10,10 +10,13 @@ use ecmar::{
 };
 
 use crate::js::backend::JsLimits;
-pub(crate) use crate::js::ecmar_cache::has_cached_wrapper;
 pub use crate::js::ecmar_cache::{
     EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, WrapperCacheKey, cache_wrapper, evict_wrappers,
     evict_wrappers_where, get_cached_wrapper,
+};
+pub(crate) use crate::js::ecmar_cache::{
+    cache_weak_wrapper, demote_cached_wrapper, has_cached_wrapper, link_detached_child_wrapper,
+    promote_cached_wrapper, sweep_dead_weak_wrappers, weak_wrapper_count,
 };
 pub(crate) use crate::js::internal_roots::pin_internal_gc_root;
 

@@ -469,6 +469,7 @@ pub(crate) fn element_remove_child(
         ));
     };
     crate::js::iframe_globals::cleanup_removed_iframes(vm, parent.doc_id, &removed_iframes);
+    crate::js::dom_bridge::demote_subtree_wrappers(vm, parent.doc_id, &[child.slot]);
     Ok(child_val)
 }
 

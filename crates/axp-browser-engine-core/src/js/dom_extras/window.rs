@@ -471,12 +471,7 @@ fn document_write_impl(
     append_newline: bool,
 ) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let (max_bytes, at_limit) = with_bridge(vm, |state| {
-        (
-            state.limits.max_string_bytes,
-            state.created_elements >= state.limits.max_created_elements,
-        )
-    })?;
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let mut html = String::new();
     for &arg_val in args {
         let part = vm.format_value(arg_val);
@@ -498,24 +493,19 @@ fn document_write_impl(
     if html.is_empty() {
         return Ok(js_undef());
     }
-    if at_limit {
+    if !crate::js::dom_bridge::ensure_dom_node_budget(vm, doc_id, 1)? {
         return Err(range_error("document.write limit exceeded"));
     }
     let is_plain_text = !html.contains('<') && !html.contains('&');
     with_doc_dom(vm, doc_id, |state| {
-        let (target_slot, created_body) = ensure_write_target(&mut state.dom);
-        if created_body {
-            state.created_elements = state.created_elements.saturating_add(1);
-        }
+        let (target_slot, _created_body) = ensure_write_target(&mut state.dom);
         if is_plain_text {
             let txt = state.dom.alloc_slot(NodeKind::Text(html), Vec::new());
             state.dom.append_child(target_slot, txt);
-            state.created_elements = state.created_elements.saturating_add(1);
         } else {
             let nodes = state
                 .dom
                 .parse_html_fragment_into(target_slot, "body", &html);
-            state.created_elements = state.created_elements.saturating_add(nodes.len());
             if doc_id.is_none() {
                 let mut stack = nodes;
                 let mut visited = 0usize;

@@ -5,6 +5,7 @@ use std::{any::Any, cell::RefCell, rc::Rc};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
+use crate::js::dom_bridge::sync_inserted_wrapper_lifetimes;
 use crate::js::dom_bridge::{cache_element_wrapper, evict_element_wrappers};
 use crate::js::dom_constructors::{
     notify_custom_elements_connected, upgrade_custom_elements_in_subtree,
@@ -103,17 +104,12 @@ fn insert_snapshot_into_dom(dom: &mut SlabDom, snap: ClonedNodeSnapshot) -> u32 
 }
 
 fn clone_node_across_docs(
-    vm: &Vm,
+    vm: &mut Vm,
     source: &ElementHandle,
     target_doc_id: Option<u32>,
     deep: bool,
 ) -> EcmaResult<Option<ElementHandle>> {
-    let budget = with_doc_dom(vm, target_doc_id, |state| {
-        state
-            .limits
-            .max_created_elements
-            .saturating_sub(state.created_elements)
-    })?;
+    let budget = crate::js::dom_bridge::remaining_dom_node_budget(vm, target_doc_id)?;
     if budget == 0 {
         return Ok(None);
     }
@@ -125,10 +121,8 @@ fn clone_node_across_docs(
     let Some(snap) = snapshot else {
         return Ok(None);
     };
-    let created = budget.saturating_sub(remaining);
     let handle = with_doc_dom(vm, target_doc_id, |state| {
         let slot = insert_snapshot_into_dom(&mut state.dom, snap);
-        state.created_elements = state.created_elements.saturating_add(created);
         state.dom_mutated = true;
         let generation = state.dom.get(slot).map_or(0, |n| n.generation);
         ElementHandle {
@@ -308,10 +302,14 @@ pub(crate) fn element_append_child_impl(
         }
         let handles = collect_insert_handles(&state.dom, parent.slot, child)?;
         let slice = handles.as_slice();
-        let (base_idx, parent_has_shadow) = state
-            .dom
-            .get(parent.slot)
-            .map_or((0, false), |n| (n.children.len(), n.shadow_root.is_some()));
+        let (base_idx, parent_has_shadow, parent_connected) =
+            state.dom.get(parent.slot).map_or((0, false, false), |n| {
+                (
+                    n.children.len(),
+                    n.shadow_root.is_some(),
+                    crate::js::dom_bridge::is_node_connected(&state.dom, parent.slot),
+                )
+            });
         let mut any_script = false;
         let mut removed_list = Vec::new();
         for h in slice {
@@ -335,10 +333,14 @@ pub(crate) fn element_append_child_impl(
             base_idx,
             any_script,
             parent_has_shadow,
+            parent_connected,
         ))
     })?;
-    let (moved, removed_list, base_idx, any_script, parent_has_shadow) =
+    let (moved, removed_list, base_idx, any_script, parent_has_shadow, parent_connected) =
         outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
+    if !moved.as_slice().is_empty() {
+        sync_inserted_wrapper_lifetimes(vm, this, &parent, moved.as_slice(), parent_connected);
+    }
     if !removed_list.is_empty() {
         let _ = with_doc_dom(vm, parent.doc_id, |state| {
             for (rem_slot, rem_parent, rem_idx) in removed_list {
@@ -453,11 +455,13 @@ pub(crate) fn element_insert_before_impl(
         if mutated {
             state.dom_mutated = true;
         }
-        Ok((mutated, handles, removed_list, insert_idx))
+        let parent_connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent.slot);
+        Ok((mutated, handles, removed_list, insert_idx, parent_connected))
     })?;
-    let (mutated, moved, removed_list, insert_idx) =
+    let (mutated, moved, removed_list, insert_idx, parent_connected) =
         outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
     if mutated {
+        sync_inserted_wrapper_lifetimes(vm, this, &parent, moved.as_slice(), parent_connected);
         notify_insert_before(vm, parent, moved.as_slice(), removed_list, insert_idx)?;
     }
     Ok(new_child_val)

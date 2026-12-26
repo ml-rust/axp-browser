@@ -7,7 +7,9 @@ use crate::js::ecmar_rt::{arg, get_prop, get_vm_data, js_null, throw_dom_excepti
 use crate::js::element::{ElementHandle, make_element_object, read_handle_from_value};
 use crate::js::iframe::{DocumentHandle, child_window_store_mut, read_doc_id, with_doc_dom};
 
-use super::dom_bridge::{alloc_dom_node, check_string_limit, read_str_arg, with_bridge};
+use super::dom_bridge::{
+    alloc_dom_node, check_string_limit, ensure_dom_node_budget, read_str_arg, with_bridge,
+};
 use super::dom_bridge_doc::{MainDocumentHandle, build_document_object_for};
 
 const MAX_ANCESTOR_STEPS: usize = 65_536;
@@ -129,11 +131,13 @@ pub(super) fn document_create_element(
     };
     let is_custom = tag.contains('-') || is_attr.is_some();
     let is_script = tag == "script";
+    if !ensure_dom_node_budget(vm, doc_id, 1)? {
+        return Err(crate::js::ecmar_rt::range_error(
+            "createElement limit exceeded",
+        ));
+    }
     let handle = with_bridge(vm, |state| {
         check_string_limit(&tag, state.limits.max_string_bytes, "tag name")?;
-        if state.created_elements >= state.limits.max_created_elements {
-            return Ok(None);
-        }
         let Some((dom, mutated, _, _)) = state.target_dom_mut_parts(doc_id) else {
             return Err(ecmar::EcmaError::TypeError(
                 "detached iframe document".into(),
@@ -149,14 +153,12 @@ pub(super) fn document_create_element(
             0
         };
         *mutated = true;
-        state.created_elements = state.created_elements.saturating_add(1);
-        Ok(Some(ElementHandle {
+        Ok(ElementHandle {
             slot,
             generation,
             doc_id,
-        }))
-    })??
-    .ok_or_else(|| crate::js::ecmar_rt::range_error("createElement limit exceeded"))?;
+        })
+    })??;
     let el_obj = crate::js::element::wrap_new_html_element(handle.clone(), &tag, vm)?;
     if is_script {
         crate::js::focus_forms::mark_script_force_async(vm, &handle);

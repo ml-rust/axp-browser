@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
-use crate::js::dom_bridge::{cache_element_wrapper, check_string_limit, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::types::is_callable;
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, arg_str, define_method, define_readonly_prop,
@@ -75,23 +75,27 @@ fn construct_registered_custom_element(vm: &mut Vm, this: JsValue) -> EcmaResult
     let Some(tag) = matched_tag else {
         return Err(type_error("Illegal constructor"));
     };
+    if !crate::js::dom_bridge::ensure_dom_node_budget(vm, doc_id, 1)? {
+        return Err(range_error("custom element allocation limit exceeded"));
+    }
     let handle = with_doc_dom(vm, doc_id, |state| {
-        if state.created_elements >= state.limits.max_created_elements {
-            return None;
-        }
-        state.created_elements = state.created_elements.saturating_add(1);
         state.dom_mutated = true;
         let slot = state.dom.alloc_slot(NodeKind::Element { tag }, Vec::new());
         let generation = state.dom.get(slot).map_or(0, |node| node.generation);
-        Some(ElementHandle {
+        ElementHandle {
             slot,
             generation,
             doc_id,
-        })
-    })?
-    .ok_or_else(|| range_error("custom element allocation limit exceeded"))?;
+        }
+    })?;
     vm.set_host_data(this_h, Box::new(handle.clone()))?;
-    cache_element_wrapper(vm, handle.doc_id, handle.slot, handle.generation, this_h)?;
+    crate::js::dom_bridge::cache_detached_element_wrapper(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        handle.generation,
+        this_h,
+    )?;
     if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) {
         reg.upgraded
             .insert((handle.doc_id, handle.slot, handle.generation));

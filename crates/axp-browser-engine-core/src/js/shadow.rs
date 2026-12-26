@@ -412,30 +412,26 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             "innerHTML exceeded maximum shadow fragment depth",
         ));
     };
+    let remaining = crate::js::dom_bridge::remaining_dom_node_budget(vm, handle.doc_id)?;
     let outcome = with_doc_dom(vm, handle.doc_id, |state| {
-        let remaining = state
-            .limits
-            .max_created_elements
-            .saturating_sub(state.created_elements);
         if total_nodes > remaining {
             return Err(());
         }
         let iframes = clear_children(&mut state.dom, handle.slot);
         let mut budget = remaining;
-        let mut cloned = 0usize;
         for src_child in body_children {
-            match clone_subtree(
+            if clone_subtree(
                 &fragment,
                 src_child,
                 &mut state.dom,
                 handle.slot,
                 &mut budget,
-            ) {
-                Ok(count) => cloned = cloned.saturating_add(count),
-                Err(()) => return Err(()),
+            )
+            .is_err()
+            {
+                return Err(());
             }
         }
-        state.created_elements = state.created_elements.saturating_add(cloned);
         state.dom_mutated = true;
         Ok(iframes)
     })?;
