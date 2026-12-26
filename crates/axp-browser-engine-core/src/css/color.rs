@@ -82,6 +82,9 @@ fn split_color_args(inner: &str) -> Option<([&str; 3], Option<&str>)> {
 }
 
 fn parse_rgb_channel(tok: &str) -> Option<u8> {
+    if tok.eq_ignore_ascii_case("none") {
+        return Some(0);
+    }
     if let Some(pct) = tok.strip_suffix('%') {
         let n = pct.trim().parse::<f32>().ok()?;
         return n
@@ -93,6 +96,9 @@ fn parse_rgb_channel(tok: &str) -> Option<u8> {
 }
 
 fn parse_alpha_channel(tok: &str) -> Option<u8> {
+    if tok.eq_ignore_ascii_case("none") {
+        return Some(0);
+    }
     if let Some(pct) = tok.strip_suffix('%') {
         let n = pct.trim().parse::<f32>().ok()?;
         return n
@@ -117,6 +123,9 @@ fn parse_rgb_color(inner: &str) -> Option<Color> {
 }
 
 fn parse_hue_deg(tok: &str) -> Option<f32> {
+    if tok.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
     let lower = tok.trim().to_ascii_lowercase();
     let deg = if let Some(v) = lower.strip_suffix("deg") {
         v.trim().parse::<f32>().ok()?
@@ -132,16 +141,20 @@ fn parse_hue_deg(tok: &str) -> Option<f32> {
     deg.is_finite().then_some(deg.rem_euclid(360.0))
 }
 
-fn parse_percent_unit(tok: &str) -> Option<f32> {
-    let n = tok.strip_suffix('%')?.trim().parse::<f32>().ok()?;
+fn parse_hsl_component(tok: &str) -> Option<f32> {
+    if tok.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    let raw = tok.strip_suffix('%').map_or(tok, str::trim);
+    let n = raw.parse::<f32>().ok()?;
     n.is_finite().then_some((n / 100.0).clamp(0.0, 1.0))
 }
 
 fn parse_hsl_color(inner: &str) -> Option<Color> {
     let ([h_tok, s_tok, l_tok], a_tok) = split_color_args(inner)?;
     let h = parse_hue_deg(h_tok)?;
-    let s = parse_percent_unit(s_tok)?;
-    let l = parse_percent_unit(l_tok)?;
+    let s = parse_hsl_component(s_tok)?;
+    let l = parse_hsl_component(l_tok)?;
     let a = match a_tok {
         Some(tok) => parse_alpha_channel(tok)?,
         None => 255,
@@ -165,30 +178,115 @@ fn parse_hsl_color(inner: &str) -> Option<Color> {
     })
 }
 
+const NAMED_COLORS: &[(&str, [u8; 3])] = &[
+    ("aliceblue", [240, 248, 255]),
+    ("aqua", [0, 255, 255]),
+    ("azure", [240, 255, 255]),
+    ("beige", [245, 245, 220]),
+    ("black", [0, 0, 0]),
+    ("blue", [0, 0, 255]),
+    ("blueviolet", [138, 43, 226]),
+    ("brown", [165, 42, 42]),
+    ("chocolate", [210, 105, 30]),
+    ("coral", [255, 127, 80]),
+    ("cornflowerblue", [100, 149, 237]),
+    ("crimson", [220, 20, 60]),
+    ("cyan", [0, 255, 255]),
+    ("darkblue", [0, 0, 139]),
+    ("darkgray", [169, 169, 169]),
+    ("darkgreen", [0, 100, 0]),
+    ("darkgrey", [169, 169, 169]),
+    ("darkred", [139, 0, 0]),
+    ("darkslategray", [47, 79, 79]),
+    ("darkslategrey", [47, 79, 79]),
+    ("deeppink", [255, 20, 147]),
+    ("deepskyblue", [0, 191, 255]),
+    ("dimgray", [105, 105, 105]),
+    ("dimgrey", [105, 105, 105]),
+    ("dodgerblue", [30, 144, 255]),
+    ("firebrick", [178, 34, 34]),
+    ("forestgreen", [34, 139, 34]),
+    ("fuchsia", [255, 0, 255]),
+    ("gainsboro", [220, 220, 220]),
+    ("ghostwhite", [248, 248, 255]),
+    ("gold", [255, 215, 0]),
+    ("goldenrod", [218, 165, 32]),
+    ("gray", [128, 128, 128]),
+    ("green", [0, 128, 0]),
+    ("grey", [128, 128, 128]),
+    ("hotpink", [255, 105, 180]),
+    ("indianred", [205, 92, 92]),
+    ("indigo", [75, 0, 130]),
+    ("ivory", [255, 255, 240]),
+    ("khaki", [240, 230, 140]),
+    ("lavender", [230, 230, 250]),
+    ("lightblue", [173, 216, 230]),
+    ("lightgray", [211, 211, 211]),
+    ("lightgreen", [144, 238, 144]),
+    ("lightgrey", [211, 211, 211]),
+    ("lime", [0, 255, 0]),
+    ("linen", [250, 240, 230]),
+    ("magenta", [255, 0, 255]),
+    ("maroon", [128, 0, 0]),
+    ("mediumseagreen", [60, 179, 113]),
+    ("midnightblue", [25, 25, 112]),
+    ("mintcream", [245, 255, 250]),
+    ("navy", [0, 0, 128]),
+    ("olive", [128, 128, 0]),
+    ("orange", [255, 165, 0]),
+    ("orangered", [255, 69, 0]),
+    ("orchid", [218, 112, 214]),
+    ("peru", [205, 133, 63]),
+    ("pink", [255, 192, 203]),
+    ("plum", [221, 160, 221]),
+    ("purple", [128, 0, 128]),
+    ("rebeccapurple", [102, 51, 153]),
+    ("red", [255, 0, 0]),
+    ("royalblue", [65, 105, 225]),
+    ("salmon", [250, 128, 114]),
+    ("seagreen", [46, 139, 87]),
+    ("sienna", [160, 82, 45]),
+    ("silver", [192, 192, 192]),
+    ("skyblue", [135, 206, 235]),
+    ("slateblue", [106, 90, 205]),
+    ("slategray", [112, 128, 144]),
+    ("slategrey", [112, 128, 144]),
+    ("snow", [255, 250, 250]),
+    ("steelblue", [70, 130, 180]),
+    ("tan", [210, 180, 140]),
+    ("teal", [0, 128, 128]),
+    ("tomato", [255, 99, 71]),
+    ("turquoise", [64, 224, 208]),
+    ("violet", [238, 130, 238]),
+    ("wheat", [245, 222, 179]),
+    ("white", [255, 255, 255]),
+    ("whitesmoke", [245, 245, 245]),
+    ("yellow", [255, 255, 0]),
+    ("yellowgreen", [154, 205, 50]),
+];
+
 fn parse_named_color(name: &str) -> Option<Color> {
-    let lower = name.to_ascii_lowercase();
-    let (r, g, b, a) = match lower.as_str() {
-        "transparent" => (0, 0, 0, 0),
-        "black" => (0, 0, 0, 255),
-        "white" => (255, 255, 255, 255),
-        "red" => (255, 0, 0, 255),
-        "green" => (0, 128, 0, 255),
-        "blue" => (0, 0, 255, 255),
-        "gray" | "grey" => (128, 128, 128, 255),
-        "silver" => (192, 192, 192, 255),
-        "yellow" => (255, 255, 0, 255),
-        "orange" => (255, 165, 0, 255),
-        "purple" => (128, 0, 128, 255),
-        "cyan" | "aqua" => (0, 255, 255, 255),
-        "magenta" | "fuchsia" => (255, 0, 255, 255),
-        "navy" => (0, 0, 128, 255),
-        "teal" => (0, 128, 128, 255),
-        "lime" => (0, 255, 0, 255),
-        "maroon" => (128, 0, 0, 255),
-        "olive" => (128, 128, 0, 255),
-        _ => return None,
-    };
-    Some(Color { r, g, b, a })
+    if name.eq_ignore_ascii_case("transparent") {
+        return Some(Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        });
+    }
+    if name.len() > 24 || !name.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; 24];
+    for (dst, &src) in buf.iter_mut().zip(name.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..name.len()]).ok()?;
+    let idx = NAMED_COLORS
+        .binary_search_by_key(&lower, |&(k, _)| k)
+        .ok()?;
+    let [r, g, b] = NAMED_COLORS[idx].1;
+    Some(Color { r, g, b, a: 255 })
 }
 
 #[cfg(test)]
@@ -231,6 +329,94 @@ mod tests {
                 g: 0,
                 b: 255,
                 a: 128,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_unitless_hsl_and_none_channels() {
+        assert_eq!(
+            parse_color("hsl(240 100 50)"),
+            Some(Color {
+                r: 0,
+                g: 0,
+                b: 255,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("rgb(none 128 255 / none)"),
+            Some(Color {
+                r: 0,
+                g: 128,
+                b: 255,
+                a: 0,
+            })
+        );
+        assert_eq!(
+            parse_color("hsl(none none 50 / 50%)"),
+            Some(Color {
+                r: 128,
+                g: 128,
+                b: 128,
+                a: 128,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_extended_named_colors_and_table_is_sorted() {
+        for pair in NAMED_COLORS.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "NAMED_COLORS must be strictly sorted: {} >= {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        assert_eq!(
+            parse_color("RebeccaPurple"),
+            Some(Color {
+                r: 102,
+                g: 51,
+                b: 153,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("whitesmoke"),
+            Some(Color {
+                r: 245,
+                g: 245,
+                b: 245,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("slategrey"),
+            Some(Color {
+                r: 112,
+                g: 128,
+                b: 144,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("red"),
+            Some(Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("transparent"),
+            Some(Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
             })
         );
     }

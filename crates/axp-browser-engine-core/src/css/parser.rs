@@ -491,12 +491,16 @@ fn apply_decoration_declaration(style: &mut ComputedStyle, property: &str, v: &s
             }
         }
         "background-color" => {
-            if let Some(color) = parse_color(v) {
+            if v == "currentcolor" {
+                style.background = style.color;
+            } else if let Some(color) = parse_color(v) {
                 style.background = Some(color);
             }
         }
         "border-color" => {
-            if let Some(color) = parse_color(v) {
+            if v == "currentcolor" {
+                style.border_color = style.color;
+            } else if let Some(color) = parse_color(v) {
                 style.border_color = Some(color);
             }
         }
@@ -529,6 +533,11 @@ fn apply_background_shorthand(style: &mut ComputedStyle, v: &str) {
         style.background_gradient = None;
         return;
     }
+    if v == "currentcolor" {
+        style.background = style.color;
+        style.background_gradient = None;
+        return;
+    }
     if let Some(grad) = parse_linear_gradient(v, parse_color) {
         style.background_gradient = Some(grad);
         style.background = None;
@@ -541,21 +550,30 @@ fn apply_background_shorthand(style: &mut ComputedStyle, v: &str) {
     }
     let mut found_color = None;
     let mut found_grad = None;
+    let mut found_image = false;
     for layer in split_top_level_commas(v) {
         for token in split_top_level_whitespace(layer) {
             if found_grad.is_none()
                 && let Some(grad) = parse_linear_gradient(token, parse_color)
             {
                 found_grad = Some(grad);
+            } else if token == "currentcolor" {
+                found_color = style.color;
             } else if let Some(color) = parse_color(token) {
                 found_color = Some(color);
+            } else if is_background_image_fn(token) {
+                found_image = true;
             }
         }
     }
-    if found_grad.is_some() || found_color.is_some() {
+    if found_grad.is_some() || found_color.is_some() || found_image {
         style.background_gradient = found_grad;
         style.background = found_color;
     }
+}
+
+fn is_background_image_fn(token: &str) -> bool {
+    (token.starts_with("url(") || token.starts_with("image-set(")) && token.ends_with(')')
 }
 
 fn parse_display(value: &str, fallback: Display) -> Display {
@@ -730,10 +748,44 @@ fn apply_border_shorthand(style: &mut ComputedStyle, value: &str) {
         return;
     }
     for token in split_top_level_whitespace(value) {
-        if let Some(color) = parse_color(token) {
+        if token == "currentcolor" {
+            style.border_color = style.color;
+        } else if let Some(color) = parse_color(token) {
             style.border_color = Some(color);
         } else if token.ends_with("px") || token.chars().all(|c| c.is_ascii_digit() || c == '.') {
             style.border_width = parse_px(token).max(0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_url_shorthand_resets_prior_background_color() {
+        let mut style = ComputedStyle::default();
+        let mut flags = InheritedFlags::default();
+        apply_declaration(&mut style, &mut flags, "background-color", "crimson");
+        assert!(style.background.is_some());
+        apply_declaration(
+            &mut style,
+            &mut flags,
+            "background",
+            "url('/hero.png') no-repeat",
+        );
+        assert_eq!(style.background, None);
+        assert_eq!(style.background_gradient, None);
+    }
+
+    #[test]
+    fn currentcolor_resolves_for_background_and_border() {
+        let mut style = ComputedStyle::default();
+        let mut flags = InheritedFlags::default();
+        apply_declaration(&mut style, &mut flags, "color", "steelblue");
+        apply_declaration(&mut style, &mut flags, "background-color", "currentcolor");
+        apply_declaration(&mut style, &mut flags, "border", "1px solid currentcolor");
+        assert_eq!(style.background, style.color);
+        assert_eq!(style.border_color, style.color);
     }
 }
