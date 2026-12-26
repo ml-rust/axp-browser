@@ -146,6 +146,7 @@ fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         ("replace", class_list_replace),
         ("contains", class_list_contains),
         ("item", class_list_item),
+        ("supports", crate::js::class_list_proxy::token_list_supports),
     ];
     for &(name, method) in methods {
         define_stateless_method(vm, proto, name, method)?;
@@ -199,6 +200,10 @@ fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         )?;
     }
     Ok(proto)
+}
+
+pub(super) fn require_token_list_handle_pub(vm: &Vm, this: JsValue) -> EcmaResult<TokenListHandle> {
+    require_token_list_handle(vm, this)
 }
 
 fn require_token_list_handle(vm: &Vm, this: JsValue) -> EcmaResult<TokenListHandle> {

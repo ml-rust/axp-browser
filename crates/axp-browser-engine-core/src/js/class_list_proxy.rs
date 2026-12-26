@@ -155,6 +155,56 @@ fn ensure_dom_token_list_handler(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(handler)
 }
 
+/// `DOMTokenList.prototype.supports(token)` per DOM §7.1.
+pub(super) fn token_list_supports(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let tl = crate::js::class_list::require_token_list_handle_pub(vm, this)?;
+    let token = arg_str(vm, args, 0);
+    let supported: Option<&[&str]> = match tl.attr {
+        "rel" => Some(&[
+            "alternate",
+            "canonical",
+            "dns-prefetch",
+            "icon",
+            "manifest",
+            "modulepreload",
+            "next",
+            "pingback",
+            "preconnect",
+            "prefetch",
+            "preload",
+            "prev",
+            "stylesheet",
+        ]),
+        "sandbox" => Some(&[
+            "allow-downloads",
+            "allow-forms",
+            "allow-modals",
+            "allow-orientation-lock",
+            "allow-pointer-lock",
+            "allow-popups",
+            "allow-popups-to-escape-sandbox",
+            "allow-presentation",
+            "allow-same-origin",
+            "allow-scripts",
+            "allow-top-navigation",
+            "allow-top-navigation-by-user-activation",
+            "allow-top-navigation-to-custom-protocols",
+        ]),
+        _ => None,
+    };
+    let Some(list) = supported else {
+        return Err(ecmar::EcmaError::TypeError(format!(
+            "DOMTokenList has no supported tokens for attribute '{}'",
+            tl.attr
+        )));
+    };
+    Ok(js_bool(list.iter().any(|s| s.eq_ignore_ascii_case(&token))))
+}
+
 /// Allocate a `DOMTokenList` proxy backed by `(element, attr)` inheriting from `proto`.
 pub(super) fn alloc_dom_token_list_proxy(
     vm: &mut Vm,
