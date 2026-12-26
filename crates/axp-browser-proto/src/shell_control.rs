@@ -222,6 +222,18 @@ pub enum ShellControlCommand {
         /// Canonical string-encoded setting value.
         value: String,
     },
+    /// Adjust the page zoom level for a tab in integer milli-scale units (privileged shell only).
+    SetZoom {
+        /// Target tab identifier.
+        tab_id: u64,
+        /// Signed zoom delta in milli-scale units (clamped by host to `[250, 5000]`).
+        delta_milli: i32,
+    },
+    /// Toggle split-pane mode for a browser window (privileged shell only).
+    ToggleSplitPane {
+        /// Target window identifier.
+        window_id: u64,
+    },
 }
 
 impl ShellControlCommand {
@@ -268,6 +280,8 @@ impl ShellControlCommand {
             Self::ExtensionSetEnabled { .. } => "ExtensionSetEnabled",
             Self::AgentControl { .. } => "AgentControl",
             Self::SettingsUpdate { .. } => "SettingsUpdate",
+            Self::SetZoom { .. } => "SetZoom",
+            Self::ToggleSplitPane { .. } => "ToggleSplitPane",
         }
     }
 }
@@ -574,6 +588,11 @@ mod tests {
                 key: "theme".to_owned(),
                 value: "Dark".to_owned(),
             },
+            ShellControlCommand::SetZoom {
+                tab_id: 4,
+                delta_milli: 100,
+            },
+            ShellControlCommand::ToggleSplitPane { window_id: 2 },
         ];
         for cmd in &cmds {
             assert!(cmd.requires_privileged_shell());

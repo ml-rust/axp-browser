@@ -11,6 +11,59 @@ pub const MAX_HOST_EVENT_BYTES: usize = 64 * 1024;
 /// to inline a [`HostEvent::StateSnapshot`].
 const STATE_SNAPSHOT_HEADROOM_BYTES: usize = 2 * 1024;
 
+/// Authoritative OS cursor shape requested by a renderer or host surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorKind {
+    /// Standard platform arrow cursor.
+    #[default]
+    Default,
+    /// Pointing hand cursor for links and interactive controls.
+    Pointer,
+    /// Text selection I-beam cursor.
+    Text,
+    /// Precision crosshair cursor.
+    Crosshair,
+    /// Omnidirectional move cursor.
+    Move,
+    /// Open hand cursor indicating draggable content.
+    Grab,
+    /// Closed hand cursor during an active drag.
+    Grabbing,
+    /// Prohibited action cursor.
+    NotAllowed,
+    /// Busy wait cursor.
+    Wait,
+    /// Background activity progress cursor.
+    Progress,
+    /// Contextual help cursor.
+    Help,
+    /// Column divider resize cursor.
+    ColResize,
+    /// Row divider resize cursor.
+    RowResize,
+    /// Horizontal east-west resize cursor.
+    EwResize,
+    /// Vertical north-south resize cursor.
+    NsResize,
+    /// Diagonal northeast-southwest resize cursor.
+    NeswResize,
+    /// Diagonal northwest-southeast resize cursor.
+    NwseResize,
+    /// Magnifying glass zoom-in cursor.
+    ZoomIn,
+    /// Magnifying glass zoom-out cursor.
+    ZoomOut,
+    /// Copy drag-and-drop cursor.
+    Copy,
+    /// Alias or shortcut drag-and-drop cursor.
+    Alias,
+    /// Context menu available cursor.
+    ContextMenu,
+    /// Hidden cursor.
+    None,
+}
+
 /// Lifecycle state of a browser-managed download.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -122,6 +175,13 @@ pub enum HostEvent {
         /// Compact JSON-encoded snapshot payload.
         payload_json: String,
     },
+    /// Authoritative pointer cursor shape updated for a tab's content pane.
+    CursorChanged {
+        /// Identifier of the tab whose active cursor changed.
+        tab_id: u64,
+        /// Requested cursor shape.
+        cursor: CursorKind,
+    },
 }
 
 /// Construct a [`HostEvent::StateSnapshot`] if its serialized JSON representation fits within
@@ -210,6 +270,10 @@ mod tests {
                 uri: "state://browser/tabs".to_owned(),
                 revision: 43,
                 payload_json: r#"{"tabs":[]}"#.to_owned(),
+            },
+            HostEvent::CursorChanged {
+                tab_id: 9,
+                cursor: CursorKind::Pointer,
             },
         ];
 
