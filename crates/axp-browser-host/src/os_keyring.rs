@@ -1,8 +1,8 @@
-//! Cross-OS keyring adapter with safe argv/stdin invocation and encrypted vault fallback.
+//! Native cross-OS keyring adapter powered by `keyring` with encrypted vault fallback.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
@@ -28,9 +28,9 @@ pub trait KeyringBackend: Send + Sync {
     fn delete_secret(&self, service: &str, account: &str) -> Result<bool, HostError>;
 }
 
-/// OS-native keyring adapter (`secret-tool` on Linux, `security` on macOS, PowerShell on Windows).
+/// Native OS keyring adapter (`windows-native`, `apple-native`, `sync-secret-service`).
 ///
-/// Secrets are never interpolated into shell commands or placed in argv on Linux.
+/// Invokes platform credential APIs directly via `keyring` with zero subprocess spawns.
 #[derive(Default, Clone, Copy)]
 pub struct OsKeyringBackend;
 
@@ -45,25 +45,7 @@ impl fmt::Debug for OsKeyringBackend {
 impl KeyringBackend for OsKeyringBackend {
     fn store_secret(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), HostError> {
         validate_key_pair(service, account)?;
-        #[cfg(target_os = "linux")]
-        {
-            linux_store_secret(service, account, secret)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos_store_secret(service, account, secret)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            windows_store_secret(service, account, secret)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            let _ = secret;
-            Err(HostError::Storage(
-                "OS keyring is unsupported on this platform".to_owned(),
-            ))
-        }
+        native_store_secret(service, account, secret)
     }
 
     fn load_secret(
@@ -72,50 +54,17 @@ impl KeyringBackend for OsKeyringBackend {
         account: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
         validate_key_pair(service, account)?;
-        #[cfg(target_os = "linux")]
-        {
-            linux_load_secret(service, account)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos_load_secret(service, account)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            windows_load_secret(service, account)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            Err(HostError::Storage(
-                "OS keyring is unsupported on this platform".to_owned(),
-            ))
-        }
+        native_load_secret(service, account)
     }
 
     fn delete_secret(&self, service: &str, account: &str) -> Result<bool, HostError> {
         validate_key_pair(service, account)?;
-        #[cfg(target_os = "linux")]
-        {
-            linux_delete_secret(service, account)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos_delete_secret(service, account)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            windows_delete_secret(service, account)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            Err(HostError::Storage(
-                "OS keyring is unsupported on this platform".to_owned(),
-            ))
-        }
+        native_delete_secret(service, account)
     }
 }
 
-/// Encrypted [`CredentialVault`]-backed fallback keyring for headless environments.
+/// Encrypted [`CredentialVault`]-backed fallback keyring for headless environments
+/// or hosts where the OS keyring service is unavailable.
 pub struct FallbackVaultKeyring {
     vault: Mutex<CredentialVault>,
     path: Option<PathBuf>,
@@ -261,31 +210,38 @@ impl KeyringManager {
         Self { os, fallback }
     }
 
-    /// Store `secret` in the OS keyring, falling back to [`FallbackVaultKeyring`] on error.
+    /// Store `secret` in the OS keyring, falling back to [`FallbackVaultKeyring`] when
+    /// the OS keyring is unavailable.
     pub fn store_secret(
         &self,
         service: &str,
         account: &str,
         secret: &[u8],
     ) -> Result<(), HostError> {
-        if self.os.store_secret(service, account, secret).is_ok() {
-            return Ok(());
+        match self.os.store_secret(service, account, secret) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                eprintln!("keyring_fallback event=store reason={err}");
+                self.fallback.store_secret(service, account, secret)
+            }
         }
-        self.fallback.store_secret(service, account, secret)
     }
 
-    /// Load a secret from the OS keyring, falling back to [`FallbackVaultKeyring`] on error.
+    /// Load a secret from the OS keyring, falling back to [`FallbackVaultKeyring`] when
+    /// absent or when the OS keyring is unavailable.
     pub fn load_secret(
         &self,
         service: &str,
         account: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
-        if let Ok(val) = self.os.load_secret(service, account)
-            && val.is_some()
-        {
-            return Ok(val);
+        match self.os.load_secret(service, account) {
+            Ok(Some(val)) => Ok(Some(val)),
+            Ok(None) => self.fallback.load_secret(service, account),
+            Err(err) => {
+                eprintln!("keyring_fallback event=load reason={err}");
+                self.fallback.load_secret(service, account)
+            }
         }
-        self.fallback.load_secret(service, account)
     }
 
     /// Delete a secret from both the OS keyring (best effort) and [`FallbackVaultKeyring`].
@@ -294,6 +250,103 @@ impl KeyringManager {
         let fb_deleted = self.fallback.delete_secret(service, account)?;
         Ok(os_deleted || fb_deleted)
     }
+
+    /// Run [`Self::store_secret`] on Tokio's blocking pool so async callers never block the reactor.
+    pub async fn store_secret_async(
+        self: &Arc<Self>,
+        service: String,
+        account: String,
+        secret: Zeroizing<Vec<u8>>,
+    ) -> Result<(), HostError> {
+        let mgr = Arc::clone(self);
+        tokio::task::spawn_blocking(move || mgr.store_secret(&service, &account, &secret))
+            .await
+            .map_err(|err| HostError::Storage(format!("keyring blocking task failed: {err}")))?
+    }
+
+    /// Run [`Self::load_secret`] on Tokio's blocking pool so async callers never block the reactor.
+    pub async fn load_secret_async(
+        self: &Arc<Self>,
+        service: String,
+        account: String,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+        let mgr = Arc::clone(self);
+        tokio::task::spawn_blocking(move || mgr.load_secret(&service, &account))
+            .await
+            .map_err(|err| HostError::Storage(format!("keyring blocking task failed: {err}")))?
+    }
+
+    /// Run [`Self::delete_secret`] on Tokio's blocking pool so async callers never block the reactor.
+    pub async fn delete_secret_async(
+        self: &Arc<Self>,
+        service: String,
+        account: String,
+    ) -> Result<bool, HostError> {
+        let mgr = Arc::clone(self);
+        tokio::task::spawn_blocking(move || mgr.delete_secret(&service, &account))
+            .await
+            .map_err(|err| HostError::Storage(format!("keyring blocking task failed: {err}")))?
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn native_store_secret(service: &str, account: &str, secret: &[u8]) -> Result<(), HostError> {
+    let entry = keyring::Entry::new(service, account)
+        .map_err(|err| HostError::Storage(format!("os keyring entry error: {err}")))?;
+    entry
+        .set_secret(secret)
+        .map_err(|err| HostError::Storage(format!("os keyring store failed: {err}")))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn native_store_secret(_service: &str, _account: &str, _secret: &[u8]) -> Result<(), HostError> {
+    Err(HostError::Storage(
+        "OS keyring is unsupported on this platform".to_owned(),
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn native_load_secret(
+    service: &str,
+    account: &str,
+) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+    let entry = keyring::Entry::new(service, account)
+        .map_err(|err| HostError::Storage(format!("os keyring entry error: {err}")))?;
+    match entry.get_secret() {
+        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(HostError::Storage(format!("os keyring load failed: {err}"))),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn native_load_secret(
+    _service: &str,
+    _account: &str,
+) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+    Err(HostError::Storage(
+        "OS keyring is unsupported on this platform".to_owned(),
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn native_delete_secret(service: &str, account: &str) -> Result<bool, HostError> {
+    let entry = keyring::Entry::new(service, account)
+        .map_err(|err| HostError::Storage(format!("os keyring entry error: {err}")))?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(err) => Err(HostError::Storage(format!(
+            "os keyring delete failed: {err}"
+        ))),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn native_delete_secret(_service: &str, _account: &str) -> Result<bool, HostError> {
+    Err(HostError::Storage(
+        "OS keyring is unsupported on this platform".to_owned(),
+    ))
 }
 
 fn validate_key_pair(service: &str, account: &str) -> Result<(), HostError> {
@@ -354,187 +407,4 @@ fn hex_nibble(b: u8) -> Result<u8, HostError> {
             "invalid hex byte in fallback keyring".to_owned(),
         )),
     }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_store_secret(service: &str, account: &str, secret: &[u8]) -> Result<(), HostError> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let label_arg = format!("--label={service}:{account}");
-    let mut child = Command::new("secret-tool")
-        .args(["store", &label_arg, "service", service, "account", account])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| HostError::Storage(format!("spawn secret-tool failed: {err}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(secret)
-            .map_err(|err| HostError::Storage(format!("write secret-tool stdin failed: {err}")))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|err| HostError::Storage(format!("wait secret-tool failed: {err}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(HostError::Storage(
-            "secret-tool store returned non-zero status".to_owned(),
-        ))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_load_secret(
-    service: &str,
-    account: &str,
-) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
-    use std::process::Command;
-
-    let output = Command::new("secret-tool")
-        .args(["lookup", "service", service, "account", account])
-        .output()
-        .map_err(|err| HostError::Storage(format!("spawn secret-tool lookup failed: {err}")))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let mut bytes = output.stdout;
-    if bytes.ends_with(b"\n") {
-        bytes.pop();
-    }
-    Ok(Some(Zeroizing::new(bytes)))
-}
-
-#[cfg(target_os = "linux")]
-fn linux_delete_secret(service: &str, account: &str) -> Result<bool, HostError> {
-    use std::process::Command;
-
-    let status = Command::new("secret-tool")
-        .args(["clear", "service", service, "account", account])
-        .status()
-        .map_err(|err| HostError::Storage(format!("spawn secret-tool clear failed: {err}")))?;
-    Ok(status.success())
-}
-
-#[cfg(target_os = "macos")]
-fn escape_security_arg(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        if ch == '\\' || ch == '"' {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
-}
-
-#[cfg(target_os = "macos")]
-fn macos_store_secret(service: &str, account: &str, secret: &[u8]) -> Result<(), HostError> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let hex = Zeroizing::new(encode_hex(secret));
-    let svc = escape_security_arg(service);
-    let acct = escape_security_arg(account);
-    let cmd = Zeroizing::new(format!(
-        "add-generic-password -U -s {svc} -a {acct} -X {}\n",
-        hex.as_str()
-    ));
-    let mut child = Command::new("security")
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| HostError::Storage(format!("security store failed: {err}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(cmd.as_bytes())
-            .map_err(|err| HostError::Storage(format!("write security stdin failed: {err}")))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|err| HostError::Storage(format!("wait security failed: {err}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(HostError::Storage(
-            "security add-generic-password returned non-zero status".to_owned(),
-        ))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_load_secret(
-    service: &str,
-    account: &str,
-) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
-    use std::process::Command;
-
-    let output = Command::new("security")
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-        .output()
-        .map_err(|err| HostError::Storage(format!("security load failed: {err}")))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let text = Zeroizing::new(String::from_utf8_lossy(&output.stdout).trim().to_owned());
-    let decoded = decode_hex(&text)?;
-    Ok(Some(Zeroizing::new(decoded)))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_delete_secret(service: &str, account: &str) -> Result<bool, HostError> {
-    use std::process::Command;
-
-    let status = Command::new("security")
-        .args(["delete-generic-password", "-s", service, "-a", account])
-        .status()
-        .map_err(|err| HostError::Storage(format!("security delete failed: {err}")))?;
-    Ok(status.success())
-}
-
-#[cfg(target_os = "windows")]
-fn windows_store_secret(service: &str, account: &str, secret: &[u8]) -> Result<(), HostError> {
-    use std::process::Command;
-
-    let hex = Zeroizing::new(encode_hex(secret));
-    let target = format!("{service}:{account}");
-    let status = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Add-Type -Namespace Axp -Name Cred -MemberDefinition '[DllImport(\"advapi32.dll\", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool CredWrite(IntPtr c, uint f);'; $null = $env:AXP_KEYRING_TARGET; $null = $env:AXP_KEYRING_SECRET; exit 1",
-        ])
-        .env("AXP_KEYRING_TARGET", target)
-        .env("AXP_KEYRING_SECRET", hex.as_str())
-        .status()
-        .map_err(|err| HostError::Storage(format!("windows keyring store failed: {err}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(HostError::Storage(
-            "windows credential store unavailable; using fallback vault".to_owned(),
-        ))
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn windows_load_secret(
-    _service: &str,
-    _account: &str,
-) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
-    Err(HostError::Storage(
-        "windows credential read unavailable; using fallback vault".to_owned(),
-    ))
-}
-
-#[cfg(target_os = "windows")]
-fn windows_delete_secret(_service: &str, _account: &str) -> Result<bool, HostError> {
-    Ok(false)
 }

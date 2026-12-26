@@ -36,10 +36,9 @@ mod realtime_bridge;
 mod receipts;
 mod security_policy;
 mod server;
-#[cfg(target_os = "linux")]
 mod shell_control;
 mod socket_adapter;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod spawn;
 #[cfg(unix)]
 mod supervisor;
@@ -166,13 +165,17 @@ pub use server::{
 pub use server::{LiveSyncEngine, SyncStatus};
 #[cfg(unix)]
 pub use server::{serve_browser_unix, serve_browser_unix_with_shutdown};
-#[cfg(target_os = "linux")]
-pub use shell_control::{SHELL_CONTROL_IO_TIMEOUT, ShellControlServer, send_shell_control_request};
+pub use shell_control::{
+    CrossOsShellControlServer, SHELL_CONTROL_IO_TIMEOUT, TcpShellControlServer,
+    send_shell_control_request_tcp, validate_shell_control_command,
+};
+#[cfg(unix)]
+pub use shell_control::{ShellControlServer, send_shell_control_request};
 pub use socket_adapter::{
     ClickSelectorOutcome, MAX_SUBRESOURCE_ROUNDS, QuerySelectorTextOutcome, SocketPairAdapter,
     TickFrameOutcome, serve_renderer_loop,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use spawn::{
     ChildExitStatus, ChildRendererConfig, ChildRendererHandle, DEFAULT_RENDERER_BUILD_ID,
     spawn_renderer_child,
