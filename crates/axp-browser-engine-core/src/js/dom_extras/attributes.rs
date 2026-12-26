@@ -451,12 +451,16 @@ pub(in crate::js::dom_extras) fn get_or_alloc_owned_attr(
         Some(uri) => js_str(vm, &uri)?,
         None => js_null(),
     };
-    set_prop(vm, attr, "name", name_val)?;
-    set_prop(vm, attr, "localName", local_val)?;
-    set_prop(vm, attr, "nodeName", name_val)?;
-    set_prop(vm, attr, "prefix", pfx_val)?;
-    set_prop(vm, attr, "namespaceURI", ns_val)?;
-    set_prop(vm, attr, "nodeType", js_num(2.0))?;
+    for (k, v) in [
+        ("name", name_val),
+        ("localName", local_val),
+        ("nodeName", name_val),
+        ("prefix", pfx_val),
+        ("namespaceURI", ns_val),
+    ] {
+        let _ = vm.define_property(attr, k, v, ecmar::PropertyAttributes::DATA_DEFAULT);
+    }
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, attr, "nodeType", js_num(2.0));
     set_prop(vm, attr, "specified", js_bool(true))?;
     set_prop(vm, attr, "ownerElement", owner_val)?;
     for prop_name in ["value", "nodeValue", "textContent"] {
@@ -814,6 +818,50 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "id=box,data-role=panel|id:box,data-role:panel"
+        );
+    }
+
+    #[test]
+    fn owned_attr_wrapper_works_in_strict_mode_and_remove_attribute_node() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                "use strict";
+                const el = document.createElement("div");
+                el.setAttribute("id", "box");
+                el.setAttribute("data-role", "panel");
+                const first = el.attributes[0];
+                const meta = [
+                    first.name,
+                    first.localName,
+                    first.nodeName,
+                    String(first.prefix),
+                    String(first.namespaceURI),
+                    String(first.nodeType),
+                ].join(":");
+                while (el.attributes.length) {
+                    el.removeAttributeNode(el.attributes[0]);
+                }
+                document.getElementById("out").textContent = meta + "|" + el.attributes.length;
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval strict owned Attr");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "id:id:id:null:null:2|0"
         );
     }
 }
