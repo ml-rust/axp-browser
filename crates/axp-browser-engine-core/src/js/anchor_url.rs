@@ -5,7 +5,7 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
 use crate::js::dom_bridge::check_string_limit;
-use crate::js::ecmar_rt::{define_accessor, define_method, js_str, js_undef};
+use crate::js::ecmar_rt::{define_accessor, define_method, js_str, js_undef, type_error};
 use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
 use crate::js::web_apis::arg_str_cow;
@@ -43,19 +43,30 @@ pub(crate) fn attach_href_accessor(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     )
 }
 
+fn is_href_element(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "a" | "area" | "link" | "base"
+    )
+}
+
+fn is_url_decomposition_element(tag: &str) -> bool {
+    matches!(tag.to_ascii_lowercase().as_str(), "a" | "area")
+}
+
 fn read_raw_and_resolved_href(
     vm: &mut Vm,
     this: JsValue,
 ) -> EcmaResult<(Option<String>, Option<Url>)> {
     let handle = require_live_handle(vm, this)?;
     with_doc_dom(vm, handle.doc_id, |state| {
-        let raw = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr("href"))
-            .map(str::to_owned);
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        if !node.tag().is_some_and(is_url_decomposition_element) {
+            return None;
+        }
+        let raw = node.attr("href").map(str::to_owned);
         let Some(ref href) = raw else {
-            return (None, None);
+            return Some((None, None));
         };
         let trimmed = href.trim();
         let base_from_dom = state
@@ -74,20 +85,27 @@ fn read_raw_and_resolved_href(
                 .or_else(|| state.document_base_url_for(handle.doc_id))?;
             Url::parse(base).ok()?.join(trimmed).ok()
         });
-        (raw, parsed)
-    })
+        Some((raw, parsed))
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))
 }
 
 fn anchor_get_href(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let out = with_doc_dom(vm, handle.doc_id, |state| {
-        let is_base = state
+        let tag = state
             .dom
             .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.tag())
-            .is_some_and(|t| t.eq_ignore_ascii_case("base"));
-        crate::js::focus_forms::resolve_url_attr(state, &handle, "href", is_base)
-    })?;
+            .and_then(|n| n.tag())?;
+        if !is_href_element(tag) {
+            return None;
+        }
+        let is_base = tag.eq_ignore_ascii_case("base");
+        Some(crate::js::focus_forms::resolve_url_attr(
+            state, &handle, "href", is_base,
+        ))
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
     js_str(vm, &out)
 }
 
@@ -96,15 +114,21 @@ fn anchor_set_href(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let max_bytes = crate::js::dom_bridge::with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let value = arg_str_cow(vm, args, 0);
     check_string_limit(&value, max_bytes, "href")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            node.set_attr("href", value.into_owned());
-            state.dom.bump_mutation_epoch();
-            state.dom_mutated = true;
+    let ok = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_mut(handle.slot) else {
+            return false;
+        };
+        if node.generation != handle.generation || !node.tag().is_some_and(is_href_element) {
+            return false;
         }
+        node.set_attr("href", value.into_owned());
+        state.dom.bump_mutation_epoch();
+        state.dom_mutated = true;
+        true
     })?;
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(js_undef())
 }
 

@@ -101,6 +101,15 @@ pub fn define_readonly_prop(vm: &mut Vm, obj: Handle, name: &str, val: JsValue) 
     vm.define_property(obj, name, val, PropertyAttributes::new(false, true, true))
 }
 
+/// Define WebIDL `name` and `length` properties (non-writable, non-enumerable, configurable)
+/// on a host constructor function.
+pub fn define_ctor_meta(vm: &mut Vm, ctor: Handle, name: &str, length: u32) -> EcmaResult<()> {
+    let attrs = PropertyAttributes::new(false, false, true);
+    let name_val = js_str(vm, name)?;
+    vm.define_property(ctor, "name", name_val, attrs)?;
+    vm.define_property(ctor, "length", js_num(f64::from(length)), attrs)
+}
+
 /// Attach a `this`-receiving host method onto `obj`.
 pub fn define_method(vm: &mut Vm, obj: Handle, name: &str, f: HostMethodFn) -> EcmaResult<()> {
     vm.register_host_method(obj, name, f)

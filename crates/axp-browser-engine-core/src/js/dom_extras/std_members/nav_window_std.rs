@@ -66,6 +66,7 @@ fn install_interface_stub_ctor(
         obj.set_proto(Some(pp));
     }
     let val = JsValue::from_handle(ctor);
+    crate::js::ecmar_rt::define_ctor_meta(vm, ctor, name, 0)?;
     set_prop(vm, window, name, val)?;
     vm.set_global(name, val);
     Ok(proto)
@@ -444,6 +445,7 @@ fn install_dom_rect_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
         }),
     )?;
     let val = JsValue::from_handle(ctor);
+    crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "DOMRect", 0)?;
     set_prop(vm, window, "DOMRect", val)?;
     vm.set_global("DOMRect", val);
     Ok(())
@@ -460,6 +462,7 @@ fn install_style_sheet_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
         obj.set_proto(Some(ss_proto));
     }
     let val = JsValue::from_handle(ctor);
+    crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "StyleSheet", 0)?;
     set_prop(vm, window, "StyleSheet", val)?;
     vm.set_global("StyleSheet", val);
     Ok(())
@@ -470,6 +473,7 @@ fn install_tree_walker_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
         vm.create_constructor(Box::new(|_, _, _| Err(type_error("Illegal constructor"))))?;
     crate::js::focus_forms::set_tree_walker_proto(vm, proto);
     let val = JsValue::from_handle(ctor);
+    crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "TreeWalker", 0)?;
     set_prop(vm, window, "TreeWalker", val)?;
     vm.set_global("TreeWalker", val);
     Ok(())
@@ -546,6 +550,7 @@ fn install_text_decoder_stream_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<(
         Ok(ts)
     }))?;
     let val = JsValue::from_handle(ctor);
+    crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "TextDecoderStream", 0)?;
     set_prop(vm, window, "TextDecoderStream", val)?;
     vm.set_global("TextDecoderStream", val);
     Ok(())
@@ -632,6 +637,7 @@ fn install_toggle_event_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
         obj.set_proto(Some(ev_proto));
     }
     let val = JsValue::from_handle(ctor);
+    crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "ToggleEvent", 1)?;
     set_prop(vm, window, "ToggleEvent", val)?;
     vm.set_global("ToggleEvent", val);
     Ok(())

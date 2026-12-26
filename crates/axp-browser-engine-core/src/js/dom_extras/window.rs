@@ -393,10 +393,20 @@ pub(crate) fn document_create_element_ns(
     } else {
         local_name.to_ascii_lowercase()
     };
+    let is_attr = args
+        .get(2)
+        .and_then(|v| v.as_handle())
+        .and_then(|o| vm.get_property(JsValue::from_handle(o), "is").ok())
+        .filter(|v| !v.is_undefined() && !v.is_null())
+        .map(|v| vm.format_value(v));
     let handle = with_doc_dom(vm, doc_id, |state| {
+        let attrs = is_attr
+            .clone()
+            .map(|v| vec![("is".to_owned(), v)])
+            .unwrap_or_default();
         let slot = state
             .dom
-            .alloc_slot(NodeKind::Element { tag: stored_tag }, Vec::new());
+            .alloc_slot(NodeKind::Element { tag: stored_tag }, attrs);
         let generation = state.dom.get(slot).map_or(0, |n| n.generation);
         state
             .element_namespaces
@@ -408,7 +418,10 @@ pub(crate) fn document_create_element_ns(
             doc_id,
         }
     })?;
-    let obj = make_element_object(handle, vm)?;
+    let obj = make_element_object(handle.clone(), vm)?;
+    if is_attr.is_some() {
+        crate::js::dom_constructors::try_upgrade_custom_element(vm, handle)?;
+    }
     let local_val = crate::js::ecmar_rt::js_str(vm, local_name)?;
     let _ = crate::js::ecmar_rt::define_readonly_prop(vm, obj, "localName", local_val);
     let prefix_val = match prefix {

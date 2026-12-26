@@ -7,11 +7,11 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, HostMethodFn, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::ctor_table::DOM_CTORS;
-use crate::js::dom_constructors::registry::html_element_ctor;
+use crate::js::dom_constructors::registry::{html_element_ctor, pop_upgrade_el};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_bool, arg_str, define_accessor, define_readonly_prop, get_prop,
-    get_vm_data, get_vm_data_mut, js_bool, js_num, js_str, js_undef, pin_internal_gc_root,
-    range_error, set_prop, type_error,
+    alloc_object, arg, arg_bool, arg_str, define_accessor, define_ctor_meta, define_readonly_prop,
+    get_prop, get_vm_data, get_vm_data_mut, js_bool, js_num, js_str, js_undef,
+    pin_internal_gc_root, range_error, set_prop, type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::events::{add_handle_listener, remove_handle_listener};
@@ -92,6 +92,13 @@ pub(crate) fn illegal_dom_ctor(
     Err(type_error("Illegal constructor"))
 }
 
+fn html_builtin_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(el_obj) = pop_upgrade_el(vm) {
+        return Ok(JsValue::from_handle(el_obj));
+    }
+    Err(type_error("Illegal constructor"))
+}
+
 pub(crate) fn event_target_ctor(
     vm: &mut Vm,
     this: JsValue,
@@ -111,13 +118,22 @@ pub(crate) fn event_target_ctor(
 fn proto_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let value = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.value.as_deref().or_else(|| node.attr("value")))
-            .unwrap_or_default()
-            .to_owned()
-    })?;
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        if !node
+            .tag()
+            .is_some_and(|t| t.eq_ignore_ascii_case("input") || t.eq_ignore_ascii_case("textarea"))
+        {
+            return None;
+        }
+        Some(
+            node.value
+                .as_deref()
+                .or_else(|| node.attr("value"))
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
     js_str(vm, &value)
 }
 
@@ -126,45 +142,59 @@ fn proto_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let value = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&value, max_bytes, "value")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if state
+    let ok = with_doc_dom(vm, handle.doc_id, |state| {
+        let valid = state
             .dom
             .get_checked(handle.slot, handle.generation)
-            .is_some()
-            && state.dom.set_value(handle.slot, value)
-        {
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("input") || t.eq_ignore_ascii_case("textarea"));
+        if valid && state.dom.set_value(handle.slot, value) {
             state.dom_mutated = true;
         }
+        valid
     })?;
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(js_undef())
 }
 
 fn proto_get_checked(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let checked = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .is_some_and(|n| n.attr("checked").is_some())
-    })?;
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        if !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("input")) {
+            return None;
+        }
+        Some(node.attr("checked").is_some())
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
     Ok(js_bool(checked))
 }
 
 fn proto_set_checked(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let checked = arg_bool(vm, args, 0);
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(n) = state.dom.get_mut(handle.slot)
-            && n.generation == handle.generation
+    let ok = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(n) = state.dom.get_mut(handle.slot) else {
+            return false;
+        };
+        if n.generation != handle.generation
+            || !n.tag().is_some_and(|t| t.eq_ignore_ascii_case("input"))
         {
-            if checked {
-                n.set_attr("checked", String::new());
-            } else {
-                n.remove_attr("checked");
-            }
-            state.dom_mutated = true;
+            return false;
         }
+        if checked {
+            n.set_attr("checked", String::new());
+        } else {
+            n.remove_attr("checked");
+        }
+        state.dom_mutated = true;
+        true
     })?;
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(js_undef())
 }
 
@@ -192,11 +222,13 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
                 "Comment" => Box::new(super::interfaces::comment_ctor),
                 "Range" => Box::new(super::interfaces::range_ctor),
                 "StaticRange" => Box::new(crate::js::focus_forms::static_range_ctor),
+                _ if name.starts_with("HTML") => Box::new(html_builtin_ctor),
                 _ => Box::new(illegal_dom_ctor),
             };
             vm.create_constructor(ctor_fn)?
         };
         let ctor_val = JsValue::from_handle(ctor);
+        define_ctor_meta(vm, ctor, name, 0)?;
         let _ = vm.define_property(
             proto,
             "constructor",
@@ -225,6 +257,7 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
         obj.set_proto(Some(html_el_proto));
     }
     let img_ctor_val = JsValue::from_handle(img_ctor);
+    define_ctor_meta(vm, img_ctor, "Image", 0)?;
     pin_internal_gc_root(vm, img_proto);
     crate::js::ecmar_rt::set_vm_data(vm, ImageProto(img_proto));
     super::html_protos::store_html_element_protos(vm, &protos);

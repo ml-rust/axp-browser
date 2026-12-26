@@ -196,13 +196,17 @@ pub(crate) fn element_set_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
 /// Implementation of `form.submit()`.
 pub(crate) fn element_submit(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (handle, form_key) = with_live_handle(vm, this, |_state, handle, slot| {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("form")) {
+            return None;
+        }
         let id = slot
             .attr("id")
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("slot:{}", handle.slot));
-        (handle, id)
-    })?;
+        Some((handle, id))
+    })?
+    .ok_or_else(|| crate::js::ecmar_rt::type_error("Illegal invocation"))?;
     let _ = dispatch_event_on_handle(handle, "submit", vm)?;
     with_bridge(vm, |state| {
         if state.submitted_forms.len() < MAX_SUBMITTED_FORMS {

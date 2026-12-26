@@ -26,15 +26,18 @@ const MAX_PENDING_CE_WAITERS: usize = 32;
 const MAX_CE_TREE_DEPTH: usize = 512;
 const MAX_CE_TREE_NODES: usize = 16_384;
 
+/// Pop the element handle currently being upgraded for customized built-in `super()` calls.
+pub(super) fn pop_upgrade_el(vm: &mut Vm) -> Option<Handle> {
+    get_vm_data_mut::<CustomElementRegistry>(vm).and_then(|reg| reg.upgrade_stack.pop())
+}
+
 /// Native constructor for `HTMLElement`, supporting both element upgrades and direct subclass `new`.
 pub(crate) fn html_element_ctor(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    if let Some(el_obj) =
-        get_vm_data_mut::<CustomElementRegistry>(vm).and_then(|reg| reg.upgrade_stack.pop())
-    {
+    if let Some(el_obj) = pop_upgrade_el(vm) {
         return Ok(JsValue::from_handle(el_obj));
     }
     construct_registered_custom_element(vm, this)
@@ -115,6 +118,7 @@ impl HostData for CssStyleSheetData {
 /// Install the `CSSStyleSheet` constructor on `window` and the global scope.
 pub(crate) fn install_css_stylesheet_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, _proto) = vm.create_constructor(Box::new(css_stylesheet_ctor))?;
+    crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "CSSStyleSheet", 0)?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "CSSStyleSheet", val)?;
     vm.set_global("CSSStyleSheet", val);
@@ -185,6 +189,7 @@ type RegistryKey = (Option<u32>, String);
 #[derive(Default)]
 struct CustomElementRegistry {
     definitions: HashMap<RegistryKey, JsValue>,
+    extends: HashMap<RegistryKey, String>,
     pending: HashMap<RegistryKey, Vec<(Handle, JsValue)>>,
     upgraded: HashSet<UpgradedKey>,
     upgrade_stack: Vec<Handle>,
@@ -197,6 +202,7 @@ pub(crate) fn clear_doc_custom_elements(vm: &mut Vm, doc_id: u32) {
     let sync = if let Some(reg) = get_vm_data_mut::<CustomElementRegistry>(vm) {
         let before = reg.definitions.len() + reg.pending.len();
         reg.definitions.retain(|(d, _), _| *d != target);
+        reg.extends.retain(|(d, _), _| *d != target);
         reg.pending.retain(|(d, _), _| *d != target);
         reg.upgraded.retain(|(d, _, _)| *d != target);
         if reg.definitions.len() + reg.pending.len() == before {
@@ -250,7 +256,8 @@ fn collect_matching_elements(
     dom: &SlabDom,
     root_slot: u32,
     doc_id: Option<u32>,
-    match_tag: Option<&str>,
+    match_name: Option<&str>,
+    match_extends: Option<&str>,
 ) -> Vec<(ElementHandle, String)> {
     let mut out = Vec::new();
     let mut stack = vec![root_slot];
@@ -266,14 +273,35 @@ fn collect_matching_elements(
             if lower == "template" {
                 continue;
             }
-            if match_tag.map_or_else(|| lower.contains('-'), |t| lower == t) {
+            let is_attr = node.attr("is").map(str::to_ascii_lowercase);
+            let matched = match (match_name, match_extends) {
+                (Some(name), Some(ext)) => lower == ext && is_attr.as_deref() == Some(name),
+                (Some(name), None) => lower == name,
+                (None, _) => {
+                    if lower.contains('-') {
+                        true
+                    } else {
+                        is_attr.as_deref().is_some_and(|i| i.contains('-'))
+                    }
+                }
+            };
+            if matched {
+                let ce_name = match_extends
+                    .and(is_attr.as_deref())
+                    .or_else(|| {
+                        (!lower.contains('-'))
+                            .then_some(is_attr.as_deref())
+                            .flatten()
+                    })
+                    .unwrap_or(lower.as_str())
+                    .to_owned();
                 out.push((
                     ElementHandle {
                         slot,
                         generation: node.generation,
                         doc_id,
                     },
-                    lower,
+                    ce_name,
                 ));
             }
         }
@@ -449,23 +477,32 @@ fn upgrade_element_handle(
     Ok(())
 }
 
-/// Upgrade `handle` if its tag is registered in `customElements`.
+/// Upgrade `handle` if its tag (or customized built-in `is` attribute) is registered in `customElements`.
 #[allow(dead_code)]
 pub(crate) fn try_upgrade_custom_element(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<()> {
-    let tag = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|n| n.tag())
-            .map(str::to_ascii_lowercase)
-    })?
-    .unwrap_or_default();
-    if !tag.contains('-') {
-        return Ok(());
-    }
-    let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm)
-        .and_then(|reg| reg.definitions.get(&(handle.doc_id, tag)).copied())
-    else {
+    let (tag, is_attr) = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(n) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return (String::new(), None);
+        };
+        let t = n.tag().map(str::to_ascii_lowercase).unwrap_or_default();
+        let is_a = n.attr("is").map(str::to_ascii_lowercase);
+        (t, is_a)
+    })?;
+    let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm).and_then(|reg| {
+        if let Some(ref is_name) = is_attr {
+            let key = (handle.doc_id, is_name.clone());
+            if reg.extends.get(&key).map(String::as_str) == Some(tag.as_str()) {
+                return reg.definitions.get(&key).copied();
+            }
+        }
+        if tag.contains('-') {
+            let key = (handle.doc_id, tag);
+            if !reg.extends.contains_key(&key) {
+                return reg.definitions.get(&key).copied();
+            }
+        }
+        None
+    }) else {
         return Ok(());
     };
     upgrade_element_handle(vm, handle, ctor, false)
@@ -482,7 +519,7 @@ pub(crate) fn upgrade_custom_elements_in_subtree(
         return Ok(());
     }
     let targets = with_doc_dom(vm, root.doc_id, |s| {
-        collect_matching_elements(&s.dom, root.slot, root.doc_id, None)
+        collect_matching_elements(&s.dom, root.slot, root.doc_id, None, None)
     })?;
     for (handle, lower) in targets {
         let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm)
@@ -519,7 +556,7 @@ pub(crate) fn notify_custom_elements_connected(
     let targets = with_doc_dom(vm, parent.doc_id, |s| {
         roots
             .iter()
-            .flat_map(|r| collect_matching_elements(&s.dom, r.slot, r.doc_id, None))
+            .flat_map(|r| collect_matching_elements(&s.dom, r.slot, r.doc_id, None, None))
             .collect::<Vec<_>>()
     })?;
     for (handle, lower) in targets {
@@ -558,6 +595,7 @@ pub(crate) fn install_custom_elements_api(vm: &mut Vm, window: Handle) -> EcmaRe
     set_vm_data(vm, CustomElementRegistry::default());
     let (ce_ctor, ce_proto) =
         vm.create_constructor(Box::new(crate::js::dom_constructors::illegal_dom_ctor))?;
+    crate::js::ecmar_rt::define_ctor_meta(vm, ce_ctor, "CustomElementRegistry", 0)?;
     let ce_ctor_val = JsValue::from_handle(ce_ctor);
     let _ = set_prop(vm, ce_proto, "constructor", ce_ctor_val);
     set_prop(vm, window, "CustomElementRegistry", ce_ctor_val)?;
@@ -589,6 +627,12 @@ fn ce_define(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     if !is_callable(ctor) {
         return Err(type_error("customElements.define requires a constructor"));
     }
+    let extends_tag = arg(args, 2)
+        .as_handle()
+        .and_then(|o| get_prop(vm, o, "extends").ok())
+        .filter(|v| !v.is_undefined() && !v.is_null())
+        .map(|v| vm.format_value(v).to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let doc_id = active_doc_id(vm);
     let reg_key = (doc_id, lower.clone());
     let (already_defined, at_limit) =
@@ -614,6 +658,9 @@ fn ce_define(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             return Ok(js_undef());
         };
         reg.definitions.insert(reg_key.clone(), ctor);
+        if let Some(ref ext) = extends_tag {
+            reg.extends.insert(reg_key.clone(), ext.clone());
+        }
         reg.pending.remove(&reg_key).unwrap_or_default()
     };
     if let Some(roots) = vm.host_data_mut::<CustomElementGcRoots>(root) {
@@ -623,7 +670,13 @@ fn ce_define(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         let _ = call_in_doc(vm, doc_id, resolve, js_undef(), &[ctor]);
     }
     let targets = with_doc_dom(vm, doc_id, |state| {
-        collect_matching_elements(&state.dom, state.dom.document_slot(), doc_id, Some(&lower))
+        collect_matching_elements(
+            &state.dom,
+            state.dom.document_slot(),
+            doc_id,
+            Some(&lower),
+            extends_tag.as_deref(),
+        )
     })?;
     for (handle, _) in targets {
         upgrade_element_handle(vm, handle, ctor, true)?;
@@ -684,7 +737,7 @@ fn ce_upgrade(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return Ok(js_undef());
     }
     let targets = with_doc_dom(vm, root.doc_id, |state| {
-        collect_matching_elements(&state.dom, root.slot, root.doc_id, None)
+        collect_matching_elements(&state.dom, root.slot, root.doc_id, None, None)
     })?;
     for (handle, lower) in targets {
         let Some(ctor) = get_vm_data::<CustomElementRegistry>(vm)

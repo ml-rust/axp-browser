@@ -255,9 +255,12 @@ fn select_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         .as_number()
         .filter(|n| n.is_finite())
         .map(|n| n.trunc() as isize);
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if !has_tag(&state.dom, handle.slot, "select") || elem.doc_id != handle.doc_id {
-            return;
+    let ok = with_doc_dom(vm, handle.doc_id, |state| {
+        if !has_tag(&state.dom, handle.slot, "select") {
+            return false;
+        }
+        if elem.doc_id != handle.doc_id {
+            return true;
         }
         if let Some(bh) = before_handle {
             let parent = state.dom.get(bh.slot).map(|n| n.parent).unwrap_or(NO_NODE);
@@ -266,7 +269,7 @@ fn select_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             {
                 state.dom.insert_before(parent, elem.slot, bh.slot);
                 state.dom_mutated = true;
-                return;
+                return true;
             }
         } else if let Some(idx) = before_index {
             let opts = collect_select_options(&state.dom, handle.slot, handle.doc_id);
@@ -279,12 +282,16 @@ fn select_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                     .unwrap_or(handle.slot);
                 state.dom.insert_before(parent, elem.slot, ref_slot);
                 state.dom_mutated = true;
-                return;
+                return true;
             }
         }
         state.dom.append_child(handle.slot, elem.slot);
         state.dom_mutated = true;
+        true
     })?;
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(js_undef())
 }
 
@@ -355,6 +362,13 @@ pub(crate) fn collect_listed_form_controls(
 }
 
 fn form_get_elements(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let is_form = with_doc_dom(vm, handle.doc_id, |state| {
+        has_tag(&state.dom, handle.slot, "form")
+    })?;
+    if !is_form {
+        return Err(type_error("Illegal invocation"));
+    }
     crate::js::live_collections::get_element_collection_cached(
         vm,
         this,

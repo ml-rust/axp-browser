@@ -59,10 +59,41 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         return Ok(cached);
     }
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
-    let (is_shadow, is_text, is_cdata, is_pi, is_comment, is_doctype, is_fragment, tag_name) =
-        with_target_dom(vm, handle.doc_id, |dom, _, _| {
-            dom.get_checked(handle.slot, handle.generation).map(|n| {
+    let (
+        is_shadow,
+        is_text,
+        is_cdata,
+        is_pi,
+        is_comment,
+        is_doctype,
+        is_fragment,
+        tag_name,
+        ns_uri,
+    ) = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .map(|n| {
                 let t = n.tag();
+                let is_special = matches!(
+                    n.kind,
+                    NodeKind::ShadowRoot(_)
+                        | NodeKind::Text(_)
+                        | NodeKind::CDataSection(_)
+                        | NodeKind::ProcessingInstruction { .. }
+                        | NodeKind::Comment(_)
+                ) || t == Some("#doctype")
+                    || t == Some("#fragment");
+                let ns = if is_special || t.is_none() {
+                    None
+                } else {
+                    crate::js::dom_extras::inferred_element_ns(
+                        &state.dom,
+                        &state.element_namespaces,
+                        handle.doc_id,
+                        handle.slot,
+                    )
+                };
                 (
                     matches!(n.kind, NodeKind::ShadowRoot(_)),
                     matches!(n.kind, NodeKind::Text(_)),
@@ -72,11 +103,12 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
                     t == Some("#doctype"),
                     t == Some("#fragment"),
                     t.map(str::to_owned),
+                    ns,
                 )
             })
-        })
-        .unwrap_or(None)
-        .unwrap_or((false, false, false, false, false, false, false, None));
+    })
+    .unwrap_or(None)
+    .unwrap_or((false, false, false, false, false, false, false, None, None));
     if is_shadow {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
@@ -95,7 +127,16 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     } else if is_comment {
         iface_protos.and_then(|p| p.comment_proto)
     } else if let Some(ref tag) = tag_name {
-        crate::js::dom_constructors::html_proto_for_tag(vm, tag)
+        match ns_uri.as_deref() {
+            Some("http://www.w3.org/2000/svg") => {
+                crate::js::dom_constructors::svg_proto_for_tag(vm, tag)
+                    .or_else(|| crate::js::dom_constructors::html_proto_for_ctor(vm, "SVGElement"))
+            }
+            Some("http://www.w3.org/1999/xhtml") => {
+                crate::js::dom_constructors::html_proto_for_tag(vm, tag)
+            }
+            _ => dom_prototypes(vm).map(|p| p.element_proto),
+        }
     } else {
         None
     }
@@ -477,18 +518,60 @@ pub(super) fn element_set_text(
     Ok(JsValue::undefined())
 }
 
+fn is_value_element(node: &NodeSlot) -> bool {
+    node.tag().is_some_and(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "input"
+                | "select"
+                | "textarea"
+                | "button"
+                | "option"
+                | "output"
+                | "progress"
+                | "meter"
+                | "li"
+                | "data"
+                | "param"
+        )
+    })
+}
+
+fn is_disabled_element(node: &NodeSlot) -> bool {
+    node.tag().is_some_and(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "input"
+                | "select"
+                | "textarea"
+                | "button"
+                | "option"
+                | "optgroup"
+                | "fieldset"
+                | "link"
+                | "style"
+        )
+    })
+}
+
 pub(super) fn element_get_value(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let val = with_live_node(vm, this, |_, _, n| {
-        n.value
-            .as_deref()
-            .or_else(|| n.attr("value"))
-            .unwrap_or_default()
-            .to_owned()
-    })?;
+        if !is_value_element(n) {
+            return None;
+        }
+        Some(
+            n.value
+                .as_deref()
+                .or_else(|| n.attr("value"))
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
     js_str(vm, &val)
 }
 
@@ -498,13 +581,22 @@ pub(super) fn element_set_value(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let value = arg_str(vm, args, 0);
-    with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
+    let ok = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
         check_string_limit(&value, limits.max_string_bytes, "value")?;
+        if !dom
+            .get_checked(handle.slot, handle.generation)
+            .is_some_and(is_value_element)
+        {
+            return EcmaResult::Ok(false);
+        }
         if dom.set_value(handle.slot, value) {
             *mutated = true;
         }
-        EcmaResult::Ok(())
+        EcmaResult::Ok(true)
     })??;
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(JsValue::undefined())
 }
 
@@ -513,9 +605,14 @@ pub(super) fn element_is_disabled(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    Ok(js_bool(with_live_node(vm, this, |_, _, n| {
-        n.disabled || n.attr("disabled").is_some()
-    })?))
+    let val = with_live_node(vm, this, |_, _, n| {
+        if !is_disabled_element(n) {
+            return None;
+        }
+        Some(n.disabled || n.attr("disabled").is_some())
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
+    Ok(js_bool(val))
 }
 
 pub(super) fn element_set_disabled(
@@ -524,17 +621,25 @@ pub(super) fn element_set_disabled(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let disabled = arg_bool(vm, args, 0);
-    with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
+    let ok = with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
         if let Some(node) = dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
+            if !is_disabled_element(node) {
+                return false;
+            }
             let attr_changed = set_presence_attr(node, "disabled", disabled);
             if node.disabled != disabled || attr_changed {
                 node.disabled = disabled;
                 *mutated = true;
             }
+            return true;
         }
+        false
     })?;
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(JsValue::undefined())
 }
 

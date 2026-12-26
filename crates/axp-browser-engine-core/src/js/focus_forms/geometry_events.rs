@@ -563,6 +563,7 @@ fn install_editing_events(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     ];
     for (name, ctor_fn) in specs {
         let (ctor, _) = vm.create_constructor(Box::new(ctor_fn))?;
+        crate::js::ecmar_rt::define_ctor_meta(vm, ctor, name, 1)?;
         let val = JsValue::from_handle(ctor);
         set_prop(vm, window, name, val)?;
         vm.set_global(name, val);
@@ -595,6 +596,7 @@ fn perf_observer_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 fn install_performance_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, _) = vm.create_constructor(Box::new(perf_observer_ctor))?;
+    crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "PerformanceObserver", 1)?;
     let mut types = Vec::with_capacity(6);
     for t in [
         "mark",

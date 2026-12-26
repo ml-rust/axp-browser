@@ -14,7 +14,9 @@ use crate::js::ecmar_rt::{
     make_dom_exception_obj, make_rejected_promise, make_resolved_promise, pin_internal_gc_root,
     set_prop, set_vm_data, type_error,
 };
-use crate::js::event_ctors::build_event_object;
+use crate::js::event_ctors::{
+    build_event_object, build_event_object_with_proto, version_change_event_proto,
+};
 use crate::js::events_plain::plain_dispatch_event;
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::call_in_doc;
@@ -251,15 +253,20 @@ pub(super) fn dispatch_idb_event(
 ) -> EcmaResult<()> {
     let req_val = JsValue::from_handle(request);
     let cancelable = event_type == "error";
-    let ev = build_event_object(vm, event_type, false, cancelable, None, req_val)?;
-    if let Some((old_version, new_version)) = version_change {
+    let ev = if let Some((old_version, new_version)) = version_change {
+        let proto = version_change_event_proto(vm).or_else(|| vm.object_proto());
+        let ev =
+            build_event_object_with_proto(vm, proto, event_type, false, cancelable, None, req_val)?;
         define_readonly_prop(vm, ev, "oldVersion", js_num(old_version as f64))?;
         let new_val = match new_version {
             Some(v) => js_num(v as f64),
             None => js_null(),
         };
         define_readonly_prop(vm, ev, "newVersion", new_val)?;
-    }
+        ev
+    } else {
+        build_event_object(vm, event_type, false, cancelable, None, req_val)?
+    };
     let ev_val = JsValue::from_handle(ev);
     let mark = save_gc_roots(vm);
     push_gc_root(vm, req_val);
@@ -363,6 +370,7 @@ pub(super) fn install_idb_ctors(vm: &mut Vm, window_obj: Handle) -> EcmaResult<(
             define_method(vm, proto_h, m_name, Box::new(m_fn))?;
         }
         let ctor_val = JsValue::from_handle(ctor_h);
+        crate::js::ecmar_rt::define_ctor_meta(vm, ctor_h, name, 0)?;
         let _ = vm.define_property(
             proto_h,
             "constructor",

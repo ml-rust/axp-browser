@@ -346,6 +346,17 @@ fn collect_rows_for_target(dom: &SlabDom, slot: u32, doc_id: Option<u32>) -> Vec
 }
 
 pub(super) fn table_get_rows(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let is_table_or_section = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("table") || is_table_section_tag(t))
+    })?;
+    if !is_table_or_section {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    }
     crate::js::live_collections::get_element_collection_cached(
         vm,
         this,
@@ -366,6 +377,16 @@ fn parse_index_arg(vm: &Vm, args: &[JsValue]) -> isize {
 
 fn table_insert_row(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let is_valid = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("table") || is_table_section_tag(t))
+    })?;
+    if !is_valid {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    }
     let idx = parse_index_arg(vm, args);
     let outcome = with_doc_dom(vm, handle.doc_id, |state| {
         let is_table = has_tag(&state.dom, handle.slot, "table");
@@ -526,6 +547,12 @@ fn tr_get_cells(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
 
 fn tr_insert_cell(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let is_tr = with_doc_dom(vm, handle.doc_id, |state| {
+        has_tag(&state.dom, handle.slot, "tr")
+    })?;
+    if !is_tr {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    }
     let idx = parse_index_arg(vm, args);
     let outcome = with_doc_dom(vm, handle.doc_id, |state| {
         let cells = collect_tr_cells(&state.dom, handle.slot, handle.doc_id);

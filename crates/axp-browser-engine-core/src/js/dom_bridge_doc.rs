@@ -637,7 +637,13 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         ));
     }
     let tag = raw_tag.to_ascii_lowercase();
-    let is_custom = tag.contains('-');
+    let is_attr = args
+        .get(1)
+        .and_then(|v| v.as_handle())
+        .and_then(|o| vm.get_property(JsValue::from_handle(o), "is").ok())
+        .filter(|v| !v.is_undefined() && !v.is_null())
+        .map(|v| vm.format_value(v));
+    let is_custom = tag.contains('-') || is_attr.is_some();
     let is_script = tag == "script";
     let el = alloc_dom_node(
         vm,
@@ -645,6 +651,17 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         NodeKind::Element { tag },
         "createElement limit exceeded",
     )?;
+    if let Some(ref is_val) = is_attr
+        && let Some(ref h) = read_handle_from_value(vm, el)
+    {
+        let _ = with_doc_dom(vm, h.doc_id, |state| {
+            if let Some(node) = state.dom.get_mut(h.slot)
+                && node.generation == h.generation
+            {
+                node.set_attr("is", is_val.clone());
+            }
+        });
+    }
     if is_script && let Some(h) = read_handle_from_value(vm, el) {
         crate::js::focus_forms::mark_script_force_async(vm, &h);
     }

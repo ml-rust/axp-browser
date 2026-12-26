@@ -12,11 +12,11 @@ pub(crate) struct HtmlElementProtos {
     by_ctor: HashMap<&'static str, Handle>,
 }
 
-/// Persist all installed `HTML*Element.prototype` handles on `vm` and root them for GC.
+/// Persist all installed `HTML*Element.prototype` and `SVG*Element.prototype` handles on `vm` and root them for GC.
 pub(super) fn store_html_element_protos(vm: &mut Vm, protos: &HashMap<&'static str, Handle>) {
     let mut by_ctor = HashMap::with_capacity(protos.len());
     for (&name, &handle) in protos {
-        if name.starts_with("HTML") {
+        if name.starts_with("HTML") || name.starts_with("SVG") {
             pin_internal_gc_root(vm, handle);
             by_ctor.insert(name, handle);
         }
@@ -34,6 +34,51 @@ pub(crate) fn html_proto_for_ctor(vm: &Vm, ctor_name: &str) -> Option<Handle> {
 #[must_use]
 pub(crate) fn html_proto_for_tag(vm: &Vm, tag: &str) -> Option<Handle> {
     html_proto_for_ctor(vm, html_ctor_name_for_tag(tag))
+}
+
+/// Retrieve the cached prototype handle for an SVG element tag name.
+#[must_use]
+pub(crate) fn svg_proto_for_tag(vm: &Vm, tag: &str) -> Option<Handle> {
+    html_proto_for_ctor(vm, svg_ctor_name_for_tag(tag))
+}
+
+/// Return the standard SVG interface constructor name for an SVG element tag name.
+#[must_use]
+pub(crate) fn svg_ctor_name_for_tag(tag: &str) -> &'static str {
+    let lower = tag.to_ascii_lowercase();
+    match lower.as_str() {
+        "svg" => "SVGSVGElement",
+        "g" => "SVGGElement",
+        "circle" => "SVGCircleElement",
+        "ellipse" => "SVGEllipseElement",
+        "rect" => "SVGRectElement",
+        "line" => "SVGLineElement",
+        "path" => "SVGPathElement",
+        "polygon" => "SVGPolygonElement",
+        "polyline" => "SVGPolylineElement",
+        "text" => "SVGTextElement",
+        "tspan" => "SVGTSpanElement",
+        "defs" => "SVGDefsElement",
+        "use" => "SVGUseElement",
+        "image" => "SVGImageElement",
+        "foreignobject" => "SVGForeignObjectElement",
+        "switch" => "SVGSwitchElement",
+        "a" => "SVGAElement",
+        "style" => "SVGStyleElement",
+        "title" => "SVGTitleElement",
+        "desc" => "SVGDescElement",
+        "metadata" => "SVGMetadataElement",
+        "lineargradient" => "SVGLinearGradientElement",
+        "radialgradient" => "SVGRadialGradientElement",
+        "stop" => "SVGStopElement",
+        "clippath" => "SVGClipPathElement",
+        "mask" => "SVGMaskElement",
+        "pattern" => "SVGPatternElement",
+        "marker" => "SVGMarkerElement",
+        "symbol" => "SVGSymbolElement",
+        "filter" => "SVGFilterElement",
+        _ => "SVGElement",
+    }
 }
 
 /// Return the standard HTML interface constructor name for an HTML element tag name.

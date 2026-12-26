@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ecmar::{EcmaResult, Handle, JsValue, PropertyAttributes, Vm};
+use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
 use super::reflect_table::{
@@ -244,7 +244,7 @@ fn el_get_rows(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         return super::html_tables::table_get_rows(vm, this, args);
     }
     let Some(spec) = lookup_reflect_spec("rows", tag.as_deref()) else {
-        return Ok(js_undef());
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
     };
     get_by_spec(vm, &handle, spec)
 }
@@ -261,7 +261,7 @@ fn el_set_rows(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             })
     })?;
     let Some(spec) = lookup_reflect_spec("rows", tag.as_deref()) else {
-        return define_own_expando(vm, this, "rows", args);
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
     };
     set_by_spec(vm, &handle, args, spec)
 }
@@ -301,8 +301,23 @@ fn set_bool_attr_any(
     Ok(js_undef())
 }
 
+fn require_tag(vm: &Vm, handle: &ElementHandle, expected: &str) -> EcmaResult<()> {
+    let ok = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case(expected))
+    })?;
+    if !ok {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    }
+    Ok(())
+}
+
 fn el_get_dirty_checked(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    require_tag(vm, &handle, "input")?;
     let key = key_of(&handle);
     if let Some(&val) =
         crate::js::ecmar_rt::get_vm_data::<ReflectState>(vm).and_then(|s| s.dirty_checked.get(&key))
@@ -314,6 +329,7 @@ fn el_get_dirty_checked(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
 
 fn el_set_dirty_checked(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    require_tag(vm, &handle, "input")?;
     let val = arg_bool(vm, args, 0);
     if let Some(st) = get_vm_data_mut::<ReflectState>(vm) {
         st.dirty_checked.insert(key_of(&handle), val);
@@ -323,6 +339,7 @@ fn el_set_dirty_checked(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
 fn el_get_dirty_selected(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    require_tag(vm, &handle, "option")?;
     let key = key_of(&handle);
     if let Some(&val) = crate::js::ecmar_rt::get_vm_data::<ReflectState>(vm)
         .and_then(|s| s.dirty_selected.get(&key))
@@ -334,6 +351,7 @@ fn el_get_dirty_selected(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
 
 fn el_set_dirty_selected(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    require_tag(vm, &handle, "option")?;
     let val = arg_bool(vm, args, 0);
     if let Some(st) = get_vm_data_mut::<ReflectState>(vm) {
         st.dirty_selected.insert(key_of(&handle), val);
@@ -343,6 +361,7 @@ fn el_set_dirty_selected(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
 
 fn el_get_script_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    require_tag(vm, &handle, "script")?;
     let forced = crate::js::ecmar_rt::get_vm_data::<ReflectState>(vm)
         .is_some_and(|s| s.script_async_forced.contains(&key_of(&handle)));
     if forced {
@@ -353,6 +372,7 @@ fn el_get_script_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
 
 fn el_set_script_async(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    require_tag(vm, &handle, "script")?;
     let on = arg_bool(vm, args, 0);
     if let Some(st) = get_vm_data_mut::<ReflectState>(vm) {
         st.script_async_forced.remove(&key_of(&handle));
@@ -619,23 +639,6 @@ fn read_element_tag(vm: &Vm, handle: &ElementHandle) -> EcmaResult<Option<String
     })
 }
 
-fn define_own_expando(
-    vm: &mut Vm,
-    this: JsValue,
-    prop: &str,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    if let Some(obj) = this.as_handle() {
-        vm.define_property(
-            obj,
-            prop,
-            arg(args, 0),
-            PropertyAttributes::new(true, true, true),
-        )?;
-    }
-    Ok(js_undef())
-}
-
 fn install_table_accessor(vm: &mut Vm, proto: Handle, prop: &'static str) -> EcmaResult<()> {
     define_accessor(
         vm,
@@ -645,7 +648,7 @@ fn install_table_accessor(vm: &mut Vm, proto: Handle, prop: &'static str) -> Ecm
             let handle = require_live_handle(vm, this)?;
             let tag = read_element_tag(vm, &handle)?;
             let Some(spec) = lookup_reflect_spec(prop, tag.as_deref()) else {
-                return Ok(js_undef());
+                return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
             };
             get_by_spec(vm, &handle, spec)
         })),
@@ -653,7 +656,7 @@ fn install_table_accessor(vm: &mut Vm, proto: Handle, prop: &'static str) -> Ecm
             let handle = require_live_handle(vm, this)?;
             let tag = read_element_tag(vm, &handle)?;
             let Some(spec) = lookup_reflect_spec(prop, tag.as_deref()) else {
-                return define_own_expando(vm, this, prop, args);
+                return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
             };
             set_by_spec(vm, &handle, args, spec)
         })),

@@ -49,6 +49,8 @@ const EVENT_INIT_FIELDS: &[&str] = &[
     "oldURL",
     "newURL",
     "state",
+    "oldVersion",
+    "newVersion",
 ];
 
 const EVENT_PROTECTED_KEYS: &[&str] = &[
@@ -80,6 +82,7 @@ const EVENT_CTORS: &[&str] = &[
     "SubmitEvent",
     "HashChangeEvent",
     "PopStateEvent",
+    "IDBVersionChangeEvent",
 ];
 
 struct EventProtosRoot(Handle);
@@ -173,6 +176,7 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
             construct_event(vm, name, idx, proto_opt, args)
         }))?;
         let ctor_val = JsValue::from_handle(ctor_handle);
+        crate::js::ecmar_rt::define_ctor_meta(vm, ctor_handle, name, 1)?;
         let _ = set_prop(vm, proto, "constructor", ctor_val);
         let _ = set_prop(vm, ctor_handle, "prototype", JsValue::from_handle(proto));
         if let Some(base_proto) = event_proto {
@@ -196,6 +200,14 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
 /// Return the cached `Event.prototype` handle, if installed.
 pub(crate) fn event_base_proto(vm: &Vm) -> Option<Handle> {
     lookup_cached_proto(vm, 0)
+}
+
+/// Return the cached `IDBVersionChangeEvent.prototype` handle, if installed.
+pub(crate) fn version_change_event_proto(vm: &Vm) -> Option<Handle> {
+    let idx = EVENT_CTORS
+        .iter()
+        .position(|&n| n == "IDBVersionChangeEvent")?;
+    lookup_cached_proto(vm, idx)
 }
 
 fn lookup_cached_proto(vm: &Vm, idx: usize) -> Option<Handle> {
@@ -284,6 +296,10 @@ fn apply_subclass_defaults(vm: &mut Vm, ev: Handle, ctor_name: &str) -> EcmaResu
             set_prop(vm, ev, "newURL", empty)
         }
         "PopStateEvent" => set_prop(vm, ev, "state", js_null()),
+        "IDBVersionChangeEvent" => {
+            set_prop(vm, ev, "oldVersion", js_num(0.0))?;
+            set_prop(vm, ev, "newVersion", js_null())
+        }
         _ => Ok(()),
     }
 }
