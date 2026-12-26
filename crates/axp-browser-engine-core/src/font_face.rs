@@ -361,6 +361,32 @@ impl FontFaceRegistry {
         best_bytes
     }
 
+    /// Resolve the best matching loaded face bytes for a CSS `font-family` list,
+    /// `(weight, italic)`, and optional `text` (honoring `unicode-range`).
+    #[must_use]
+    pub fn resolve_family_list_for_text(
+        &self,
+        family_list: &str,
+        weight: u16,
+        italic: bool,
+        text: Option<&str>,
+    ) -> Option<&[u8]> {
+        for raw in family_list.split(',') {
+            let cand = strip_quotes(raw);
+            if cand.is_empty() {
+                continue;
+            }
+            let resolved = match text {
+                Some(t) => self.resolve_bytes_for_text(cand, weight, italic, t),
+                None => self.resolve_style_bytes(cand, weight, italic),
+            };
+            if let Some(bytes) = resolved {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
     /// Resolve the best matching loaded face bytes for `(family, weight, italic)` regardless of glyph.
     ///
     /// Prefers faces covering basic Latin (`'a'`) over script-restricted subsets such as Cyrillic.

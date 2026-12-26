@@ -18,7 +18,7 @@ use crate::js::{
     ChildFrameDoc, FarblingSeed, ImportMap, JsLimits, JsPendingFetch, JsRealmActor, JsRunOutcome,
     ModuleFetchResponse, RafMode, TurnState, collect_script_items, has_body_onload_attr,
 };
-use crate::layout::{LayoutTree, Viewport, compute_layout};
+use crate::layout::{LayoutTree, Viewport, compute_layout, compute_layout_with_fonts};
 
 pub(super) type FetchCacheMap = crate::js::FetchCacheMap;
 
@@ -148,7 +148,8 @@ impl FrameState {
             self.styles_dirty = false;
         }
         if self.layout_dirty {
-            self.layout = compute_layout(&self.dom, &self.styles, self.viewport);
+            self.layout =
+                compute_layout_with_fonts(&self.dom, &self.styles, self.viewport, &self.font_faces);
             self.layout_dirty = false;
         }
     }

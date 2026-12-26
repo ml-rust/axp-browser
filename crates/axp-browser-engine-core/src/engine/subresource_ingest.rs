@@ -3,10 +3,8 @@
 
 use std::sync::Arc;
 
-use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
 use crate::js::JsFetchResponse;
-use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
 use super::bench::is_tracked_script_url;
@@ -289,16 +287,9 @@ impl CoreRenderer {
             effective_css,
             &stylesheet_base_url,
         );
-        let interaction = frame.interaction_state();
-        frame.styles = compute_styles_with_state(
-            &frame.dom,
-            &MediaEnv::default(),
-            &frame.cosmetic_selectors,
-            &interaction,
-        );
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-        frame.styles_dirty = false;
-        frame.layout_dirty = false;
+        frame.styles_dirty = true;
+        frame.layout_dirty = true;
+        frame.ensure_layout_fresh();
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
     }

@@ -105,17 +105,58 @@ impl CoreRenderer {
         max_width: u32,
         max_height: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
-        if let Some(frame) = self.frames.get_mut(&frame_id) {
-            let needs_image_layout = frame.styles_dirty || frame.layout_dirty;
-            frame.ensure_layout_fresh();
-            if needs_image_layout && !self.image_cache.is_empty() {
-                frame.layout = crate::layout::compute_layout_with_images(
+        let needs_layout = if let Some(frame) = self.frames.get_mut(&frame_id) {
+            let dirty = frame.styles_dirty || frame.layout_dirty;
+            if frame.styles_dirty {
+                let interaction = frame.interaction_state();
+                frame.styles = crate::css::compute_styles_with_state(
+                    &frame.dom,
+                    &crate::css::MediaEnv::default(),
+                    &frame.cosmetic_selectors,
+                    &interaction,
+                );
+                frame.styles_dirty = false;
+            }
+            dirty
+        } else {
+            return Err(CoreEngineError::UnknownFrame(frame_id));
+        };
+        if needs_layout {
+            let new_layout = {
+                let frame = self
+                    .frames
+                    .get(&frame_id)
+                    .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+                let doc_font_style = primary_document_font_style(&frame.dom);
+                let layout_resolve_font = |style: &crate::css::ComputedStyle, text: &str| {
+                    let effective_fam = style
+                        .font_family
+                        .as_deref()
+                        .or(doc_font_style.family.as_deref());
+                    if let Some(family_list) = effective_fam
+                        && let Some(bytes) = frame.font_faces.resolve_family_list_for_text(
+                            family_list,
+                            style.font_weight,
+                            style.font_italic,
+                            Some(text),
+                        )
+                    {
+                        return Some(bytes);
+                    }
+                    self.active_font_for_style(effective_fam, style.font_weight, style.font_italic)
+                };
+                crate::layout::compute_layout_with_resources(
                     &frame.dom,
                     &frame.styles,
                     frame.viewport,
-                    Some(&self.image_cache),
+                    (!self.image_cache.is_empty()).then_some(&self.image_cache),
                     Some(&frame.url),
-                );
+                    Some(&layout_resolve_font),
+                )
+            };
+            if let Some(frame) = self.frames.get_mut(&frame_id) {
+                frame.layout = new_layout;
+                frame.layout_dirty = false;
             }
         }
         let frame = self
@@ -125,22 +166,13 @@ impl CoreRenderer {
         let doc_font_style = primary_document_font_style(&frame.dom);
         let resolve_font = |fam: Option<&str>, weight: u16, italic: bool, text: Option<&str>| {
             let effective_fam = fam.or(doc_font_style.family.as_deref());
-            if let Some(family_list) = effective_fam {
-                for raw in family_list.split(',') {
-                    let cand = raw.trim().trim_matches(['"', '\'']).trim();
-                    if cand.is_empty() {
-                        continue;
-                    }
-                    let resolved = match text {
-                        Some(t) => frame
-                            .font_faces
-                            .resolve_bytes_for_text(cand, weight, italic, t),
-                        None => frame.font_faces.resolve_style_bytes(cand, weight, italic),
-                    };
-                    if let Some(bytes) = resolved {
-                        return Some(bytes);
-                    }
-                }
+            if let Some(family_list) = effective_fam
+                && let Some(bytes) =
+                    frame
+                        .font_faces
+                        .resolve_family_list_for_text(family_list, weight, italic, text)
+            {
+                return Some(bytes);
             }
             self.active_font_for_style(effective_fam, weight, italic)
         };

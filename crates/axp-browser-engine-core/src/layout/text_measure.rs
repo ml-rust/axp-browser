@@ -17,7 +17,7 @@ const FALLBACK_ADVANCE_FACTOR: f32 = 0.5;
 /// Fallback line height multiplier when font metrics are unavailable.
 const FALLBACK_LINE_HEIGHT_FACTOR: f32 = 1.25;
 /// Subpixel tolerance applied during line wrapping so shaped widths never false-overflow.
-const WRAP_SUBPIXEL_EPSILON: f64 = 0.5;
+const WRAP_SUBPIXEL_EPSILON: f64 = 1.0;
 
 /// Measure the advance width of a single character in CSS pixels.
 #[must_use]
@@ -63,8 +63,13 @@ pub(crate) fn line_height_px(font: Option<&FontRef<'_>>, font_px: f32) -> f32 {
 /// Uses [`shape_paragraph`] for lines containing Arabic/Jawi, Hebrew, CJK,
 /// Devanagari, or Emoji so shaped and full-width runs report accurate widths.
 #[must_use]
-fn measure_line_width(font: Option<&FontRef<'_>>, line: &str, font_px: f32) -> f32 {
-    measure_line_width_with_direction(font, line, font_px, None)
+fn measure_line_width(
+    font: Option<&FontRef<'_>>,
+    line: &str,
+    font_px: f32,
+    axes: VariableAxisConfig,
+) -> f32 {
+    measure_line_width_with_direction_and_axes(font, line, font_px, None, axes)
 }
 
 /// Measure a single line's horizontal advance width using an optional explicit base direction.
@@ -76,6 +81,22 @@ pub(crate) fn measure_line_width_with_direction(
     font_px: f32,
     explicit_dir: Option<TextDirection>,
 ) -> f32 {
+    measure_line_width_with_direction_and_axes(
+        font,
+        line,
+        font_px,
+        explicit_dir,
+        VariableAxisConfig::default(),
+    )
+}
+
+fn measure_line_width_with_direction_and_axes(
+    font: Option<&FontRef<'_>>,
+    line: &str,
+    font_px: f32,
+    explicit_dir: Option<TextDirection>,
+    axes: VariableAxisConfig,
+) -> f32 {
     if !font_px.is_finite() || font_px <= 0.0 || line.is_empty() {
         return 0.0;
     }
@@ -84,13 +105,18 @@ pub(crate) fn measure_line_width_with_direction(
         let runs = shape_paragraph(line, base_dir, font_px);
         return runs
             .iter()
-            .map(|run| shaped_run_width(font, run, font_px))
+            .map(|run| shaped_run_width(font, run, font_px, axes))
             .sum();
     }
-    measure_shaped_width(line, font, font_px, VariableAxisConfig::default())
+    measure_shaped_width(line, font, font_px, axes)
 }
 
-fn shaped_run_width(font: Option<&FontRef<'_>>, run: &ShapedRun, font_px: f32) -> f32 {
+fn shaped_run_width(
+    font: Option<&FontRef<'_>>,
+    run: &ShapedRun,
+    font_px: f32,
+    axes: VariableAxisConfig,
+) -> f32 {
     let Some(f) = font else {
         return run.advance_px;
     };
@@ -114,17 +140,10 @@ fn shaped_run_width(font: Option<&FontRef<'_>>, run: &ShapedRun, font_px: f32) -
         }
     }
     if f.gsub().is_ok() || f.gpos().is_ok() {
-        return shape_run_opentype(
-            f,
-            &run.text,
-            run.script,
-            run.direction,
-            font_px,
-            VariableAxisConfig::default(),
-        )
-        .iter()
-        .map(|g| g.x_advance)
-        .sum();
+        return shape_run_opentype(f, &run.text, run.script, run.direction, font_px, axes)
+            .iter()
+            .map(|g| g.x_advance)
+            .sum();
     }
     run.text
         .chars()
@@ -143,7 +162,25 @@ pub fn wrap_text_lines<'a>(
     font_px: f32,
     max_width: f64,
 ) -> Vec<&'a str> {
-    wrap_text_lines_with_widths(font, text, font_px, max_width, false)
+    wrap_text_lines_with_axes(
+        font,
+        text,
+        font_px,
+        max_width,
+        VariableAxisConfig::default(),
+    )
+}
+
+/// Wrap `text` into borrowed line slices using explicit variable font `axes`.
+#[must_use]
+pub(crate) fn wrap_text_lines_with_axes<'a>(
+    font: Option<&FontRef<'_>>,
+    text: &'a str,
+    font_px: f32,
+    max_width: f64,
+    axes: VariableAxisConfig,
+) -> Vec<&'a str> {
+    wrap_text_lines_with_widths(font, text, font_px, max_width, false, axes)
         .into_iter()
         .map(|(line, _)| line)
         .collect()
@@ -155,6 +192,7 @@ fn wrap_text_lines_with_widths<'a>(
     font_px: f32,
     max_width: f64,
     measure_unbounded: bool,
+    axes: VariableAxisConfig,
 ) -> Vec<(&'a str, f32)> {
     if text.is_empty() {
         return Vec::new();
@@ -170,14 +208,14 @@ fn wrap_text_lines_with_widths<'a>(
         }
         if unbounded {
             let w = if measure_unbounded {
-                measure_line_width(font, trimmed_para, font_px)
+                measure_line_width(font, trimmed_para, font_px, axes)
             } else {
                 0.0
             };
             lines.push((trimmed_para, w));
             continue;
         }
-        wrap_paragraph(font, trimmed_para, font_px, max_width, &mut lines);
+        wrap_paragraph(font, trimmed_para, font_px, max_width, axes, &mut lines);
     }
     lines
 }
@@ -187,6 +225,7 @@ fn wrap_paragraph<'a>(
     para: &'a str,
     font_px: f32,
     max_width: f64,
+    axes: VariableAxisConfig,
     out: &mut Vec<(&'a str, f32)>,
 ) {
     let trimmed_full = para.trim_end();
@@ -194,7 +233,7 @@ fn wrap_paragraph<'a>(
         return;
     }
     let effective_max = max_width + WRAP_SUBPIXEL_EPSILON;
-    let full_w = measure_line_width(font, trimmed_full, font_px);
+    let full_w = measure_line_width(font, trimmed_full, font_px, axes);
     if f64::from(full_w) <= effective_max {
         out.push((trimmed_full, full_w));
         return;
@@ -221,7 +260,7 @@ fn wrap_paragraph<'a>(
 
         if line_end == line_start {
             let start = if line_start == 0 { 0 } else { word_start };
-            let w = measure_line_width(font, &trimmed_full[start..word_end], font_px);
+            let w = measure_line_width(font, &trimmed_full[start..word_end], font_px, axes);
             if f64::from(w) <= effective_max {
                 line_start = start;
                 line_end = word_end;
@@ -234,6 +273,7 @@ fn wrap_paragraph<'a>(
                     word_end,
                     font_px,
                     effective_max,
+                    axes,
                     out,
                 );
                 line_start = s;
@@ -243,7 +283,7 @@ fn wrap_paragraph<'a>(
             continue;
         }
 
-        let cand_w = measure_line_width(font, &trimmed_full[line_start..word_end], font_px);
+        let cand_w = measure_line_width(font, &trimmed_full[line_start..word_end], font_px, axes);
         if f64::from(cand_w) <= effective_max {
             line_end = word_end;
             line_w = cand_w;
@@ -251,7 +291,7 @@ fn wrap_paragraph<'a>(
         }
 
         out.push((&trimmed_full[line_start..line_end], line_w));
-        let word_w = measure_line_width(font, &trimmed_full[word_start..word_end], font_px);
+        let word_w = measure_line_width(font, &trimmed_full[word_start..word_end], font_px, axes);
         if f64::from(word_w) <= effective_max {
             line_start = word_start;
             line_end = word_end;
@@ -264,6 +304,7 @@ fn wrap_paragraph<'a>(
                 word_end,
                 font_px,
                 effective_max,
+                axes,
                 out,
             );
             line_start = s;
@@ -277,6 +318,7 @@ fn wrap_paragraph<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn split_long_word<'a>(
     font: Option<&FontRef<'_>>,
     para: &'a str,
@@ -284,6 +326,7 @@ fn split_long_word<'a>(
     word_end: usize,
     font_px: f32,
     effective_max: f64,
+    axes: VariableAxisConfig,
     out: &mut Vec<(&'a str, f32)>,
 ) -> (usize, usize, f32) {
     let mut seg_start = word_start;
@@ -292,12 +335,12 @@ fn split_long_word<'a>(
     for (rel_idx, ch) in para[word_start..word_end].char_indices() {
         let abs_idx = word_start + rel_idx;
         let next_end = abs_idx + ch.len_utf8();
-        let w = measure_line_width(font, &para[seg_start..next_end], font_px);
+        let w = measure_line_width(font, &para[seg_start..next_end], font_px, axes);
         if f64::from(w) > effective_max && prev_end > seg_start {
             out.push((&para[seg_start..prev_end], prev_w));
             seg_start = abs_idx;
             prev_end = next_end;
-            prev_w = measure_line_width(font, &para[seg_start..next_end], font_px);
+            prev_w = measure_line_width(font, &para[seg_start..next_end], font_px, axes);
         } else {
             prev_end = next_end;
             prev_w = w;
@@ -335,25 +378,38 @@ pub fn wrap_text_lines_with_mode<'a>(
         f32::INFINITY
     };
     wrap_with_uax14(text, effective_max, white_space, |slice| {
-        measure_line_width(font, slice, font_px)
+        measure_line_width(font, slice, font_px, VariableAxisConfig::default())
     })
 }
 
 /// Compute the `min-content` width in CSS pixels: the maximum shaped width of any
 /// unbreakable whitespace-delimited word in `text`.
 #[must_use]
+#[allow(dead_code)]
 pub(crate) fn measure_min_content_width(
     font: Option<&FontRef<'_>>,
     text: &str,
     font_px: f32,
 ) -> f32 {
+    measure_min_content_width_with_axes(font, text, font_px, VariableAxisConfig::default())
+}
+
+/// Compute `min-content` width using explicit variable font `axes`.
+#[must_use]
+pub(crate) fn measure_min_content_width_with_axes(
+    font: Option<&FontRef<'_>>,
+    text: &str,
+    font_px: f32,
+    axes: VariableAxisConfig,
+) -> f32 {
     if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
         return 0.0;
     }
-    text.split_whitespace()
-        .map(|word| measure_line_width(font, word, font_px))
-        .fold(0.0f32, f32::max)
-        .ceil()
+    let raw = text
+        .split_whitespace()
+        .map(|word| measure_line_width(font, word, font_px, axes))
+        .fold(0.0f32, f32::max);
+    if raw > 0.0 { (raw + 0.5).ceil() } else { 0.0 }
 }
 
 /// Measure `(width, height)` in CSS pixels for a text block under optional `max_width`.
@@ -364,6 +420,24 @@ pub fn measure_text_block(
     font_px: f32,
     max_width: Option<f32>,
 ) -> (f32, f32) {
+    measure_text_block_with_axes(
+        font,
+        text,
+        font_px,
+        max_width,
+        VariableAxisConfig::default(),
+    )
+}
+
+/// Measure `(width, height)` in CSS pixels for a text block using explicit variable font `axes`.
+#[must_use]
+pub(crate) fn measure_text_block_with_axes(
+    font: Option<&FontRef<'_>>,
+    text: &str,
+    font_px: f32,
+    max_width: Option<f32>,
+    axes: VariableAxisConfig,
+) -> (f32, f32) {
     if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
         return (0.0, 0.0);
     }
@@ -372,11 +446,16 @@ pub fn measure_text_block(
         Some(w) if w.is_finite() && w > 0.0 => f64::from(w),
         _ => f64::INFINITY,
     };
-    let lines = wrap_text_lines_with_widths(font, text, font_px, max_w, true);
+    let lines = wrap_text_lines_with_widths(font, text, font_px, max_w, true, axes);
     if lines.is_empty() {
         return (0.0, lh);
     }
-    let width = lines.iter().map(|(_, w)| *w).fold(0.0f32, f32::max).ceil();
+    let raw_w = lines.iter().map(|(_, w)| *w).fold(0.0f32, f32::max);
+    let width = if raw_w > 0.0 {
+        (raw_w + 0.5).ceil()
+    } else {
+        0.0
+    };
     let height = (lines.len() as f32) * lh;
     (width, height)
 }

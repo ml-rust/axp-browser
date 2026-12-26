@@ -1,0 +1,273 @@
+//! Translation from `ComputedStyle` and `NodeSlot` into `taffy::Style`.
+
+use taffy::style_helpers::{
+    auto as taffy_auto, fr as taffy_fr, length as taffy_length, line as taffy_line,
+    span as taffy_span,
+};
+use taffy::{
+    Dimension, GridTemplateComponent, LengthPercentage, LengthPercentageAuto, Size,
+    TrackSizingFunction,
+};
+
+use crate::css::{
+    AlignItems, ComputedStyle, Display, FlexDirection, FlexWrap, GridLine, GridPlacement,
+    GridTrack, JustifyContent, Length, Position,
+};
+use crate::dom::{NodeKind, NodeSlot};
+use crate::images::DecodedImageCache;
+
+use super::intrinsic::intrinsic_media_size;
+use super::taffy_bridge::{
+    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, finite_or, is_form_control,
+    is_open_dialog_slot,
+};
+use super::tree::Viewport;
+
+pub(super) fn translate_style(
+    slot: &NodeSlot,
+    style: &ComputedStyle,
+    parent_display: Option<Display>,
+    viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+) -> taffy::Style {
+    let display = match style.display {
+        Display::None => taffy::Display::None,
+        Display::Flex | Display::TableRow => taffy::Display::Flex,
+        Display::Grid => taffy::Display::Grid,
+        Display::Block | Display::Inline | Display::Table | Display::TableCell => {
+            taffy::Display::Block
+        }
+    };
+    let position = match style.position {
+        Position::Absolute | Position::Fixed => taffy::Position::Absolute,
+        Position::Static | Position::Relative | Position::Sticky => taffy::Position::Relative,
+    };
+    let inset = if style.position == Position::Absolute {
+        taffy::Rect {
+            left: to_lpa(style.left),
+            right: taffy_auto(),
+            top: to_lpa(style.top),
+            bottom: taffy_auto(),
+        }
+    } else {
+        taffy::Rect::auto()
+    };
+
+    let min_height = if is_open_dialog_slot(slot) && style.position == Position::Static {
+        LengthPercentageAuto::length(finite_or(viewport.height, 0.0).max(0.0))
+    } else {
+        to_lpa(style.min_height)
+    };
+
+    let mut out = taffy::Style {
+        display,
+        position,
+        inset,
+        size: Size {
+            width: resolve_taffy_width(slot, style, viewport, images, base_url),
+            height: resolve_taffy_height(slot, style, images, base_url),
+        },
+        min_size: Size {
+            width: to_lpa(style.min_width),
+            height: min_height,
+        },
+        max_size: Size {
+            width: to_lpa(style.max_width),
+            height: to_lpa(style.max_height),
+        },
+        grid_column: map_grid_placement(style.grid_column),
+        grid_row: map_grid_placement(style.grid_row),
+        ..Default::default()
+    };
+    apply_box_edges(&mut out, style);
+    apply_flex_grid_style(&mut out, style, parent_display);
+    out
+}
+
+fn apply_box_edges(out: &mut taffy::Style, style: &ComputedStyle) {
+    let bw = finite_or(style.border_width, 0.0).max(0.0);
+    out.margin = taffy::Rect {
+        left: LengthPercentageAuto::length(finite_or(style.margin.left, 0.0)),
+        right: LengthPercentageAuto::length(finite_or(style.margin.right, 0.0)),
+        top: LengthPercentageAuto::length(finite_or(style.margin.top, 0.0)),
+        bottom: LengthPercentageAuto::length(finite_or(style.margin.bottom, 0.0)),
+    };
+    out.padding = taffy::Rect {
+        left: LengthPercentage::length(finite_or(style.padding.left, 0.0).max(0.0)),
+        right: LengthPercentage::length(finite_or(style.padding.right, 0.0).max(0.0)),
+        top: LengthPercentage::length(finite_or(style.padding.top, 0.0).max(0.0)),
+        bottom: LengthPercentage::length(finite_or(style.padding.bottom, 0.0).max(0.0)),
+    };
+    out.border = taffy::Rect {
+        left: LengthPercentage::length(bw),
+        right: LengthPercentage::length(bw),
+        top: LengthPercentage::length(bw),
+        bottom: LengthPercentage::length(bw),
+    };
+}
+
+fn apply_flex_grid_style(
+    out: &mut taffy::Style,
+    style: &ComputedStyle,
+    parent_display: Option<Display>,
+) {
+    out.flex_direction = if style.display == Display::TableRow {
+        taffy::FlexDirection::Row
+    } else {
+        match style.flex_direction {
+            FlexDirection::Row => taffy::FlexDirection::Row,
+            FlexDirection::Column => taffy::FlexDirection::Column,
+            FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
+            FlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
+        }
+    };
+    out.flex_wrap = match style.flex_wrap {
+        FlexWrap::NoWrap => taffy::FlexWrap::NoWrap,
+        FlexWrap::Wrap => taffy::FlexWrap::Wrap,
+    };
+    out.justify_content = map_justify_content(style.justify_content);
+    out.align_items = map_align_items(style.align_items);
+    out.flex_grow = if parent_display == Some(Display::TableRow) && style.width == Length::Auto {
+        1.0
+    } else {
+        finite_or(style.flex_grow, 0.0).max(0.0)
+    };
+    out.flex_shrink = finite_or(style.flex_shrink, 1.0).max(0.0);
+
+    let col_gap = if style.column_gap > 0.0 {
+        style.column_gap
+    } else {
+        style.gap
+    };
+    let row_gap = if style.row_gap > 0.0 {
+        style.row_gap
+    } else {
+        style.gap
+    };
+    out.gap = Size {
+        width: LengthPercentage::length(finite_or(col_gap, 0.0).max(0.0)),
+        height: LengthPercentage::length(finite_or(row_gap, 0.0).max(0.0)),
+    };
+    out.grid_template_columns = translate_tracks(style.grid_template_columns());
+    out.grid_template_rows = translate_tracks(style.grid_template_rows());
+}
+
+fn translate_tracks(tracks: &[GridTrack]) -> Vec<GridTemplateComponent<String>> {
+    if tracks.is_empty() {
+        return Vec::new();
+    }
+    tracks
+        .iter()
+        .map(|track| {
+            let sizing: TrackSizingFunction = match *track {
+                GridTrack::Px(px) => taffy_length(px.max(0.0)),
+                GridTrack::Fr(fr) => taffy_fr(fr.max(0.0)),
+                GridTrack::Auto => taffy_auto(),
+            };
+            GridTemplateComponent::Single(sizing)
+        })
+        .collect()
+}
+
+fn map_justify_content(value: JustifyContent) -> taffy::JustifyContent {
+    match value {
+        JustifyContent::FlexStart => taffy::JustifyContent::FLEX_START,
+        JustifyContent::Center => taffy::JustifyContent::CENTER,
+        JustifyContent::FlexEnd => taffy::JustifyContent::FLEX_END,
+        JustifyContent::SpaceBetween => taffy::JustifyContent::SPACE_BETWEEN,
+        JustifyContent::SpaceAround => taffy::JustifyContent::SPACE_AROUND,
+        JustifyContent::SpaceEvenly => taffy::JustifyContent::SPACE_EVENLY,
+    }
+}
+
+fn map_align_items(value: AlignItems) -> taffy::AlignItems {
+    match value {
+        AlignItems::Stretch => taffy::AlignItems::STRETCH,
+        AlignItems::FlexStart => taffy::AlignItems::FLEX_START,
+        AlignItems::Center => taffy::AlignItems::CENTER,
+        AlignItems::FlexEnd => taffy::AlignItems::FLEX_END,
+    }
+}
+
+fn resolve_taffy_width(
+    slot: &NodeSlot,
+    style: &ComputedStyle,
+    viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+) -> Dimension {
+    match style.width {
+        Length::Px(px) => Dimension::length(px.max(0.0)),
+        Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
+        Length::Calc { px, pct } => Dimension::length((viewport.width * pct / 100.0 + px).max(0.0)),
+        Length::Auto => {
+            if matches!(slot.kind, NodeKind::Document) {
+                Dimension::length(viewport.width.max(1.0))
+            } else if let Some((w, _)) = intrinsic_media_size(slot, images, base_url) {
+                Dimension::length(w)
+            } else if style.display == Display::Inline && is_form_control(slot) {
+                Dimension::length(DEFAULT_CONTROL_WIDTH)
+            } else {
+                Dimension::auto()
+            }
+        }
+    }
+}
+
+fn resolve_taffy_height(
+    slot: &NodeSlot,
+    style: &ComputedStyle,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+) -> Dimension {
+    match style.height {
+        Length::Px(px) => Dimension::length(px.max(0.0)),
+        Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
+        Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
+        Length::Auto => match &slot.kind {
+            NodeKind::Text(_) => Dimension::auto(),
+            NodeKind::Element { .. } if intrinsic_media_size(slot, images, base_url).is_some() => {
+                Dimension::length(
+                    intrinsic_media_size(slot, images, base_url).map_or(0.0, |(_, h)| h),
+                )
+            }
+            NodeKind::Element { .. } if is_form_control(slot) => {
+                Dimension::length(DEFAULT_CONTROL_HEIGHT)
+            }
+            _ if slot.children.is_empty()
+                && slot.shadow_root.is_none()
+                && (style.border_width > 0.0
+                    || style.background.is_some()
+                    || style.background_gradient.is_some()) =>
+            {
+                Dimension::length(DEFAULT_TEXT_HEIGHT)
+            }
+            _ => Dimension::auto(),
+        },
+    }
+}
+
+fn map_grid_placement(placement: GridPlacement) -> taffy::Line<taffy::GridPlacement> {
+    taffy::Line {
+        start: map_grid_line(placement.start),
+        end: map_grid_line(placement.end),
+    }
+}
+
+fn map_grid_line(gl: GridLine) -> taffy::GridPlacement {
+    match gl {
+        GridLine::Auto => taffy::GridPlacement::Auto,
+        GridLine::Line(n) => taffy_line(n),
+        GridLine::Span(n) => taffy_span(n),
+    }
+}
+
+fn to_lpa(len: Length) -> LengthPercentageAuto {
+    match len {
+        Length::Auto => LengthPercentageAuto::auto(),
+        Length::Px(px) => LengthPercentageAuto::length(px),
+        Length::Percent(pct) => LengthPercentageAuto::percent(pct / 100.0),
+        Length::Calc { px, .. } => LengthPercentageAuto::length(px),
+    }
+}

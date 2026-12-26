@@ -3,26 +3,18 @@
 use std::sync::OnceLock;
 
 use skrifa::FontRef;
-use taffy::style_helpers::{
-    auto as taffy_auto, fr as taffy_fr, length as taffy_length, line as taffy_line,
-    span as taffy_span,
-};
-use taffy::{
-    AvailableSpace, Dimension, GridTemplateComponent, LengthPercentage, LengthPercentageAuto,
-    NodeId, Size, TaffyTree, TrackSizingFunction,
-};
+use taffy::{AvailableSpace, NodeId, Size, TaffyTree};
 
-use crate::css::{
-    AlignItems, ComputedStyle, Display, FlexDirection, FlexWrap, GridLine, GridPlacement,
-    GridTrack, JustifyContent, Length, Position, StyleMap, Visibility,
-};
+use crate::css::{ComputedStyle, Display, Length, Position, StyleMap, Visibility};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
-use crate::fonts::resolve_bundled_orlo_font;
+use crate::font_face::FontFaceRegistry;
+use crate::fonts::{BUNDLED_ORLO_FONTS, resolve_bundled_orlo_font};
 use crate::images::DecodedImageCache;
+use crate::shaping_metrics::VariableAxisConfig;
 
 use super::block_fast::{compute_block_fast_layout, uses_flex_or_grid};
-use super::intrinsic::intrinsic_media_size;
-use super::text_measure::{measure_min_content_width, measure_text_block};
+use super::taffy_style::translate_style;
+use super::text_measure::{measure_min_content_width_with_axes, measure_text_block_with_axes};
 use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 pub(super) const MAX_LAYOUT_DEPTH: usize = 256;
@@ -64,17 +56,56 @@ struct Bridge<'a> {
     next_paint_order: u32,
 }
 
-pub(super) fn cached_default_font() -> Option<&'static FontRef<'static>> {
-    static DEFAULT_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
-    DEFAULT_FONT
-        .get_or_init(|| FontRef::new(resolve_bundled_orlo_font(None, 400, false)).ok())
-        .as_ref()
+pub(super) fn cached_bundled_font(style: &ComputedStyle) -> Option<&'static FontRef<'static>> {
+    static BUNDLED_REFS: OnceLock<Vec<(&'static [u8], Option<FontRef<'static>>)>> = OnceLock::new();
+    let table = BUNDLED_REFS.get_or_init(|| {
+        BUNDLED_ORLO_FONTS
+            .iter()
+            .map(|face| (face.bytes, FontRef::new(face.bytes).ok()))
+            .collect()
+    });
+    let target = resolve_bundled_orlo_font(
+        style.font_family.as_deref(),
+        style.font_weight,
+        style.font_italic,
+    );
+    table
+        .iter()
+        .find(|(bytes, _)| std::ptr::eq(bytes.as_ptr(), target.as_ptr()))
+        .and_then(|(_, font)| font.as_ref())
 }
+
+/// Optional callback resolving raw SFNT font bytes for a styled text node during layout.
+pub type LayoutFontResolver<'a, 'f> = &'a dyn Fn(&ComputedStyle, &str) -> Option<&'f [u8]>;
 
 /// Compute a paint-ordered `LayoutTree` over `dom` using `taffy` for Block, Flexbox, and Grid.
 #[must_use]
 pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> LayoutTree {
-    compute_layout_with_images(dom, styles, viewport, None, None)
+    compute_layout_with_resources(dom, styles, viewport, None, None, None)
+}
+
+/// Compute a paint-ordered `LayoutTree` over `dom`, resolving loaded `@font-face` entries
+/// from `font_faces` (falling back to bundled Orlo faces) during text measurement.
+#[must_use]
+pub fn compute_layout_with_fonts(
+    dom: &SlabDom,
+    styles: &StyleMap,
+    viewport: Viewport,
+    font_faces: &FontFaceRegistry,
+) -> LayoutTree {
+    if font_faces.faces().is_empty() {
+        return compute_layout_with_resources(dom, styles, viewport, None, None, None);
+    }
+    let resolver = |style: &ComputedStyle, text: &str| {
+        let fam = style.font_family.as_deref()?;
+        font_faces.resolve_family_list_for_text(
+            fam,
+            style.font_weight,
+            style.font_italic,
+            Some(text),
+        )
+    };
+    compute_layout_with_resources(dom, styles, viewport, None, None, Some(&resolver))
 }
 
 /// Compute a paint-ordered `LayoutTree` over `dom`, resolving intrinsic `<img>` dimensions
@@ -87,6 +118,20 @@ pub fn compute_layout_with_images(
     images: Option<&DecodedImageCache>,
     base_url: Option<&str>,
 ) -> LayoutTree {
+    compute_layout_with_resources(dom, styles, viewport, images, base_url, None)
+}
+
+/// Compute a paint-ordered `LayoutTree` over `dom`, resolving intrinsic `<img>` dimensions
+/// from `images` and text metrics via `resolve_font` (falling back to bundled Orlo faces).
+#[must_use]
+pub fn compute_layout_with_resources<'f>(
+    dom: &SlabDom,
+    styles: &StyleMap,
+    viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+    resolve_font: Option<LayoutFontResolver<'_, 'f>>,
+) -> LayoutTree {
     let vp_w = finite_or(viewport.width, 1.0).max(1.0);
     let vp_h = finite_or(viewport.height, 1.0).max(1.0);
     let safe_viewport = Viewport {
@@ -97,7 +142,14 @@ pub fn compute_layout_with_images(
     };
 
     if !uses_flex_or_grid(styles) {
-        return compute_block_fast_layout(dom, styles, safe_viewport, images, base_url);
+        return compute_block_fast_layout(
+            dom,
+            styles,
+            safe_viewport,
+            images,
+            base_url,
+            resolve_font,
+        );
     }
 
     let mut bridge = Bridge {
@@ -117,7 +169,6 @@ pub fn compute_layout_with_images(
         return LayoutTree::new(safe_viewport, Vec::new(), 0);
     };
 
-    let default_font = cached_default_font();
     let available = Size {
         width: AvailableSpace::Definite(vp_w),
         height: AvailableSpace::Definite(vp_h),
@@ -126,43 +177,7 @@ pub fn compute_layout_with_images(
         root_id,
         available,
         |inputs, _node_id, node_ctx, _style| {
-            let fallback = Size {
-                width: inputs.known_dimensions.width.unwrap_or(0.0),
-                height: inputs.known_dimensions.height.unwrap_or(0.0),
-            };
-            let Some(&mut slot_idx) = node_ctx else {
-                return taffy::LayoutOutput::from_outer_size(fallback);
-            };
-            let Some(slot) = dom.get(slot_idx) else {
-                return taffy::LayoutOutput::from_outer_size(fallback);
-            };
-            let NodeKind::Text(ref text) = slot.kind else {
-                return taffy::LayoutOutput::from_outer_size(fallback);
-            };
-            if text.trim().is_empty() {
-                return taffy::LayoutOutput::from_outer_size(fallback);
-            }
-            let font_px = styles.get(&slot_idx).map_or(16.0, |s| s.font_size.max(6.0));
-            let (measured_w, measured_h) = if inputs.known_dimensions.width.is_none()
-                && matches!(inputs.available_space.width, AvailableSpace::MinContent)
-            {
-                let min_w = measure_min_content_width(default_font, text, font_px);
-                let (_, h) = measure_text_block(default_font, text, font_px, Some(min_w.max(1.0)));
-                (min_w, h)
-            } else {
-                let max_w = inputs
-                    .known_dimensions
-                    .width
-                    .or(match inputs.available_space.width {
-                        AvailableSpace::Definite(w) => Some(w),
-                        AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
-                    });
-                measure_text_block(default_font, text, font_px, max_w)
-            };
-            taffy::LayoutOutput::from_outer_size(Size {
-                width: inputs.known_dimensions.width.unwrap_or(measured_w),
-                height: inputs.known_dimensions.height.unwrap_or(measured_h),
-            })
+            measure_text_node(dom, styles, resolve_font, inputs, node_ctx)
         },
     );
     if layout_res.is_err() {
@@ -190,6 +205,64 @@ pub fn compute_layout_with_images(
         .boxes
         .sort_by_key(|b| (b.layer, b.z_index, b.paint_order));
     LayoutTree::new(safe_viewport, bridge.boxes, dom.len())
+}
+
+fn measure_text_node<'f>(
+    dom: &SlabDom,
+    styles: &StyleMap,
+    resolve_font: Option<LayoutFontResolver<'_, 'f>>,
+    inputs: taffy::LayoutInput,
+    node_ctx: Option<&mut u32>,
+) -> taffy::LayoutOutput {
+    let fallback = Size {
+        width: inputs.known_dimensions.width.unwrap_or(0.0),
+        height: inputs.known_dimensions.height.unwrap_or(0.0),
+    };
+    let Some(&mut slot_idx) = node_ctx else {
+        return taffy::LayoutOutput::from_outer_size(fallback);
+    };
+    let Some(slot) = dom.get(slot_idx) else {
+        return taffy::LayoutOutput::from_outer_size(fallback);
+    };
+    let NodeKind::Text(ref text) = slot.kind else {
+        return taffy::LayoutOutput::from_outer_size(fallback);
+    };
+    if text.trim().is_empty() {
+        return taffy::LayoutOutput::from_outer_size(fallback);
+    }
+    let default_style = ComputedStyle::default();
+    let node_style = styles.get(&slot_idx).unwrap_or(&default_style);
+    let font_px = finite_or(node_style.font_size, 16.0).max(6.0);
+    let axes = VariableAxisConfig::from_css(node_style.font_weight, 100.0)
+        .with_italic(node_style.font_italic)
+        .with_optical_size(font_px);
+    let custom_font = resolve_font
+        .and_then(|resolver| resolver(node_style, text))
+        .and_then(|bytes| FontRef::new(bytes).ok());
+    let font_ref = custom_font
+        .as_ref()
+        .or_else(|| cached_bundled_font(node_style));
+    let (measured_w, measured_h) = if inputs.known_dimensions.width.is_none()
+        && matches!(inputs.available_space.width, AvailableSpace::MinContent)
+    {
+        let min_w = measure_min_content_width_with_axes(font_ref, text, font_px, axes);
+        let (_, h) =
+            measure_text_block_with_axes(font_ref, text, font_px, Some(min_w.max(1.0)), axes);
+        (min_w, h)
+    } else {
+        let max_w = inputs
+            .known_dimensions
+            .width
+            .or(match inputs.available_space.width {
+                AvailableSpace::Definite(w) => Some(w),
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
+            });
+        measure_text_block_with_axes(font_ref, text, font_px, max_w, axes)
+    };
+    taffy::LayoutOutput::from_outer_size(Size {
+        width: inputs.known_dimensions.width.unwrap_or(measured_w),
+        height: inputs.known_dimensions.height.unwrap_or(measured_h),
+    })
 }
 
 impl Bridge<'_> {
@@ -370,255 +443,6 @@ pub(super) fn should_skip_slot(slot: &NodeSlot, styles: &StyleMap) -> bool {
     styles
         .get(&slot.slot_index)
         .is_some_and(|s| s.display == Display::None)
-}
-
-fn translate_style(
-    slot: &NodeSlot,
-    style: &ComputedStyle,
-    parent_display: Option<Display>,
-    viewport: Viewport,
-    images: Option<&DecodedImageCache>,
-    base_url: Option<&str>,
-) -> taffy::Style {
-    let display = match style.display {
-        Display::None => taffy::Display::None,
-        Display::Flex | Display::TableRow => taffy::Display::Flex,
-        Display::Grid => taffy::Display::Grid,
-        Display::Block | Display::Inline | Display::Table | Display::TableCell => {
-            taffy::Display::Block
-        }
-    };
-    let position = match style.position {
-        Position::Absolute | Position::Fixed => taffy::Position::Absolute,
-        Position::Static | Position::Relative | Position::Sticky => taffy::Position::Relative,
-    };
-    let inset = if style.position == Position::Absolute {
-        taffy::Rect {
-            left: to_lpa(style.left),
-            right: taffy_auto(),
-            top: to_lpa(style.top),
-            bottom: taffy_auto(),
-        }
-    } else {
-        taffy::Rect::auto()
-    };
-
-    let min_height = if is_open_dialog_slot(slot) && style.position == Position::Static {
-        LengthPercentageAuto::length(finite_or(viewport.height, 0.0).max(0.0))
-    } else {
-        to_lpa(style.min_height)
-    };
-
-    let mut out = taffy::Style {
-        display,
-        position,
-        inset,
-        size: Size {
-            width: resolve_taffy_width(slot, style, viewport, images, base_url),
-            height: resolve_taffy_height(slot, style, images, base_url),
-        },
-        min_size: Size {
-            width: to_lpa(style.min_width),
-            height: min_height,
-        },
-        max_size: Size {
-            width: to_lpa(style.max_width),
-            height: to_lpa(style.max_height),
-        },
-        grid_column: map_grid_placement(style.grid_column),
-        grid_row: map_grid_placement(style.grid_row),
-        ..Default::default()
-    };
-    apply_box_edges(&mut out, style);
-    apply_flex_grid_style(&mut out, style, parent_display);
-    out
-}
-
-fn apply_box_edges(out: &mut taffy::Style, style: &ComputedStyle) {
-    let bw = finite_or(style.border_width, 0.0).max(0.0);
-    out.margin = taffy::Rect {
-        left: LengthPercentageAuto::length(finite_or(style.margin.left, 0.0)),
-        right: LengthPercentageAuto::length(finite_or(style.margin.right, 0.0)),
-        top: LengthPercentageAuto::length(finite_or(style.margin.top, 0.0)),
-        bottom: LengthPercentageAuto::length(finite_or(style.margin.bottom, 0.0)),
-    };
-    out.padding = taffy::Rect {
-        left: LengthPercentage::length(finite_or(style.padding.left, 0.0).max(0.0)),
-        right: LengthPercentage::length(finite_or(style.padding.right, 0.0).max(0.0)),
-        top: LengthPercentage::length(finite_or(style.padding.top, 0.0).max(0.0)),
-        bottom: LengthPercentage::length(finite_or(style.padding.bottom, 0.0).max(0.0)),
-    };
-    out.border = taffy::Rect {
-        left: LengthPercentage::length(bw),
-        right: LengthPercentage::length(bw),
-        top: LengthPercentage::length(bw),
-        bottom: LengthPercentage::length(bw),
-    };
-}
-
-fn apply_flex_grid_style(
-    out: &mut taffy::Style,
-    style: &ComputedStyle,
-    parent_display: Option<Display>,
-) {
-    out.flex_direction = if style.display == Display::TableRow {
-        taffy::FlexDirection::Row
-    } else {
-        match style.flex_direction {
-            FlexDirection::Row => taffy::FlexDirection::Row,
-            FlexDirection::Column => taffy::FlexDirection::Column,
-            FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
-            FlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
-        }
-    };
-    out.flex_wrap = match style.flex_wrap {
-        FlexWrap::NoWrap => taffy::FlexWrap::NoWrap,
-        FlexWrap::Wrap => taffy::FlexWrap::Wrap,
-    };
-    out.justify_content = map_justify_content(style.justify_content);
-    out.align_items = map_align_items(style.align_items);
-    out.flex_grow = if parent_display == Some(Display::TableRow) && style.width == Length::Auto {
-        1.0
-    } else {
-        finite_or(style.flex_grow, 0.0).max(0.0)
-    };
-    out.flex_shrink = finite_or(style.flex_shrink, 1.0).max(0.0);
-
-    let col_gap = if style.column_gap > 0.0 {
-        style.column_gap
-    } else {
-        style.gap
-    };
-    let row_gap = if style.row_gap > 0.0 {
-        style.row_gap
-    } else {
-        style.gap
-    };
-    out.gap = Size {
-        width: LengthPercentage::length(finite_or(col_gap, 0.0).max(0.0)),
-        height: LengthPercentage::length(finite_or(row_gap, 0.0).max(0.0)),
-    };
-    out.grid_template_columns = translate_tracks(style.grid_template_columns());
-    out.grid_template_rows = translate_tracks(style.grid_template_rows());
-}
-
-fn translate_tracks(tracks: &[GridTrack]) -> Vec<GridTemplateComponent<String>> {
-    if tracks.is_empty() {
-        return Vec::new();
-    }
-    tracks
-        .iter()
-        .map(|track| {
-            let sizing: TrackSizingFunction = match *track {
-                GridTrack::Px(px) => taffy_length(px.max(0.0)),
-                GridTrack::Fr(fr) => taffy_fr(fr.max(0.0)),
-                GridTrack::Auto => taffy_auto(),
-            };
-            GridTemplateComponent::Single(sizing)
-        })
-        .collect()
-}
-
-fn map_justify_content(value: JustifyContent) -> taffy::JustifyContent {
-    match value {
-        JustifyContent::FlexStart => taffy::JustifyContent::FLEX_START,
-        JustifyContent::Center => taffy::JustifyContent::CENTER,
-        JustifyContent::FlexEnd => taffy::JustifyContent::FLEX_END,
-        JustifyContent::SpaceBetween => taffy::JustifyContent::SPACE_BETWEEN,
-        JustifyContent::SpaceAround => taffy::JustifyContent::SPACE_AROUND,
-        JustifyContent::SpaceEvenly => taffy::JustifyContent::SPACE_EVENLY,
-    }
-}
-
-fn map_align_items(value: AlignItems) -> taffy::AlignItems {
-    match value {
-        AlignItems::Stretch => taffy::AlignItems::STRETCH,
-        AlignItems::FlexStart => taffy::AlignItems::FLEX_START,
-        AlignItems::Center => taffy::AlignItems::CENTER,
-        AlignItems::FlexEnd => taffy::AlignItems::FLEX_END,
-    }
-}
-
-fn resolve_taffy_width(
-    slot: &NodeSlot,
-    style: &ComputedStyle,
-    viewport: Viewport,
-    images: Option<&DecodedImageCache>,
-    base_url: Option<&str>,
-) -> Dimension {
-    match style.width {
-        Length::Px(px) => Dimension::length(px.max(0.0)),
-        Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
-        Length::Calc { px, pct } => Dimension::length((viewport.width * pct / 100.0 + px).max(0.0)),
-        Length::Auto => {
-            if matches!(slot.kind, NodeKind::Document) {
-                Dimension::length(viewport.width.max(1.0))
-            } else if let Some((w, _)) = intrinsic_media_size(slot, images, base_url) {
-                Dimension::length(w)
-            } else if style.display == Display::Inline && is_form_control(slot) {
-                Dimension::length(DEFAULT_CONTROL_WIDTH)
-            } else {
-                Dimension::auto()
-            }
-        }
-    }
-}
-
-fn resolve_taffy_height(
-    slot: &NodeSlot,
-    style: &ComputedStyle,
-    images: Option<&DecodedImageCache>,
-    base_url: Option<&str>,
-) -> Dimension {
-    match style.height {
-        Length::Px(px) => Dimension::length(px.max(0.0)),
-        Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
-        Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
-        Length::Auto => match &slot.kind {
-            NodeKind::Text(_) => Dimension::auto(),
-            NodeKind::Element { .. } if intrinsic_media_size(slot, images, base_url).is_some() => {
-                Dimension::length(
-                    intrinsic_media_size(slot, images, base_url).map_or(0.0, |(_, h)| h),
-                )
-            }
-            NodeKind::Element { .. } if is_form_control(slot) => {
-                Dimension::length(DEFAULT_CONTROL_HEIGHT)
-            }
-            _ if slot.children.is_empty()
-                && slot.shadow_root.is_none()
-                && (style.border_width > 0.0
-                    || style.background.is_some()
-                    || style.background_gradient.is_some()) =>
-            {
-                Dimension::length(DEFAULT_TEXT_HEIGHT)
-            }
-            _ => Dimension::auto(),
-        },
-    }
-}
-
-fn map_grid_placement(placement: GridPlacement) -> taffy::Line<taffy::GridPlacement> {
-    taffy::Line {
-        start: map_grid_line(placement.start),
-        end: map_grid_line(placement.end),
-    }
-}
-
-fn map_grid_line(gl: GridLine) -> taffy::GridPlacement {
-    match gl {
-        GridLine::Auto => taffy::GridPlacement::Auto,
-        GridLine::Line(n) => taffy_line(n),
-        GridLine::Span(n) => taffy_span(n),
-    }
-}
-
-fn to_lpa(len: Length) -> LengthPercentageAuto {
-    match len {
-        Length::Auto => LengthPercentageAuto::auto(),
-        Length::Px(px) => LengthPercentageAuto::length(px),
-        Length::Percent(pct) => LengthPercentageAuto::percent(pct / 100.0),
-        Length::Calc { px, .. } => LengthPercentageAuto::length(px),
-    }
 }
 
 pub(super) fn resolve_viewport_origin(
@@ -902,5 +726,119 @@ mod tests {
             );
             assert_eq!(empty.bounds.height, DEFAULT_TEXT_HEIGHT);
         }
+    }
+
+    fn count_tail_ink_pixels(frame: &crate::raster::RasterFrame, bounds: Rect) -> usize {
+        let x0 = (bounds.x + bounds.width * 0.72).floor().max(0.0) as u32;
+        let x1 = (bounds.x + bounds.width + 1.0)
+            .ceil()
+            .min(frame.width as f32) as u32;
+        let y0 = bounds.y.floor().max(0.0) as u32;
+        let y1 = (bounds.y + bounds.height).ceil().min(frame.height as f32) as u32;
+        let mut ink = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = ((y * frame.width + x) * 4) as usize;
+                if frame.rgba[idx] < 0xE0
+                    && frame.rgba[idx + 1] < 0xE0
+                    && frame.rgba[idx + 2] < 0xE0
+                {
+                    ink += 1;
+                }
+            }
+        }
+        ink
+    }
+
+    #[test]
+    fn custom_webfont_layout_widths_prevent_last_char_clipping() {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; font-family: "WideGauge", sans-serif; font-size: 16px; background: #ffffff; color: #000000; }
+            nav { display: flex; gap: 16px; padding: 8px; }
+            a { display: flex; }
+        </style></head><body><nav>
+            <a id="l-menu">Menu</a>
+            <a id="l-english">English</a>
+            <a id="l-download">Download</a>
+            <a id="l-results">Results</a>
+            <a id="l-settings">Settings</a>
+            <a id="l-go">Go</a>
+        </nav></body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let vp = Viewport {
+            width: 800.0,
+            height: 100.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+
+        let sans_font =
+            FontRef::new(resolve_bundled_orlo_font(None, 400, false)).expect("bundled sans font");
+        let wide_bytes = resolve_bundled_orlo_font(Some("Orlo Mono"), 700, false);
+        let wide_font = FontRef::new(wide_bytes).expect("bundled wide font");
+        let mut font_faces = FontFaceRegistry::new();
+        assert!(font_faces.register_from_block(
+            r#"font-family: "WideGauge"; src: url("https://cdn.example/wide.ttf"); font-weight: 400;"#
+        ));
+        assert!(font_faces.mark_loaded("WideGauge", 400, false, wide_bytes.to_vec()));
+
+        let fallback_layout = compute_layout(&dom, &styles, vp);
+        let webfont_layout = compute_layout_with_fonts(&dom, &styles, vp, &font_faces);
+        let frame = crate::raster::render_rgba_with_text_font_resolver(
+            &dom,
+            &webfont_layout,
+            &styles,
+            &crate::raster::PaintContext::default(),
+            |fam, weight, italic, text| {
+                fam.and_then(|f| font_faces.resolve_family_list_for_text(f, weight, italic, text))
+                    .or_else(|| Some(resolve_bundled_orlo_font(fam, weight, italic)))
+            },
+            800,
+            100,
+        )
+        .expect("render webfont nav");
+
+        let mut wider_count = 0usize;
+        for (id, label) in [
+            ("l-menu", "Menu"),
+            ("l-english", "English"),
+            ("l-download", "Download"),
+            ("l-results", "Results"),
+            ("l-settings", "Settings"),
+            ("l-go", "Go"),
+        ] {
+            let slot = find_slot_by_id(&dom, id);
+            let fb_box = fallback_layout.get(slot).expect("fallback box");
+            let wf_box = webfont_layout.get(slot).expect("webfont box");
+            let (sans_w, _) =
+                crate::layout::measure_text_block(Some(&sans_font), label, 16.0, None);
+            let (expected_w, _) =
+                crate::layout::measure_text_block(Some(&wide_font), label, 16.0, None);
+            assert!(
+                (wf_box.bounds.width - expected_w).abs() <= 1.0,
+                "{label}: layout width ({}) must match resolved font measurement ({expected_w}; sans={sans_w})",
+                wf_box.bounds.width
+            );
+            if expected_w > sans_w {
+                assert!(wf_box.bounds.width > fb_box.bounds.width);
+                wider_count += 1;
+            }
+            let wrapped = crate::layout::wrap_text_lines(
+                Some(&wide_font),
+                label,
+                16.0,
+                f64::from(wf_box.bounds.width),
+            );
+            assert_eq!(wrapped, vec![label], "{label} must stay on a single line");
+            assert!(
+                count_tail_ink_pixels(&frame, wf_box.bounds) > 0,
+                "{label}: expected last-character ink pixels"
+            );
+        }
+        assert!(
+            wider_count >= 2,
+            "expected >= 2 wider labels, got {wider_count}"
+        );
     }
 }
