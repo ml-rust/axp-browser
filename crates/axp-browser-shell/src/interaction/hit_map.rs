@@ -9,7 +9,9 @@ use crate::shell::control_hit::{
     ShellControlHit, active_popover_rect_for_state, toolbar_control_rects,
 };
 use crate::shell::find_bar::find_bar_layout;
-use crate::shell::layout::{PixelRect, ShellHitTarget, ShellLayout, devtools_header_rects};
+use crate::shell::layout::{
+    PixelRect, ShellHitTarget, ShellLayout, command_palette_rects, devtools_header_rects,
+};
 
 const TAB_CLOSE_BTN_SIZE_PX: u32 = 20;
 const TAB_CLOSE_RIGHT_INSET_PX: u32 = 14;
@@ -63,10 +65,16 @@ pub enum FrameHitTarget {
     FindNext,
     /// Find-in-page close button.
     FindClose,
+    /// DevTools header element picker (`Crosshair`) button.
+    DevToolsElementPicker,
+    /// DevTools header device emulation (`Smartphone`) toggle button.
+    DevToolsDeviceEmulation,
     /// DevTools header close (`×`) button.
     DevToolsClose,
     /// DevTools header dock position toggle button.
     DevToolsDockToggle,
+    /// DevTools header settings (`Settings`) button.
+    DevToolsSettings,
     /// Command palette card backdrop.
     PaletteBackdrop,
     /// Command palette result row by index.
@@ -351,7 +359,18 @@ impl FrameHitMap {
             );
         }
         let hdr = devtools_header_rects(dock);
+        self.push(
+            hdr.element_picker,
+            FrameHitTarget::DevToolsElementPicker,
+            true,
+        );
+        self.push(
+            hdr.device_emulation,
+            FrameHitTarget::DevToolsDeviceEmulation,
+            true,
+        );
         self.push(hdr.dock_toggle, FrameHitTarget::DevToolsDockToggle, true);
+        self.push(hdr.settings, FrameHitTarget::DevToolsSettings, true);
         self.push(hdr.close, FrameHitTarget::DevToolsClose, true);
     }
 
@@ -390,34 +409,11 @@ impl FrameHitMap {
             self.push(fb.close_btn, FrameHitTarget::FindClose, true);
         }
         if state.command_palette.open && layout.content.is_non_empty() {
-            let c = layout.content;
-            let w = 520u32.min(c.width.saturating_sub(24).max(1));
-            let h = 280u32.min(c.height.saturating_sub(24).max(1));
-            let card = PixelRect {
-                x: c.x.saturating_add((c.width.saturating_sub(w)) / 2),
-                y: c.y.saturating_add(44.min(c.height.saturating_sub(h))),
-                width: w,
-                height: h,
-            };
-            self.push(card, FrameHitTarget::PaletteBackdrop, true);
             let entries = state.command_palette.matching_entries(state);
-            let row_h = 30u32;
-            let mut ry = card.y.saturating_add(48);
-            for idx in 0..entries.len().min(7) {
-                if ry.saturating_add(row_h) > card.y.saturating_add(card.height) {
-                    break;
-                }
-                self.push(
-                    PixelRect {
-                        x: card.x.saturating_add(8),
-                        y: ry,
-                        width: card.width.saturating_sub(16),
-                        height: row_h,
-                    },
-                    FrameHitTarget::PaletteRow(idx),
-                    true,
-                );
-                ry = ry.saturating_add(row_h);
+            let rects = command_palette_rects(layout.content, entries.len());
+            self.push(rects.card, FrameHitTarget::PaletteBackdrop, true);
+            for (idx, row_rect) in rects.rows.into_iter().enumerate() {
+                self.push(row_rect, FrameHitTarget::PaletteRow(idx), true);
             }
         }
         for (profile_id, rect) in &layout.profile_switcher_rows {

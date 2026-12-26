@@ -146,30 +146,9 @@ fn draw_command_palette(
     s: f32,
 ) {
     let entries = state.command_palette.matching_entries(state);
-    let visible_count = entries.len().min(6);
-    let (header_h, row_h, footer_h) = (44u32, 37u32, 36u32);
-    let desired_h = 16 + header_h + (visible_count as u32) * row_h + footer_h;
-    let pct_w = (content.width.saturating_mul(76) / 100).max(1);
-    let w = 680u32
-        .min(pct_w)
-        .min(content.width.saturating_sub(16).max(1));
-    let h = desired_h.min(content.height.saturating_sub(16).max(1));
-    let card = PixelRect {
-        x: content
-            .x
-            .saturating_add((content.width.saturating_sub(w)) / 2),
-        y: content
-            .y
-            .saturating_add(12.min(content.height.saturating_sub(h))),
-        width: w,
-        height: h,
-    };
-    let search = PixelRect {
-        x: card.x.saturating_add(8),
-        y: card.y.saturating_add(8),
-        width: card.width.saturating_sub(16),
-        height: header_h.min(card.height.saturating_sub(16)),
-    };
+    let rects = crate::shell::layout::command_palette_rects(content, entries.len());
+    let visible_count = rects.rows.len();
+    let (card, search, row_h, footer_h) = (rects.card, rects.search, rects.row_h, rects.footer_h);
     let selected_idx = state
         .command_palette
         .selected_index

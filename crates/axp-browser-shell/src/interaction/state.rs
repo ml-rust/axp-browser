@@ -54,6 +54,7 @@ impl SurfacePointerSlot {
             }
             FrameHitTarget::ContextMenuRow(idx) => self.context_row = Some(*idx),
             FrameHitTarget::PopoverRow { row_index, .. } => self.popover_row = Some(*row_index),
+            FrameHitTarget::PaletteRow(idx) => self.popover_row = Some(*idx),
             FrameHitTarget::ModalDialog(btn) if !matches!(btn, ModalDialogHit::Outside) => {
                 self.modal_button = Some(*btn);
             }
@@ -395,8 +396,11 @@ impl UiInteractionState {
             | FrameHitTarget::FindPrev
             | FrameHitTarget::FindNext
             | FrameHitTarget::FindClose
+            | FrameHitTarget::DevToolsElementPicker
+            | FrameHitTarget::DevToolsDeviceEmulation
             | FrameHitTarget::DevToolsClose
             | FrameHitTarget::DevToolsDockToggle
+            | FrameHitTarget::DevToolsSettings
             | FrameHitTarget::PaletteRow(_)
             | FrameHitTarget::ModalDialog(ModalDialogHit::Primary | ModalDialogHit::Cancel) => {
                 CursorIcon::Pointer

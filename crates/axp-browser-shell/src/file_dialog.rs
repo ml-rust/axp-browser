@@ -424,9 +424,21 @@ pub(crate) fn build_saved_page_html(
 #[must_use]
 pub(crate) fn build_fallback_page_html(title: &str, url: &str) -> String {
     let esc_title = escape_html(title);
-    let esc_url = escape_html(url);
+    let trimmed = url.trim();
+    let esc_url = escape_html(trimmed);
+    let is_http = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    let link_body = if is_http {
+        format!("<a href=\"{esc_url}\">{esc_url}</a>")
+    } else {
+        esc_url
+    };
     format!(
-        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{esc_title}</title></head>\n<body><h1>{esc_title}</h1><p><a href=\"{esc_url}\">{esc_url}</a></p></body></html>\n"
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{esc_title}</title></head>\n<body><h1>{esc_title}</h1><p>{link_body}</p></body></html>\n"
     )
 }
 
@@ -531,5 +543,19 @@ mod tests {
             }],
         };
         assert!(good.validate().is_ok());
+    }
+
+    #[test]
+    fn fallback_page_html_guards_non_http_href_schemes() {
+        let safe = build_fallback_page_html("Docs", "https://example.com/a?b=1");
+        assert!(safe.contains("<a href=\"https://example.com/a?b=1\">"));
+
+        let js = build_fallback_page_html("XSS", "javascript:alert(1)");
+        assert!(!js.contains("<a href="));
+        assert!(js.contains("javascript:alert(1)"));
+
+        let data = build_fallback_page_html("Data", "data:text/html,<h1>x</h1>");
+        assert!(!data.contains("<a href="));
+        assert!(data.contains("data:text/html,&lt;h1&gt;x&lt;/h1&gt;"));
     }
 }

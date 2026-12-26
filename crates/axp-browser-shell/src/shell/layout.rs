@@ -193,16 +193,99 @@ fn clamp_top_tab_strip_rects(strip: PixelRect, tab_rects: &mut Vec<(u64, PixelRe
     *tab_rects = kept;
 }
 
-/// Logical-CSS hit rectangles for DevTools header action buttons (close and dock toggle).
+/// Maximum number of visible result rows rendered in the Command Palette overlay.
+pub const COMMAND_PALETTE_MAX_ROWS: usize = 6;
+
+/// Shared logical-CSS geometry for the Command Palette overlay card, search bar, and rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandPaletteRects {
+    /// Outer palette card bounds.
+    pub card: PixelRect,
+    /// Top search input bounds.
+    pub search: PixelRect,
+    /// Y coordinate of the horizontal divider below the search input.
+    pub divider_y: u32,
+    /// Height of each result row in logical CSS pixels.
+    pub row_h: u32,
+    /// Height of the bottom keyboard-hints footer in logical CSS pixels.
+    pub footer_h: u32,
+    /// Y coordinate of the top of the footer (rows do not extend past this).
+    pub bottom_limit: u32,
+    /// Bounding rectangle for each visible result row, in order.
+    pub rows: Vec<PixelRect>,
+}
+
+/// Compute shared logical-CSS Command Palette geometry used by both hit-testing and painting.
+#[must_use]
+pub fn command_palette_rects(content: PixelRect, total_entries: usize) -> CommandPaletteRects {
+    let visible_count = total_entries.min(COMMAND_PALETTE_MAX_ROWS);
+    let (header_h, row_h, footer_h) = (44u32, 37u32, 36u32);
+    let desired_h = 16 + header_h + (visible_count as u32) * row_h + footer_h;
+    let pct_w = (content.width.saturating_mul(76) / 100).max(1);
+    let w = 680u32
+        .min(pct_w)
+        .min(content.width.saturating_sub(16).max(1));
+    let h = desired_h.min(content.height.saturating_sub(16).max(1));
+    let card = PixelRect {
+        x: content
+            .x
+            .saturating_add((content.width.saturating_sub(w)) / 2),
+        y: content
+            .y
+            .saturating_add(12.min(content.height.saturating_sub(h))),
+        width: w,
+        height: h,
+    };
+    let search = PixelRect {
+        x: card.x.saturating_add(8),
+        y: card.y.saturating_add(8),
+        width: card.width.saturating_sub(16),
+        height: header_h.min(card.height.saturating_sub(16)),
+    };
+    let divider_y = search.y.saturating_add(search.height);
+    let bottom_limit = card.y.saturating_add(card.height).saturating_sub(footer_h);
+    let mut rows = Vec::with_capacity(visible_count);
+    for idx in 0..visible_count {
+        let ry = divider_y
+            .saturating_add(4)
+            .saturating_add((idx as u32) * row_h);
+        if ry.saturating_add(row_h) > bottom_limit {
+            break;
+        }
+        rows.push(PixelRect {
+            x: card.x.saturating_add(8),
+            y: ry,
+            width: card.width.saturating_sub(16),
+            height: row_h.saturating_sub(2),
+        });
+    }
+    CommandPaletteRects {
+        card,
+        search,
+        divider_y,
+        row_h,
+        footer_h,
+        bottom_limit,
+        rows,
+    }
+}
+
+/// Logical-CSS hit rectangles for DevTools header action buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DevToolsHeaderRects {
+    /// Element picker (`Crosshair`) button (visible when `dock.width >= 160`).
+    pub element_picker: PixelRect,
+    /// Device emulation (`Smartphone`) toggle button (visible when `dock.width >= 160`).
+    pub device_emulation: PixelRect,
     /// Dock position toggle button (`Bottom -> Right -> Detached`).
     pub dock_toggle: PixelRect,
+    /// DevTools settings (`Settings`) button (visible when `dock.width >= 300`).
+    pub settings: PixelRect,
     /// Close DevTools (`×`) button.
     pub close: PixelRect,
 }
 
-/// Compute hit rectangles for DevTools header action buttons matching `overlays.rs`.
+/// Compute hit rectangles for DevTools header action buttons matching `scene_devtools_find.rs`.
 #[must_use]
 pub fn devtools_header_rects(dock: PixelRect) -> DevToolsHeaderRects {
     if dock.width < 120 || dock.height == 0 {
@@ -213,6 +296,24 @@ pub fn devtools_header_rects(dock: PixelRect) -> DevToolsHeaderRects {
     let btn_y = dock
         .y
         .saturating_add((header_h.saturating_sub(btn_size)) / 2);
+    let (element_picker, device_emulation) = if dock.width >= 160 {
+        (
+            PixelRect {
+                x: dock.x.saturating_add(18).saturating_sub(btn_size / 2),
+                y: btn_y,
+                width: btn_size,
+                height: btn_size,
+            },
+            PixelRect {
+                x: dock.x.saturating_add(44).saturating_sub(btn_size / 2),
+                y: btn_y,
+                width: btn_size,
+                height: btn_size,
+            },
+        )
+    } else {
+        (PixelRect::default(), PixelRect::default())
+    };
     let right = dock.x.saturating_add(dock.width);
     let close = PixelRect {
         x: right.saturating_sub(20 + btn_size / 2),
@@ -220,13 +321,39 @@ pub fn devtools_header_rects(dock: PixelRect) -> DevToolsHeaderRects {
         width: btn_size,
         height: btn_size,
     };
-    let dock_toggle = PixelRect {
-        x: right.saturating_sub(48 + btn_size / 2),
-        y: btn_y,
-        width: btn_size,
-        height: btn_size,
+    let (dock_toggle, settings) = if dock.width >= 300 {
+        (
+            PixelRect {
+                x: right.saturating_sub(76 + btn_size / 2),
+                y: btn_y,
+                width: btn_size,
+                height: btn_size,
+            },
+            PixelRect {
+                x: right.saturating_sub(48 + btn_size / 2),
+                y: btn_y,
+                width: btn_size,
+                height: btn_size,
+            },
+        )
+    } else {
+        (
+            PixelRect {
+                x: right.saturating_sub(44 + btn_size / 2),
+                y: btn_y,
+                width: btn_size,
+                height: btn_size,
+            },
+            PixelRect::default(),
+        )
     };
-    DevToolsHeaderRects { dock_toggle, close }
+    DevToolsHeaderRects {
+        element_picker,
+        device_emulation,
+        dock_toggle,
+        settings,
+        close,
+    }
 }
 
 fn devtools_tabs_for_dock(dock: PixelRect) -> Vec<(axp_browser_ui::DevToolsTab, PixelRect)> {

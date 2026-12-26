@@ -64,6 +64,7 @@ pub struct WindowGpuSurface {
     tex_width: u32,
     tex_height: u32,
     viewport_buffer: wgpu::Buffer,
+    viewport_uploaded_size: (u32, u32),
     sdf_viewport_bg: wgpu::BindGroup,
     glyph_bg: wgpu::BindGroup,
     rgba_icon_bg: wgpu::BindGroup,
@@ -109,6 +110,7 @@ impl WindowGpuSurface {
             Arc::clone(&clip_uniform_buffer),
         );
 
+        let viewport_uploaded_size = (config.width, config.height);
         Ok(Self {
             shared,
             surface,
@@ -118,6 +120,7 @@ impl WindowGpuSurface {
             tex_width: init_w,
             tex_height: init_h,
             viewport_buffer,
+            viewport_uploaded_size,
             sdf_viewport_bg,
             glyph_bg,
             rgba_icon_bg,
@@ -215,6 +218,7 @@ impl WindowGpuSurface {
             0,
             &viewport_uniform_bytes(width, height),
         );
+        self.viewport_uploaded_size = (width, height);
     }
 
     /// Update the shared content-pane SDF rounded-corner clip rectangle (applies to both
@@ -361,11 +365,15 @@ impl WindowGpuSurface {
             AcquireResult::Frame(frame, suboptimal) => (frame, suboptimal),
             AcquireResult::Outcome(outcome) => return Ok(outcome),
         };
-        self.shared.queue.write_buffer(
-            &self.viewport_buffer,
-            0,
-            &viewport_uniform_bytes(self.config.width, self.config.height),
-        );
+        let dims = (self.config.width, self.config.height);
+        if self.viewport_uploaded_size != dims {
+            self.shared.queue.write_buffer(
+                &self.viewport_buffer,
+                0,
+                &viewport_uniform_bytes(dims.0, dims.1),
+            );
+            self.viewport_uploaded_size = dims;
+        }
         self.set_content_clip(scene.content_clip);
         self.chrome_buffers
             .upload(&self.shared.device, &self.shared.queue, &scene.chrome);

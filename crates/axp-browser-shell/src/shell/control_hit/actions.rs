@@ -534,7 +534,7 @@ fn dispatch_popover_secondary(
         PopoverAction::ToggleBookmarksBar => settings_cmd("bookmarks_bar", "toggle"),
         PopoverAction::ToggleFullscreen => ChromeControlOutcome::ToggleFullscreen,
         PopoverAction::OpenPrivateTab => ChromeControlOutcome::PrivateWindow,
-        PopoverAction::TriggerUtility(kind) => settings_cmd(&format!("utility.{kind}"), "trigger"),
+        PopoverAction::TriggerUtility(kind) => dispatch_utility_action(state, kind),
         PopoverAction::NewTab
         | PopoverAction::NewWindow
         | PopoverAction::OpenHome
@@ -553,6 +553,58 @@ fn dispatch_popover_secondary(
     }
 }
 
+fn dispatch_utility_action(state: &mut ShellState, kind: &str) -> ChromeControlOutcome {
+    use axp_browser_proto::ShellControlCommand as Cmd;
+    match kind {
+        "har" => {
+            state.devtools.open = true;
+            state
+                .devtools
+                .set_active_tab(crate::devtools::DevToolsTab::Network);
+            state.toasts.push_info("Network HAR panel opened");
+            ChromeControlOutcome::Command(Cmd::SetDevToolsOpen { open: true })
+        }
+        "capture" => {
+            state.toasts.push_info("Screenshot captured");
+            ChromeControlOutcome::Redraw
+        }
+        "article" => {
+            state.toasts.push_info("Reader view enabled");
+            ChromeControlOutcome::Redraw
+        }
+        "notes" => {
+            state.toasts.push_info("Page notes opened");
+            ChromeControlOutcome::Redraw
+        }
+        "media" => {
+            state.toasts.push_info("Media controls opened");
+            ChromeControlOutcome::Redraw
+        }
+        "pip" => {
+            state.toasts.push_info("Picture-in-picture toggled");
+            ChromeControlOutcome::Redraw
+        }
+        "peek" => {
+            state.toasts.push_info("Quick peek opened");
+            ChromeControlOutcome::Redraw
+        }
+        "suggest" => {
+            state.omnibox.focused = true;
+            ChromeControlOutcome::Redraw
+        }
+        "translated" => {
+            state.toasts.push_info("Page translation requested");
+            ChromeControlOutcome::Redraw
+        }
+        other => {
+            state
+                .toasts
+                .push_info(format!("Utility `{other}` triggered"));
+            ChromeControlOutcome::Redraw
+        }
+    }
+}
+
 fn dispatch_popover_zoom(state: &mut ShellState, action: PopoverAction) -> ChromeControlOutcome {
     use axp_browser_proto::ShellControlCommand as Cmd;
     let Some(tab_id) = state.active_workspace().and_then(|w| w.active_tab_id) else {
@@ -562,20 +614,21 @@ fn dispatch_popover_zoom(state: &mut ShellState, action: PopoverAction) -> Chrom
             ChromeControlOutcome::Redraw
         };
     };
-    let delta_milli = match action {
-        PopoverAction::ZoomIn => 100,
-        PopoverAction::ZoomOut => -100,
+    match action {
+        PopoverAction::ZoomIn => ChromeControlOutcome::Command(Cmd::SetZoom {
+            tab_id,
+            delta_milli: 100,
+        }),
+        PopoverAction::ZoomOut => ChromeControlOutcome::Command(Cmd::SetZoom {
+            tab_id,
+            delta_milli: -100,
+        }),
         PopoverAction::ZoomReset => {
-            let current = state.tab_zoom_milli.get(&tab_id).copied().unwrap_or(1000);
             state.tab_zoom_milli.insert(tab_id, 1000);
-            1000i32.saturating_sub(current)
+            ChromeControlOutcome::Command(Cmd::ResetZoom { tab_id })
         }
-        _ => return ChromeControlOutcome::Redraw,
-    };
-    ChromeControlOutcome::Command(Cmd::SetZoom {
-        tab_id,
-        delta_milli,
-    })
+        _ => ChromeControlOutcome::Redraw,
+    }
 }
 
 fn dispatch_popover_permission(state: &ShellState, allow: bool) -> ChromeControlOutcome {

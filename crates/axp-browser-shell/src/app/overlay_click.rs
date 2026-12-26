@@ -44,64 +44,10 @@ pub(super) fn dispatch_overlay_or_tab_close_left_click(
             overlay_flags,
         ));
     }
-    if let Some(entry) = hit_map.hit_test(cx, cy) {
-        match entry.target {
-            FrameHitTarget::FindPrev => {
-                state.find_prev();
-                return Some((ChromeControlOutcome::Redraw, overlay_flags));
-            }
-            FrameHitTarget::FindNext => {
-                state.find_next();
-                return Some((ChromeControlOutcome::Redraw, overlay_flags));
-            }
-            FrameHitTarget::FindClose => {
-                state.close_find_bar();
-                return Some((ChromeControlOutcome::Redraw, overlay_flags));
-            }
-            FrameHitTarget::FindInput => {
-                state.omnibox.focused = false;
-                state.home_search.focused = false;
-                return Some((ChromeControlOutcome::Redraw, overlay_flags));
-            }
-            FrameHitTarget::PaletteRow(idx) => {
-                state.command_palette.selected_index = idx;
-                let _ = crate::palette::execute_selected_palette_entry(state);
-                return Some((ChromeControlOutcome::Redraw, overlay_flags));
-            }
-            FrameHitTarget::PaletteBackdrop => {
-                return Some((ChromeControlOutcome::Redraw, overlay_flags));
-            }
-            FrameHitTarget::DevToolsClose => {
-                state.devtools.open = false;
-                return Some((
-                    ChromeControlOutcome::Command(ShellControlCommand::SetDevToolsOpen {
-                        open: false,
-                    }),
-                    overlay_flags,
-                ));
-            }
-            FrameHitTarget::DevToolsDockToggle => {
-                state.devtools.dock = match state.devtools.dock {
-                    crate::devtools_suite::DevToolsDock::Bottom => {
-                        crate::devtools_suite::DevToolsDock::Right
-                    }
-                    crate::devtools_suite::DevToolsDock::Right => {
-                        crate::devtools_suite::DevToolsDock::Detached
-                    }
-                    crate::devtools_suite::DevToolsDock::Detached => {
-                        crate::devtools_suite::DevToolsDock::Bottom
-                    }
-                };
-                return Some((ChromeControlOutcome::Redraw, overlay_flags));
-            }
-            FrameHitTarget::TabClose(tab_id) => {
-                return Some((
-                    ChromeControlOutcome::Command(ShellControlCommand::CloseTab { tab_id }),
-                    DirtyFlags::CHROME.union(DirtyFlags::A11Y),
-                ));
-            }
-            _ => {}
-        }
+    if let Some(entry) = hit_map.hit_test(cx, cy)
+        && let Some(res) = dispatch_hit_target_left_click(state, &entry.target, overlay_flags)
+    {
+        return Some(res);
     }
     if state.command_palette.open {
         state.command_palette.open = false;
@@ -109,6 +55,80 @@ pub(super) fn dispatch_overlay_or_tab_close_left_click(
         return Some((ChromeControlOutcome::Redraw, overlay_flags));
     }
     None
+}
+
+fn dispatch_hit_target_left_click(
+    state: &mut ShellState,
+    target: &FrameHitTarget,
+    overlay_flags: DirtyFlags,
+) -> Option<(ChromeControlOutcome, DirtyFlags)> {
+    match *target {
+        FrameHitTarget::FindPrev => {
+            state.find_prev();
+            Some((ChromeControlOutcome::Redraw, overlay_flags))
+        }
+        FrameHitTarget::FindNext => {
+            state.find_next();
+            Some((ChromeControlOutcome::Redraw, overlay_flags))
+        }
+        FrameHitTarget::FindClose => {
+            state.close_find_bar();
+            Some((ChromeControlOutcome::Redraw, overlay_flags))
+        }
+        FrameHitTarget::FindInput => {
+            state.omnibox.focused = false;
+            state.home_search.focused = false;
+            Some((ChromeControlOutcome::Redraw, overlay_flags))
+        }
+        FrameHitTarget::PaletteRow(idx) => {
+            state.command_palette.selected_index = idx;
+            let _ = crate::palette::execute_selected_palette_entry(state);
+            Some((ChromeControlOutcome::Redraw, overlay_flags))
+        }
+        FrameHitTarget::PaletteBackdrop => Some((ChromeControlOutcome::Redraw, overlay_flags)),
+        FrameHitTarget::DevToolsElementPicker => {
+            state
+                .devtools
+                .set_active_tab(crate::devtools::DevToolsTab::Dom);
+            Some((ChromeControlOutcome::Redraw, overlay_flags))
+        }
+        FrameHitTarget::DevToolsDeviceEmulation => {
+            state.devtools.device_emulation = !state.devtools.device_emulation;
+            Some((ChromeControlOutcome::Redraw, overlay_flags))
+        }
+        FrameHitTarget::DevToolsSettings => Some((
+            ChromeControlOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("browsr://settings?section=developer".to_owned()),
+            }),
+            overlay_flags,
+        )),
+        FrameHitTarget::DevToolsClose => {
+            state.devtools.open = false;
+            Some((
+                ChromeControlOutcome::Command(ShellControlCommand::SetDevToolsOpen { open: false }),
+                overlay_flags,
+            ))
+        }
+        FrameHitTarget::DevToolsDockToggle => {
+            state.devtools.dock = match state.devtools.dock {
+                crate::devtools_suite::DevToolsDock::Bottom => {
+                    crate::devtools_suite::DevToolsDock::Right
+                }
+                crate::devtools_suite::DevToolsDock::Right => {
+                    crate::devtools_suite::DevToolsDock::Detached
+                }
+                crate::devtools_suite::DevToolsDock::Detached => {
+                    crate::devtools_suite::DevToolsDock::Bottom
+                }
+            };
+            Some((ChromeControlOutcome::Redraw, overlay_flags))
+        }
+        FrameHitTarget::TabClose(tab_id) => Some((
+            ChromeControlOutcome::Command(ShellControlCommand::CloseTab { tab_id }),
+            DirtyFlags::CHROME.union(DirtyFlags::A11Y),
+        )),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -120,7 +140,9 @@ mod tests {
         active_popover_rect_for_state, apply_chrome_control_click, apply_modal_dialog_confirm,
         hit_test_shell_control, toolbar_control_rects,
     };
-    use crate::shell::layout::{compute_shell_layout, devtools_header_rects};
+    use crate::shell::layout::{
+        command_palette_rects, compute_shell_layout, devtools_header_rects,
+    };
 
     fn center(r: PixelRect) -> (f32, f32) {
         (
@@ -357,6 +379,84 @@ mod tests {
         assert_eq!(
             apply_modal_dialog_confirm(&mut state),
             ChromeControlOutcome::SavePage
+        );
+    }
+
+    #[test]
+    fn command_palette_hit_map_matches_shared_rects_and_dispatches_rows() {
+        let mut state = ShellState::new("default", Some("https://example.com"));
+        state.apply_host_tab_sync(
+            &[(1, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(1),
+        );
+        state.command_palette.open = true;
+        let layout = compute_shell_layout(&state, 1280, 800);
+        let entries = state.command_palette.matching_entries(&state);
+        let rects = command_palette_rects(layout.content, entries.len());
+        assert!(!rects.rows.is_empty());
+        assert!(rects.rows.len() <= crate::shell::layout::COMMAND_PALETTE_MAX_ROWS);
+
+        let mut hm = FrameHitMap::new();
+        hm.populate_from_layout(&layout, &state, 1);
+        let hit_card = hm
+            .entries
+            .iter()
+            .find(|e| e.target == FrameHitTarget::PaletteBackdrop)
+            .expect("palette backdrop hit");
+        assert_eq!(hit_card.rect, rects.card);
+
+        for (idx, &row_rect) in rects.rows.iter().enumerate() {
+            let (rx, ry) = center(row_rect);
+            let matched = hm.hit_test(rx, ry).expect("row hit");
+            assert_eq!(matched.target, FrameHitTarget::PaletteRow(idx));
+            assert_eq!(matched.rect, row_rect);
+        }
+
+        let (r0x, r0y) = center(rects.rows[0]);
+        let res =
+            dispatch_overlay_or_tab_close_left_click(&mut state, Some(&layout), &hm, r0x, r0y);
+        assert!(res.is_some());
+    }
+
+    #[test]
+    fn devtools_header_crosshair_smartphone_and_settings_dispatch() {
+        let mut state = ShellState::new("default", Some("https://example.com"));
+        state.apply_host_tab_sync(
+            &[(7, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(7),
+        );
+        state.devtools.open = true;
+        state.devtools.active_tab = crate::devtools::DevToolsTab::Network;
+        let layout = compute_shell_layout(&state, 1280, 800);
+        let dock = layout.devtools_dock.expect("devtools dock");
+        let hdr = devtools_header_rects(dock);
+
+        let mut hm = FrameHitMap::new();
+        hm.populate_from_layout(&layout, &state, 1);
+
+        let (px, py) = center(hdr.element_picker);
+        assert!(
+            dispatch_overlay_or_tab_close_left_click(&mut state, Some(&layout), &hm, px, py)
+                .is_some()
+        );
+        assert_eq!(state.devtools.active_tab, crate::devtools::DevToolsTab::Dom);
+
+        let (ex, ey) = center(hdr.device_emulation);
+        assert!(
+            dispatch_overlay_or_tab_close_left_click(&mut state, Some(&layout), &hm, ex, ey)
+                .is_some()
+        );
+        assert!(state.devtools.device_emulation);
+
+        let (sx, sy) = center(hdr.settings);
+        let (settings_out, _) =
+            dispatch_overlay_or_tab_close_left_click(&mut state, Some(&layout), &hm, sx, sy)
+                .expect("devtools settings click");
+        assert_eq!(
+            settings_out,
+            ChromeControlOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("browsr://settings?section=developer".to_owned()),
+            })
         );
     }
 }

@@ -123,10 +123,12 @@ impl ShellApp {
         match phase {
             TouchPhase::Started => ctx.pinch_delta_accum = 0.0,
             TouchPhase::Moved if delta.is_finite() => {
+                const MAX_ZOOM_DELTA_MILLI: f64 = 4000.0;
                 ctx.pinch_delta_accum += delta;
                 let delta_milli = (ctx.pinch_delta_accum * 1000.0)
                     .round()
-                    .clamp(-4750.0, 4750.0) as i32;
+                    .clamp(-MAX_ZOOM_DELTA_MILLI, MAX_ZOOM_DELTA_MILLI)
+                    as i32;
                 if delta_milli.abs() >= 25
                     && let Some(tab_id) =
                         self.state.active_workspace().and_then(|w| w.active_tab_id)

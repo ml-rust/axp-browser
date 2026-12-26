@@ -16,7 +16,7 @@ use crate::internal_pages::{
     open_or_focus_settings, toggle_theme_mode,
 };
 use crate::model::ShellState;
-use crate::omnibox::{DEFAULT_SEARCH_ENGINES, classify_omnibox_input};
+use crate::omnibox::resolve_omnibox_url;
 use crate::shell::font_vector::{UiFont, measure_text_styled};
 use crate::shell::layout::{
     ChromeControlOutcome, PixelRect, ShellHitTarget, ShellLayout, apply_chrome_control_click,
@@ -310,10 +310,14 @@ fn apply_omnibox_context_action(
             Some(ContextMenuPointerOutcome::Redraw)
         }
         ContextMenuAction::OmniboxCopy => {
-            if state.omnibox.input.selection_range().is_some() {
-                state.omnibox.input.copy_to(clipboard);
-            } else if !state.omnibox.text.is_empty() {
-                let clean = strip_url_credentials(&state.omnibox.text);
+            let raw = state
+                .omnibox
+                .input
+                .selected_text()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&state.omnibox.text);
+            if !raw.is_empty() {
+                let clean = strip_url_credentials(raw);
                 clipboard.set_text(&clean);
                 state.last_copied_url = Some(clean);
             }
@@ -328,16 +332,10 @@ fn apply_omnibox_context_action(
         ContextMenuAction::OmniboxPasteAndGo => {
             state.omnibox.input.paste_from(clipboard);
             state.omnibox.text = state.omnibox.input.text().to_owned();
-            let raw = state.omnibox.text.trim();
-            if raw.is_empty() {
+            let raw = state.omnibox.text.trim().to_owned();
+            let Some(target) = resolve_omnibox_url(state, &raw) else {
                 return Some(ContextMenuPointerOutcome::Redraw);
-            }
-            let target = state
-                .settings
-                .search_engine
-                .search_url(raw)
-                .filter(|_| !raw.contains("://") && !raw.contains('.'))
-                .unwrap_or_else(|| classify_omnibox_input(raw, &DEFAULT_SEARCH_ENGINES[0]));
+            };
             state.omnibox.focused = false;
             state.omnibox.input.set_text(target.clone());
             state.omnibox.text = target.clone();
@@ -1046,5 +1044,39 @@ mod tests {
             click_action(&mut state, &mut clip, ContextMenuAction::SavePage),
             ContextMenuPointerOutcome::SavePage
         );
+    }
+
+    #[test]
+    fn omnibox_context_copy_strips_credentials_and_paste_and_go_uses_configured_engine() {
+        let mut state = ShellState::new_host_backed();
+        state.reconcile_host_tabs(
+            &[(5, "Site".to_owned(), "https://example.com".to_owned())],
+            Some(5),
+        );
+        state.omnibox.text = "https://bob:pw123@example.com/private".to_owned();
+        state.omnibox.input.set_text(state.omnibox.text.clone());
+        state.omnibox.input.select_all();
+        let mut clip = MemoryClipboard::new();
+
+        let copy_out =
+            apply_omnibox_context_action(&mut state, &mut clip, &ContextMenuAction::OmniboxCopy);
+        assert_eq!(copy_out, Some(ContextMenuPointerOutcome::Redraw));
+        assert_eq!(clip.as_str(), "https://example.com/private");
+
+        state.settings.search_engine = axp_browser_proto::SearchEngine::Google;
+        state.omnibox.text.clear();
+        state.omnibox.input.set_text(String::new());
+        clip.set_text("rust 1.85");
+        let paste_out = apply_omnibox_context_action(
+            &mut state,
+            &mut clip,
+            &ContextMenuAction::OmniboxPasteAndGo,
+        );
+        assert!(matches!(
+            paste_out,
+            Some(ContextMenuPointerOutcome::Command(
+                ShellControlCommand::Navigate { tab_id: 5, ref url }
+            )) if url.starts_with("https://www.google.com/search?q=")
+        ));
     }
 }

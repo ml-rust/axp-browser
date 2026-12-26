@@ -109,38 +109,6 @@ pub(crate) fn emit_overlays_gpu(
     }
 }
 
-fn command_palette_rects(
-    content: PixelRect,
-    visible_count: usize,
-) -> (PixelRect, PixelRect, u32, u32, u32) {
-    let (header_h, row_h, footer_h) = (44u32, 37u32, 36u32);
-    let desired_h = 16 + header_h + (visible_count as u32) * row_h + footer_h;
-    let pct_w = (content.width.saturating_mul(76) / 100).max(1);
-    let w = 680u32
-        .min(pct_w)
-        .min(content.width.saturating_sub(16).max(1));
-    let h = desired_h.min(content.height.saturating_sub(16).max(1));
-    let card = PixelRect {
-        x: content
-            .x
-            .saturating_add((content.width.saturating_sub(w)) / 2),
-        y: content
-            .y
-            .saturating_add(12.min(content.height.saturating_sub(h))),
-        width: w,
-        height: h,
-    };
-    let search = PixelRect {
-        x: card.x.saturating_add(8),
-        y: card.y.saturating_add(8),
-        width: card.width.saturating_sub(16),
-        height: header_h.min(card.height.saturating_sub(16)),
-    };
-    let divider_y = search.y.saturating_add(search.height);
-    let bottom_limit = card.y.saturating_add(card.height).saturating_sub(footer_h);
-    (card, search, divider_y, row_h, bottom_limit)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_command_palette_gpu(
     scene: &mut SceneDrawList,
@@ -153,9 +121,15 @@ fn emit_command_palette_gpu(
     s: f32,
 ) {
     let entries = state.command_palette.matching_entries(state);
-    let visible_count = entries.len().min(6);
-    let (card, search, divider_y, row_h, bottom_limit) =
-        command_palette_rects(content, visible_count);
+    let rects = crate::shell::layout::command_palette_rects(content, entries.len());
+    let visible_count = rects.rows.len();
+    let (card, search, divider_y, row_h, bottom_limit) = (
+        rects.card,
+        rects.search,
+        rects.divider_y,
+        rects.row_h,
+        rects.bottom_limit,
+    );
     let selected_idx = state
         .command_palette
         .selected_index
@@ -195,19 +169,7 @@ fn emit_command_palette_gpu(
         0.0,
         palette.divider,
     );
-    for idx in 0..visible_count {
-        let ry = divider_y
-            .saturating_add(4)
-            .saturating_add((idx as u32) * row_h);
-        if ry.saturating_add(row_h) > bottom_limit {
-            break;
-        }
-        let rr = PixelRect {
-            x: card.x.saturating_add(8),
-            y: ry,
-            width: card.width.saturating_sub(16),
-            height: row_h.saturating_sub(2),
-        };
+    for (idx, &rr) in rects.rows.iter().enumerate() {
         if interaction.press_slot.popover_row == Some(idx) {
             vp.fill_rounded_rect(rr, row_r, palette.press_bg);
         } else if idx == selected_idx {

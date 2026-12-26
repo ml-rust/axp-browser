@@ -307,6 +307,11 @@ fn emit_devtools_header_icons_gpu(
             stroke,
             pick_col,
         );
+        let emul_col = if state.devtools.device_emulation {
+            accent
+        } else {
+            palette.text_muted
+        };
         draw_icon(
             vp,
             UiIcon::Smartphone,
@@ -314,7 +319,7 @@ fn emit_devtools_header_icons_gpu(
             header_cy,
             14.5,
             stroke,
-            palette.text_muted,
+            emul_col,
         );
         vp.fill_rounded_rect(
             PixelRect {

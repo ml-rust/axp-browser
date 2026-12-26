@@ -99,6 +99,13 @@ impl ShellApp {
                     event_loop.exit();
                     return;
                 }
+                PrimaryShortcutOutcome::PrivateWindow => {
+                    self.spawn_secondary_window(event_loop);
+                    self.send_control_command(ShellControlCommand::CreateTab {
+                        url: Some("browsr://home".to_owned()),
+                    });
+                    dirty = DirtyFlags::CHROME.union(DirtyFlags::A11Y);
+                }
                 PrimaryShortcutOutcome::Command(cmd) => {
                     self.send_control_command(cmd);
                     dirty = DirtyFlags::CHROME.union(DirtyFlags::A11Y);
@@ -136,7 +143,7 @@ impl ShellApp {
                 && apply_command_palette_key(&mut self.state, event))
             || (self.state.profile_switcher.open
                 && apply_profile_switcher_key(&mut self.state, event))
-            || (self.state.custom_rule_editor_focused
+            || ((self.state.custom_rule_editor_focused || self.state.internal_page_filter_focused)
                 && apply_internal_editor_key(&mut self.state, event))
             || (self.state.find_bar.open
                 && apply_find_bar_key(&mut self.state, self.modifiers, event))

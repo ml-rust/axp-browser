@@ -1,12 +1,12 @@
 //! OS-native keyboard shortcut and overlay key handlers for [`crate::ShellApp`].
 
-use axp_browser_proto::{LastTabCloseBehavior, LayoutPreference, ShellControlCommand};
+use axp_browser_proto::{LastTabCloseBehavior, ShellControlCommand};
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::devtools::DevToolsTab;
 use crate::dialogs::DialogOutcome;
-use crate::internal_pages::{enqueue_settings_write, open_or_focus_settings};
+use crate::internal_pages::open_or_focus_settings;
 use crate::model::{ShellState, SidebarMode};
 use crate::palette::execute_selected_palette_entry;
 use crate::shell::control_hit::{
@@ -38,6 +38,7 @@ pub(crate) enum PrimaryShortcutOutcome {
     None,
     Redraw,
     Command(ShellControlCommand),
+    PrivateWindow,
     CloseWindow { tab_id: Option<u64> },
     Quit,
 }
@@ -190,10 +191,14 @@ fn apply_omnibox_clipboard_shortcut(
     }
     match key {
         "c" => {
-            if state.omnibox.input.selection_range().is_some() {
-                state.omnibox.input.copy_to(clipboard);
-            } else if !state.omnibox.text.is_empty() {
-                let clean = strip_url_credentials(&state.omnibox.text);
+            let raw = state
+                .omnibox
+                .input
+                .selected_text()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&state.omnibox.text);
+            if !raw.is_empty() {
+                let clean = strip_url_credentials(raw);
                 clipboard.set_text(&clean);
                 state.last_copied_url = Some(clean);
             }
@@ -224,14 +229,21 @@ fn apply_primary_char_shortcut(
             state.ai_drawer.toggle();
             PrimaryShortcutOutcome::Redraw
         }
-        "s" if modifiers.shift_key() => {
-            toggle_sidebar_mode(state);
-            PrimaryShortcutOutcome::Redraw
-        }
+        "s" if modifiers.shift_key() => toggle_sidebar_mode_shortcut(state),
         "p" if modifiers.shift_key() => {
             state.toggle_profile_switcher();
             PrimaryShortcutOutcome::Redraw
         }
+        "i" if modifiers.shift_key() => {
+            state.devtools.open = !state.devtools.open;
+            if state.devtools.open {
+                state.devtools.set_active_tab(DevToolsTab::Dom);
+            }
+            PrimaryShortcutOutcome::Command(ShellControlCommand::SetDevToolsOpen {
+                open: state.devtools.open,
+            })
+        }
+        "n" if modifiers.shift_key() => PrimaryShortcutOutcome::PrivateWindow,
         "c" if modifiers.shift_key() => {
             if let Some(tab) = state.active_tab() {
                 let clean = crate::text_input::strip_url_credentials(&tab.url);
@@ -257,22 +269,7 @@ fn apply_primary_char_shortcut(
                 url: Some("browsr://home".to_owned()),
             })
         }
-        "w" => {
-            if let Some(ws) = state.active_workspace()
-                && let Some(tid) = ws.active_tab_id
-            {
-                let is_last = ws.tabs.len() <= 1;
-                if is_last
-                    && state.settings.last_tab_close_behavior == LastTabCloseBehavior::CloseWindow
-                {
-                    PrimaryShortcutOutcome::CloseWindow { tab_id: Some(tid) }
-                } else {
-                    PrimaryShortcutOutcome::Command(ShellControlCommand::CloseTab { tab_id: tid })
-                }
-            } else {
-                PrimaryShortcutOutcome::Redraw
-            }
-        }
+        "w" => close_active_tab_shortcut(state),
         "f" => {
             if !state.find_bar.open {
                 state.toggle_find_bar();
@@ -294,33 +291,91 @@ fn apply_primary_char_shortcut(
             open_or_focus_settings(state);
             PrimaryShortcutOutcome::Redraw
         }
-        _ => PrimaryShortcutOutcome::None,
+        other => apply_nav_and_zoom_shortcut(state, modifiers, other),
     };
     if !matches!(outcome, PrimaryShortcutOutcome::None) {
         state.custom_rule_editor_focused = false;
+        state.internal_page_filter_focused = false;
         state.home_search.focused = false;
         state.home_search.input.clear_preedit();
     }
     outcome
 }
 
-fn toggle_sidebar_mode(state: &mut ShellState) {
-    state.sidebar_mode = match state.sidebar_mode {
-        SidebarMode::VerticalExpanded => SidebarMode::VerticalCompact,
-        SidebarMode::VerticalCompact => SidebarMode::VerticalExpanded,
-        SidebarMode::TopTabStrip | SidebarMode::AutoHide => SidebarMode::VerticalExpanded,
-    };
-    state.settings.layout = match state.sidebar_mode {
-        SidebarMode::VerticalExpanded => LayoutPreference::TabsOnSide,
-        SidebarMode::VerticalCompact => LayoutPreference::UnifiedSidebar,
-        SidebarMode::TopTabStrip | SidebarMode::AutoHide => LayoutPreference::TabsOnTop,
-    };
-    if let Some(dir) = state.data_dir.as_deref() {
-        let _ = enqueue_settings_write(dir, &state.settings, None);
+fn close_active_tab_shortcut(state: &ShellState) -> PrimaryShortcutOutcome {
+    if let Some(ws) = state.active_workspace()
+        && let Some(tid) = ws.active_tab_id
+    {
+        if ws.tabs.len() <= 1
+            && state.settings.last_tab_close_behavior == LastTabCloseBehavior::CloseWindow
+        {
+            PrimaryShortcutOutcome::CloseWindow { tab_id: Some(tid) }
+        } else {
+            PrimaryShortcutOutcome::Command(ShellControlCommand::CloseTab { tab_id: tid })
+        }
+    } else {
+        PrimaryShortcutOutcome::Redraw
     }
 }
 
-/// Layered `Escape` dismissal: `context_menu` -> `popovers` -> `profile_switcher` -> `modal_dialog` -> `command_palette` -> `find_bar` -> `glance` -> `omnibox.focused`.
+fn apply_nav_and_zoom_shortcut(
+    state: &mut ShellState,
+    modifiers: ModifiersState,
+    key: &str,
+) -> PrimaryShortcutOutcome {
+    let tab_id = state.active_workspace().and_then(|w| w.active_tab_id);
+    match key {
+        "+" | "=" => tab_id.map_or(PrimaryShortcutOutcome::Redraw, |tab_id| {
+            PrimaryShortcutOutcome::Command(ShellControlCommand::SetZoom {
+                tab_id,
+                delta_milli: 100,
+            })
+        }),
+        "-" if !modifiers.shift_key() => tab_id.map_or(PrimaryShortcutOutcome::Redraw, |tab_id| {
+            PrimaryShortcutOutcome::Command(ShellControlCommand::SetZoom {
+                tab_id,
+                delta_milli: -100,
+            })
+        }),
+        "0" if !modifiers.shift_key() => tab_id.map_or(PrimaryShortcutOutcome::Redraw, |tab_id| {
+            state.tab_zoom_milli.insert(tab_id, 1000);
+            PrimaryShortcutOutcome::Command(ShellControlCommand::ResetZoom { tab_id })
+        }),
+        "r" if !modifiers.shift_key() => tab_id.map_or(PrimaryShortcutOutcome::Redraw, |tab_id| {
+            PrimaryShortcutOutcome::Command(ShellControlCommand::Reload { tab_id })
+        }),
+        "h" if !modifiers.shift_key() => {
+            PrimaryShortcutOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("browsr://history".to_owned()),
+            })
+        }
+        "j" if !modifiers.shift_key() => {
+            PrimaryShortcutOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("browsr://downloads".to_owned()),
+            })
+        }
+        _ => PrimaryShortcutOutcome::None,
+    }
+}
+
+fn toggle_sidebar_mode_shortcut(state: &mut ShellState) -> PrimaryShortcutOutcome {
+    let next_value = match state.sidebar_mode {
+        SidebarMode::VerticalExpanded => {
+            state.sidebar_mode = SidebarMode::VerticalCompact;
+            "compact"
+        }
+        SidebarMode::VerticalCompact | SidebarMode::TopTabStrip | SidebarMode::AutoHide => {
+            state.sidebar_mode = SidebarMode::VerticalExpanded;
+            "expanded"
+        }
+    };
+    PrimaryShortcutOutcome::Command(ShellControlCommand::SettingsUpdate {
+        key: "sidebar_mode".to_owned(),
+        value: next_value.to_owned(),
+    })
+}
+
+/// Layered `Escape` dismissal: `context_menu` -> `popovers` -> `profile_switcher` -> `modal_dialog` -> `command_palette` -> `find_bar` -> `glance` -> internal inputs -> `omnibox.focused`.
 pub(crate) fn apply_escape_dismiss(state: &mut ShellState) -> bool {
     if state.context_menu.open {
         state.context_menu.close();
@@ -337,6 +392,8 @@ pub(crate) fn apply_escape_dismiss(state: &mut ShellState) -> bool {
         state.close_find_bar();
     } else if state.glance.is_some() {
         state.close_glance();
+    } else if state.internal_page_filter_focused {
+        state.internal_page_filter_focused = false;
     } else if state.home_search.focused {
         state.home_search.input.clear_preedit();
         state.home_search.focused = false;
@@ -627,6 +684,102 @@ mod tests {
         assert_eq!(
             outcome,
             PrimaryShortcutOutcome::CloseWindow { tab_id: Some(1) }
+        );
+    }
+
+    #[test]
+    fn filter_input_escape_dismiss_clears_focus() {
+        let mut state = ShellState::new_host_backed();
+        state.internal_page_filter_focused = true;
+        assert!(crate::internal_pages::handle_internal_key(
+            &mut state,
+            Some("abc"),
+            false,
+            false,
+            false
+        ));
+        assert_eq!(state.internal_page_filter, "abc");
+        assert!(apply_escape_dismiss(&mut state));
+        assert!(!state.internal_page_filter_focused);
+        assert!(!apply_escape_dismiss(&mut state));
+    }
+
+    #[test]
+    fn omnibox_ctrl_c_strips_credentials_with_selection() {
+        let mut state = ShellState::new_host_backed();
+        state.omnibox.focused = true;
+        state.omnibox.text = "https://alice:secret@example.com/dashboard".to_owned();
+        state.omnibox.input.set_text(state.omnibox.text.clone());
+        state.omnibox.input.select_all();
+        let mut clip = MemoryClipboard::new();
+        let outcome =
+            apply_omnibox_clipboard_shortcut(&mut state, ModifiersState::CONTROL, "c", &mut clip);
+        assert_eq!(outcome, Some(PrimaryShortcutOutcome::Redraw));
+        assert_eq!(clip.as_str(), "https://example.com/dashboard");
+        assert_eq!(
+            state.last_copied_url.as_deref(),
+            Some("https://example.com/dashboard")
+        );
+    }
+
+    #[test]
+    fn menu_advertised_shortcuts_zoom_reload_history_downloads_devtools_private_sidebar() {
+        let mut state = ShellState::new_host_backed();
+        state.reconcile_host_tabs(
+            &[(9, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(9),
+        );
+        let mut clip = MemoryClipboard::new();
+
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "=", &mut clip),
+            PrimaryShortcutOutcome::Command(ShellControlCommand::SetZoom {
+                tab_id: 9,
+                delta_milli: 100,
+            })
+        );
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "-", &mut clip),
+            PrimaryShortcutOutcome::Command(ShellControlCommand::SetZoom {
+                tab_id: 9,
+                delta_milli: -100,
+            })
+        );
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "0", &mut clip),
+            PrimaryShortcutOutcome::Command(ShellControlCommand::ResetZoom { tab_id: 9 })
+        );
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "r", &mut clip),
+            PrimaryShortcutOutcome::Command(ShellControlCommand::Reload { tab_id: 9 })
+        );
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "h", &mut clip),
+            PrimaryShortcutOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("browsr://history".to_owned()),
+            })
+        );
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "j", &mut clip),
+            PrimaryShortcutOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("browsr://downloads".to_owned()),
+            })
+        );
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ctrl_shift, "i", &mut clip),
+            PrimaryShortcutOutcome::Command(ShellControlCommand::SetDevToolsOpen { open: true })
+        );
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ctrl_shift, "n", &mut clip),
+            PrimaryShortcutOutcome::PrivateWindow
+        );
+        assert_eq!(
+            apply_primary_char_shortcut(&mut state, ctrl_shift, "s", &mut clip),
+            PrimaryShortcutOutcome::Command(ShellControlCommand::SettingsUpdate {
+                key: "sidebar_mode".to_owned(),
+                value: "compact".to_owned(),
+            })
         );
     }
 }
