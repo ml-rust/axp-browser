@@ -21,6 +21,7 @@ mod sync_live;
 pub(crate) mod tab_history;
 mod tab_snapshot;
 mod transport;
+mod ui_menu;
 pub(crate) mod ui_state;
 
 pub use options::{

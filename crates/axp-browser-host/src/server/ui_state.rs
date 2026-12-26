@@ -12,32 +12,15 @@ use axp_browser_ui::{
     build_chrome_control_tree, compute_chrome_layout, opaque_control_id,
 };
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::server::tab_snapshot::TabSnapshot;
+pub use crate::server::ui_menu::MenuEntry;
 
 /// Default headless viewport width in logical pixels.
 pub const DEFAULT_UI_WIDTH: u32 = 1280;
 /// Default headless viewport height in logical pixels.
 pub const DEFAULT_UI_HEIGHT: u32 = 800;
-
-/// Canonical browser menu entry exposed via `browser.ui.menu_list` and `browser.ui.menu_invoke`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MenuEntry {
-    /// Stable menu entry identifier (e.g., `"file.new_tab"`).
-    pub id: String,
-    /// Top-level menu group label (e.g., `"File"`, `"View"`).
-    pub menu: String,
-    /// User-facing menu item label.
-    pub label: String,
-    /// Canonical [`UiCommand`] name invoked by this entry.
-    pub command: String,
-    /// Optional keyboard shortcut string.
-    pub shortcut: Option<String>,
-    /// Whether this menu item is currently enabled.
-    pub enabled: bool,
-}
 
 /// Host wrapper around [`UiState`] plus logical viewport dimensions and attachment state.
 #[derive(Debug, Clone)]
@@ -364,6 +347,16 @@ impl HostUiState {
                     .or(active_tab_id)?;
                 Some(UiCommand::TabsActivate { tab_id })
             }
+            "tabs.close" => {
+                let tab_id = live_tabs
+                    .iter()
+                    .map(|s| s.tab_id)
+                    .find(|id| {
+                        opaque_control_id(node.window_id, &format!("tabs.close.{id}")) == node.id
+                    })
+                    .or(active_tab_id)?;
+                Some(UiCommand::TabsClose { tab_id })
+            }
             "pane.focus" => {
                 let tab_id = live_tabs
                     .iter()
@@ -413,90 +406,19 @@ impl HostUiState {
     /// Return the canonical browser menu entries backed by [`UiCommand`].
     #[must_use]
     pub fn menu_entries(&self) -> Vec<MenuEntry> {
-        vec![
-            MenuEntry {
-                id: "file.new_tab".to_owned(),
-                menu: "File".to_owned(),
-                label: "New Tab".to_owned(),
-                command: UiCommand::TabsCreate.canonical_name().to_owned(),
-                shortcut: Some("Ctrl+T".to_owned()),
-                enabled: true,
-            },
-            MenuEntry {
-                id: "view.toggle_theme".to_owned(),
-                menu: "View".to_owned(),
-                label: "Toggle Theme".to_owned(),
-                command: UiCommand::UiThemeToggle.canonical_name().to_owned(),
-                shortcut: Some("Ctrl+Shift+D".to_owned()),
-                enabled: true,
-            },
-            MenuEntry {
-                id: "view.toggle_sidebar".to_owned(),
-                menu: "View".to_owned(),
-                label: "Toggle Sidebar".to_owned(),
-                command: UiCommand::UiSidebarToggleMode.canonical_name().to_owned(),
-                shortcut: Some("Ctrl+Shift+B".to_owned()),
-                enabled: true,
-            },
-            MenuEntry {
-                id: "view.toggle_devtools".to_owned(),
-                menu: "View".to_owned(),
-                label: "Toggle DevTools".to_owned(),
-                command: UiCommand::DevToolsFocus.canonical_name().to_owned(),
-                shortcut: Some("Ctrl+Shift+I".to_owned()),
-                enabled: true,
-            },
-            MenuEntry {
-                id: "profile.toggle_switcher".to_owned(),
-                menu: "Profile".to_owned(),
-                label: "Toggle Switcher".to_owned(),
-                command: UiCommand::UiProfileSwitcherToggle
-                    .canonical_name()
-                    .to_owned(),
-                shortcut: None,
-                enabled: true,
-            },
-            MenuEntry {
-                id: "control.human_takeover".to_owned(),
-                menu: "Control".to_owned(),
-                label: "Human Takeover".to_owned(),
-                command: UiCommand::ControlTakeoverHuman.canonical_name().to_owned(),
-                shortcut: None,
-                enabled: self.ui.agent_active,
-            },
-        ]
+        crate::server::ui_menu::build_menu_entries(self.ui.agent_active)
     }
 
     /// Resolve a canonical menu entry identifier to its [`UiCommand`].
     #[must_use]
     pub fn command_for_menu_id(menu_id: &str) -> Option<UiCommand> {
-        match menu_id {
-            "file.new_tab" => Some(UiCommand::TabsCreate),
-            "view.toggle_theme" => Some(UiCommand::UiThemeToggle),
-            "view.toggle_sidebar" => Some(UiCommand::UiSidebarToggleMode),
-            "view.toggle_devtools" => Some(UiCommand::DevToolsFocus),
-            "profile.toggle_switcher" => Some(UiCommand::UiProfileSwitcherToggle),
-            "control.human_takeover" => Some(UiCommand::ControlTakeoverHuman),
-            _ => None,
-        }
+        crate::server::ui_menu::command_for_menu_id(menu_id)
     }
 
     /// Resolve a normalized keyboard shortcut string to its canonical [`UiCommand`].
     #[must_use]
     pub fn command_for_shortcut(shortcut: &str) -> Option<UiCommand> {
-        let normalized = shortcut.trim().to_ascii_lowercase();
-        match normalized.as_str() {
-            "ctrl+t" => Some(UiCommand::TabsCreate),
-            "ctrl+shift+i" | "f12" => Some(UiCommand::DevToolsFocus),
-            "ctrl+l" => Some(UiCommand::OmniboxFocus),
-            "ctrl+shift+b" => Some(UiCommand::UiSidebarToggleMode),
-            "alt+home" => Some(UiCommand::TabsNavigateHome),
-            "ctrl+shift+d" => Some(UiCommand::UiThemeToggle),
-            "ctrl+," => Some(UiCommand::AppOpenInternal {
-                page: "settings".to_owned(),
-            }),
-            _ => None,
-        }
+        crate::server::ui_menu::command_for_shortcut(shortcut)
     }
 
     /// Resolve a [`ControlNode`] back to a concrete [`UiCommand`].
@@ -510,6 +432,21 @@ impl HostUiState {
         match cmd {
             "tabs.create" => Some(UiCommand::TabsCreate),
             "tabs.navigate_home" => Some(UiCommand::TabsNavigateHome),
+            "nav.back" => Some(UiCommand::NavBack),
+            "nav.forward" => Some(UiCommand::NavForward),
+            "nav.reload" => Some(UiCommand::NavReload),
+            "tabs.close" => {
+                let tab_id = self
+                    .ui
+                    .tabs
+                    .iter()
+                    .copied()
+                    .find(|id| {
+                        opaque_control_id(node.window_id, &format!("tabs.close.{id}")) == node.id
+                    })
+                    .or(self.ui.active_tab_id)?;
+                Some(UiCommand::TabsClose { tab_id })
+            }
             "tabs.activate" => {
                 let tab_id = self
                     .ui
@@ -530,11 +467,25 @@ impl HostUiState {
                 text: value.unwrap_or(&self.ui.omnibox_text).to_owned(),
             }),
             "ui.theme.toggle" => Some(UiCommand::UiThemeToggle),
-            "app.open_internal" => Some(UiCommand::AppOpenInternal {
-                page: value.unwrap_or("settings").to_owned(),
-            }),
+            "app.open_internal" => {
+                let default_page = internal_page_for_control(node);
+                Some(UiCommand::AppOpenInternal {
+                    page: value.unwrap_or(default_page).to_owned(),
+                })
+            }
             "ui.sidebar.toggle_mode" => Some(UiCommand::UiSidebarToggleMode),
             "ui.profile_switcher.toggle" => Some(UiCommand::UiProfileSwitcherToggle),
+            "ui.site_identity.toggle" => Some(UiCommand::UiSiteIdentityToggle),
+            "bookmarks.toggle" => Some(UiCommand::UiBookmarkToggle),
+            "ui.split_pane.toggle" => Some(UiCommand::UiSplitPaneToggle),
+            "ui.menu.toggle" => Some(UiCommand::UiMenuToggle),
+            "ui.space_switcher.toggle" => Some(UiCommand::UiSpaceSwitcherToggle),
+            "ui.zoom.in" => Some(UiCommand::UiZoomIn),
+            "ui.zoom.out" => Some(UiCommand::UiZoomOut),
+            "ui.zoom.reset" => Some(UiCommand::UiZoomReset),
+            "ui.find_in_page" => Some(UiCommand::UiFindInPage),
+            "window.create" => Some(UiCommand::WindowCreate { private: false }),
+            "window.create_private" => Some(UiCommand::WindowCreate { private: true }),
             "profiles.switch" => Some(UiCommand::ProfilesSwitch {
                 profile_id: value.unwrap_or(&self.ui.active_profile_id).to_owned(),
             }),
@@ -559,6 +510,22 @@ impl HostUiState {
             _ => None,
         }
     }
+}
+
+fn internal_page_for_control(node: &ControlNode) -> &'static str {
+    let mapping = [
+        ("dock.overview", "home"),
+        ("dock.bookmarks", "bookmarks"),
+        ("dock.downloads", "downloads"),
+        ("dock.settings", "settings"),
+        ("extensions.button", "extensions"),
+    ];
+    for (key, page) in mapping {
+        if opaque_control_id(node.window_id, key) == node.id {
+            return page;
+        }
+    }
+    "settings"
 }
 
 /// Convert chrome [`ControlRegistry`] sensitive rectangles into presentation
@@ -707,5 +674,113 @@ mod tests {
         assert_eq!(input.tabs[0].title, "https://host.test/dashboard");
         assert!(!input.tabs[0].title.contains("secret_user"));
         assert!(!input.tabs[0].title.contains("secret_pass"));
+    }
+
+    #[test]
+    fn browser_menu_entries_cover_all_required_items_and_resolve_commands() {
+        let ui = HostUiState::default();
+        let entries = ui.menu_entries();
+        let required = [
+            "new_tab",
+            "new_window",
+            "private_window",
+            "history",
+            "downloads",
+            "bookmarks",
+            "extensions",
+            "zoom_in",
+            "zoom_out",
+            "zoom_reset",
+            "find_in_page",
+            "devtools",
+            "settings",
+            "about",
+        ];
+        for id in required {
+            let entry = entries
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap_or_else(|| panic!("missing Browser menu entry `{id}`"));
+            assert_eq!(entry.menu, "Browser");
+            let cmd = HostUiState::command_for_menu_id(id)
+                .unwrap_or_else(|| panic!("menu_id `{id}` failed to resolve command"));
+            assert_eq!(entry.command, cmd.canonical_name());
+        }
+    }
+
+    #[test]
+    fn toolbar_sidebar_and_tab_close_controls_resolve_to_ui_commands() {
+        use axp_browser_proto::{DiscardBlockers, TabLifecycleState};
+
+        let ui = HostUiState::default();
+        let snap = TabSnapshot {
+            tab_id: 9,
+            profile_id: "default".to_owned(),
+            root_frame_id: 10,
+            origin_id: 1,
+            document_epoch: 1,
+            url: "https://example.test/page".to_owned(),
+            mutation_seq: 0,
+            cursor: 0,
+            control_generation: 0,
+            control_owner: ControlOwner::Human,
+            revision: 1,
+            lifecycle_state: TabLifecycleState::Active,
+            discard_blockers: DiscardBlockers::default(),
+        };
+        let live_tabs = [snap];
+        let reg = ui.controls_with_tabs(&live_tabs, Some(9));
+        let expected: [(&str, UiCommand); 16] = [
+            ("nav.back", UiCommand::NavBack),
+            ("nav.forward", UiCommand::NavForward),
+            ("nav.reload", UiCommand::NavReload),
+            ("nav.home", UiCommand::TabsNavigateHome),
+            ("site.identity", UiCommand::UiSiteIdentityToggle),
+            ("bookmark.star", UiCommand::UiBookmarkToggle),
+            ("split.toggle", UiCommand::UiSplitPaneToggle),
+            (
+                "extensions.button",
+                UiCommand::AppOpenInternal {
+                    page: "extensions".to_owned(),
+                },
+            ),
+            ("menu.overflow", UiCommand::UiMenuToggle),
+            ("sidebar.toggle", UiCommand::UiSidebarToggleMode),
+            ("space.switcher", UiCommand::UiSpaceSwitcherToggle),
+            (
+                "dock.overview",
+                UiCommand::AppOpenInternal {
+                    page: "home".to_owned(),
+                },
+            ),
+            (
+                "dock.bookmarks",
+                UiCommand::AppOpenInternal {
+                    page: "bookmarks".to_owned(),
+                },
+            ),
+            (
+                "dock.downloads",
+                UiCommand::AppOpenInternal {
+                    page: "downloads".to_owned(),
+                },
+            ),
+            (
+                "dock.settings",
+                UiCommand::AppOpenInternal {
+                    page: "settings".to_owned(),
+                },
+            ),
+            ("tabs.close.9", UiCommand::TabsClose { tab_id: 9 }),
+        ];
+        for (key, expected_cmd) in expected {
+            let node = reg
+                .find_by_id(&opaque_control_id(1, key))
+                .unwrap_or_else(|| panic!("missing control `{key}`"));
+            let resolved = ui
+                .command_for_control_with_tabs(node, None, &live_tabs, Some(9))
+                .unwrap_or_else(|| panic!("control `{key}` did not resolve a UiCommand"));
+            assert_eq!(resolved, expected_cmd, "command mismatch for `{key}`");
+        }
     }
 }
