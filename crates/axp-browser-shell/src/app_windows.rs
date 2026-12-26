@@ -6,27 +6,36 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axp_browser_present::{DamageRect, ViewportTransform};
+use axp_browser_present::ViewportTransform;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::window::{CursorIcon, Theme, Window, WindowAttributes};
 
-use crate::control::ControlEndpoint;
-use crate::error::ShellError;
+pub(crate) use crate::app_render::{
+    FrameCompositeIo, composite_and_upload_frame, render_window_frame,
+};
+use crate::control::{ControlEndpoint, PendingCommandTracker};
 use crate::file_dialog::FileDialogCancellation;
+use crate::gpu::sdf::SceneDrawList;
 use crate::gpu::{GpuSharedContext, WindowGpuSurface};
-use crate::interaction::{FrameHitMap, UiInteractionState};
+use crate::interaction::{FrameHitMap, PendingFileDialogKind, UiInteractionState};
 use crate::model::ShellState;
 use crate::settings_writer::SettingsWriter;
 use crate::shell::icons::build_browsr_window_icon;
 use crate::shell::layout::ShellLayout;
-use crate::shell::paint::render_browser_frame_with_hit_map;
-use crate::shell::vector::{clamp_scale_factor, scale_rect, scale_u32};
 use crate::sideband_bridge::SidebandEndpoint;
-use crate::tokens::{resolve_theme_mode, tokens_for_theme};
+use crate::tokens::resolve_theme_mode;
 use crate::window_manager::ShellWindowId;
 
 /// Maximum number of concurrent secondary OS windows permitted.
 pub(super) const MAX_SECONDARY_WINDOWS: usize = 16;
+
+/// Canonical cross-OS application identity matching Linux `.desktop`, macOS `Info.plist`,
+/// and Windows WiX `System.AppUserModel.ID` (`packaging/windows/browsr.wxs`).
+///
+/// Under workspace `unsafe_code = "deny"`, `axp-browser-shell` applies this ID to the Win32
+/// window class via `WindowAttributesExtWindows::with_class_name`; process-wide
+/// `SetCurrentProcessExplicitAppUserModelID` is invoked from the binary/IPC startup path.
+pub const BROWSR_APP_USER_MODEL_ID: &str = "org.mlrust.browsr";
 
 /// Minimum supported monitor refresh rate (30 Hz in mHz).
 const MIN_REFRESH_MHZ: u32 = 30_000;
@@ -142,6 +151,8 @@ pub struct WindowCtx {
     pub last_titlebar_click: Option<Instant>,
     /// Accumulated pinch gesture scale delta while a pinch is active.
     pub pinch_delta_accum: f64,
+    /// Retained GPU [`SceneDrawList`] reused across web-pane-only frames.
+    pub cached_scene: SceneDrawList,
     /// Owning OS window handle. Must remain the LAST field so `gpu` and `accesskit` drop first.
     pub window: Arc<Window>,
 }
@@ -272,6 +283,14 @@ pub(super) fn build_browsr_window_attributes(width: u32, height: u32) -> WindowA
             .with_title_hidden(true)
     };
 
+    #[cfg(target_os = "windows")]
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attrs
+            .with_class_name(BROWSR_APP_USER_MODEL_ID)
+            .with_taskbar_icon(build_browsr_window_icon())
+    };
+
     attrs
 }
 
@@ -321,95 +340,6 @@ pub(super) fn init_window_gpu_surface(
             None
         }
     }
-}
-
-/// Compute the clamped physical [`DamageRect`] covering `layout.content` within `(phys_w, phys_h)`.
-#[must_use]
-pub(super) fn content_damage_rect(
-    layout: &ShellLayout,
-    phys_w: u32,
-    phys_h: u32,
-    scale: f32,
-) -> DamageRect {
-    let c = scale_rect(layout.content, scale);
-    let clamped_x = c.x.min(phys_w);
-    let clamped_y = c.y.min(phys_h);
-    DamageRect {
-        x: clamped_x,
-        y: clamped_y,
-        width: c.width.min(phys_w.saturating_sub(clamped_x)),
-        height: c.height.min(phys_h.saturating_sub(clamped_y)),
-    }
-}
-
-/// Borrowed state required to composite and upload a shell frame without `rendr` or `cached_chrome`.
-pub(super) struct FrameCompositeIo<'a> {
-    pub(super) state: &'a mut ShellState,
-    pub(super) interaction: &'a mut UiInteractionState,
-    pub(super) transform: &'a ViewportTransform,
-    pub(super) layout_revision: u64,
-    pub(super) system_dark: bool,
-    pub(super) latest_web_frame: Option<(u32, u32, &'a [u8])>,
-    pub(super) last_layout: &'a mut Option<ShellLayout>,
-    pub(super) gpu: Option<&'a mut WindowGpuSurface>,
-    pub(super) web_pane_only: bool,
-}
-
-/// Render dirty chrome/internal pages, populate `FrameHitMap`, and upload to `WindowGpuSurface`.
-pub(super) fn composite_and_upload_frame(
-    io: &mut FrameCompositeIo<'_>,
-) -> Result<bool, ShellError> {
-    let logical_w = io.transform.width.max(1);
-    let logical_h = io.transform.height.max(1);
-    let scale = clamp_scale_factor(io.transform.scale);
-    let phys_w = scale_u32(logical_w, scale).max(1);
-    let phys_h = scale_u32(logical_h, scale).max(1);
-    io.state.context_menu.viewport = Some((logical_w, logical_h));
-
-    let effective_theme = resolve_theme_mode(io.state.theme_mode, io.system_dark);
-    let tokens = tokens_for_theme(effective_theme);
-    if let Some(gpu) = io.gpu.as_mut() {
-        gpu.set_clear_color_srgb([tokens.shell[0], tokens.shell[1], tokens.shell[2]]);
-    }
-
-    let mut internal_hit_map = FrameHitMap::new();
-    internal_hit_map.invalidate(io.layout_revision);
-
-    let saved_theme = io.state.theme_mode;
-    io.state.theme_mode = effective_theme;
-    let (layout, rgba) = render_browser_frame_with_hit_map(
-        io.state,
-        io.interaction,
-        phys_w,
-        phys_h,
-        scale,
-        io.latest_web_frame,
-        Some(&mut internal_hit_map),
-    )?;
-    io.state.theme_mode = saved_theme;
-
-    let mut next_hit_map = FrameHitMap::new();
-    next_hit_map.populate_from_layout(&layout, io.state, io.layout_revision);
-    next_hit_map.entries.extend(internal_hit_map.entries);
-    let titlebar = (layout.omnibox.height > 0).then_some(layout.omnibox);
-    next_hit_map.populate_csd_edges(layout.window_w, layout.window_h, 6, titlebar);
-    io.interaction.hit_map = next_hit_map;
-
-    let damage = if io.web_pane_only {
-        content_damage_rect(&layout, phys_w, phys_h, scale)
-    } else {
-        DamageRect {
-            x: 0,
-            y: 0,
-            width: phys_w,
-            height: phys_h,
-        }
-    };
-    *io.last_layout = Some(layout);
-    if let Some(gpu) = io.gpu.as_mut() {
-        gpu.upload_damage(phys_w, phys_h, &rgba, damage)?;
-    }
-    Ok(true)
 }
 
 /// Resolve the configured sideband endpoint, falling back to the Unix socket path on Linux.
@@ -589,13 +519,16 @@ pub(super) fn dispatch_content_pane_button(
     transform: &ViewportTransform,
     last_pointer_phys: (f64, f64),
     last_layout: Option<&ShellLayout>,
+    hit_map: &FrameHitMap,
     active_dialog_request: &mut Option<u64>,
+    active_dialog_kind: &mut Option<PendingFileDialogKind>,
     next_dialog_request_id: &mut u64,
     event_loop_proxy: Option<
         &winit::event_loop::EventLoopProxy<crate::sideband_bridge::ShellUserEvent>,
     >,
     parent_window: Option<&Window>,
     dialog_cancellation: &Arc<FileDialogCancellation>,
+    pending_commands: &mut PendingCommandTracker,
     host_revision: u64,
     pending_inputs: &mut Vec<axp_browser_present::ViewerInputEvent>,
     button_state: winit::event::ElementState,
@@ -616,13 +549,16 @@ pub(super) fn dispatch_content_pane_button(
             state,
             on_internal,
             last_layout.map(|l| l.content),
+            hit_map,
             cx,
             cy,
             active_dialog_request,
+            active_dialog_kind,
             next_dialog_request_id,
             event_loop_proxy,
             parent_window,
             dialog_cancellation,
+            pending_commands,
             host_revision,
         );
         redraw = outcome.redraw;
@@ -645,142 +581,4 @@ pub(super) fn dispatch_content_pane_button(
         pending_inputs.push(ev);
     }
     (redraw, command)
-}
-
-/// Advance springs and apply any pending physical resize on `ctx` before rendering.
-pub(super) fn prepare_window_frame(state: &mut ShellState, ctx: &mut WindowCtx) {
-    let animating = ctx.interaction.step(Instant::now());
-    if animating {
-        ctx.dirty
-            .insert(DirtyFlags::CHROME.union(DirtyFlags::OVERLAY));
-        if ctx.interaction.springs.scroll.is_moving() {
-            state.internal_page_scroll_y =
-                ctx.interaction.springs.scroll.offset_px.round().max(0.0) as u32;
-        }
-    }
-    if let Some((pw, ph)) = ctx.pending_physical_size.take() {
-        let (cw, ch) = crate::app_events::compute_viewport_size(pw, ph, ctx.transform.scale);
-        ctx.transform.width = cw.max(1);
-        ctx.transform.height = ch.max(1);
-        ctx.transform.viewport_revision = ctx.transform.viewport_revision.saturating_add(1);
-        ctx.bump_layout_revision();
-        if let Some(gpu) = ctx.gpu.as_mut() {
-            gpu.resize(pw, ph);
-        }
-    }
-}
-
-/// Render dirty layers, present via `WindowGpuSurface`, sync AccessKit if `A11Y` dirty, and sync IME.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_window_frame(
-    state: &mut ShellState,
-    ctx: &mut WindowCtx,
-    system_dark: bool,
-    latest_web_frame: Option<&(u32, u32, Vec<u8>)>,
-    sideband: Option<&crate::sideband_bridge::SidebandBridgeHandle>,
-    last_a11y_tree: &mut Option<(u64, accesskit::TreeUpdate)>,
-    render_pass_count: &mut u64,
-    skipped_present_retry: &mut bool,
-) -> Result<(), ShellError> {
-    prepare_window_frame(state, ctx);
-
-    #[cfg(target_os = "linux")]
-    let memfd_frame =
-        sideband.and_then(crate::sideband_bridge::SidebandBridgeHandle::take_latest_memfd_frame);
-    #[cfg(not(target_os = "linux"))]
-    let _ = sideband;
-    #[cfg(target_os = "linux")]
-    if let Some(ref mf) = memfd_frame {
-        if let Some(dt) = mf.devtools.as_ref() {
-            state.devtools.apply_snapshot((**dt).clone());
-            ctx.dirty.insert(DirtyFlags::CHROME);
-        }
-        ctx.dirty.insert(DirtyFlags::CONTENT);
-    }
-
-    if ctx.dirty.any_visual() || ctx.last_layout.is_none() {
-        let web_slice: Option<(u32, u32, &[u8])> = {
-            #[cfg(target_os = "linux")]
-            {
-                memfd_frame
-                    .as_ref()
-                    .map(|f| (f.width, f.height, f.as_rgba_slice()))
-                    .or_else(|| latest_web_frame.map(|(w, h, rgba)| (*w, *h, rgba.as_slice())))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                latest_web_frame.map(|(w, h, rgba)| (*w, *h, rgba.as_slice()))
-            }
-        };
-        let web_pane_only = !ctx.dirty.contains(DirtyFlags::CHROME)
-            && !ctx.dirty.contains(DirtyFlags::OVERLAY)
-            && !ctx.dirty.contains(DirtyFlags::SURFACE_RESIZE)
-            && ctx.last_layout.is_some()
-            && ctx.dirty.contains(DirtyFlags::CONTENT);
-        let mut frame_io = FrameCompositeIo {
-            state,
-            interaction: &mut ctx.interaction,
-            transform: &ctx.transform,
-            layout_revision: ctx.layout_revision,
-            system_dark,
-            latest_web_frame: web_slice,
-            last_layout: &mut ctx.last_layout,
-            gpu: ctx.gpu.as_mut(),
-            web_pane_only,
-        };
-        let _ = composite_and_upload_frame(&mut frame_io)?;
-        ctx.dirty.remove(
-            DirtyFlags::CHROME
-                .union(DirtyFlags::OVERLAY)
-                .union(DirtyFlags::CONTENT)
-                .union(DirtyFlags::SURFACE_RESIZE),
-        );
-        *render_pass_count = render_pass_count.saturating_add(1);
-    }
-
-    if let Some(gpu) = ctx.gpu.as_mut() {
-        ctx.window.pre_present_notify();
-        match gpu.render()? {
-            crate::gpu::PresentOutcome::Presented => *skipped_present_retry = false,
-            crate::gpu::PresentOutcome::PresentedSuboptimal
-            | crate::gpu::PresentOutcome::NeedsReconfigure => {
-                let s = ctx.window.inner_size();
-                ctx.pending_physical_size = Some((s.width, s.height));
-                ctx.mark_dirty_and_schedule(DirtyFlags::SURFACE_RESIZE);
-            }
-            crate::gpu::PresentOutcome::SkippedOccluded
-            | crate::gpu::PresentOutcome::SkippedTimeout => {
-                *skipped_present_retry = ctx.visible;
-            }
-            crate::gpu::PresentOutcome::SkippedZeroSize => {}
-        }
-    }
-
-    if ctx.dirty.contains(DirtyFlags::A11Y) {
-        let mut a11y_dirty = true;
-        if let Some(adapter) = ctx.accesskit.as_mut() {
-            crate::a11y::sync_a11y_tree_if_dirty(
-                adapter,
-                &mut a11y_dirty,
-                state,
-                "Browsr",
-                ctx.transform.width,
-                ctx.transform.height,
-            );
-        }
-        update_a11y_snapshot(state, Some(&ctx.window), &ctx.transform, last_a11y_tree);
-        ctx.dirty.remove(DirtyFlags::A11Y);
-    }
-    sync_ime_state(
-        state,
-        &ctx.transform,
-        ctx.last_layout.as_ref(),
-        &mut ctx.last_ime_allowed,
-        &mut ctx.last_ime_area,
-        &ctx.window,
-    );
-    if ctx.interaction.is_animating() && ctx.visible {
-        ctx.schedule_redraw();
-    }
-    Ok(())
 }

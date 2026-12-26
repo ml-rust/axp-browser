@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axp_browser_present::{ViewerInputEvent, ViewportTransform};
+use axp_browser_present::{DamageRect, ViewerInputEvent, ViewportTransform};
 use axp_browser_proto::ShellControlCommand;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -18,8 +18,8 @@ use crate::a11y::{
     build_chrome_a11y_tree_with_size, create_accesskit_adapter_direct,
 };
 use crate::app_events::{
-    UserEventOutcome, apply_user_event, compute_viewport_size, flush_sideband_inputs,
-    install_internal_settings_forwarder,
+    UserEventOutcome, apply_user_event, compute_viewport_size, drain_async_feedback,
+    flush_sideband_inputs, install_internal_settings_forwarder, wake_event_loop,
 };
 use crate::app_input::save_page_dialog_request;
 use crate::app_windows::{
@@ -39,7 +39,8 @@ use crate::file_dialog::{
     write_saved_page_atomic,
 };
 use crate::gpu::GpuSharedContext;
-use crate::interaction::UiInteractionState;
+use crate::gpu::sdf::SceneDrawList;
+use crate::interaction::{PendingFileDialogKind, UiInteractionState};
 use crate::model::ShellState;
 use crate::settings_writer::SettingsWriter;
 use crate::shell::layout::ShellLayout;
@@ -62,6 +63,7 @@ pub struct ShellApp {
     pub(super) windows: HashMap<WindowId, WindowCtx>,
     pub(super) primary_window_id: Option<WindowId>,
     pub(super) event_loop_proxy: Option<EventLoopProxy<ShellUserEvent>>,
+    pub(super) wake_proxy: Arc<Mutex<Option<EventLoopProxy<ShellUserEvent>>>>,
     pub(super) sideband: Option<SidebandBridgeHandle>,
     pub(super) control_sender: Option<ControlSender>,
     pub(super) canceled_targets: Arc<Mutex<CanceledTargets>>,
@@ -73,7 +75,7 @@ pub struct ShellApp {
     transport_state: TransportState,
     pub(super) modifiers: ModifiersState,
     transform: ViewportTransform,
-    pub(super) latest_web_frame: Option<(u32, u32, Vec<u8>)>,
+    pub(super) latest_web_frame: Option<(u32, u32, DamageRect, Vec<u8>)>,
     web_pane_generation: u64,
     last_uploaded_generation: Option<u64>,
     last_layout: Option<ShellLayout>,
@@ -88,6 +90,7 @@ pub struct ShellApp {
     pub(super) host_revision: u64,
     pub(super) render_pass_count: u64,
     pub(super) skipped_present_retry: bool,
+    pub(super) next_caret_blink: Option<Instant>,
     pub(super) init_error: Option<ShellError>,
 }
 
@@ -119,16 +122,20 @@ impl ShellApp {
             width: config.width,
             height: config.height,
         };
+        let wake_proxy: Arc<Mutex<Option<EventLoopProxy<ShellUserEvent>>>> =
+            Arc::new(Mutex::new(None));
         let settings_errors = Arc::new(Mutex::new(VecDeque::new()));
         let err_sink = Arc::clone(&settings_errors);
+        let err_wake = Arc::clone(&wake_proxy);
         let settings_writer = SettingsWriter::spawn(Some(Arc::new(move |msg| {
             err_sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push_back(msg);
+            wake_event_loop(&err_wake);
         })))
         .ok();
-        install_internal_settings_forwarder(&settings_errors);
+        install_internal_settings_forwarder(&settings_errors, Arc::clone(&wake_proxy));
 
         Self {
             config,
@@ -141,6 +148,7 @@ impl ShellApp {
             windows: HashMap::new(),
             primary_window_id: None,
             event_loop_proxy: None,
+            wake_proxy,
             sideband: None,
             control_sender: None,
             canceled_targets: Arc::new(Mutex::new(CanceledTargets::default())),
@@ -167,6 +175,7 @@ impl ShellApp {
             host_revision: 0,
             render_pass_count: 0,
             skipped_present_retry: false,
+            next_caret_blink: None,
             init_error: None,
         }
     }
@@ -248,7 +257,7 @@ impl ShellApp {
         let web_slice = self
             .latest_web_frame
             .as_ref()
-            .map(|(w, h, rgba)| (*w, *h, rgba.as_slice()));
+            .map(|(w, h, _, rgba)| (*w, *h, rgba.as_slice()));
         let mut frame_io = FrameCompositeIo {
             state: &mut self.state,
             interaction: &mut self.interaction,
@@ -279,6 +288,10 @@ impl ShellApp {
 
     /// Attach an [`EventLoopProxy`] used to receive frames from a background sideband bridge.
     pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<ShellUserEvent>) {
+        *self
+            .wake_proxy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(proxy.clone());
         self.event_loop_proxy = Some(proxy);
     }
 
@@ -340,6 +353,7 @@ impl ShellApp {
             let endpoint = resolved_control_endpoint(&self.config);
             let token = self.config.control_token.clone();
             let outcomes = Arc::clone(&self.control_outcomes);
+            let wake = Arc::clone(&self.wake_proxy);
             self.control_sender = ControlSender::spawn_with_callbacks(
                 endpoint,
                 token,
@@ -349,6 +363,7 @@ impl ShellApp {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push_back(outcome);
+                    wake_event_loop(&wake);
                 })),
             );
         }
@@ -401,6 +416,7 @@ impl ShellApp {
             transform.height,
         );
         let actions_sink = Arc::clone(&self.a11y_actions);
+        let a11y_wake = Arc::clone(&self.wake_proxy);
         let accesskit = create_accesskit_adapter_direct(
             event_loop,
             &window,
@@ -410,6 +426,7 @@ impl ShellApp {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push_back((win_id, req));
+                wake_event_loop(&a11y_wake);
             }),
             ShellA11yDeactivationHandler::new(|| {}),
         )
@@ -435,6 +452,7 @@ impl ShellApp {
             last_ime_area: None,
             last_titlebar_click: None,
             pinch_delta_accum: 0.0,
+            cached_scene: SceneDrawList::new(phys.width.max(1), phys.height.max(1)),
             window,
         };
         let _ = render_window_frame(
@@ -494,6 +512,10 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellUserEvent) {
+        if let ShellUserEvent::FileDialogResult { request_id, path } = event {
+            self.handle_file_dialog_result(request_id, path);
+            return;
+        }
         let mut chrome_dirty = false;
         let has_layout = self.windows.values().any(|c| c.last_layout.is_some());
         let outcome = apply_user_event(
@@ -536,6 +558,27 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                     );
                     let next = ctx.interaction.desired_cursor_icon((cx, cy));
                     ctx.sync_cursor(next);
+                }
+            }
+            UserEventOutcome::WakeAsyncFeedback => {
+                let (dirty, cmds) = drain_async_feedback(
+                    &mut self.state,
+                    &mut self.pending_commands,
+                    &self.control_outcomes,
+                    &self.settings_errors,
+                    &self.a11y_actions,
+                );
+                for cmd in cmds {
+                    self.send_control_command(cmd);
+                }
+                if dirty {
+                    for ctx in self.windows.values_mut() {
+                        ctx.mark_dirty_and_schedule(
+                            DirtyFlags::CHROME
+                                .union(DirtyFlags::OVERLAY)
+                                .union(DirtyFlags::A11Y),
+                        );
+                    }
                 }
             }
             UserEventOutcome::Disconnected(reason) => {
@@ -587,11 +630,93 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                 }
             }
         } else if self.state.omnibox.focused && self.windows.values().any(|c| c.focused) {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + CARET_BLINK_INTERVAL,
-            ));
+            let now = Instant::now();
+            let deadline = match self.next_caret_blink {
+                Some(dl) if now >= dl => {
+                    for ctx in self.windows.values_mut() {
+                        if ctx.focused && ctx.visible {
+                            ctx.interaction.caret_visible = !ctx.interaction.caret_visible;
+                            ctx.mark_dirty_and_schedule(DirtyFlags::CHROME);
+                        }
+                    }
+                    let next = now + CARET_BLINK_INTERVAL;
+                    self.next_caret_blink = Some(next);
+                    next
+                }
+                Some(dl) => dl,
+                None => {
+                    let next = now + CARET_BLINK_INTERVAL;
+                    self.next_caret_blink = Some(next);
+                    next
+                }
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
+            self.next_caret_blink = None;
+            for ctx in self.windows.values_mut() {
+                ctx.interaction.caret_visible = true;
+            }
             event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+impl ShellApp {
+    fn handle_file_dialog_result(&mut self, request_id: u64, path: Option<PathBuf>) {
+        let mut matched_kind = None;
+        for ctx in self.windows.values_mut() {
+            if ctx.interaction.active_dialog_request == Some(request_id) {
+                ctx.interaction.active_dialog_request = None;
+                matched_kind = Some(
+                    ctx.interaction
+                        .active_dialog_kind
+                        .take()
+                        .unwrap_or(PendingFileDialogKind::ChangeDownloadDir),
+                );
+                break;
+            }
+        }
+        if matched_kind.is_none() && self.interaction.active_dialog_request == Some(request_id) {
+            self.interaction.active_dialog_request = None;
+            matched_kind = Some(
+                self.interaction
+                    .active_dialog_kind
+                    .take()
+                    .unwrap_or(PendingFileDialogKind::ChangeDownloadDir),
+            );
+        }
+        let (Some(kind), Some(chosen_path)) = (matched_kind, path) else {
+            return;
+        };
+        match kind {
+            PendingFileDialogKind::ChangeDownloadDir => {
+                self.state.settings.download_dir = Some(chosen_path.to_string_lossy().into_owned());
+                persist_shell_settings_async(&self.state, self.settings_writer.as_ref());
+                for ctx in self.windows.values_mut() {
+                    ctx.mark_dirty_and_schedule(DirtyFlags::CHROME.union(DirtyFlags::A11Y));
+                }
+            }
+            PendingFileDialogKind::SavePage => {
+                let (title, url) = self
+                    .state
+                    .active_tab()
+                    .map(|tab| (tab.title.clone(), tab.url.clone()))
+                    .unwrap_or_else(|| ("Saved Page".to_owned(), "about:blank".to_owned()));
+                let html = build_fallback_page_html(&title, &url);
+                let err_sink = Arc::clone(&self.settings_errors);
+                let wake = Arc::clone(&self.wake_proxy);
+                let _ = std::thread::Builder::new()
+                    .name("axp-save-page-write".to_owned())
+                    .spawn(move || {
+                        if let Err(err) = write_saved_page_atomic(&chosen_path, html.as_bytes()) {
+                            err_sink
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push_back(format!("Save page failed: {err}"));
+                            wake_event_loop(&wake);
+                        }
+                    });
+            }
         }
     }
 }

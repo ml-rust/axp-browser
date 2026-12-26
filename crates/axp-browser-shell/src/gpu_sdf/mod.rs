@@ -7,6 +7,10 @@ mod damage;
 mod draw_list;
 mod icon_atlas;
 mod pipelines;
+mod scene_emit;
+mod scene_overlays;
+mod scene_text;
+mod sdf_recorder;
 mod shaders;
 mod text_cache;
 
@@ -30,6 +34,9 @@ pub use pipelines::{
     ContentLayerPipeline, GlyphAtlasPipeline, InstanceBuffer, LayerGpuBuffers, RgbaIconPipeline,
     SdfChromePipeline, viewport_uniform_bytes,
 };
+pub(crate) use scene_emit::emit_gpu_scene_and_hit_map;
+pub(crate) use scene_text::{emit_text_run_gpu, flush_vector_recorder_to_scene};
+pub(crate) use sdf_recorder::{RecordedIcon, SdfRecorder};
 pub use shaders::{CONTENT_LAYER_WGSL, GLYPH_ATLAS_WGSL, RGBA_ICON_WGSL, SDF_CHROME_WGSL};
 pub use text_cache::{
     ChromeGlyphAtlas, ChromeTextCache, DEFAULT_R8_ATLAS_DIM, GlyphAtlasEntry, GlyphAtlasKey,

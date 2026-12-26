@@ -9,18 +9,21 @@ use winit::event::{MouseButton, MouseScrollDelta};
 use winit::event_loop::EventLoopProxy;
 use winit::window::{CursorIcon, Window, WindowId};
 
-use axp_browser_present::ViewerInputEvent;
+use axp_browser_present::{DamageRect, ViewerInputEvent};
 use axp_browser_proto::{
     CrashKind, CrashReport, CursorKind, HostEvent, ShellControlCommand, sanitize_report_url,
 };
 
 use crate::a11y::{A11yActionOutcome, translate_a11y_action};
-use crate::control::{CONTROL_IO_TIMEOUT, ControlCommandOutcome, PendingCommandTracker};
+use crate::control::{
+    CONTROL_IO_TIMEOUT, ControlCommandOutcome, PendingCommand, PendingCommandTracker,
+};
 use crate::daily_data::DownloadEntry;
 use crate::exceptions::{TOAST_DEFAULT_MS, ToastItem, ToastKind};
 use crate::file_dialog::{
     FileDialogCancellation, FileDialogMode, FileDialogRequest, spawn_native_file_dialog,
 };
+use crate::interaction::{FrameHitMap, FrameHitTarget, PendingFileDialogKind};
 use crate::internal_pages::{InternalHitTarget, dispatch_internal_action, hit_test_internal_page};
 use crate::model::ShellState;
 use crate::shell::layout::{PixelRect, ShellHitTarget};
@@ -70,15 +73,28 @@ pub(crate) enum UserEventOutcome {
     SettingsChangedAndRedraw,
     /// Renderer cursor changed via `HostEvent::CursorChanged`.
     CursorChanged(CursorIcon),
+    /// Async control, settings, or AccessKit feedback is ready to drain immediately.
+    WakeAsyncFeedback,
     /// Sideband bridge disconnected; transition to disconnected state with reason.
     Disconnected(String),
+}
+
+/// Wake `winit`'s event loop from any background callback when a proxy is registered.
+pub(crate) fn wake_event_loop(proxy_slot: &Arc<Mutex<Option<EventLoopProxy<ShellUserEvent>>>>) {
+    if let Some(proxy) = proxy_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        let _ = proxy.send_event(ShellUserEvent::WakeAsyncFeedback);
+    }
 }
 
 /// Apply a [`ShellUserEvent`] to shell frame and devtools state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_user_event(
     event: ShellUserEvent,
-    latest_web_frame: &mut Option<(u32, u32, Vec<u8>)>,
+    latest_web_frame: &mut Option<(u32, u32, DamageRect, Vec<u8>)>,
     web_pane_generation: &mut u64,
     state: &mut ShellState,
     has_layout: bool,
@@ -91,12 +107,12 @@ pub(crate) fn apply_user_event(
         ShellUserEvent::Frame {
             width,
             height,
-            damage: _,
+            damage,
             rgba,
             devtools: snapshot,
         } => {
             if !rgba.is_empty() {
-                *latest_web_frame = Some((width, height, rgba));
+                *latest_web_frame = Some((width, height, damage, rgba));
             }
             *web_pane_generation = web_pane_generation.wrapping_add(1);
             let dt_open = state.devtools.open;
@@ -126,6 +142,7 @@ pub(crate) fn apply_user_event(
             }
             UserEventOutcome::None
         }
+        ShellUserEvent::WakeAsyncFeedback => UserEventOutcome::WakeAsyncFeedback,
         ShellUserEvent::Disconnected(reason) => UserEventOutcome::Disconnected(reason),
     }
 }
@@ -363,13 +380,16 @@ pub(crate) fn apply_content_left_press(
     state: &mut ShellState,
     on_internal: bool,
     content: Option<PixelRect>,
+    hit_map: &FrameHitMap,
     cx: f32,
     cy: f32,
     active_dialog_request: &mut Option<u64>,
+    active_dialog_kind: &mut Option<PendingFileDialogKind>,
     next_dialog_request_id: &mut u64,
     event_loop_proxy: Option<&EventLoopProxy<ShellUserEvent>>,
     parent_window: Option<&Window>,
     dialog_cancellation: &Arc<FileDialogCancellation>,
+    pending_commands: &mut PendingCommandTracker,
     host_revision: u64,
 ) -> ContentLeftPressOutcome {
     let mut redraw = crate::omnibox::blur_omnibox_for_content_click(state);
@@ -378,13 +398,16 @@ pub(crate) fn apply_content_left_press(
         let (r, cmd) = apply_internal_page_click(
             state,
             content,
+            hit_map,
             cx,
             cy,
             active_dialog_request,
+            active_dialog_kind,
             next_dialog_request_id,
             event_loop_proxy,
             parent_window,
             dialog_cancellation,
+            pending_commands,
             host_revision,
         );
         command = cmd;
@@ -410,13 +433,16 @@ pub(crate) fn css_coord_u32(v: f32) -> u32 {
 pub(crate) fn apply_internal_page_click(
     state: &mut ShellState,
     content: Option<PixelRect>,
+    hit_map: &FrameHitMap,
     cx: f32,
     cy: f32,
     active_dialog_request: &mut Option<u64>,
+    active_dialog_kind: &mut Option<PendingFileDialogKind>,
     next_dialog_request_id: &mut u64,
     event_loop_proxy: Option<&EventLoopProxy<ShellUserEvent>>,
     parent_window: Option<&Window>,
     dialog_cancellation: &Arc<FileDialogCancellation>,
+    pending_commands: &mut PendingCommandTracker,
     host_revision: u64,
 ) -> (bool, Option<ShellControlCommand>) {
     let Some(content) = content else {
@@ -424,14 +450,41 @@ pub(crate) fn apply_internal_page_click(
         state.custom_rule_editor_focused = false;
         return (redraw, None);
     };
-    let Some(target) = hit_test_internal_page(state, content, cx, cy) else {
+    let cached_target = match hit_map.hit_test(cx, cy) {
+        Some(entry) => match &entry.target {
+            FrameHitTarget::InternalPage(hit) => Some(hit.target.clone()),
+            _ => None,
+        },
+        None => None,
+    };
+    let target = if cached_target.is_some() {
+        cached_target
+    } else if hit_map.entries.is_empty() {
+        hit_test_internal_page(state, content, cx, cy)
+    } else {
+        None
+    };
+    let Some(target) = target else {
         let redraw = state.custom_rule_editor_focused;
         state.custom_rule_editor_focused = false;
         return (redraw, None);
     };
     let pick_dir = matches!(target, InternalHitTarget::ChangeDownloadDir);
-    let outcome =
-        dispatch_internal_action(state, target, *next_dialog_request_id, host_revision, None);
+    let cmd_id = *next_dialog_request_id;
+    let outcome = dispatch_internal_action(state, target, host_revision, cmd_id, None);
+    if let Some(pending) = outcome.pending {
+        let command_kind = outcome
+            .command
+            .as_ref()
+            .map_or("internal_action", ShellControlCommand::kind_name);
+        pending_commands.record(PendingCommand {
+            command_id: pending.command_id,
+            command_kind,
+            expected_uri: pending.expected_uri,
+            base_revision: pending.base_revision,
+            sent_at: pending.sent_at,
+        });
+    }
     if pick_dir
         && active_dialog_request.is_none()
         && let Some(proxy) = event_loop_proxy.cloned()
@@ -439,6 +492,7 @@ pub(crate) fn apply_internal_page_click(
         let req_id = *next_dialog_request_id;
         *next_dialog_request_id = req_id.saturating_add(1);
         *active_dialog_request = Some(req_id);
+        *active_dialog_kind = Some(PendingFileDialogKind::ChangeDownloadDir);
         let default_path = state.settings.download_dir.as_ref().map(PathBuf::from);
         let req = FileDialogRequest {
             mode: FileDialogMode::PickDirectory,
@@ -563,7 +617,10 @@ pub(crate) fn drain_async_feedback(
 }
 
 /// Install the off-UI-thread settings forwarder used by internal pages (`browsr://settings`).
-pub(crate) fn install_internal_settings_forwarder(errors: &Arc<Mutex<VecDeque<String>>>) {
+pub(crate) fn install_internal_settings_forwarder(
+    errors: &Arc<Mutex<VecDeque<String>>>,
+    wake_proxy: Arc<Mutex<Option<EventLoopProxy<ShellUserEvent>>>>,
+) {
     let (tx, rx) = std::sync::mpsc::sync_channel::<crate::internal_pages::SettingsWriteRequest>(
         crate::settings_writer::SETTINGS_WRITER_CAPACITY,
     );
@@ -580,6 +637,7 @@ pub(crate) fn install_internal_settings_forwarder(errors: &Arc<Mutex<VecDeque<St
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push_back(err);
+                    wake_event_loop(&wake_proxy);
                 }
             }
         });

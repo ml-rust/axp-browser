@@ -63,6 +63,15 @@ impl SurfacePointerSlot {
     }
 }
 
+/// Purpose of an in-flight asynchronous native file dialog request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingFileDialogKind {
+    /// Directory picker for changing the default downloads folder.
+    ChangeDownloadDir,
+    /// Save-file picker for persisting the active page snapshot.
+    SavePage,
+}
+
 /// Tracks hover, press, keyboard-focus, spring physics, and hit-test state for desktop chrome.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiInteractionState {
@@ -82,6 +91,10 @@ pub struct UiInteractionState {
     pub reduced_motion: bool,
     /// Active asynchronous file dialog request identifier, if one is in flight.
     pub active_dialog_request: Option<u64>,
+    /// Purpose of `active_dialog_request`, if one is in flight.
+    pub active_dialog_kind: Option<PendingFileDialogKind>,
+    /// Whether the omnibox text caret is currently visible in the 530ms blink cycle.
+    pub caret_visible: bool,
     /// Damped spring animator and smooth sub-pixel scroll state.
     pub springs: SpringAnimator,
     /// Revisioned hit-test map populated during layout/paint.
@@ -109,6 +122,8 @@ impl Default for UiInteractionState {
             last_tick: None,
             reduced_motion: false,
             active_dialog_request: None,
+            active_dialog_kind: None,
+            caret_visible: true,
             springs: SpringAnimator::new(sidebar_w, 0.0, 0.0),
             hit_map: FrameHitMap::new(),
             renderer_cursor: CursorIcon::Default,

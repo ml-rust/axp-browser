@@ -5,6 +5,8 @@ use vello_cpu::kurbo::{Affine, BezPath, Cap, Circle, Join, Rect, RoundedRect, Sh
 use vello_cpu::peniko::{Fill, Gradient, ImageAlphaType};
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
+use crate::gpu::sdf::{RecordedIcon, SdfRecorder, SdfRectInstance};
+use crate::shell::icons::UiIcon;
 use crate::shell::layout::PixelRect;
 
 /// Clamp a HiDPI display scale factor into `0.5..=4.0`, defaulting invalid values to `1.0`.
@@ -78,9 +80,11 @@ const OVERLAY_KEY_SHADOW: ShadowLayer = ShadowLayer {
     max_alpha: 48,
 };
 
-/// Offscreen `vello_cpu` vector painter that alpha-blends rendered chrome layers into RGBA8.
+/// Offscreen `vello_cpu` vector painter that alpha-blends rendered chrome layers into RGBA8,
+/// or records directly into GPU [`SdfRectInstance`] + icon lists when in SDF recorder mode.
 pub(crate) struct VectorPainter {
     ctx: Option<RenderContext>,
+    sdf: Option<SdfRecorder>,
     width: u16,
     height: u16,
     has_ops: bool,
@@ -95,6 +99,7 @@ impl VectorPainter {
         let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
             return Self {
                 ctx: None,
+                sdf: None,
                 width: 0,
                 height: 0,
                 has_ops: false,
@@ -103,6 +108,7 @@ impl VectorPainter {
         if w == 0 || h == 0 {
             return Self {
                 ctx: None,
+                sdf: None,
                 width: 0,
                 height: 0,
                 has_ops: false,
@@ -110,14 +116,56 @@ impl VectorPainter {
         }
         Self {
             ctx: Some(RenderContext::new(w, h)),
+            sdf: None,
             width: w,
             height: h,
             has_ops: false,
         }
     }
 
+    /// Construct a zero-framebuffer GPU SDF recorder scaling logical coords by `scale`.
+    #[must_use]
+    pub(crate) fn new_sdf_recorder(scale: f32) -> Self {
+        Self {
+            ctx: None,
+            sdf: Some(SdfRecorder::new(scale)),
+            width: 0,
+            height: 0,
+            has_ops: false,
+        }
+    }
+
+    /// Consume an SDF recorder painter and return its recorded `(rects, icons)`.
+    #[must_use]
+    pub(crate) fn into_sdf_parts(self) -> (Vec<SdfRectInstance>, Vec<RecordedIcon>) {
+        self.sdf
+            .map_or_else(|| (Vec::new(), Vec::new()), SdfRecorder::into_parts)
+    }
+
+    /// Record a monochrome Lucide icon directly into the GPU SDF recorder when active.
+    pub(crate) fn record_icon(
+        &mut self,
+        icon: UiIcon,
+        cx: f64,
+        cy: f64,
+        size: f64,
+        stroke_w: f64,
+        color: [u8; 4],
+    ) -> bool {
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.record_icon(icon, cx, cy, size, stroke_w, color);
+            self.has_ops = true;
+            return true;
+        }
+        false
+    }
+
     /// Apply a uniform HiDPI scale transform so subsequent logical-pixel ops rasterize sharply.
     pub(crate) fn set_scale(&mut self, scale: f32) {
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.set_scale(scale);
+            return;
+        }
         let s = clamp_scale_factor(scale);
         if (s - 1.0).abs() > f32::EPSILON
             && let Some(ctx) = self.ctx.as_mut()
@@ -151,6 +199,11 @@ impl VectorPainter {
         if w <= 0.0 || h <= 0.0 || rgba[3] == 0 {
             return;
         }
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.fill_rounded_rect_f64(x, y, w, h, radius, rgba);
+            self.has_ops = true;
+            return;
+        }
         let Some(ctx) = self.ctx.as_mut() else {
             return;
         };
@@ -170,6 +223,11 @@ impl VectorPainter {
         rgba: [u8; 4],
     ) {
         if rect.width == 0 || rect.height == 0 || rgba[3] == 0 {
+            return;
+        }
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.fill_rounded_rect_radii(rect, radii, rgba);
+            self.has_ops = true;
             return;
         }
         let Some(ctx) = self.ctx.as_mut() else {
@@ -210,6 +268,11 @@ impl VectorPainter {
         if rect.width == 0 || rect.height == 0 || stroke_w <= 0.0 || rgba[3] == 0 {
             return;
         }
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.stroke_rounded_rect(rect, radius, stroke_w, rgba);
+            self.has_ops = true;
+            return;
+        }
         let Some(ctx) = self.ctx.as_mut() else {
             return;
         };
@@ -245,6 +308,19 @@ impl VectorPainter {
         bottom_right: [u8; 4],
     ) {
         if rect.width == 0 || rect.height == 0 || (top_left[3] == 0 && bottom_right[3] == 0) {
+            return;
+        }
+        if let Some(rec) = self.sdf.as_mut() {
+            let mid = lerp_rgba(top_left, bottom_right, 0.5);
+            rec.fill_rounded_rect_f64(
+                f64::from(rect.x),
+                f64::from(rect.y),
+                f64::from(rect.width),
+                f64::from(rect.height),
+                radius,
+                mid,
+            );
+            self.has_ops = true;
             return;
         }
         let x0 = f64::from(rect.x);
@@ -292,6 +368,17 @@ impl VectorPainter {
         if alpha == 0 {
             return;
         }
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.draw_shadow_layer(
+                rect,
+                radius,
+                layer.y_offset,
+                layer.blur,
+                [SHADOW_RGB[0], SHADOW_RGB[1], SHADOW_RGB[2], alpha],
+            );
+            self.has_ops = true;
+            return;
+        }
         let Some(ctx) = self.ctx.as_mut() else {
             return;
         };
@@ -320,6 +407,11 @@ impl VectorPainter {
         if r <= 0.0 || rgba[3] == 0 {
             return;
         }
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.fill_circle(cx, cy, r, rgba);
+            self.has_ops = true;
+            return;
+        }
         let Some(ctx) = self.ctx.as_mut() else {
             return;
         };
@@ -332,6 +424,11 @@ impl VectorPainter {
     /// Stroke a circle centered at `(cx, cy)` with radius `r`.
     pub(crate) fn stroke_circle(&mut self, cx: f64, cy: f64, r: f64, stroke_w: f64, rgba: [u8; 4]) {
         if r <= 0.0 || stroke_w <= 0.0 || rgba[3] == 0 {
+            return;
+        }
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.stroke_circle(cx, cy, r, stroke_w, rgba);
+            self.has_ops = true;
             return;
         }
         let Some(ctx) = self.ctx.as_mut() else {

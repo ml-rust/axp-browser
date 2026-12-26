@@ -65,7 +65,7 @@ pub(crate) struct ShellPalette {
     pub(crate) overlay_border: [u8; 4],
 }
 
-fn resolve_palette(theme: ThemeMode) -> ShellPalette {
+pub(crate) fn resolve_palette(theme: ThemeMode) -> ShellPalette {
     let t = tokens_for_theme(theme);
     let (tls_warn, banner_bg, banner_text, press_bg) = match theme {
         ThemeMode::Light => (
@@ -540,7 +540,7 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
     }
 }
 
-fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
+pub(crate) fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
     let inset_x = 8u32.min(banner.width / 8);
     let top_gap = 1u32.min(banner.height / 4);
     let vertical_trim = 4u32.min(banner.height / 2);
@@ -552,7 +552,7 @@ fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
     }
 }
 
-fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, PixelRect) {
+pub(crate) fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, PixelRect) {
     let px = 13.5 * s;
     let take_text_w =
         (measure_text_styled(px, UiFont::SemiBold, "Take over") as f32 / s).ceil() as u32;
@@ -585,7 +585,7 @@ fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, Pixel
     (act_rect, pause_rect, take_rect)
 }
 
-fn paint_takeover_banner_vector(
+pub(crate) fn paint_takeover_banner_vector(
     painter: &mut VectorPainter,
     banner: PixelRect,
     palette: &ShellPalette,

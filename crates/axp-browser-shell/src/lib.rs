@@ -7,6 +7,7 @@ mod ai_drawer;
 mod app;
 mod app_events;
 mod app_input;
+mod app_render;
 mod app_windows;
 mod bookmarks;
 mod context_menu;
@@ -59,7 +60,7 @@ pub use ai_drawer::{AiDrawerState, AiMessage, AiRole, ai_drawer_rect};
 pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
 pub use app_events::cursor_kind_to_icon;
 pub use app_input::{is_primary_accel, is_primary_accel_for_os};
-pub use app_windows::{DirtyFlags, TransportState, WindowCtx};
+pub use app_windows::{BROWSR_APP_USER_MODEL_ID, DirtyFlags, TransportState, WindowCtx};
 pub use bookmarks::{
     BookmarkEntry, BookmarkImportFormat, BookmarkImportReport, BookmarkImporter, MAX_IMPORT_BYTES,
     MAX_IMPORT_ENTRIES,
@@ -107,7 +108,8 @@ pub use gpu_video::{
 };
 pub use interaction::{
     FrameHitEntry, FrameHitMap, FrameHitTarget, InternalHitKind, InternalPageHit,
-    SmoothScrollState, Spring, SpringAnimator, UiInteractionState, tab_close_button_rect,
+    PendingFileDialogKind, SmoothScrollState, Spring, SpringAnimator, UiInteractionState,
+    tab_close_button_rect,
 };
 pub use internal_pages::{
     InternalHitTarget, LIBRARY_ROUTES, LibraryRow, ONBOARDING_ROUTES, OnboardingState,

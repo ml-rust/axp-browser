@@ -74,8 +74,21 @@ impl UiFont {
         }
     }
 
+    /// Returns a stable numeric font preset identifier for `ChromeGlyphAtlas` keys.
+    #[must_use]
+    pub(crate) const fn font_id(self) -> u32 {
+        match self {
+            Self::Regular => 0,
+            Self::Medium => 1,
+            Self::SemiBold => 3,
+            Self::Bold => 4,
+            Self::Mono => 5,
+            Self::MonoMedium => 6,
+        }
+    }
+
     /// Returns the cached [`FontRef`] backing this preset.
-    fn font_ref(self) -> Option<FontRef<'static>> {
+    pub(crate) fn font_ref(self) -> Option<FontRef<'static>> {
         if self.is_mono() {
             EMBEDDED_MONO_FONT.clone()
         } else {
@@ -88,7 +101,7 @@ impl UiFont {
     /// UI body sizes (`<= 34px` physical, i.e. `<= 17px` logical at 2x) stay on the
     /// `14pt` text optical master so counters and tracking stay crisp instead of
     /// tightening into display mode at 2x HiDPI.
-    fn location_for(self, font: &FontRef<'_>, font_px: f32) -> Location {
+    pub(crate) fn location_for(self, font: &FontRef<'_>, font_px: f32) -> Location {
         let wght = self.weight();
         if self.is_mono() {
             font.axes().location([("wght", wght)])

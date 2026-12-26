@@ -1,5 +1,6 @@
 //! Window lifecycle, pointer, keyboard, pinch, IME, and redraw handlers for [`ShellApp`].
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use axp_browser_present::ViewerInputEvent;
@@ -18,13 +19,15 @@ use crate::app_input::{
     apply_chrome_wheel, apply_command_palette_key, apply_context_menu_key,
     apply_context_menu_pointer, apply_escape_dismiss, apply_find_bar_key,
     apply_internal_editor_key, apply_modal_dialog_key, apply_popover_key, apply_primary_shortcut,
-    apply_profile_switcher_key, is_new_window_shortcut, translate_page_key,
+    apply_profile_switcher_key, is_new_window_shortcut, save_page_dialog_request,
+    translate_page_key,
 };
 use crate::app_windows::{
     DirtyFlags, ImeCommitOutcome, WindowCtx, apply_ime_commit, apply_ime_preedit,
     dispatch_content_pane_button, render_window_frame, sync_window_theme,
 };
-use crate::interaction::FrameHitTarget;
+use crate::file_dialog::spawn_native_file_dialog;
+use crate::interaction::{FrameHitTarget, PendingFileDialogKind};
 use crate::omnibox::{OmniboxKeyOutcome, handle_omnibox_key};
 use crate::shell::layout::{ChromeControlOutcome, ShellHitTarget, hit_test_shell};
 
@@ -190,9 +193,7 @@ impl ShellApp {
                 return DirtyFlags::OVERLAY.union(DirtyFlags::A11Y);
             }
             ContextMenuPointerOutcome::SavePage => {
-                if let Err(err) = self.trigger_save_page_dialog() {
-                    self.init_error = Some(err);
-                }
+                self.spawn_save_page_dialog(ctx);
                 return DirtyFlags::OVERLAY;
             }
             ContextMenuPointerOutcome::Command(cmd) => {
@@ -232,11 +233,14 @@ impl ShellApp {
                 &ctx.transform,
                 ctx.last_pointer_phys,
                 ctx.last_layout.as_ref(),
+                &ctx.interaction.hit_map,
                 &mut ctx.interaction.active_dialog_request,
+                &mut ctx.interaction.active_dialog_kind,
                 &mut self.next_dialog_request_id,
                 self.event_loop_proxy.as_ref(),
                 Some(&ctx.window),
                 &self.dialog_cancellation,
+                &mut self.pending_commands,
                 self.host_revision,
                 &mut self.pending_inputs,
                 button_state,
@@ -270,6 +274,31 @@ impl ShellApp {
             };
         }
         DirtyFlags::NONE
+    }
+
+    fn spawn_save_page_dialog(&mut self, ctx: &mut WindowCtx) {
+        if ctx.interaction.active_dialog_request.is_some() {
+            return;
+        }
+        let Some(proxy) = self.event_loop_proxy.clone() else {
+            return;
+        };
+        let req_id = self.next_dialog_request_id;
+        self.next_dialog_request_id = req_id.saturating_add(1);
+        ctx.interaction.active_dialog_request = Some(req_id);
+        ctx.interaction.active_dialog_kind = Some(PendingFileDialogKind::SavePage);
+        let req = save_page_dialog_request();
+        if let Err(err) = spawn_native_file_dialog(
+            req_id,
+            req,
+            Some(&ctx.window),
+            Arc::clone(&self.dialog_cancellation),
+            proxy,
+        ) {
+            ctx.interaction.active_dialog_request = None;
+            ctx.interaction.active_dialog_kind = None;
+            self.init_error = Some(err);
+        }
     }
 
     fn handle_pointer_moved(&mut self, window_id: WindowId, phys_x: f64, phys_y: f64) {

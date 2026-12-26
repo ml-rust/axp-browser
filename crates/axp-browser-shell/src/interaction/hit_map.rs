@@ -233,7 +233,38 @@ impl FrameHitMap {
         state: &ShellState,
         revision: u64,
     ) {
+        self.populate_from_layout_with_internal(layout, state, revision, Vec::new());
+    }
+
+    /// Populate all chrome, internal-page, and overlay hits in strict back-to-front z-order.
+    ///
+    /// `TitlebarDrag` is pushed FIRST (background z-order) on the top chrome bar strip so
+    /// interactive toolbar controls, tabs, and `layout.omnibox` always win hit-testing.
+    pub fn populate_from_layout_with_internal(
+        &mut self,
+        layout: &ShellLayout,
+        state: &ShellState,
+        revision: u64,
+        internal_hits: Vec<InternalPageHit>,
+    ) {
         self.invalidate(revision);
+        let top_bar_h = layout.omnibox.y.saturating_add(layout.omnibox.height).max(
+            layout
+                .top_tab_strip
+                .map_or(0, |r| r.y.saturating_add(r.height)),
+        );
+        if top_bar_h > 0 {
+            self.push(
+                PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: layout.window_w,
+                    height: top_bar_h,
+                },
+                FrameHitTarget::TitlebarDrag,
+                true,
+            );
+        }
         for &(tab_id, pane_rect) in &layout.panes {
             let target = ShellHitTarget::ContentPane {
                 tab_id,
@@ -242,6 +273,7 @@ impl FrameHitMap {
             };
             self.push(pane_rect, FrameHitTarget::Chrome(target), true);
         }
+        self.push_internal_hits(internal_hits);
         self.push(
             layout.omnibox,
             FrameHitTarget::Chrome(ShellHitTarget::Omnibox),
@@ -433,5 +465,47 @@ pub fn tab_close_button_rect(tab_rect: PixelRect) -> PixelRect {
         y: cy.saturating_sub(half),
         width: TAB_CLOSE_BTN_SIZE_PX,
         height: TAB_CLOSE_BTN_SIZE_PX,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::layout::compute_shell_layout;
+
+    #[test]
+    fn omnibox_and_toolbar_controls_never_shadowed_by_titlebar_drag() {
+        let state = ShellState::new("default", Some("https://example.com"));
+        let layout = compute_shell_layout(&state, 1280, 800);
+        let mut hit_map = FrameHitMap::new();
+        hit_map.populate_from_layout(&layout, &state, 1);
+        hit_map.populate_csd_edges(layout.window_w, layout.window_h, 6, None);
+
+        let omni_cx = layout.omnibox.x as f32 + layout.omnibox.width as f32 * 0.5;
+        let omni_cy = layout.omnibox.y as f32 + layout.omnibox.height as f32 * 0.5;
+        let omni_hit = hit_map.hit_test(omni_cx, omni_cy).expect("omnibox hit");
+        assert_eq!(
+            omni_hit.target,
+            FrameHitTarget::Chrome(ShellHitTarget::Omnibox),
+            "clicking center of layout.omnibox must hit Omnibox, not TitlebarDrag"
+        );
+
+        let controls = toolbar_control_rects(&layout);
+        if let Some(back) = controls.back {
+            let bx = back.x as f32 + back.width as f32 * 0.5;
+            let by = back.y as f32 + back.height as f32 * 0.5;
+            let hit = hit_map.hit_test(bx, by).expect("back button hit");
+            assert_eq!(
+                hit.target,
+                FrameHitTarget::ShellControl(ShellControlHit::Back)
+            );
+        }
+
+        // Outer 6px window border remains a ResizeEdge.
+        let border_hit = hit_map.hit_test(2.0, 2.0).expect("corner resize hit");
+        assert_eq!(
+            border_hit.target,
+            FrameHitTarget::ResizeEdge(ResizeDirection::NorthWest)
+        );
     }
 }

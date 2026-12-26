@@ -9,4 +9,4 @@ pub use hit_map::{
     tab_close_button_rect,
 };
 pub use springs::{SmoothScrollState, Spring, SpringAnimator};
-pub use state::UiInteractionState;
+pub use state::{PendingFileDialogKind, UiInteractionState};

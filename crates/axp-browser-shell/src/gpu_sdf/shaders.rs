@@ -339,11 +339,17 @@ fn sdf_rounded_clip_alpha(frag_xy: vec2<f32>, rect: vec4<f32>, radius: f32) -> f
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let texel = textureSample(pane_tex, pane_sampler, in.uv);
+    var sample_uv = in.uv;
     var clip_alpha = 1.0;
     if (content_clip.params.y >= 0.5 && content_clip.rect_px.z > 0.0 && content_clip.rect_px.w > 0.0) {
+        sample_uv = (in.position.xy - content_clip.rect_px.xy) / content_clip.rect_px.zw;
         clip_alpha = sdf_rounded_clip_alpha(in.position.xy, content_clip.rect_px, content_clip.params.x);
     }
+    let texel = textureSample(
+        pane_tex,
+        pane_sampler,
+        clamp(sample_uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)),
+    );
     let alpha = texel.a * clip_alpha;
     return vec4<f32>(texel.rgb * alpha, alpha);
 }

@@ -67,6 +67,8 @@ pub enum ShellUserEvent {
         /// Selected file path, or `None` if canceled.
         path: Option<PathBuf>,
     },
+    /// Wake the event loop immediately to drain asynchronous control, settings, or AccessKit queues.
+    WakeAsyncFeedback,
     /// The sideband connection closed or encountered an unrecoverable error.
     Disconnected(String),
 }
