@@ -648,10 +648,9 @@ pub(super) fn find_named_handle(
         with_target_dom(vm, spec.doc_id, |dom, _, _| {
             list.iter()
                 .find(|h| {
-                    dom.get_checked(h.slot, h.generation)
-                        .is_some_and(|slot| {
-                            slot.attr("id") == Some(name) || slot.attr("name") == Some(name)
-                        })
+                    dom.get_checked(h.slot, h.generation).is_some_and(|slot| {
+                        slot.attr("id") == Some(name) || slot.attr("name") == Some(name)
+                    })
                 })
                 .cloned()
         })
@@ -717,10 +716,9 @@ pub(super) fn find_named_form_controls(
         with_target_dom(vm, spec.doc_id, |dom, _, _| {
             list.iter()
                 .filter(|h| {
-                    dom.get_checked(h.slot, h.generation)
-                        .is_some_and(|slot| {
-                            slot.attr("name") == Some(name) || slot.attr("id") == Some(name)
-                        })
+                    dom.get_checked(h.slot, h.generation).is_some_and(|slot| {
+                        slot.attr("name") == Some(name) || slot.attr("id") == Some(name)
+                    })
                 })
                 .cloned()
                 .collect()
