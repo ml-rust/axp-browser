@@ -641,11 +641,27 @@ fn insert_relative_to(
     let nodes = collect_arg_nodes(vm, handle.doc_id, args)?;
     let parent_connected = with_doc_dom(vm, handle.doc_id, |state| {
         let connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent);
+        let remove_before_insert = remove_self && !nodes.contains(&handle.slot);
+        if remove_before_insert {
+            crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+                vm,
+                &state.dom,
+                handle.doc_id,
+                handle.slot,
+            );
+            state.dom.detach(handle.slot);
+        }
         let mut insert_at = if after { pos + 1 } else { pos };
         for child_slot in nodes {
             if child_slot == handle.slot {
                 continue;
             }
+            crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+                vm,
+                &state.dom,
+                handle.doc_id,
+                child_slot,
+            );
             state.dom.detach(child_slot);
             let cur_pos = state
                 .dom
@@ -665,7 +681,13 @@ fn insert_relative_to(
             }
             insert_at = insert_at.saturating_add(1);
         }
-        if remove_self {
+        if remove_self && !remove_before_insert {
+            crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+                vm,
+                &state.dom,
+                handle.doc_id,
+                handle.slot,
+            );
             state.dom.detach(handle.slot);
         }
         state.dom_mutated = true;
@@ -751,6 +773,12 @@ fn char_data_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult
             return None;
         }
         let parent_connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent);
+        crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+            vm,
+            &state.dom,
+            handle.doc_id,
+            handle.slot,
+        );
         state.dom.detach(handle.slot);
         state.dom_mutated = true;
         Some((parent, parent_connected))

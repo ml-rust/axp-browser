@@ -459,6 +459,12 @@ pub(crate) fn element_remove_child(
         } else {
             crate::js::iframe_globals::collect_removed_iframes(&state.dom, &[child.slot])
         };
+        crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+            vm,
+            &state.dom,
+            parent.doc_id,
+            child.slot,
+        );
         state.dom.detach(child.slot);
         state.dom_mutated = true;
         Some((parent_connected, iframes))
@@ -550,6 +556,15 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             }
             let parent_connected =
                 crate::js::dom_bridge::is_node_connected(&state.dom, target_slot);
+            if let Some(children) = state.dom.get(target_slot).map(|n| n.children.clone()) {
+                crate::js::focus_forms::notify_ranges_remove_children(
+                    vm,
+                    &state.dom,
+                    handle.doc_id,
+                    target_slot,
+                    &children,
+                );
+            }
             let existing_children = state.dom.clear_children(target_slot);
             let iframes = if !state.child_frames.is_empty() && !existing_children.is_empty() {
                 crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children)

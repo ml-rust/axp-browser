@@ -479,6 +479,15 @@ pub(super) fn element_set_inner_text(
     with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
         parent_connected = crate::js::dom_bridge::is_node_connected(dom, handle.slot);
         if text.contains('\n') || text.contains('\r') {
+            if let Some(children) = dom.get(handle.slot).map(|n| n.children.clone()) {
+                crate::js::focus_forms::notify_ranges_remove_children(
+                    vm,
+                    dom,
+                    doc_id,
+                    handle.slot,
+                    &children,
+                );
+            }
             let detached = dom.clear_children(handle.slot);
             reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
             detached_for_gc = detached;
@@ -500,10 +509,25 @@ pub(super) fn element_set_inner_text(
                 }
             }
             *mutated = true;
-        } else if let Some((detached, _)) = set_text_content_detached(dom, handle.clone(), text) {
-            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
-            detached_for_gc = detached;
-            *mutated = true;
+        } else {
+            if let Some(children) = dom
+                .get_checked(handle.slot, handle.generation)
+                .filter(|n| matches!(&n.kind, NodeKind::Element { tag } if tag != "#doctype"))
+                .map(|n| n.children.clone())
+            {
+                crate::js::focus_forms::notify_ranges_remove_children(
+                    vm,
+                    dom,
+                    doc_id,
+                    handle.slot,
+                    &children,
+                );
+            }
+            if let Some((detached, _)) = set_text_content_detached(dom, handle.clone(), text) {
+                reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+                detached_for_gc = detached;
+                *mutated = true;
+            }
         }
     })?;
     if !detached_for_gc.is_empty() {
@@ -538,6 +562,19 @@ pub(super) fn element_set_text(
     let mut parent_connected = false;
     let char_data_old_len = with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
         parent_connected = crate::js::dom_bridge::is_node_connected(dom, handle.slot);
+        if let Some(children) = dom
+            .get_checked(handle.slot, handle.generation)
+            .filter(|n| matches!(&n.kind, NodeKind::Element { tag } if tag != "#doctype"))
+            .map(|n| n.children.clone())
+        {
+            crate::js::focus_forms::notify_ranges_remove_children(
+                vm,
+                dom,
+                doc_id,
+                handle.slot,
+                &children,
+            );
+        }
         if let Some((detached, old_len)) = set_text_content_detached(dom, handle.clone(), text) {
             reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
             detached_for_gc = detached;
@@ -711,6 +748,12 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
             .as_ref()
             .is_some_and(|p| crate::js::dom_bridge::is_node_connected(dom, p.slot));
         if parent_handle.is_some() {
+            crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+                vm,
+                dom,
+                handle.doc_id,
+                handle.slot,
+            );
             dom.detach(handle.slot);
             *mutated = true;
         }

@@ -668,6 +668,11 @@ fn doc_replace_children(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         if elem_count > 1 || doctype_count > 1 {
             return Err("Only one element and one doctype allowed on Document.");
         }
+        if let Some(children) = state.dom.get(doc_slot).map(|n| n.children.clone()) {
+            crate::js::focus_forms::notify_ranges_remove_children(
+                vm, &state.dom, doc_id, doc_slot, &children,
+            );
+        }
         let existing = state.dom.clear_children(doc_slot);
         let kept_slots: Vec<u32> = new_handles.iter().map(|h| h.slot).collect();
         let dropped: Vec<u32> = existing

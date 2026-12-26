@@ -70,6 +70,20 @@ pub(crate) fn el_replace_child(
             } else {
                 Vec::new()
             };
+            if new_c.slot != old_c.slot {
+                crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+                    vm,
+                    &st.dom,
+                    parent.doc_id,
+                    new_c.slot,
+                );
+                crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+                    vm,
+                    &st.dom,
+                    parent.doc_id,
+                    old_c.slot,
+                );
+            }
             st.dom.insert_before(parent.slot, new_c.slot, old_c.slot);
             st.dom.detach(old_c.slot);
             st.dom_mutated = true;
@@ -518,11 +532,24 @@ pub(crate) fn el_replace_children(
         } else {
             Vec::new()
         };
+        crate::js::focus_forms::notify_ranges_remove_children(
+            vm,
+            &st.dom,
+            parent.doc_id,
+            parent.slot,
+            &existing,
+        );
         for child in existing {
             st.dom.detach(child);
         }
         for (handle_opt, text_opt) in new_items {
             if let Some(child) = handle_opt {
+                crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+                    vm,
+                    &st.dom,
+                    parent.doc_id,
+                    child.slot,
+                );
                 st.dom.append_child(parent.slot, child.slot);
             } else if let Some(text) = text_opt {
                 let txt_slot = st.dom.alloc_slot(NodeKind::Text(text), Vec::new());

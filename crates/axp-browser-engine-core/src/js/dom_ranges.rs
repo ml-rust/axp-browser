@@ -407,11 +407,14 @@ pub(crate) struct RangeInner {
     pub(crate) doc_id: Option<u32>,
 }
 
-struct RangeState {
-    inner: Rc<RefCell<RangeInner>>,
-    start_wrapper: RefCell<Option<Handle>>,
-    end_wrapper: RefCell<Option<Handle>>,
+/// Shared live `Range` boundary state and GC-traced wrapper handles.
+pub(crate) struct LiveRangeState {
+    pub(crate) inner: RefCell<RangeInner>,
+    pub(crate) start_wrapper: RefCell<Option<Handle>>,
+    pub(crate) end_wrapper: RefCell<Option<Handle>>,
 }
+
+struct RangeState(Rc<LiveRangeState>);
 
 impl HostData for RangeState {
     fn as_any(&self) -> &dyn Any {
@@ -423,12 +426,12 @@ impl HostData for RangeState {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        if let Ok(h) = self.start_wrapper.try_borrow()
+        if let Ok(h) = self.0.start_wrapper.try_borrow()
             && let Some(handle) = *h
         {
             visitor(JsValue::from_handle(handle));
         }
-        if let Ok(h) = self.end_wrapper.try_borrow()
+        if let Ok(h) = self.0.end_wrapper.try_borrow()
             && let Some(handle) = *h
         {
             visitor(JsValue::from_handle(handle));
@@ -436,7 +439,7 @@ impl HostData for RangeState {
     }
 }
 
-fn cached_wrapper_for_opt(vm: &Vm, opt: &Option<ElementHandle>) -> Option<Handle> {
+pub(crate) fn cached_wrapper_for_opt(vm: &Vm, opt: &Option<ElementHandle>) -> Option<Handle> {
     let h = opt.as_ref()?;
     crate::js::ecmar_rt::get_cached_wrapper(vm, (h.doc_id, h.slot, h.generation))
 }
@@ -585,23 +588,19 @@ pub(crate) fn make_range_object(vm: &mut Vm, inner: RangeInner) -> EcmaResult<Ha
     let proto = ensure_range_proto(vm)?;
     let start_wrapper = cached_wrapper_for_opt(vm, &inner.start_container);
     let end_wrapper = cached_wrapper_for_opt(vm, &inner.end_container);
-    let rc = Rc::new(RefCell::new(inner));
+    let rc = Rc::new(LiveRangeState {
+        inner: RefCell::new(inner),
+        start_wrapper: RefCell::new(start_wrapper),
+        end_wrapper: RefCell::new(end_wrapper),
+    });
     register_live_range(vm, &rc);
-    install_host_data_object(
-        vm,
-        Some(proto),
-        RangeState {
-            inner: rc,
-            start_wrapper: RefCell::new(start_wrapper),
-            end_wrapper: RefCell::new(end_wrapper),
-        },
-    )
+    install_host_data_object(vm, Some(proto), RangeState(rc))
 }
 
 pub(crate) fn read_range(vm: &Vm, this: JsValue) -> EcmaResult<RangeInner> {
     let state =
         get_this_data::<RangeState>(vm, this).ok_or_else(|| type_error("invalid Range handle"))?;
-    Ok(state.inner.borrow().clone())
+    Ok(state.0.inner.borrow().clone())
 }
 
 pub(crate) fn update_range(
@@ -612,14 +611,14 @@ pub(crate) fn update_range(
     let state =
         get_this_data::<RangeState>(vm, this).ok_or_else(|| type_error("invalid Range handle"))?;
     let (start_opt, end_opt) = {
-        let mut inner = state.inner.borrow_mut();
+        let mut inner = state.0.inner.borrow_mut();
         f(&mut inner);
         (inner.start_container.clone(), inner.end_container.clone())
     };
     let start_wrapper = cached_wrapper_for_opt(vm, &start_opt);
     let end_wrapper = cached_wrapper_for_opt(vm, &end_opt);
-    *state.start_wrapper.borrow_mut() = start_wrapper;
-    *state.end_wrapper.borrow_mut() = end_wrapper;
+    *state.0.start_wrapper.borrow_mut() = start_wrapper;
+    *state.0.end_wrapper.borrow_mut() = end_wrapper;
     Ok(())
 }
 
@@ -1151,5 +1150,54 @@ mod tests {
             "#,
         );
         assert_eq!(got, "1,5|1,5|3,7|1,5|0,0|0,0|0,0|0,0");
+    }
+
+    #[test]
+    fn live_range_updates_on_node_removal_paths() {
+        let got = eval_out(
+            r#"<!doctype html><html><body><div id="host"></div><div id="out"></div></body></html>"#,
+            r#"
+            var host = document.getElementById("host");
+            var out = [];
+            function one(name, parent, act, expOffset) {
+                var e = document.createElement("div");
+                e.innerHTML = "<b></b>";
+                parent.appendChild(document.createElement("i"));
+                parent.appendChild(e);
+                var r = document.createRange();
+                r.selectNodeContents(e);
+                act(parent, e);
+                var ok = r.startContainer === parent && r.startOffset === expOffset &&
+                    r.endContainer === parent && r.endOffset === expOffset;
+                out.push((ok ? "ok " : "BAD ") + name);
+            }
+            function D() { return document.createElement("section"); }
+            function C() { var s = D(); host.appendChild(s); return s; }
+            [["detached", D], ["connected", C]].forEach(function(x) {
+                one(x[0] + " removeChild", x[1](), function(p, e) { p.removeChild(e); }, 1);
+                one(x[0] + " remove()", x[1](), function(p, e) { e.remove(); }, 1);
+                one(x[0] + " appendChild elsewhere", x[1](), function(p, e) { D().appendChild(e); }, 1);
+                one(x[0] + " replaceChild", x[1](), function(p, e) { p.replaceChild(D(), e); }, 1);
+                one(x[0] + " replaceChildren()", x[1](), function(p, e) { p.replaceChildren(); }, 0);
+                one(x[0] + " innerHTML empty", x[1](), function(p, e) { p.innerHTML = ""; }, 0);
+                one(x[0] + " textContent empty", x[1](), function(p, e) { p.textContent = ""; }, 0);
+                one(x[0] + " innerText empty", x[1](), function(p, e) { p.innerText = ""; }, 0);
+                one(x[0] + " replaceWith()", x[1](), function(p, e) { e.replaceWith(D()); }, 1);
+                one(x[0] + " outerHTML empty", x[1](), function(p, e) { e.outerHTML = ""; }, 1);
+            });
+            var sp = C();
+            var t = document.createTextNode("hi");
+            sp.appendChild(document.createElement("i"));
+            sp.appendChild(t);
+            var rt = document.createRange();
+            rt.setStart(t, 0);
+            rt.setEnd(t, 2);
+            t.remove();
+            out.push((rt.startContainer === sp && rt.startOffset === 1 && rt.endContainer === sp && rt.endOffset === 1) ? "ok charData.remove()" : "BAD charData.remove()");
+            document.getElementById("out").textContent = out.join("|");
+            "#,
+        );
+        let bad: Vec<&str> = got.split('|').filter(|s| !s.starts_with("ok ")).collect();
+        assert!(bad.is_empty(), "failing cases: {bad:?} (full: {got})");
     }
 }

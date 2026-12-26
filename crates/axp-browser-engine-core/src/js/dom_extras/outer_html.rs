@@ -131,6 +131,12 @@ pub(super) fn element_set_outer_html(
         } else {
             Vec::new()
         };
+        crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+            vm,
+            &state.dom,
+            handle.doc_id,
+            handle.slot,
+        );
         state.dom.detach(handle.slot);
         reclaim_unwrapped_subtrees(vm, &mut state.dom, handle.doc_id, &[handle.slot]);
         state.dom_mutated = true;
@@ -196,6 +202,12 @@ pub(super) fn element_set_outer_text(
         } else {
             Vec::new()
         };
+        crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+            vm,
+            &state.dom,
+            handle.doc_id,
+            handle.slot,
+        );
         state.dom.detach(handle.slot);
         reclaim_unwrapped_subtrees(vm, &mut state.dom, handle.doc_id, &[handle.slot]);
         state.dom_mutated = true;

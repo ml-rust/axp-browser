@@ -1,12 +1,11 @@
 //! Live `Range` registry and DOM mutation boundary adjustment per DOM Standard §5.5.
 
-use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use ecmar::Vm;
 
 use crate::dom::{NO_NODE, SlabDom};
-use crate::js::dom_ranges::RangeInner;
+use crate::js::dom_ranges::{LiveRangeState, cached_wrapper_for_opt};
 use crate::js::ecmar_rt::{get_vm_data, get_vm_data_mut, set_vm_data};
 use crate::js::element::ElementHandle;
 
@@ -15,38 +14,41 @@ const COMPACT_THRESHOLD: usize = 64;
 
 #[derive(Default)]
 struct LiveRangeRegistry {
-    ranges: Vec<Weak<RefCell<RangeInner>>>,
+    ranges: Vec<Weak<LiveRangeState>>,
     next_compact_at: usize,
 }
 
 /// Register a newly allocated live `Range` backing store for mutation updates.
-pub(crate) fn register_live_range(vm: &mut Vm, inner: &Rc<RefCell<RangeInner>>) {
+pub(crate) fn register_live_range(vm: &mut Vm, state: &Rc<LiveRangeState>) {
     if let Some(reg) = get_vm_data_mut::<LiveRangeRegistry>(vm) {
         if reg.ranges.len() >= reg.next_compact_at.max(COMPACT_THRESHOLD) {
             reg.ranges.retain(|w| w.strong_count() > 0);
             reg.next_compact_at = reg.ranges.len().saturating_mul(2).max(COMPACT_THRESHOLD);
         }
-        reg.ranges.push(Rc::downgrade(inner));
+        reg.ranges.push(Rc::downgrade(state));
     } else {
         set_vm_data(
             vm,
             LiveRangeRegistry {
-                ranges: vec![Rc::downgrade(inner)],
+                ranges: vec![Rc::downgrade(state)],
                 next_compact_at: COMPACT_THRESHOLD,
             },
         );
     }
 }
 
-fn for_each_live_range(vm: &Vm, mut f: impl FnMut(&mut RangeInner)) {
+#[inline]
+fn has_live_ranges(vm: &Vm) -> bool {
+    get_vm_data::<LiveRangeRegistry>(vm).is_some_and(|reg| !reg.ranges.is_empty())
+}
+
+fn for_each_live_range(vm: &Vm, mut f: impl FnMut(&LiveRangeState)) {
     let Some(reg) = get_vm_data::<LiveRangeRegistry>(vm) else {
         return;
     };
     for weak in &reg.ranges {
-        if let Some(rc) = weak.upgrade()
-            && let Ok(mut guard) = rc.try_borrow_mut()
-        {
-            f(&mut guard);
+        if let Some(rc) = weak.upgrade() {
+            f(&rc);
         }
     }
 }
@@ -76,10 +78,13 @@ pub(crate) fn notify_ranges_insert(
     index: usize,
     count: usize,
 ) {
-    if count == 0 {
+    if count == 0 || !has_live_ranges(vm) {
         return;
     }
-    for_each_live_range(vm, |r| {
+    for_each_live_range(vm, |state| {
+        let Ok(mut r) = state.inner.try_borrow_mut() else {
+            return;
+        };
         if r.doc_id != doc_id {
             return;
         }
@@ -108,19 +113,21 @@ fn adjust_point_on_remove(
     removed_slot: u32,
     parent_handle: &ElementHandle,
     index: usize,
-) {
+) -> bool {
     let Some(h) = container.as_ref() else {
-        return;
+        return false;
     };
     if h.doc_id != doc_id {
-        return;
+        return false;
     }
     if is_inclusive_descendant(dom, h.slot, removed_slot) {
         *container = Some(parent_handle.clone());
         *offset = index;
+        return true;
     } else if h.slot == parent_handle.slot && *offset > index {
         *offset = offset.saturating_sub(1);
     }
+    false
 }
 
 /// Adjust live range boundaries when `removed_slot` is removed from `parent_slot` at `index`.
@@ -132,35 +139,96 @@ pub(crate) fn notify_ranges_remove(
     parent_slot: u32,
     index: usize,
 ) {
+    if !has_live_ranges(vm) {
+        return;
+    }
     let parent_gen = dom.get(parent_slot).map_or(0, |n| n.generation);
     let parent_handle = ElementHandle {
         slot: parent_slot,
         generation: parent_gen,
         doc_id,
     };
-    for_each_live_range(vm, |r| {
-        if r.doc_id != doc_id {
-            return;
+    let parent_wrapper = cached_wrapper_for_opt(vm, &Some(parent_handle.clone()));
+    for_each_live_range(vm, |state| {
+        let (start_changed, end_changed) = {
+            let Ok(mut guard) = state.inner.try_borrow_mut() else {
+                return;
+            };
+            let r = &mut *guard;
+            if r.doc_id != doc_id {
+                return;
+            }
+            let sc = adjust_point_on_remove(
+                &mut r.start_container,
+                &mut r.start_offset,
+                dom,
+                doc_id,
+                removed_slot,
+                &parent_handle,
+                index,
+            );
+            let ec = adjust_point_on_remove(
+                &mut r.end_container,
+                &mut r.end_offset,
+                dom,
+                doc_id,
+                removed_slot,
+                &parent_handle,
+                index,
+            );
+            (sc, ec)
+        };
+        if start_changed && let Ok(mut w) = state.start_wrapper.try_borrow_mut() {
+            *w = parent_wrapper;
         }
-        adjust_point_on_remove(
-            &mut r.start_container,
-            &mut r.start_offset,
-            dom,
-            doc_id,
-            removed_slot,
-            &parent_handle,
-            index,
-        );
-        adjust_point_on_remove(
-            &mut r.end_container,
-            &mut r.end_offset,
-            dom,
-            doc_id,
-            removed_slot,
-            &parent_handle,
-            index,
-        );
+        if end_changed && let Ok(mut w) = state.end_wrapper.try_borrow_mut() {
+            *w = parent_wrapper;
+        }
     });
+}
+
+/// Adjust live range boundaries before detaching `child_slot` from its current parent.
+pub(crate) fn notify_ranges_remove_from_current_parent(
+    vm: &Vm,
+    dom: &SlabDom,
+    doc_id: Option<u32>,
+    child_slot: u32,
+) {
+    if !has_live_ranges(vm) {
+        return;
+    }
+    let Some(node) = dom.get(child_slot) else {
+        return;
+    };
+    let parent_slot = node.parent;
+    if parent_slot == NO_NODE {
+        return;
+    }
+    if let Some(old_idx) = dom
+        .get(parent_slot)
+        .and_then(|p| p.children.iter().position(|&c| c == child_slot))
+    {
+        notify_ranges_remove(vm, dom, doc_id, child_slot, parent_slot, old_idx);
+    }
+}
+
+/// Adjust live range boundaries before clearing all `children` of `parent_slot`.
+///
+/// Notifies in forward order at index `0` (equivalent to removing children one by one
+/// from the front), matching DOM Standard "replace all" range boundary updates.
+pub(crate) fn notify_ranges_remove_children(
+    vm: &Vm,
+    dom: &SlabDom,
+    doc_id: Option<u32>,
+    parent_slot: u32,
+    children: &[u32],
+) {
+    if children.is_empty() || !has_live_ranges(vm) {
+        return;
+    }
+    for &child_slot in children {
+        notify_ranges_remove(vm, dom, doc_id, child_slot, parent_slot, 0);
+    }
 }
 
 fn adjust_offset_on_replace_data(
@@ -188,7 +256,13 @@ pub(crate) fn notify_ranges_replace_data(
     count: usize,
     inserted_utf16_len: usize,
 ) {
-    for_each_live_range(vm, |r| {
+    if !has_live_ranges(vm) {
+        return;
+    }
+    for_each_live_range(vm, |state| {
+        let Ok(mut r) = state.inner.try_borrow_mut() else {
+            return;
+        };
         if r.doc_id != doc_id {
             return;
         }
@@ -220,32 +294,51 @@ fn adjust_point_on_split_text(
     container: &mut Option<ElementHandle>,
     offset: &mut usize,
     info: &SplitTextInfo,
-) {
+) -> bool {
     let Some(h) = container.as_ref() else {
-        return;
+        return false;
     };
     if h.doc_id != info.doc_id {
-        return;
+        return false;
     }
     if info.parent_slot != NO_NODE {
         if h.slot == info.old_slot && *offset > info.split_offset {
             *container = Some(info.new_handle.clone());
             *offset -= info.split_offset;
+            return true;
         } else if h.slot == info.parent_slot && *offset == info.idx_after {
             *offset = offset.saturating_add(1);
         }
     } else if h.slot == info.old_slot && *offset > info.split_offset {
         *offset = info.split_offset;
     }
+    false
 }
 
 /// Adjust live range boundaries after splitting a `Text` node according to `info`.
 pub(crate) fn notify_ranges_split_text(vm: &Vm, info: &SplitTextInfo) {
-    for_each_live_range(vm, |r| {
-        if r.doc_id != info.doc_id {
-            return;
+    if !has_live_ranges(vm) {
+        return;
+    }
+    let new_wrapper = cached_wrapper_for_opt(vm, &Some(info.new_handle.clone()));
+    for_each_live_range(vm, |state| {
+        let (start_changed, end_changed) = {
+            let Ok(mut guard) = state.inner.try_borrow_mut() else {
+                return;
+            };
+            let r = &mut *guard;
+            if r.doc_id != info.doc_id {
+                return;
+            }
+            let sc = adjust_point_on_split_text(&mut r.start_container, &mut r.start_offset, info);
+            let ec = adjust_point_on_split_text(&mut r.end_container, &mut r.end_offset, info);
+            (sc, ec)
+        };
+        if start_changed && let Ok(mut w) = state.start_wrapper.try_borrow_mut() {
+            *w = new_wrapper;
         }
-        adjust_point_on_split_text(&mut r.start_container, &mut r.start_offset, info);
-        adjust_point_on_split_text(&mut r.end_container, &mut r.end_offset, info);
+        if end_changed && let Ok(mut w) = state.end_wrapper.try_borrow_mut() {
+            *w = new_wrapper;
+        }
     });
 }

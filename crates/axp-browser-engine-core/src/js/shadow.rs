@@ -402,6 +402,13 @@ fn shadow_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 .get(handle.slot)
                 .map(|n| n.children.clone())
                 .unwrap_or_default();
+            crate::js::focus_forms::notify_ranges_remove_children(
+                vm,
+                &state.dom,
+                handle.doc_id,
+                handle.slot,
+                &existing,
+            );
             let iframes = clear_children(&mut state.dom, handle.slot);
             let text_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
             state.dom.append_child(handle.slot, text_slot);
@@ -457,6 +464,13 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             .get(handle.slot)
             .map(|n| n.children.clone())
             .unwrap_or_default();
+        crate::js::focus_forms::notify_ranges_remove_children(
+            vm,
+            &state.dom,
+            handle.doc_id,
+            handle.slot,
+            &existing,
+        );
         let iframes = clear_children(&mut state.dom, handle.slot);
         let mut budget = remaining;
         for src_child in body_children {
