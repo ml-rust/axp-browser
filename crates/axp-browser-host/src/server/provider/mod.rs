@@ -5,6 +5,7 @@ mod advanced;
 mod advanced_schemas;
 mod batch;
 pub(crate) mod capture;
+mod capture_chrome;
 mod capture_media;
 mod challenge;
 pub(crate) mod control_transfer;
