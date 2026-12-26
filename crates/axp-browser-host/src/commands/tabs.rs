@@ -36,9 +36,9 @@ pub(crate) fn validate_navigation_url_scheme(
         && url_str
             .get(..15)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:text/html,"));
-    if !matches!(parsed.scheme(), "http" | "https" | "about") && !is_data_html {
+    if !matches!(parsed.scheme(), "http" | "https" | "about" | "browsr") && !is_data_html {
         return Err(HostError::InvalidParams(format!(
-            "unsupported navigation scheme `{}`; expected http, https, about, or data:text/html,",
+            "unsupported navigation scheme `{}`; expected http, https, about, browsr, or data:text/html,",
             parsed.scheme()
         )));
     }

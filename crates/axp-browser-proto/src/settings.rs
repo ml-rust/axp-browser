@@ -60,6 +60,17 @@ pub enum AutoplayPolicy {
     AllowAll,
 }
 
+/// Action taken when the user closes the last open tab in a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LastTabCloseBehavior {
+    /// Open or navigate to the browser home page (`browsr://home`).
+    #[default]
+    ShowHomePage,
+    /// Close the browser window.
+    CloseWindow,
+}
+
 /// Maximum allowed default page zoom percentage.
 const MAX_ZOOM_PERCENT: u16 = 150;
 
@@ -433,6 +444,9 @@ pub struct BrowserSettings {
     /// Optional opt-in crash report upload endpoint URL.
     #[serde(default)]
     pub crash_report_endpoint: Option<String>,
+    /// Behavior when closing the last open tab in a window.
+    #[serde(default)]
+    pub last_tab_close_behavior: LastTabCloseBehavior,
 }
 
 const fn default_max_concurrent_downloads() -> u8 {
@@ -458,6 +472,7 @@ impl Default for BrowserSettings {
             max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
             autoplay_policy: AutoplayPolicy::default(),
             crash_report_endpoint: None,
+            last_tab_close_behavior: LastTabCloseBehavior::default(),
         }
     }
 }

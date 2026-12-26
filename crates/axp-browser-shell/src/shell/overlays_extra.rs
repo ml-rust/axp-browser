@@ -91,14 +91,19 @@ pub(crate) fn draw_omnibox_dropdown(
             .y
             .saturating_add(pad)
             .saturating_add((idx as u32) * row_h);
-        if idx == 0 {
-            let pill = PixelRect {
-                x: card.x.saturating_add(pad),
-                y: ry.saturating_add(1),
-                width: card.width.saturating_sub(pad.saturating_mul(2)),
-                height: row_h.saturating_sub(2),
-            };
+        let pill = PixelRect {
+            x: card.x.saturating_add(pad),
+            y: ry.saturating_add(1),
+            width: card.width.saturating_sub(pad.saturating_mul(2)),
+            height: row_h.saturating_sub(2),
+        };
+        if ctx.interaction.press_slot.popover_row == Some(idx) {
+            painter.fill_rounded_rect(pill, 9.0, ctx.palette.press_bg);
+        } else if idx == 0 {
             painter.fill_rounded_rect(pill, 9.0, ctx.palette.tint);
+            painter.stroke_rounded_rect(pill, 9.0, 1.5, ctx.accent);
+        } else if ctx.interaction.hover_slot.popover_row == Some(idx) {
+            painter.fill_rounded_rect(pill, 9.0, ctx.palette.hover_bg);
         }
         let icon = match item.kind {
             OmniSuggestionKind::Bookmark => UiIcon::Star,
@@ -255,14 +260,18 @@ pub(crate) fn draw_profile_switcher_popover(
             continue;
         };
         let is_active = state.active_profile_id == meta.id;
-        let is_hovered =
-            interaction.is_hovered(&ShellHitTarget::ProfileSwitcherItem(profile_id.clone()));
+        let row_target = ShellHitTarget::ProfileSwitcherItem(profile_id.clone());
+        let is_hovered = interaction.is_hovered(&row_target);
+        let is_pressed = interaction.is_pressed(&row_target);
+        let is_focused = interaction.is_focused(&row_target);
         paint_profile_row_vector(
             &mut painter,
             *rect,
             meta,
             is_active,
             is_hovered,
+            is_pressed,
+            is_focused,
             palette,
             accent,
         );
@@ -288,24 +297,32 @@ fn profile_search_rect(popover: PixelRect) -> PixelRect {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_profile_row_vector(
     painter: &mut VectorPainter,
     rect: PixelRect,
     meta: &ProfileMeta,
     is_active: bool,
     is_hovered: bool,
+    is_pressed: bool,
+    is_focused: bool,
     palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let row_r = f64::from(PROFILE_CARD_RADIUS_PX) - 4.0;
-    if is_active || is_hovered {
-        let inset = PixelRect {
-            x: rect.x.saturating_add(4),
-            y: rect.y.saturating_add(2),
-            width: rect.width.saturating_sub(8),
-            height: rect.height.saturating_sub(4),
-        };
+    let inset = PixelRect {
+        x: rect.x.saturating_add(4),
+        y: rect.y.saturating_add(2),
+        width: rect.width.saturating_sub(8),
+        height: rect.height.saturating_sub(4),
+    };
+    if is_pressed {
+        painter.fill_rounded_rect(inset, row_r, palette.press_bg);
+    } else if is_active || is_hovered {
         painter.fill_rounded_rect(inset, row_r, palette.hover_bg);
+    }
+    if is_focused {
+        painter.stroke_rounded_rect(inset, row_r, 2.0, accent);
     }
     if is_active {
         let pill = PixelRect {

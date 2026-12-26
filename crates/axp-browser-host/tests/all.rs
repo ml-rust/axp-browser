@@ -2689,6 +2689,9 @@ fn build_browser_runtime_with_options_uses_supplied_ledger_and_transfer_root() -
         mcp_bootstrap_token: None,
         allow_loopback_downloads: false,
         capture_permit_gate: None,
+        chrome_frame_renderer: None,
+        redact_chrome_sensitive_rects: true,
+        show_agent_takeover_banner: true,
         download_event_tx: None,
     };
     let (_runtime, state) = build_browser_runtime_with_options(adapter, options)?;

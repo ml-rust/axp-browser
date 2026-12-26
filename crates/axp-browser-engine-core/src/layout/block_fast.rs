@@ -1,14 +1,20 @@
 //! Zero-`taffy::Style` fast-path layout for pure Block/Inline/Table documents.
 
+use skrifa::FontRef;
+
 use crate::css::{ComputedStyle, Display, Length, Position, StyleMap, Visibility};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::images::DecodedImageCache;
+use crate::shaping_metrics::VariableAxisConfig;
 
+use super::intrinsic::intrinsic_media_size;
 use super::taffy_bridge::{
     DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx,
-    MAX_LAYOUT_DEPTH, build_child_ctx, finite_or, intrinsic_media_size, is_form_control,
-    is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
+    LayoutFontResolver, MAX_LAYOUT_DEPTH, build_child_ctx, cached_bundled_font, finite_or,
+    is_form_control, is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
     resolve_viewport_origin, should_skip_slot,
 };
+use super::text_measure::measure_text_block_with_axes;
 use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 /// Return `true` when any styled node in `styles` uses Flexbox or Grid layout.
@@ -22,9 +28,12 @@ pub(super) fn uses_flex_or_grid(styles: &StyleMap) -> bool {
     })
 }
 
-struct FastLayouter<'a> {
+struct FastLayouter<'a, 'f> {
     dom: &'a SlabDom,
     styles: &'a StyleMap,
+    images: Option<&'a DecodedImageCache>,
+    base_url: Option<&'a str>,
+    resolve_font: Option<LayoutFontResolver<'a, 'f>>,
     default_style: &'a ComputedStyle,
     viewport: Viewport,
     visiting: Vec<bool>,
@@ -34,15 +43,21 @@ struct FastLayouter<'a> {
 }
 
 /// Compute a paint-ordered `LayoutTree` for documents with no Flexbox or Grid containers.
-pub(super) fn compute_block_fast_layout(
+pub(super) fn compute_block_fast_layout<'f>(
     dom: &SlabDom,
     styles: &StyleMap,
     safe_viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+    resolve_font: Option<LayoutFontResolver<'_, 'f>>,
 ) -> LayoutTree {
     let default_style = ComputedStyle::default();
     let mut layouter = FastLayouter {
         dom,
         styles,
+        images,
+        base_url,
+        resolve_font,
         default_style: &default_style,
         viewport: safe_viewport,
         visiting: vec![false; dom.len().saturating_add(1)],
@@ -79,7 +94,7 @@ pub(super) fn compute_block_fast_layout(
     LayoutTree::new(safe_viewport, layouter.boxes, dom.len())
 }
 
-impl<'a> FastLayouter<'a> {
+impl<'a> FastLayouter<'a, '_> {
     fn style_for(&self, slot_idx: u32) -> &'a ComputedStyle {
         self.styles.get(&slot_idx).unwrap_or(self.default_style)
     }
@@ -146,9 +161,24 @@ impl<'a> FastLayouter<'a> {
         let y = finite_or(raw_y, 0.0);
 
         let width = forced_width.unwrap_or_else(|| {
-            resolve_fast_width(slot, style, ctx.container_w, self.viewport.width)
+            resolve_fast_width(
+                slot,
+                style,
+                ctx.container_w,
+                self.viewport.width,
+                self.images,
+                self.base_url,
+            )
         });
-        let explicit_h = resolve_fast_height(slot, style, ctx.container_h);
+        let explicit_h = resolve_fast_height(
+            slot,
+            style,
+            ctx.container_h,
+            width,
+            self.images,
+            self.base_url,
+            self.resolve_font,
+        );
         let min_h = if is_open_dialog && style.position == Position::Static {
             self.viewport.height
         } else {
@@ -374,6 +404,8 @@ fn resolve_fast_width(
     style: &ComputedStyle,
     container_w: f32,
     viewport_w: f32,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
 ) -> f32 {
     match style.width {
         Length::Px(px) => finite_or(px, 0.0).max(0.0),
@@ -382,7 +414,7 @@ fn resolve_fast_width(
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
                 viewport_w.max(1.0)
-            } else if let Some((w, _)) = intrinsic_media_size(slot) {
+            } else if let Some((w, _)) = intrinsic_media_size(slot, images, base_url) {
                 w
             } else if style.display == Display::Inline && is_form_control(slot) {
                 DEFAULT_CONTROL_WIDTH
@@ -394,20 +426,43 @@ fn resolve_fast_width(
     }
 }
 
-fn resolve_fast_height(slot: &NodeSlot, style: &ComputedStyle, container_h: f32) -> Option<f32> {
+fn resolve_fast_height<'f>(
+    slot: &NodeSlot,
+    style: &ComputedStyle,
+    container_h: f32,
+    avail_w: f32,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+    resolve_font: Option<LayoutFontResolver<'_, 'f>>,
+) -> Option<f32> {
     match style.height {
         Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
         Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
         Length::Calc { px, pct } => Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0)),
         Length::Auto => match &slot.kind {
-            NodeKind::Text(t) if !t.trim().is_empty() => Some(DEFAULT_TEXT_HEIGHT),
-            NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
-                intrinsic_media_size(slot).map(|(_, h)| h)
+            NodeKind::Text(t) if !t.trim().is_empty() => {
+                let font_px = finite_or(style.font_size, 16.0).max(6.0);
+                let max_w = (avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
+                let axes = VariableAxisConfig::from_css(style.font_weight, 100.0)
+                    .with_italic(style.font_italic)
+                    .with_optical_size(font_px);
+                let custom_font = resolve_font
+                    .and_then(|resolver| resolver(style, t))
+                    .and_then(|bytes| FontRef::new(bytes).ok());
+                let font_ref = custom_font.as_ref().or_else(|| cached_bundled_font(style));
+                let (_, measured_h) =
+                    measure_text_block_with_axes(font_ref, t, font_px, max_w, axes);
+                Some(finite_or(measured_h, 0.0).max(0.0))
+            }
+            NodeKind::Element { .. } if intrinsic_media_size(slot, images, base_url).is_some() => {
+                intrinsic_media_size(slot, images, base_url).map(|(_, h)| h)
             }
             NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
-            _ if style.border_width > 0.0
-                || style.background.is_some()
-                || style.background_gradient.is_some() =>
+            _ if slot.children.is_empty()
+                && slot.shadow_root.is_none()
+                && (style.border_width > 0.0
+                    || style.background.is_some()
+                    || style.background_gradient.is_some()) =>
             {
                 Some(DEFAULT_TEXT_HEIGHT)
             }

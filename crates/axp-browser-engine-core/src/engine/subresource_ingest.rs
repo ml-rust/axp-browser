@@ -3,10 +3,8 @@
 
 use std::sync::Arc;
 
-use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::parse_html_chunked;
 use crate::js::JsFetchResponse;
-use crate::layout::compute_layout;
 use crate::subresource::CompletedSubresource;
 
 use super::bench::is_tracked_script_url;
@@ -228,7 +226,9 @@ impl CoreRenderer {
                 super::bench_subresources::subresource_url_header(&completed.headers)
             && let Some(frame) = self.frames.get_mut(&frame_id)
         {
-            if !decoded_ok {
+            if decoded_ok {
+                frame.layout_dirty = true;
+            } else {
                 let ls_key = (
                     super::frame_state::schemeful_site(&frame.url),
                     normalized_origin(&frame.url),
@@ -273,22 +273,23 @@ impl CoreRenderer {
             return;
         };
         let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
+        let stylesheet_base_url = url_opt
+            .as_deref()
+            .map(|raw_url| resolve_url_against_base(&frame.url, raw_url))
+            .unwrap_or_else(|| frame.url.clone());
         let wrapped_css = url_opt
             .as_deref()
             .and_then(|raw_url| wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css));
         let effective_css = wrapped_css.as_deref().unwrap_or(css);
         append_external_stylesheet(&mut frame.dom, effective_css);
-        super::subresource_ingest_helpers::register_font_faces_from_css(frame, effective_css);
-        let interaction = frame.interaction_state();
-        frame.styles = compute_styles_with_state(
-            &frame.dom,
-            &MediaEnv::default(),
-            &frame.cosmetic_selectors,
-            &interaction,
+        super::subresource_ingest_helpers::register_font_faces_from_css(
+            frame,
+            effective_css,
+            &stylesheet_base_url,
         );
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-        frame.styles_dirty = false;
-        frame.layout_dirty = false;
+        frame.styles_dirty = true;
+        frame.layout_dirty = true;
+        frame.ensure_layout_fresh();
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
     }

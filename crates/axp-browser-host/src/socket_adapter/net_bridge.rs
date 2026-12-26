@@ -1022,6 +1022,34 @@ mod tests {
     }
 
     #[test]
+    fn decode_inline_html_preserves_browsr_urls() {
+        for url in [
+            "browsr://welcome",
+            "browsr://settings",
+            "browsr://settings#sync",
+        ] {
+            let decoded =
+                super::super::url_util::decode_inline_html_url(url, super::MAX_IPC_HTML_BYTES)
+                    .expect("browsr:// URL must decode as empty inline HTML");
+            assert_eq!(
+                decoded,
+                Some((
+                    "<!doctype html><html><body></body></html>".to_owned(),
+                    url.to_owned(),
+                ))
+            );
+        }
+        assert!(
+            super::super::url_util::decode_inline_html_url(
+                "file:///etc/passwd",
+                super::MAX_IPC_HTML_BYTES
+            )
+            .expect("non-inline URL returns Ok(None)")
+            .is_none()
+        );
+    }
+
+    #[test]
     fn parse_origin_strips_userinfo_and_normalizes() {
         assert_eq!(
             parse_origin("http://user:pass@Example.COM:80/secret"),

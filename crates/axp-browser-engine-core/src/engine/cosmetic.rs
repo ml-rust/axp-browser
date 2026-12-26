@@ -4,7 +4,7 @@ use axp_browser_ipc::RendererToHost;
 
 use crate::css::{MediaEnv, compute_styles_with_cosmetic};
 use crate::error::CoreEngineError;
-use crate::layout::compute_layout;
+use crate::layout::compute_layout_with_fonts;
 
 use super::renderer::CoreRenderer;
 
@@ -38,7 +38,8 @@ impl CoreRenderer {
             &MediaEnv::default(),
             &frame.cosmetic_selectors,
         );
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+        frame.layout =
+            compute_layout_with_fonts(&frame.dom, &frame.styles, frame.viewport, &frame.font_faces);
         frame.styles_dirty = false;
         frame.layout_dirty = false;
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);

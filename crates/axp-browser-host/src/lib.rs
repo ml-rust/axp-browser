@@ -36,10 +36,9 @@ mod realtime_bridge;
 mod receipts;
 mod security_policy;
 mod server;
-#[cfg(target_os = "linux")]
 mod shell_control;
 mod socket_adapter;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod spawn;
 #[cfg(unix)]
 mod supervisor;
@@ -150,13 +149,14 @@ pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, OutcomeWrite, Receipt
 pub use security_policy::{ChildProcessSecurityPolicy, PostMessageRequest, StampedPostMessage};
 pub use server::{
     BROWSER_CAPABILITIES, BrowserServerOptions, BrowserServerState, BrowserStateProvider,
-    CapturePermitGate, CapturePermitToken, HostSubsystems, M1_BROWSER_CAPABILITIES,
-    MCP_DEFAULT_BROWSER_CAPABILITIES, NavigationPlan, TabRecord, TabSnapshot,
-    build_browser_app_state, build_browser_app_state_and_state_with_options,
-    build_browser_app_state_with_options, build_browser_provider, build_browser_runtime,
-    build_browser_runtime_with_options, decode_hex_opaque_ref, detect_challenge_interstitial,
-    detect_challenge_interstitial_multi, dispatch_browser_capability, encode_hex,
-    mint_surface_token, ui_sensitive_rects_to_present, validate_profile_id,
+    CapturePermitGate, CapturePermitToken, ChromeFrameRenderRequest, ChromeFrameRenderer,
+    HostSubsystems, M1_BROWSER_CAPABILITIES, MCP_DEFAULT_BROWSER_CAPABILITIES, NavigationPlan,
+    TabRecord, TabSnapshot, build_browser_app_state,
+    build_browser_app_state_and_state_with_options, build_browser_app_state_with_options,
+    build_browser_provider, build_browser_runtime, build_browser_runtime_with_options,
+    decode_hex_opaque_ref, detect_challenge_interstitial, detect_challenge_interstitial_multi,
+    dispatch_browser_capability, encode_hex, mint_surface_token, ui_sensitive_rects_to_present,
+    validate_profile_id,
 };
 #[cfg(target_os = "linux")]
 pub use server::{
@@ -166,13 +166,17 @@ pub use server::{
 pub use server::{LiveSyncEngine, SyncStatus};
 #[cfg(unix)]
 pub use server::{serve_browser_unix, serve_browser_unix_with_shutdown};
-#[cfg(target_os = "linux")]
-pub use shell_control::{SHELL_CONTROL_IO_TIMEOUT, ShellControlServer, send_shell_control_request};
+pub use shell_control::{
+    CrossOsShellControlServer, SHELL_CONTROL_IO_TIMEOUT, TcpShellControlServer,
+    send_shell_control_request_tcp, validate_shell_control_command,
+};
+#[cfg(unix)]
+pub use shell_control::{ShellControlServer, send_shell_control_request};
 pub use socket_adapter::{
     ClickSelectorOutcome, MAX_SUBRESOURCE_ROUNDS, QuerySelectorTextOutcome, SocketPairAdapter,
     TickFrameOutcome, serve_renderer_loop,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use spawn::{
     ChildExitStatus, ChildRendererConfig, ChildRendererHandle, DEFAULT_RENDERER_BUILD_ID,
     spawn_renderer_child,

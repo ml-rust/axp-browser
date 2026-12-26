@@ -33,6 +33,9 @@ pub(crate) fn draw_browsr_logo(painter: &mut VectorPainter, cx: f64, cy: f64, si
     if size <= 0.0 || !size.is_finite() {
         return;
     }
+    if painter.record_brand_logo(cx, cy, size) {
+        return;
+    }
     let scale = size / LOGO_VIEWBOX_SIZE;
     let center_x = LOGO_VIEWBOX_MIN_X + LOGO_VIEWBOX_SIZE * 0.5;
     let center_y = LOGO_VIEWBOX_MIN_Y + LOGO_VIEWBOX_SIZE * 0.5;
@@ -87,6 +90,28 @@ pub(crate) fn draw_browsr_logo(painter: &mut VectorPainter, cx: f64, cy: f64, si
     ]);
     painter.fill_path_gradient(&stem, Fill::EvenOdd, stem_grad);
     painter.fill_path_gradient(&stem, Fill::EvenOdd, light_grad);
+}
+
+/// Rasterize the Browsr Flow logo into a premultiplied `tile_dim x tile_dim` RGBA8 buffer.
+#[must_use]
+pub(crate) fn rasterize_browsr_logo_premul_rgba(tile_dim: u32, size_px: f64) -> Vec<u8> {
+    let mut painter = VectorPainter::new(tile_dim, tile_dim);
+    let center = f64::from(tile_dim) * 0.5;
+    draw_browsr_logo(&mut painter, center, center, size_px);
+    let mut rgba = painter.render_to_rgba();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+        }
+    }
+    rgba
 }
 
 /// Rasterize the Browsr Flow logo into a `64x64` transparent RGBA8 window icon.

@@ -1,10 +1,11 @@
-//! Cross-OS native file-picker adapter with argument-safe process invocation and mock backend.
+//! Cross-OS native file-picker adapter backed by `rfd::AsyncFileDialog` and headless mock backend.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use winit::event_loop::EventLoopProxy;
+use winit::window::Window;
 
 use crate::error::ShellError;
 use crate::sideband_bridge::ShellUserEvent;
@@ -32,7 +33,7 @@ pub struct FileDialogFilter {
 /// Request parameters for a native file-picker invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDialogRequest {
-    /// Dialog mode (`OpenFile` or `SaveFile`).
+    /// Dialog mode (`OpenFile`, `SaveFile`, or `PickDirectory`).
     pub mode: FileDialogMode,
     /// Dialog window title.
     pub title: String,
@@ -89,6 +90,52 @@ impl FileDialogRequest {
     }
 }
 
+/// Shared request-ID cancellation registry for dropping stale file-dialog results on window close.
+#[derive(Debug, Default)]
+pub struct FileDialogCancellation {
+    canceled: Mutex<HashSet<u64>>,
+}
+
+impl FileDialogCancellation {
+    /// Create an empty cancellation registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark `request_id` as canceled so its result is ignored when the dialog closes.
+    pub fn cancel(&self, request_id: u64) {
+        if let Ok(mut guard) = self.canceled.lock() {
+            guard.insert(request_id);
+        }
+    }
+
+    /// Mark every request identifier in `request_ids` as canceled.
+    pub fn cancel_all(&self, request_ids: impl IntoIterator<Item = u64>) {
+        if let Ok(mut guard) = self.canceled.lock() {
+            guard.extend(request_ids);
+        }
+    }
+
+    /// Return `true` if `request_id` is currently marked canceled.
+    #[must_use]
+    pub fn is_canceled(&self, request_id: u64) -> bool {
+        self.canceled
+            .lock()
+            .map(|guard| guard.contains(&request_id))
+            .unwrap_or(false)
+    }
+
+    /// Consume and return whether `request_id` was marked canceled.
+    #[must_use]
+    pub fn take_canceled(&self, request_id: u64) -> bool {
+        self.canceled
+            .lock()
+            .map(|mut guard| guard.remove(&request_id))
+            .unwrap_or(false)
+    }
+}
+
 /// Abstraction over OS-native file picker portals/dialogs and headless test mocks.
 pub trait FileDialogBackend: Send + Sync {
     /// Present `request` and return the chosen path, or `Ok(None)` when cancelled.
@@ -124,32 +171,158 @@ pub fn spawn_file_dialog(
     }
 }
 
-/// OS-native file picker backend invoking platform tools with strict argv separation.
+/// Present a native [`rfd::AsyncFileDialog`] and deliver [`ShellUserEvent::FileDialogResult`].
+///
+/// Builds and initiates the dialog on the calling (UI/main) thread so macOS AppKit panels
+/// are created safely on the main thread, then polls completion off the UI thread and drops
+/// results whose `request_id` was canceled via `cancellation`.
+pub fn spawn_native_file_dialog(
+    request_id: u64,
+    request: FileDialogRequest,
+    parent: Option<&Window>,
+    cancellation: Arc<FileDialogCancellation>,
+    proxy: EventLoopProxy<ShellUserEvent>,
+) -> Result<(), ShellError> {
+    request.validate()?;
+    let dialog = build_rfd_dialog(&request, parent);
+    let mode = request.mode;
+
+    #[cfg(target_os = "macos")]
+    {
+        spawn_rfd_main_init(dialog, mode, request_id, cancellation, proxy);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        spawn_rfd_worker(dialog, mode, request_id, cancellation, proxy);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_rfd_main_init(
+    dialog: rfd::AsyncFileDialog,
+    mode: FileDialogMode,
+    request_id: u64,
+    cancellation: Arc<FileDialogCancellation>,
+    proxy: EventLoopProxy<ShellUserEvent>,
+) {
+    let fallback_proxy = proxy.clone();
+    let fallback_cancel = Arc::clone(&cancellation);
+    let spawn_res = match mode {
+        FileDialogMode::OpenFile => {
+            let fut = dialog.pick_file();
+            spawn_poll_thread(fut, request_id, cancellation, proxy)
+        }
+        FileDialogMode::SaveFile => {
+            let fut = dialog.save_file();
+            spawn_poll_thread(fut, request_id, cancellation, proxy)
+        }
+        FileDialogMode::PickDirectory => {
+            let fut = dialog.pick_folder();
+            spawn_poll_thread(fut, request_id, cancellation, proxy)
+        }
+    };
+    if spawn_res.is_err() && !fallback_cancel.take_canceled(request_id) {
+        let _ = fallback_proxy.send_event(ShellUserEvent::FileDialogResult {
+            request_id,
+            path: None,
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_poll_thread<F>(
+    fut: F,
+    request_id: u64,
+    cancellation: Arc<FileDialogCancellation>,
+    proxy: EventLoopProxy<ShellUserEvent>,
+) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: std::future::Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("axp-file-dialog-rfd".to_owned())
+        .spawn(move || {
+            let path = pollster::block_on(fut).map(|handle| handle.path().to_path_buf());
+            if !cancellation.take_canceled(request_id) {
+                let _ = proxy.send_event(ShellUserEvent::FileDialogResult { request_id, path });
+            }
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_rfd_worker(
+    dialog: rfd::AsyncFileDialog,
+    mode: FileDialogMode,
+    request_id: u64,
+    cancellation: Arc<FileDialogCancellation>,
+    proxy: EventLoopProxy<ShellUserEvent>,
+) {
+    let fallback_proxy = proxy.clone();
+    let fallback_cancel = Arc::clone(&cancellation);
+    let spawn_res = std::thread::Builder::new()
+        .name("axp-file-dialog-rfd".to_owned())
+        .spawn(move || {
+            let path = pollster::block_on(run_rfd_dialog(dialog, mode));
+            if !cancellation.take_canceled(request_id) {
+                let _ = proxy.send_event(ShellUserEvent::FileDialogResult { request_id, path });
+            }
+        });
+    if spawn_res.is_err() && !fallback_cancel.take_canceled(request_id) {
+        let _ = fallback_proxy.send_event(ShellUserEvent::FileDialogResult {
+            request_id,
+            path: None,
+        });
+    }
+}
+
+fn build_rfd_dialog(request: &FileDialogRequest, parent: Option<&Window>) -> rfd::AsyncFileDialog {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(&request.title);
+    if let Some(window) = parent {
+        dialog = dialog.set_parent(window);
+    }
+    if let Some(ref default_path) = request.default_path {
+        if default_path.is_dir() {
+            dialog = dialog.set_directory(default_path);
+        } else {
+            if let Some(dir) = default_path.parent()
+                && !dir.as_os_str().is_empty()
+            {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(name) = default_path.file_name() {
+                dialog = dialog.set_file_name(name.to_string_lossy());
+            }
+        }
+    }
+    if request.mode != FileDialogMode::PickDirectory {
+        for filter in &request.filters {
+            if !filter.extensions.is_empty() {
+                dialog = dialog.add_filter(&filter.name, &filter.extensions);
+            }
+        }
+    }
+    dialog
+}
+
+async fn run_rfd_dialog(dialog: rfd::AsyncFileDialog, mode: FileDialogMode) -> Option<PathBuf> {
+    let handle = match mode {
+        FileDialogMode::OpenFile => dialog.pick_file().await,
+        FileDialogMode::SaveFile => dialog.save_file().await,
+        FileDialogMode::PickDirectory => dialog.pick_folder().await,
+    };
+    handle.map(|file| file.path().to_path_buf())
+}
+
+/// OS-native file picker backend backed by [`rfd::AsyncFileDialog`] (zero subprocess shells).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsFileDialogBackend;
 
 impl FileDialogBackend for OsFileDialogBackend {
     fn pick(&self, request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellError> {
         request.validate()?;
-        #[cfg(target_os = "linux")]
-        {
-            pick_linux(request)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            pick_macos(request)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            pick_windows(request)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            let _ = request;
-            Err(ShellError::InvalidState(
-                "native file dialog is unsupported on this platform".to_owned(),
-            ))
-        }
+        let dialog = build_rfd_dialog(request, None);
+        Ok(pollster::block_on(run_rfd_dialog(dialog, request.mode)))
     }
 }
 
@@ -193,134 +366,6 @@ impl FileDialogBackend for MockFileDialogBackend {
             .pop_front()
             .flatten();
         Ok(next)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn pick_linux(request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellError> {
-    use std::process::Command;
-
-    let mut zenity = Command::new("zenity");
-    zenity.arg("--file-selection");
-    zenity.arg(format!("--title={}", request.title));
-    match request.mode {
-        FileDialogMode::OpenFile => {}
-        FileDialogMode::SaveFile => {
-            zenity.arg("--save");
-            zenity.arg("--confirm-overwrite");
-        }
-        FileDialogMode::PickDirectory => {
-            zenity.arg("--directory");
-        }
-    }
-    if let Some(ref default_path) = request.default_path {
-        zenity.arg(format!("--filename={}", default_path.to_string_lossy()));
-    }
-    if request.mode != FileDialogMode::PickDirectory {
-        for filter in &request.filters {
-            if !filter.extensions.is_empty() {
-                let patterns = filter
-                    .extensions
-                    .iter()
-                    .map(|e| format!("*.{e}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                zenity.arg(format!("--file-filter={} | {patterns}", filter.name));
-            }
-        }
-    }
-    if let Ok(output) = zenity.output() {
-        return parse_stdout_path(output.status.success(), &output.stdout);
-    }
-
-    let mut kdialog = Command::new("kdialog");
-    kdialog.arg(format!("--title={}", request.title));
-    match request.mode {
-        FileDialogMode::OpenFile => kdialog.arg("--getopenfilename"),
-        FileDialogMode::SaveFile => kdialog.arg("--getsavefilename"),
-        FileDialogMode::PickDirectory => kdialog.arg("--getexistingdirectory"),
-    };
-    kdialog.arg("--");
-    kdialog.arg(
-        request
-            .default_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".".to_owned()),
-    );
-    let output = kdialog.output().map_err(|err| {
-        ShellError::InvalidState(format!("no Linux file dialog available: {err}"))
-    })?;
-    parse_stdout_path(output.status.success(), &output.stdout)
-}
-
-#[cfg(target_os = "macos")]
-fn pick_macos(request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellError> {
-    use std::process::Command;
-
-    let script = match request.mode {
-        FileDialogMode::OpenFile => {
-            "on run argv\nset chosen to choose file with prompt (item 1 of argv)\nreturn POSIX path of chosen\nend run"
-        }
-        FileDialogMode::SaveFile => {
-            "on run argv\nset chosen to choose file name with prompt (item 1 of argv)\nreturn POSIX path of chosen\nend run"
-        }
-        FileDialogMode::PickDirectory => {
-            "on run argv\nset chosen to choose folder with prompt (item 1 of argv)\nreturn POSIX path of chosen\nend run"
-        }
-    };
-    let output = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .arg("--")
-        .arg(&request.title)
-        .output()
-        .map_err(|err| ShellError::InvalidState(format!("osascript file dialog failed: {err}")))?;
-    parse_stdout_path(output.status.success(), &output.stdout)
-}
-
-#[cfg(target_os = "windows")]
-fn pick_windows(request: &FileDialogRequest) -> Result<Option<PathBuf>, ShellError> {
-    use std::process::Command;
-
-    let script = match request.mode {
-        FileDialogMode::OpenFile => {
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = $env:AXP_DIALOG_TITLE; if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.FileName) }"
-        }
-        FileDialogMode::SaveFile => {
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = $env:AXP_DIALOG_TITLE; if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.FileName) }"
-        }
-        FileDialogMode::PickDirectory => {
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = $env:AXP_DIALOG_TITLE; if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }"
-        }
-    };
-    let output = Command::new("powershell")
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-Command")
-        .arg(script)
-        .env("AXP_DIALOG_TITLE", &request.title)
-        .output()
-        .map_err(|err| ShellError::InvalidState(format!("powershell file dialog failed: {err}")))?;
-    parse_stdout_path(output.status.success(), &output.stdout)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn parse_stdout_path(success: bool, stdout: &[u8]) -> Result<Option<PathBuf>, ShellError> {
-    if !success {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(stdout);
-    let trimmed = text.trim();
-    if text.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
-        return Err(ShellError::InvalidState(
-            "file dialog returned path containing forbidden control character".to_owned(),
-        ));
-    }
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(PathBuf::from(trimmed)))
     }
 }
 
@@ -397,4 +442,46 @@ pub(crate) fn write_saved_page_atomic(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_tracks_and_consumes_request_ids() {
+        let cancel = FileDialogCancellation::new();
+        assert!(!cancel.is_canceled(42));
+        cancel.cancel(42);
+        assert!(cancel.is_canceled(42));
+        assert!(cancel.take_canceled(42));
+        assert!(!cancel.is_canceled(42));
+
+        cancel.cancel_all([1, 2, 3]);
+        assert!(cancel.take_canceled(2));
+        assert!(cancel.is_canceled(1));
+        assert!(cancel.is_canceled(3));
+    }
+
+    #[test]
+    fn request_validation_rejects_control_chars_and_leading_dash() {
+        let bad = FileDialogRequest {
+            mode: FileDialogMode::OpenFile,
+            title: "-bad".to_owned(),
+            default_path: None,
+            filters: Vec::new(),
+        };
+        assert!(bad.validate().is_err());
+
+        let good = FileDialogRequest {
+            mode: FileDialogMode::SaveFile,
+            title: "Save Page".to_owned(),
+            default_path: Some(PathBuf::from("index.html")),
+            filters: vec![FileDialogFilter {
+                name: "HTML".to_owned(),
+                extensions: vec!["html".to_owned(), "htm".to_owned()],
+            }],
+        };
+        assert!(good.validate().is_ok());
+    }
 }

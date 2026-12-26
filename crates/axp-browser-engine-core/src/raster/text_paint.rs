@@ -5,7 +5,7 @@ use skrifa::{FontRef, MetadataProvider};
 use vello_cpu::RenderContext;
 use vello_cpu::kurbo::{BezPath, Rect as KRect};
 
-use crate::layout::{LayoutBox, line_height_px, wrap_text_lines};
+use crate::layout::{LayoutBox, line_height_px, wrap_text_lines_with_axes};
 use crate::opentype_shaper::shape_run_opentype;
 use crate::shaping_metrics::VariableAxisConfig;
 use crate::text_shaping::{
@@ -38,7 +38,11 @@ pub(super) fn paint_text_with_font(
     let ascent = scaled_ascent(font, font_px).min(rect.height());
     let line_h = f64::from(line_height_px(Some(font), font_px)).max(1.0);
     let base_dir = explicit_dir.unwrap_or_else(|| detect_base_direction(text));
-    let lines = wrap_text_lines(Some(font), text, font_px, rect.width());
+    let axes = VariableAxisConfig::from_css(weight, 100.0)
+        .with_italic(italic)
+        .with_optical_size(font_px);
+    let lines = wrap_text_lines_with_axes(Some(font), text, font_px, rect.width(), axes);
+    let paint_max_x = rect.x1 + 1.0;
     let mut path = BezPath::new();
     let mut emitted = false;
     for (line_idx, line_text) in lines.iter().enumerate() {
@@ -54,11 +58,19 @@ pub(super) fn paint_text_with_font(
             rect.x0
         };
         for run in runs {
-            if pen_x > rect.x1 {
+            if pen_x > paint_max_x {
                 break;
             }
             let (run_emitted, next_x) = paint_shaped_run(
-                font, &run, font_px, pen_x, baseline_y, rect.x1, weight, italic, &mut path,
+                font,
+                &run,
+                font_px,
+                pen_x,
+                baseline_y,
+                paint_max_x,
+                weight,
+                italic,
+                &mut path,
             );
             emitted |= run_emitted;
             pen_x = if run_emitted {

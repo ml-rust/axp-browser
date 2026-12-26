@@ -269,10 +269,16 @@ impl<'a, A: EngineAdapter + 'static> BrowserCommandService<'a, A> {
         Ok(result)
     }
 
-    /// Record a committed navigation visit in `BrowserStore` history (ignores empty/`about:blank`).
+    /// Record a committed navigation visit in `BrowserStore` history
+    /// (ignores empty, `about:blank`, and `browsr://` URLs).
     pub(crate) fn record_history_visit(&self, url: &str, title: Option<&str>) {
         let trimmed = url.trim();
-        if trimmed.is_empty() || trimmed == "about:blank" {
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("about:blank")
+            || trimmed
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("browsr://"))
+        {
             return;
         }
         let daily = self.state.persistent_store();

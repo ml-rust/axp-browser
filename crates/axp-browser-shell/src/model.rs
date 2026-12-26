@@ -388,6 +388,8 @@ pub struct ShellState {
     pub custom_rule_editor_focused: bool,
     /// Per-tab scroll offsets (`(scroll_x, scroll_y)`) persisted in the session journal.
     pub scroll_offsets: HashMap<u64, (f32, f32)>,
+    /// Authoritative per-tab zoom levels in milli-scale (`1000` = 100%) synced from host UI state.
+    pub tab_zoom_milli: HashMap<u64, i32>,
     /// Saved bookmarks shown on `browsr://bookmarks`.
     pub bookmarks: Vec<BookmarkEntry>,
     /// Local browsing history shown on `browsr://history`.
@@ -489,14 +491,15 @@ impl ShellState {
             workspaces: vec![workspace],
             active_workspace_id: "main".to_owned(),
         };
+        let omnibox_text = crate::model_sync::omnibox_display_url(&start_url).to_owned();
         let mut state = Self {
             profiles: vec![profile],
             active_profile_id: profile_id.to_owned(),
             sidebar_mode: SidebarMode::default(),
             theme_mode: ThemeMode::default(),
             omnibox: OmniboxState {
-                input: crate::text_input::TextInputState::with_text(start_url.clone()),
-                text: start_url,
+                input: crate::text_input::TextInputState::with_text(omnibox_text.clone()),
+                text: omnibox_text,
                 focused: false,
             },
             find_bar: FindBarState::default(),
@@ -510,6 +513,7 @@ impl ShellState {
             custom_rule_input: String::new(),
             custom_rule_editor_focused: false,
             scroll_offsets: HashMap::new(),
+            tab_zoom_milli: HashMap::new(),
             bookmarks: Vec::new(),
             history: Vec::new(),
             downloads: Vec::new(),
@@ -724,22 +728,21 @@ impl ShellState {
         }
         self.profiles[target_idx].active_workspace_id = workspace_id.to_owned();
         self.active_profile_id = profile_id.to_owned();
-        self.omnibox.text = next_url;
+        let display_url = crate::model_sync::omnibox_display_url(&next_url).to_owned();
+        self.omnibox.input.set_text(display_url.clone());
+        self.omnibox.text = display_url;
         self.route_nav
             .record_profile_space(profile_id, workspace_id);
         Ok(())
     }
 
-    /// Request opening a new tab via [`ShellControlCommand::CreateTab`].
+    /// Request opening a new tab via [`ShellControlCommand::CreateTab`], or focus an existing
+    /// singleton internal manager/settings tab via [`ShellControlCommand::ActivateTab`].
     ///
-    /// Never mints a local tab identifier; returns `0` until the host reconciles tabs via
-    /// `apply_host_tab_sync`.
+    /// Never mints a local tab identifier; returns the focused tab ID when deduplicated, or `0`
+    /// until the host reconciles a newly created tab via `apply_host_tab_sync`.
     pub fn open_tab(&mut self, _title: &str, url: &str) -> u64 {
-        self.pending_control_commands
-            .push(ShellControlCommand::CreateTab {
-                url: (!url.is_empty()).then(|| url.to_owned()),
-            });
-        0
+        self.open_or_focus_tab(url)
     }
 
     /// Request closing `tab_id` via [`ShellControlCommand::CloseTab`].

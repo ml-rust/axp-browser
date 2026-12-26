@@ -13,7 +13,11 @@ mod desktop_control;
 #[cfg(feature = "desktop")]
 mod desktop_downloads;
 #[cfg(feature = "desktop")]
+mod desktop_handoff;
+#[cfg(feature = "desktop")]
 mod desktop_permissions;
+#[cfg(feature = "desktop")]
+mod desktop_settings;
 #[cfg(feature = "desktop")]
 mod desktop_transport;
 #[cfg(feature = "ext")]
@@ -28,6 +32,9 @@ mod profile_storage;
 mod renderer_child;
 mod screenshot;
 mod serve;
+#[cfg(feature = "desktop")]
+mod shell_chrome_renderer;
+pub mod single_instance;
 #[cfg(feature = "sync")]
 mod sync_cli;
 mod viewer;
@@ -45,7 +52,9 @@ pub use desktop_downloads::{DesktopDownloads, maybe_intercept_navigation_downloa
 #[cfg(feature = "desktop")]
 pub use desktop_permissions::handle_permission_control;
 #[cfg(feature = "desktop")]
-pub use desktop_transport::{DesktopLaunchEndpoints, DesktopTransportConfig};
+pub use desktop_transport::{
+    DESKTOP_TRANSPORT_ENV, DesktopLaunchEndpoints, DesktopTransportConfig,
+};
 #[cfg(feature = "ext")]
 pub use ext_cli::{ExtAction, ExtArgs, run_ext};
 pub use extract::{extract_async, extract_async_with_options, format_observation, run_extract};

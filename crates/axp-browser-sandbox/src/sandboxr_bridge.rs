@@ -1,10 +1,16 @@
 //! Cross-OS sandbox policy and probe bridge powered by `sandboxr`.
 
+#[cfg(target_os = "macos")]
+use sandboxr::SandboxBackend as _;
 #[cfg(target_os = "linux")]
 use sandboxr::SandboxStatus;
+#[cfg(not(target_os = "windows"))]
+use sandboxr::default_backend;
+#[cfg(target_os = "macos")]
+use sandboxr::macos::MacOsSandboxBackend;
 use sandboxr::macos::SeatbeltProfile;
 use sandboxr::windows::WindowsSandboxConfig;
-use sandboxr::{SandboxPolicy, SandboxReport, default_backend};
+use sandboxr::{SandboxPolicy, SandboxReport};
 
 use crate::error::SandboxError;
 #[cfg(target_os = "linux")]
@@ -30,7 +36,14 @@ pub fn build_sandboxr_policy(profile: &SandboxProfile) -> SandboxPolicy {
 /// Probe native sandbox capabilities on the active OS through `sandboxr`.
 #[must_use]
 pub fn probe_cross_os_sandbox() -> SandboxReport {
-    default_backend().probe()
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_apply::probe_windows_sandbox()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        default_backend().probe()
+    }
 }
 
 fn validate_profile_invariants(profile: &SandboxProfile) -> Result<(), SandboxError> {
@@ -82,11 +95,41 @@ pub fn apply_cross_os_sandbox(profile: &SandboxProfile) -> Result<SandboxReport,
         Ok(linux_report_to_sandboxr(&report))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         validate_profile_invariants(profile)?;
         let policy = build_sandboxr_policy(profile);
-        default_backend().apply(&policy).map_err(map_sandboxr_error)
+        let report = MacOsSandboxBackend::new()
+            .apply(&policy)
+            .map_err(map_sandboxr_error)?;
+        if !report.is_enforced() || !report.seatbelt_enforced {
+            return Err(SandboxError::Seccomp(
+                "macOS Seatbelt sandbox did not report enforced status".to_owned(),
+            ));
+        }
+        Ok(report)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        validate_profile_invariants(profile)?;
+        let policy = build_sandboxr_policy(profile);
+        let config = build_windows_sandbox_config(profile);
+        let report =
+            crate::windows_apply::apply_windows_self_sandbox(&config, policy.allow_degraded)?;
+        if !policy.allow_degraded && (!report.is_enforced() || !report.appcontainer_enforced) {
+            return Err(SandboxError::Seccomp(
+                "Windows sandbox did not report enforced AppContainer status".to_owned(),
+            ));
+        }
+        Ok(report)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        validate_profile_invariants(profile)?;
+        let _ = build_sandboxr_policy(profile);
+        Err(SandboxError::UnsupportedPlatform)
     }
 }
 
@@ -114,7 +157,7 @@ fn linux_report_to_sandboxr(report: &crate::apply::SandboxReport) -> SandboxRepo
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn map_sandboxr_error(err: sandboxr::SandboxError) -> SandboxError {
     match err {
         sandboxr::SandboxError::Unsupported(_) => SandboxError::UnsupportedPlatform,

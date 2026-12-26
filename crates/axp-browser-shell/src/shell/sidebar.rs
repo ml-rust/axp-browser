@@ -4,6 +4,7 @@ use axp_browser_ui::{TOOLBAR_HEIGHT_PX, sidebar_foot_rect, sidebar_space_switche
 
 use crate::interaction::UiInteractionState;
 use crate::model::{ShellState, SidebarMode};
+use crate::shell::control_hit::ShellControlHit;
 use crate::shell::font_vector::{
     UiFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
 };
@@ -13,11 +14,11 @@ use crate::shell::paint::ShellPalette;
 use crate::shell::vector::{VectorPainter, scale_f64, scale_rect, scale_u32};
 use crate::tokens::{ICON_STROKE_PX, RADIUS_CONTROL_PX};
 
-const FOOT_ICONS: [UiIcon; 4] = [
-    UiIcon::LayoutGrid,
-    UiIcon::Bookmark,
-    UiIcon::Download,
-    UiIcon::Settings,
+const FOOT_ITEMS: [(UiIcon, ShellControlHit); 4] = [
+    (UiIcon::LayoutGrid, ShellControlHit::SidebarOverview),
+    (UiIcon::Bookmark, ShellControlHit::SidebarBookmarks),
+    (UiIcon::Download, ShellControlHit::SidebarDownloads),
+    (UiIcon::Settings, ShellControlHit::SidebarSettings),
 ];
 
 fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, font: UiFont, s: f32) -> u32 {
@@ -27,6 +28,102 @@ fn centered_text_top_y(rect: PixelRect, font_px_logical: f32, font: UiFont, s: f
         font_px_logical * s,
         font,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_top_new_tab_button(
+    painter: &mut VectorPainter,
+    rect: PixelRect,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+    interaction: &UiInteractionState,
+    stroke_w: f64,
+    s: f32,
+) {
+    if !rect.is_non_empty() {
+        return;
+    }
+    let pr = scale_rect(rect, s);
+    let target = ShellHitTarget::NewTabButton;
+    let ctrl_r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
+    if interaction.is_pressed(&target) {
+        painter.fill_rounded_rect(pr, ctrl_r, palette.press_bg);
+    } else if interaction.is_hovered(&target) {
+        painter.fill_rounded_rect(pr, ctrl_r, palette.hover_bg);
+    }
+    if interaction.is_focused(&target) {
+        painter.stroke_rounded_rect(pr, ctrl_r, scale_f64(2.0, s), accent);
+    }
+    let cx = f64::from(pr.x) + f64::from(pr.width) * 0.5;
+    let cy = f64::from(pr.y) + f64::from(pr.height) * 0.5;
+    let color = if interaction.is_hovered(&target) || interaction.is_pressed(&target) {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    draw_icon(
+        painter,
+        UiIcon::NewTab,
+        cx,
+        cy,
+        scale_f64(16.0, s),
+        stroke_w,
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sidebar_toggle_button(
+    painter: &mut VectorPainter,
+    sb: PixelRect,
+    expanded: bool,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+    interaction: &UiInteractionState,
+    ctrl_r: f64,
+    stroke_w: f64,
+    s: f32,
+) {
+    if sb.height < TOOLBAR_HEIGHT_PX {
+        return;
+    }
+    let header_cy_log = sb.y.saturating_add(TOOLBAR_HEIGHT_PX / 2);
+    let cx_log = if expanded {
+        sb.x.saturating_add(sb.width.saturating_sub(24))
+    } else {
+        sb.x.saturating_add(sb.width / 2)
+    };
+    let btn_rect = PixelRect {
+        x: cx_log.saturating_sub(16),
+        y: header_cy_log.saturating_sub(16),
+        width: 32,
+        height: 32,
+    };
+    let btn_pr = scale_rect(btn_rect, s);
+    let ctrl = ShellControlHit::SidebarToggle;
+    if interaction.is_control_pressed(ctrl) {
+        painter.fill_rounded_rect(btn_pr, ctrl_r, palette.press_bg);
+    } else if interaction.is_control_hovered(ctrl) {
+        painter.fill_rounded_rect(btn_pr, ctrl_r, palette.hover_bg);
+    }
+    if interaction.is_control_focused(ctrl) {
+        painter.stroke_rounded_rect(btn_pr, ctrl_r, scale_f64(2.0, s), accent);
+    }
+    let icon_color = if interaction.is_control_hovered(ctrl) || interaction.is_control_pressed(ctrl)
+    {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    draw_icon(
+        painter,
+        UiIcon::SidebarToggle,
+        scale_f64(f64::from(cx_log), s),
+        scale_f64(f64::from(header_cy_log), s),
+        scale_f64(18.0, s),
+        stroke_w,
+        icon_color,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -41,46 +138,30 @@ pub(crate) fn paint_sidebar_chrome_vector(
 ) {
     let stroke_w = f64::from(ICON_STROKE_PX);
     let Some(sb) = layout.sidebar else {
-        if layout.new_tab_button.is_non_empty() {
-            let pr = scale_rect(layout.new_tab_button, s);
-            let (cx, cy) = (
-                f64::from(pr.x) + f64::from(pr.width) * 0.5,
-                f64::from(pr.y) + f64::from(pr.height) * 0.5,
-            );
-            draw_icon(
-                painter,
-                UiIcon::NewTab,
-                cx,
-                cy,
-                scale_f64(16.0, s),
-                stroke_w,
-                palette.text_muted,
-            );
-        }
+        paint_top_new_tab_button(
+            painter,
+            layout.new_tab_button,
+            palette,
+            accent,
+            interaction,
+            stroke_w,
+            s,
+        );
         return;
     };
     let expanded = state.sidebar_mode == SidebarMode::VerticalExpanded;
     let ctrl_r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
-    if sb.height >= TOOLBAR_HEIGHT_PX {
-        let header_cy = scale_f64(f64::from(sb.y) + f64::from(TOOLBAR_HEIGHT_PX) * 0.5, s);
-        let cx = scale_f64(
-            if expanded {
-                f64::from(sb.x + sb.width.saturating_sub(24))
-            } else {
-                f64::from(sb.x) + f64::from(sb.width) * 0.5
-            },
-            s,
-        );
-        draw_icon(
-            painter,
-            UiIcon::SidebarToggle,
-            cx,
-            header_cy,
-            scale_f64(18.0, s),
-            stroke_w,
-            palette.text_muted,
-        );
-    }
+    paint_sidebar_toggle_button(
+        painter,
+        sb,
+        expanded,
+        palette,
+        accent,
+        interaction,
+        ctrl_r,
+        stroke_w,
+        s,
+    );
     paint_sidebar_space_switcher(
         painter,
         sb,
@@ -88,6 +169,7 @@ pub(crate) fn paint_sidebar_chrome_vector(
         expanded,
         palette,
         accent,
+        interaction,
         ctrl_r,
         stroke_w,
         s,
@@ -104,6 +186,9 @@ pub(crate) fn paint_sidebar_chrome_vector(
             palette.raised
         };
         painter.fill_rounded_rect(pr, ctrl_r, fill);
+        if interaction.is_focused(&target) {
+            painter.stroke_rounded_rect(pr, ctrl_r, scale_f64(2.0, s), accent);
+        }
         let cy = f64::from(pr.y) + f64::from(pr.height) * 0.5;
         let cx = if pill.width >= 80 {
             scale_f64(f64::from(pill.x + 18), s)
@@ -120,7 +205,16 @@ pub(crate) fn paint_sidebar_chrome_vector(
             palette.text,
         );
     }
-    paint_sidebar_foot_vector(painter, sb, expanded, layout.window_w, palette, s);
+    paint_sidebar_foot_vector(
+        painter,
+        sb,
+        expanded,
+        layout.window_w,
+        palette,
+        accent,
+        interaction,
+        s,
+    );
     paint_sidebar_profile_vector(
         painter,
         state,
@@ -141,6 +235,7 @@ fn paint_sidebar_space_switcher(
     expanded: bool,
     palette: &ShellPalette,
     accent: [u8; 4],
+    interaction: &UiInteractionState,
     ctrl_r: f64,
     stroke_w: f64,
     s: f32,
@@ -149,7 +244,18 @@ fn paint_sidebar_space_switcher(
         return;
     };
     let pr = scale_rect(sw, s);
-    painter.fill_rounded_rect(pr, ctrl_r, palette.tint);
+    let ctrl = ShellControlHit::SpaceSwitcher;
+    let fill = if interaction.is_control_pressed(ctrl) {
+        palette.press_bg
+    } else if interaction.is_control_hovered(ctrl) {
+        palette.hover_bg
+    } else {
+        palette.tint
+    };
+    painter.fill_rounded_rect(pr, ctrl_r, fill);
+    if interaction.is_control_focused(ctrl) {
+        painter.stroke_rounded_rect(pr, ctrl_r, scale_f64(2.0, s), accent);
+    }
     let cy = f64::from(pr.y) + f64::from(pr.height) * 0.5;
     if expanded && sw.width >= 96 {
         draw_icon(
@@ -183,12 +289,15 @@ fn paint_sidebar_space_switcher(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_sidebar_foot_vector(
     painter: &mut VectorPainter,
     sb: PixelRect,
     expanded: bool,
     window_w: u32,
     palette: &ShellPalette,
+    accent: [u8; 4],
+    interaction: &UiInteractionState,
     s: f32,
 ) {
     let Some(foot) = sidebar_foot_rect(sb, expanded, window_w) else {
@@ -208,32 +317,45 @@ fn paint_sidebar_foot_vector(
         palette.border_hairline,
     );
     let stroke_w = f64::from(ICON_STROKE_PX);
-    let count = f64::from(FOOT_ICONS.len() as u32);
-    for (idx, icon) in FOOT_ICONS.into_iter().enumerate() {
-        let i = f64::from(idx as u32) + 0.5;
-        let (cx, cy) = if expanded {
-            (
-                scale_f64(f64::from(foot.x) + f64::from(foot.width) / count * i, s),
-                scale_f64(f64::from(foot.y) + f64::from(foot.height) * 0.5, s),
-            )
+    let ctrl_r = scale_f64(f64::from(RADIUS_CONTROL_PX), s);
+    let count = FOOT_ITEMS.len() as u32;
+    for (idx, (icon, ctrl)) in FOOT_ITEMS.into_iter().enumerate() {
+        let slot_rect = if expanded {
+            let sw = (foot.width / count).max(1);
+            PixelRect {
+                x: foot.x.saturating_add(sw * (idx as u32)).saturating_add(2),
+                y: foot.y.saturating_add(3),
+                width: sw.saturating_sub(4),
+                height: foot.height.saturating_sub(6),
+            }
         } else {
-            (
-                scale_f64(f64::from(foot.x) + f64::from(foot.width) * 0.5, s),
-                scale_f64(
-                    f64::from(foot.y + 6) + f64::from(foot.height.saturating_sub(8)) / count * i,
-                    s,
-                ),
-            )
+            let y0 = foot.y.saturating_add(6);
+            let sh = (foot.height.saturating_sub(8) / count).max(1);
+            PixelRect {
+                x: foot.x.saturating_add(4),
+                y: y0.saturating_add(sh * (idx as u32)).saturating_add(2),
+                width: foot.width.saturating_sub(8),
+                height: sh.saturating_sub(4),
+            }
         };
-        draw_icon(
-            painter,
-            icon,
-            cx,
-            cy,
-            scale_f64(17.0, s),
-            stroke_w,
-            palette.text_muted,
-        );
+        let slot_pr = scale_rect(slot_rect, s);
+        if interaction.is_control_pressed(ctrl) {
+            painter.fill_rounded_rect(slot_pr, ctrl_r, palette.press_bg);
+        } else if interaction.is_control_hovered(ctrl) {
+            painter.fill_rounded_rect(slot_pr, ctrl_r, palette.hover_bg);
+        }
+        if interaction.is_control_focused(ctrl) {
+            painter.stroke_rounded_rect(slot_pr, ctrl_r, scale_f64(2.0, s), accent);
+        }
+        let cx = f64::from(slot_pr.x) + f64::from(slot_pr.width) * 0.5;
+        let cy = f64::from(slot_pr.y) + f64::from(slot_pr.height) * 0.5;
+        let color = if interaction.is_control_hovered(ctrl) || interaction.is_control_pressed(ctrl)
+        {
+            palette.text
+        } else {
+            palette.text_muted
+        };
+        draw_icon(painter, icon, cx, cy, scale_f64(17.0, s), stroke_w, color);
     }
 }
 
@@ -256,10 +378,13 @@ fn paint_sidebar_profile_vector(
         scale_rect(rect, s),
         scale_f64(f64::from(RADIUS_CONTROL_PX), s),
     );
-    if state.profile_switcher.open || interaction.is_hovered(&target) {
-        painter.fill_rounded_rect(pr, ctrl_r, palette.hover_bg);
-    } else if interaction.is_pressed(&target) {
+    if interaction.is_pressed(&target) {
         painter.fill_rounded_rect(pr, ctrl_r, palette.press_bg);
+    } else if state.profile_switcher.open || interaction.is_hovered(&target) {
+        painter.fill_rounded_rect(pr, ctrl_r, palette.hover_bg);
+    }
+    if interaction.is_focused(&target) {
+        painter.stroke_rounded_rect(pr, ctrl_r, scale_f64(2.0, s), accent);
     }
     let avatar_d = 27u32.min(rect.height.saturating_sub(6)).max(16);
     let cy = f64::from(pr.y) + f64::from(pr.height) * 0.5;

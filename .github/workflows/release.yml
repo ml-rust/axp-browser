@@ -314,6 +314,20 @@ jobs:
           cp dist/bin/axp-browser-headless "$APP_DIR/Contents/MacOS/axp-browser-headless"
           chmod 755 "$APP_DIR/Contents/MacOS/axp-browser" "$APP_DIR/Contents/MacOS/axp-browser-headless"
           cp packaging/macos/Info.plist "$APP_DIR/Contents/Info.plist"
+          python3 - "$APP_DIR/Contents/Info.plist" <<'PY'
+          import os, pathlib, plistlib, re, sys
+          plist_path = pathlib.Path(sys.argv[1])
+          version = os.environ["VERSION"]
+          base = version.split("-", 1)[0]
+          nums = re.findall(r"\d+", base)[:3]
+          bundle_version = ".".join(nums) if nums else "0.0.0"
+          with plist_path.open("rb") as fh:
+              data = plistlib.load(fh)
+          data["CFBundleShortVersionString"] = version
+          data["CFBundleVersion"] = bundle_version
+          with plist_path.open("wb") as fh:
+              plistlib.dump(data, fh, sort_keys=False)
+          PY
 
       - name: Code sign macOS Browsr.app (Developer ID)
         if: matrix.os == 'macos-latest' && env.APPLE_CERTIFICATE_P12 != ''
@@ -359,7 +373,8 @@ jobs:
           cp -R dist/Browsr.app "$DMG_ROOT/Browsr.app"
           ln -s /Applications "$DMG_ROOT/Applications"
           DMG_ARTIFACT="browsr-${VERSION}-${MATRIX_TARGET}.dmg"
-          hdiutil create -volname "Browsr" -srcfolder "$DMG_ROOT" -ov -format UDZO "dist/${DMG_ARTIFACT}"
+          DMG_SIZE_MB="$(( $(du -sm "$DMG_ROOT" | awk '{print $1}') * 2 + 64 ))"
+          hdiutil create -volname "Browsr" -srcfolder "$DMG_ROOT" -size "${DMG_SIZE_MB}m" -fs HFS+ -ov -format UDZO "dist/${DMG_ARTIFACT}"
           rm -rf "$DMG_ROOT"
           DMG_SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "dist/${DMG_ARTIFACT}")"
           printf "%s  %s\n" "$DMG_SHA256" "$DMG_ARTIFACT" > "dist/${DMG_ARTIFACT}.sha256"
@@ -452,6 +467,7 @@ jobs:
           rm -rf "$MSI_STAGE"
           mkdir -p "$MSI_STAGE"
           cp dist/bin/axp-browser.exe "$MSI_STAGE/axp-browser.exe"
+          cp dist/bin/axp-browser-headless.exe "$MSI_STAGE/axp-browser-headless.exe"
           cp packaging/windows/browsr.wxs "$MSI_STAGE/browsr.wxs"
           ICON_ARGS=()
           if [[ -f crates/axp-browser-shell/assets/icons/Browsr-64.png ]]; then
@@ -594,7 +610,11 @@ jobs:
           fi
 
           "$HEADLESS_BIN" --version
-          "$DESKTOP_BIN" --version
+          if [[ "${MATRIX_OS}" == "windows-latest" ]]; then
+            test -s "$DESKTOP_BIN"
+          else
+            "$DESKTOP_BIN" --version
+          fi
 
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4

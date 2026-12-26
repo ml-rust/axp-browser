@@ -1,6 +1,7 @@
-//! Mapping of internal-page hit targets to privileged [`ShellControlCommand`] values.
+//! Mapping of internal-page hit targets to privileged [`ShellControlCommand`] values
+//! and local fallback mutators for `browsr://` pages.
 
-use axp_browser_proto::{ShellControlCommand, ShieldMode};
+use axp_browser_proto::{DownloadState, ShellControlCommand, ShieldMode};
 
 use crate::model::ShellState;
 
@@ -62,7 +63,67 @@ pub fn control_command_for_internal_target(
         InternalHitTarget::AgentResume => agent_ctrl("resume"),
         InternalHitTarget::AgentTakeover => agent_ctrl("takeover"),
         InternalHitTarget::AgentDisconnect => agent_ctrl("disconnect"),
+        InternalHitTarget::OpenDevTools => {
+            Some(ShellControlCommand::SetDevToolsOpen { open: true })
+        }
+        InternalHitTarget::UpdateSetting { key, value } => {
+            Some(ShellControlCommand::SettingsUpdate {
+                key: key.clone(),
+                value: value.clone(),
+            })
+        }
+        InternalHitTarget::RemoveExtension(idx) => {
+            let ext = state.extensions.get(*idx)?;
+            Some(ShellControlCommand::ExtensionSetEnabled {
+                id: ext.id.clone(),
+                enabled: false,
+            })
+        }
+        InternalHitTarget::OpenDialog(_) | InternalHitTarget::RemoveBookmark(_) => None,
+        InternalHitTarget::NavigateUrl { url, .. } => {
+            let tab_id = state.active_workspace().and_then(|w| w.active_tab_id)?;
+            Some(ShellControlCommand::Navigate {
+                tab_id,
+                url: url.clone(),
+            })
+        }
+        InternalHitTarget::GoBack => {
+            let tab_id = state.active_workspace().and_then(|w| w.active_tab_id)?;
+            Some(ShellControlCommand::Back { tab_id })
+        }
+        InternalHitTarget::OnboardingSkip | InternalHitTarget::StartBrowsing => {
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "onboarding_completed".to_owned(),
+                value: "true".to_owned(),
+            })
+        }
+        InternalHitTarget::OnboardingNext => onboarding_next_control_command(state),
         other => settings_control_command_for_target(state, other),
+    }
+}
+
+fn onboarding_next_control_command(state: &ShellState) -> Option<ShellControlCommand> {
+    let cur_idx = state
+        .active_tab()
+        .and_then(|t| super::actions::normalize_internal_route(&t.url))
+        .and_then(super::onboarding::onboarding_step)
+        .map_or(state.onboarding.step_index, |spec| spec.index);
+    let last_idx = super::onboarding::ONBOARDING_ROUTES.len().saturating_sub(1);
+    if cur_idx >= last_idx {
+        Some(ShellControlCommand::SettingsUpdate {
+            key: "onboarding_completed".to_owned(),
+            value: "true".to_owned(),
+        })
+    } else {
+        let next_route = super::onboarding::ONBOARDING_ROUTES
+            .get(cur_idx.saturating_add(1))
+            .copied()
+            .unwrap_or("home");
+        let tab_id = state.active_workspace().and_then(|w| w.active_tab_id)?;
+        Some(ShellControlCommand::Navigate {
+            tab_id,
+            url: format!("browsr://{next_route}"),
+        })
     }
 }
 
@@ -144,4 +205,138 @@ fn settings_control_command_for_target(
         _ => return None,
     };
     Some(ShellControlCommand::SettingsUpdate { key, value })
+}
+
+pub(super) fn apply_agent_action(state: &mut ShellState, target: InternalHitTarget) {
+    match target {
+        InternalHitTarget::AgentPause => state.agent_sessions.pause(),
+        InternalHitTarget::AgentResume => state.agent_sessions.resume_approved(),
+        InternalHitTarget::AgentTakeover => {
+            let _new_generation = state.agent_sessions.take_over();
+        }
+        InternalHitTarget::AgentDisconnect => state.agent_sessions.disconnect(),
+        _ => {}
+    }
+}
+
+pub(super) fn apply_list_cleanup_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
+    match target {
+        InternalHitTarget::ClearFinishedDownloads => {
+            state.downloads.retain(|d| {
+                !matches!(
+                    d.state,
+                    DownloadState::Completed
+                        | DownloadState::Failed { .. }
+                        | DownloadState::Canceled
+                )
+            });
+            true
+        }
+        InternalHitTarget::RevokeSitePermission(idx) => {
+            if idx < state.stored_permissions.len() {
+                state.stored_permissions.remove(idx);
+                true
+            } else {
+                false
+            }
+        }
+        InternalHitTarget::ClearSitePermissions if !state.stored_permissions.is_empty() => {
+            state.stored_permissions.clear();
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn apply_settings_action(state: &mut ShellState, target: InternalHitTarget) {
+    match target {
+        InternalHitTarget::SelectSearchEngine(engine) => state.settings.search_engine = engine,
+        InternalHitTarget::ToggleSearchSuggestions => {
+            state.settings.search_suggestions = !state.settings.search_suggestions;
+        }
+        InternalHitTarget::SelectLayout(layout) => state.settings.layout = layout,
+        InternalHitTarget::SelectAccent(rgb) => state.settings.accent_rgb = rgb,
+        InternalHitTarget::ToggleShield => {
+            state.settings.content_blocking.shield_mode =
+                if state.settings.content_blocking.shield_mode == ShieldMode::Off {
+                    ShieldMode::Standard
+                } else {
+                    ShieldMode::Off
+                };
+        }
+        InternalHitTarget::ToggleCheckForUpdates => {
+            state.settings.check_for_updates = !state.settings.check_for_updates;
+        }
+        InternalHitTarget::SelectTheme(theme) => state.settings.theme = theme,
+        InternalHitTarget::ZoomOut => {
+            let cur = state.settings.clamped_zoom();
+            state.settings.default_zoom_percent = cur.saturating_sub(ZOOM_STEP).max(ZOOM_MIN);
+        }
+        InternalHitTarget::ZoomIn => {
+            let cur = state.settings.clamped_zoom();
+            state.settings.default_zoom_percent = cur.saturating_add(ZOOM_STEP).min(ZOOM_MAX);
+        }
+        InternalHitTarget::ToggleFilterList(list) => {
+            let lists = &mut state.settings.content_blocking.enabled_lists;
+            if let Some(pos) = lists.iter().position(|item| *item == list) {
+                lists.remove(pos);
+            } else {
+                lists.push(list);
+            }
+        }
+        InternalHitTarget::ToggleAskDownloadLocation => {
+            state.settings.ask_download_location = !state.settings.ask_download_location;
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn apply_diagnostics_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
+    match target {
+        InternalHitTarget::DeleteCrashReport(idx) => {
+            if idx < state.crash_reports.len() {
+                state.crash_reports.remove(idx);
+                true
+            } else {
+                false
+            }
+        }
+        InternalHitTarget::ClearCrashReports => {
+            if !state.crash_reports.is_empty() {
+                state.crash_reports.clear();
+                true
+            } else {
+                false
+            }
+        }
+        InternalHitTarget::SelectReportCategory(cat) => {
+            state.report_site_category = cat;
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn apply_sync_action(state: &mut ShellState, target: InternalHitTarget) {
+    match target {
+        InternalHitTarget::ToggleSyncEnabled => {
+            state.sync_ui.enabled = !state.sync_ui.enabled;
+            state.sync_ui.status_text = if state.sync_ui.enabled {
+                "Ready to sync".to_owned()
+            } else {
+                "Disabled (local only)".to_owned()
+            };
+        }
+        InternalHitTarget::SelectSyncBackend(backend) => {
+            state.sync_ui.backend = backend;
+        }
+        InternalHitTarget::SyncNow => {
+            if state.sync_ui.enabled {
+                state.sync_ui.status_text = "Sync requested".to_owned();
+            } else {
+                state.sync_ui.status_text = "Enable opt-in sync first".to_owned();
+            }
+        }
+        _ => {}
+    }
 }

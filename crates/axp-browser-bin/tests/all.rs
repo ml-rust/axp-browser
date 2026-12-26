@@ -142,7 +142,7 @@ fn viewer_cli_parses_and_rejects_empty_token_or_zero_frames() -> TestResult {
     ])?;
     assert_eq!(
         parsed.command,
-        Command::Viewer {
+        Some(Command::Viewer {
             sideband: PathBuf::from("/tmp/axp-viewer.sock"),
             token: "viewer-token".to_owned(),
             dump_ppm: Some(PathBuf::from("/tmp/axp-viewer.ppm")),
@@ -151,7 +151,7 @@ fn viewer_cli_parses_and_rejects_empty_token_or_zero_frames() -> TestResult {
             send_key: Vec::new(),
             send_text: Vec::new(),
             click: Vec::new(),
-        }
+        })
     );
 
     assert_eq!(
@@ -4978,6 +4978,131 @@ async fn screenshot_writes_valid_png_and_ppm() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
+#[tokio::test(flavor = "multi_thread")]
+async fn screenshot_window_and_chrome_render_real_shell_chrome() -> TestResult {
+    use std::collections::HashSet;
+
+    use axp_browser_bin::{ScreenshotFormat, ScreenshotTarget, screenshot_async_with_options};
+
+    const WIREFRAME_ORANGE_BANNER: [u8; 4] = [0xF5, 0x9E, 0x0B, 0xFF];
+    const REDACTED_BLACK_PIXEL: [u8; 4] = [0x18, 0x18, 0x18, 0xFF];
+
+    let html = r#"<!doctype html><html><head><title>Real Chrome Test</title>
+        <style>html,body{margin:0;padding:0;background:#107040;color:#ffffff;}
+        #sq{width:200px;height:200px;margin:40px;background:#e03030;}</style>
+        </head><body><div id="sq"></div></body></html>"#;
+    let (url, shutdown_tx, server_task) = spawn_unit9a_http_server(html).await?;
+    let dir = std::env::temp_dir().join(format!("axp-shot-window-chrome-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let window_path = dir.join("window.png");
+    let win_sum = screenshot_async_with_options(
+        &url,
+        ScreenshotTarget::Window,
+        1280,
+        800,
+        &window_path,
+        ScreenshotFormat::Png,
+        true,
+        false,
+        None,
+        false,
+    )
+    .await?;
+    assert_eq!((win_sum.width, win_sum.height), (1280, 800));
+
+    let chrome_path = dir.join("chrome.png");
+    let chrome_sum = screenshot_async_with_options(
+        &url,
+        ScreenshotTarget::Chrome,
+        1280,
+        800,
+        &chrome_path,
+        ScreenshotFormat::Png,
+        true,
+        false,
+        None,
+        false,
+    )
+    .await?;
+    assert_eq!((chrome_sum.width, chrome_sum.height), (1280, 800));
+
+    let win_img = image::open(&window_path)?.to_rgba8();
+    let chrome_img = image::open(&chrome_path)?.to_rgba8();
+    assert_eq!(win_img.dimensions(), (1280, 800));
+    assert_eq!(chrome_img.dimensions(), (1280, 800));
+
+    let orange_banner_pixels = win_img
+        .pixels()
+        .filter(|px| px.0 == WIREFRAME_ORANGE_BANNER)
+        .count();
+    assert_eq!(
+        orange_banner_pixels, 0,
+        "legacy wireframe orange banner found"
+    );
+
+    let mut top_colors = HashSet::new();
+    let mut redacted_omnibox_pixels = 0usize;
+    for y in 0..56 {
+        for x in 260..1020 {
+            let px = win_img.get_pixel(x, y).0;
+            top_colors.insert(px);
+            if px == REDACTED_BLACK_PIXEL {
+                redacted_omnibox_pixels += 1;
+            }
+        }
+    }
+    assert!(redacted_omnibox_pixels < 64, "omnibox appeared redacted");
+    assert!(top_colors.len() >= 12, "expected anti-aliased shell chrome");
+
+    let count_green = |img: &image::RgbaImage| -> usize {
+        (120..700)
+            .flat_map(|y| (320..1200).map(move |x| img.get_pixel(x, y).0))
+            .filter(|p| p[1] > 90 && p[0] < 40 && p[2] < 90)
+            .count()
+    };
+    assert!(
+        count_green(&win_img) > 50_000,
+        "missing webpage pixels in window shot"
+    );
+    assert_eq!(
+        count_green(&chrome_img),
+        0,
+        "unexpected webpage pixels in chrome shot"
+    );
+    assert_red_square_preserves_aspect_ratio(&win_img);
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+fn assert_red_square_preserves_aspect_ratio(img: &image::RgbaImage) {
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+    for y in 60..760 {
+        for x in 240..1240 {
+            let p = img.get_pixel(x, y).0;
+            if p[0] > 180 && p[1] < 80 && p[2] < 80 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(max_x > min_x && max_y > min_y, "missing red 200x200 square");
+    let w = max_x - min_x + 1;
+    let h = max_y - min_y + 1;
+    assert!(
+        w.abs_diff(h) <= 3,
+        "web pane aspect ratio distorted: red 200x200 square rendered as {w}x{h}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn attach_cli_validates_session_and_attaches_to_live_sideband() -> TestResult {
@@ -5208,7 +5333,7 @@ fn sync_cli_parses_and_roundtrips_local_dir() -> TestResult {
         local_sync_dir.to_str().ok_or("non-utf8 local_sync_dir")?,
     ])?;
     match parsed.command {
-        Command::Sync(args) => {
+        Some(Command::Sync(args)) => {
             assert_eq!(args.action, SyncAction::Push);
             assert_eq!(args.profile, "work");
             assert_eq!(args.device, "laptop-1");

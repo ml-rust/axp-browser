@@ -280,7 +280,8 @@ pub use ext::{
     ExtensionCapability, ExtensionEntry, ExtensionId, ExtensionKind, ext_capability_name,
 };
 pub use host_event::{
-    DownloadProgressEvent, DownloadState, HostEvent, MAX_HOST_EVENT_BYTES, state_snapshot_bounded,
+    CursorKind, DownloadProgressEvent, DownloadState, HostEvent, MAX_HOST_EVENT_BYTES,
+    state_snapshot_bounded,
 };
 pub use lifecycle::{DiscardBlocker, DiscardBlockers, TabLifecycleState};
 pub use opaque_ref::{OPAQUE_REF_BYTES, OpaqueRef, OpaqueRefPayload, SessionKey};
@@ -289,8 +290,8 @@ pub use privacy::{ShieldMode, ThirdPartyCookiePolicy, TlsCertSummary};
 pub use settings::{
     ACCENT_SWATCHES, AutoplayPolicy, BOOKMARKS_URL, BrowserSettings, CRASHES_URL,
     ContentBlockingSettings, DOWNLOADS_URL, EXTENSIONS_URL, FilterListKind, HISTORY_URL,
-    LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL, SearchEngine, SettingsCategory,
-    ThemePreference, WELCOME_URL, load_settings, save_settings,
+    LastTabCloseBehavior, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL,
+    SearchEngine, SettingsCategory, ThemePreference, WELCOME_URL, load_settings, save_settings,
 };
 pub use shell_control::{
     ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth, ShellControlCommand,

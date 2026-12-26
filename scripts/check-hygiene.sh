@@ -17,11 +17,16 @@ errors: list[str] = []
 
 MAX_NON_TEST_LINES = 800
 MAX_MAIN_LINES = 30
-UNSAFE_ALLOWED_CRATES = {"axp-browser-ipc", "axp-browser-sandbox"}
+UNSAFE_ALLOWED_CRATES = {
+    "axp-browser-ipc",
+    "axp-browser-sandbox",
+    "axp-browser-macos-events",
+}
 
 ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
     "axp-browser-proto": set(),
     "axp-browser-sandbox": set(),
+    "axp-browser-macos-events": set(),
     "axp-browser-store": set(),
     "axp-browser-ui": {"axp-browser-proto"},
     "axp-browser-compositor": {
@@ -71,6 +76,7 @@ ALLOWED_WORKSPACE_DEPS: dict[str, set[str]] = {
         "axp-browser-ipc",
         "axp-browser-engine-core",
         "axp-browser-sandbox",
+        "axp-browser-macos-events",
         "axp-browser-net",
         "axp-browser-projection",
         "axp-browser-present",

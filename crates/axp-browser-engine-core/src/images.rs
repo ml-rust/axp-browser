@@ -223,6 +223,21 @@ impl DecodedImageCache {
         self.entries.get(key).map(|entry| Arc::clone(&entry.image))
     }
 
+    /// Look up `src` resolved against `base_url` without updating LRU recency,
+    /// falling back to raw `src`.
+    #[must_use]
+    pub fn peek_resolved(&self, base_url: Option<&str>, src: &str) -> Option<Arc<DecodedImage>> {
+        let trimmed = src.trim();
+        if let Some(base) = base_url
+            && let Ok(parsed_base) = url::Url::parse(base)
+            && let Ok(resolved) = parsed_base.join(trimmed)
+            && let Some(img) = self.peek(resolved.as_str())
+        {
+            return Some(img);
+        }
+        self.peek(trimmed).or_else(|| self.peek(src))
+    }
+
     /// Look up `key` and mark it as most recently used.
     pub fn get(&mut self, key: &str) -> Option<Arc<DecodedImage>> {
         let seq = self.next_seq();

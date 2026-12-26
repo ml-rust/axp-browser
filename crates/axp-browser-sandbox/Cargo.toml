@@ -20,5 +20,13 @@ landlock = { workspace = true }
 libc = { workspace = true }
 seccompiler = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [lints]
 workspace = true

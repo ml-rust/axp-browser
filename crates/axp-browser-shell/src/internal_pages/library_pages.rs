@@ -7,10 +7,13 @@ use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::VectorPainter;
 
+use super::actions::InternalHitTarget;
 pub use super::library_data::{
     LIBRARY_ROUTES, LibraryRow, VirtualSlice, build_library_rows, compute_virtual_slice,
 };
-use super::library_data::{filter_placeholder, library_route_icon, route_title};
+use super::library_data::{
+    filter_placeholder, library_route_icon, library_row_hit_target, route_title,
+};
 use super::manager_ui::{
     BP_COMPACT, BP_MEDIUM, CARD_RADIUS, FILTER_MARGIN_Y, HEADER_TOP_Y, LIBRARY_MAX_W,
     NAV_COMPACT_H, NAV_ICON_SIZE, NAV_ICON_STROKE, NAV_MEDIUM_W, NAV_WIDE_W, PILL_RADIUS, ROW_H,
@@ -230,6 +233,63 @@ fn compute_manager_layout(rect: PixelRect) -> ManagerLayout {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_nav_horizontal(
+    mut painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
+    layout: ManagerLayout,
+    active_id: &str,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+) {
+    let mut x = layout.nav_rect.x.saturating_add(8);
+    let right = layout.nav_rect.x.saturating_add(layout.nav_rect.width);
+    let y = vertical_center_text_y(
+        layout.nav_rect.y,
+        layout.nav_rect.height,
+        12.5,
+        UiFont::Regular,
+    );
+    for (id, label) in LIBRARY_ROUTES {
+        if x >= right {
+            break;
+        }
+        let tw = measure_text_styled(12.5, UiFont::Regular, label);
+        let item_w = tw.saturating_add(20).min(right.saturating_sub(x));
+        let active = *id == active_id;
+        let pill = PixelRect {
+            x,
+            y: layout.nav_rect.y.saturating_add(6),
+            width: item_w,
+            height: layout.nav_rect.height.saturating_sub(12),
+        };
+        if active && let Some(p) = painter.as_deref_mut() {
+            p.fill_rounded_rect(pill, SMALL_RADIUS, palette.tint);
+        }
+        let color = if active { accent } else { palette.text };
+        emit_text(
+            scene,
+            styled,
+            x.saturating_add(10),
+            y,
+            item_w.saturating_sub(14),
+            12.5,
+            UiFont::Regular,
+            color,
+            *label,
+        );
+        scene.hit(
+            pill,
+            InternalHitTarget::NavigateUrl {
+                url: format!("browsr://{id}"),
+                title: (*label).to_owned(),
+            },
+        );
+        x = x.saturating_add(item_w.saturating_add(4));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_nav_labels(
     mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
@@ -240,44 +300,7 @@ fn draw_nav_labels(
     accent: [u8; 4],
 ) {
     if layout.nav_horizontal {
-        let mut x = layout.nav_rect.x.saturating_add(8);
-        let right = layout.nav_rect.x.saturating_add(layout.nav_rect.width);
-        let y = vertical_center_text_y(
-            layout.nav_rect.y,
-            layout.nav_rect.height,
-            12.5,
-            UiFont::Regular,
-        );
-        for (id, label) in LIBRARY_ROUTES {
-            if x >= right {
-                break;
-            }
-            let tw = measure_text_styled(12.5, UiFont::Regular, label);
-            let item_w = tw.saturating_add(20).min(right.saturating_sub(x));
-            let active = *id == active_id;
-            if active && let Some(p) = painter.as_deref_mut() {
-                let pill = PixelRect {
-                    x,
-                    y: layout.nav_rect.y.saturating_add(6),
-                    width: item_w,
-                    height: layout.nav_rect.height.saturating_sub(12),
-                };
-                p.fill_rounded_rect(pill, SMALL_RADIUS, palette.tint);
-            }
-            let color = if active { accent } else { palette.text };
-            emit_text(
-                scene,
-                styled,
-                x.saturating_add(10),
-                y,
-                item_w.saturating_sub(14),
-                12.5,
-                UiFont::Regular,
-                color,
-                *label,
-            );
-            x = x.saturating_add(item_w.saturating_add(4));
-        }
+        draw_nav_horizontal(painter, scene, styled, layout, active_id, palette, accent);
         return;
     }
 
@@ -333,6 +356,13 @@ fn draw_nav_labels(
             UiFont::Regular,
             color,
             *label,
+        );
+        scene.hit(
+            pill,
+            InternalHitTarget::NavigateUrl {
+                url: format!("browsr://{id}"),
+                title: (*label).to_owned(),
+            },
         );
         y = y.saturating_add(NAV_ITEM_H_PX);
     }
@@ -508,7 +538,7 @@ fn draw_shortcut_row(
 }
 
 fn draw_row_trailing_control(
-    painter: Option<&mut VectorPainter>,
+    mut painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     styled: &mut Vec<StyledLabel>,
     route_id: &str,
@@ -520,16 +550,24 @@ fn draw_row_trailing_control(
     let right_edge = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
     if route_id == "extensions" {
         let on = row.subtitle.contains("Enabled");
-        let sw_y = card
-            .y
-            .saturating_add(card.height.saturating_sub(SWITCH_H) / 2);
+        let rm_w = measure_text_styled(11.5, UiFont::Medium, "Remove").saturating_add(16);
+        let rm_rect = PixelRect {
+            x: right_edge.saturating_sub(rm_w),
+            y: card.y.saturating_add(card.height.saturating_sub(24) / 2),
+            width: rm_w,
+            height: 24,
+        };
         let sw = PixelRect {
-            x: right_edge.saturating_sub(SWITCH_W),
-            y: sw_y,
+            x: rm_rect.x.saturating_sub(SWITCH_W + 10),
+            y: card
+                .y
+                .saturating_add(card.height.saturating_sub(SWITCH_H) / 2),
             width: SWITCH_W,
             height: SWITCH_H,
         };
-        if let Some(p) = painter {
+        if let Some(p) = painter.as_deref_mut() {
+            p.fill_rounded_rect(rm_rect, PILL_RADIUS, palette.raised);
+            p.stroke_rounded_rect(rm_rect, PILL_RADIUS, 1.0, palette.divider);
             let track = if on { accent } else { palette.divider };
             p.fill_rounded_rect(sw, PILL_RADIUS, track);
             let knob_x = if on {
@@ -545,7 +583,48 @@ fn draw_row_trailing_control(
                 knob,
             );
         }
-        return SWITCH_W.saturating_add(ROW_PAD_X * 2 + 44);
+        emit_text_centered(
+            scene,
+            styled,
+            rm_rect,
+            11.5,
+            UiFont::Medium,
+            palette.text_muted,
+            "Remove",
+        );
+        if let Some(idx) = row.entry_id.map(|id| id as usize) {
+            scene.hit(sw, InternalHitTarget::ToggleExtensionEnabled(idx));
+            scene.hit(rm_rect, InternalHitTarget::RemoveExtension(idx));
+        }
+        return SWITCH_W
+            .saturating_add(rm_w)
+            .saturating_add(ROW_PAD_X * 2 + 54);
+    }
+    if route_id == "bookmarks" {
+        let rm_w = measure_text_styled(11.5, UiFont::Medium, "Delete").saturating_add(16);
+        let rm_rect = PixelRect {
+            x: right_edge.saturating_sub(rm_w),
+            y: card.y.saturating_add(card.height.saturating_sub(24) / 2),
+            width: rm_w,
+            height: 24,
+        };
+        if let Some(p) = painter {
+            p.fill_rounded_rect(rm_rect, PILL_RADIUS, palette.raised);
+            p.stroke_rounded_rect(rm_rect, PILL_RADIUS, 1.0, palette.divider);
+        }
+        emit_text_centered(
+            scene,
+            styled,
+            rm_rect,
+            11.5,
+            UiFont::Medium,
+            palette.text_muted,
+            "Delete",
+        );
+        if let Some(idx) = row.entry_id.map(|id| id as usize) {
+            scene.hit(rm_rect, InternalHitTarget::RemoveBookmark(idx));
+        }
+        return rm_w.saturating_add(ROW_PAD_X * 2 + 44);
     }
     if route_id == "downloads" {
         return draw_download_badge(painter, scene, styled, card, row, style);
@@ -565,8 +644,15 @@ fn draw_download_badge(
     let text_x = card.x.saturating_add(ROW_PAD_X + 30);
     let right_edge = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
     let active = row.target_route == "download-progress";
-    let badge_label = if active { "Active" } else { "Done" };
-    let (bg, fg) = if active {
+    let failed = row.target_route == "download-error";
+    let badge_label = if active {
+        "Cancel"
+    } else if failed {
+        "Retry"
+    } else {
+        "Open"
+    };
+    let (bg, fg) = if active || failed {
         (palette.raised, palette.text_muted)
     } else {
         (palette.tint, accent)
@@ -591,11 +677,14 @@ fn draw_download_badge(
                 height: 4,
             };
             p.fill_rounded_rect(bar, PILL_RADIUS, palette.divider);
+            let pct = u32::from(row.progress_pct.unwrap_or(0).min(100));
             let fill = PixelRect {
-                width: (bar.width * 52) / 100,
+                width: (bar.width.saturating_mul(pct)) / 100,
                 ..bar
             };
-            p.fill_rounded_rect(fill, PILL_RADIUS, accent);
+            if fill.width > 0 {
+                p.fill_rounded_rect(fill, PILL_RADIUS, accent);
+            }
         }
     }
     emit_text_centered(
@@ -607,6 +696,16 @@ fn draw_download_badge(
         fg,
         badge_label,
     );
+    if let Some(dl_id) = row.entry_id {
+        let hit_target = if active {
+            InternalHitTarget::CancelDownload(dl_id)
+        } else if failed {
+            InternalHitTarget::RetryDownload(dl_id)
+        } else {
+            InternalHitTarget::OpenDownloadFolder(dl_id)
+        };
+        scene.hit(badge, hit_target);
+    }
     bw.saturating_add(ROW_PAD_X * 2 + 44)
 }
 
@@ -651,6 +750,18 @@ fn draw_standard_row(
     } else {
         (card.y.saturating_add(12), card.y.saturating_add(32))
     };
+    let row_hit_w = card
+        .width
+        .saturating_sub(right_pad.saturating_sub(ROW_PAD_X + 30));
+    if let Some(target) = library_row_hit_target(route_id, row) {
+        scene.hit(
+            PixelRect {
+                width: row_hit_w.max(1),
+                ..card
+            },
+            target,
+        );
+    }
     emit_text(
         scene,
         styled,
@@ -679,7 +790,8 @@ fn draw_standard_row(
 mod tests {
     use super::*;
     use crate::bookmarks::BookmarkEntry;
-    use crate::internal_pages::widgets::dummy_palette;
+    use crate::internal_pages::widgets::theme_palette;
+    use crate::model::ThemeMode;
 
     fn rect(width: u32, height: u32) -> PixelRect {
         PixelRect {
@@ -758,7 +870,7 @@ mod tests {
         assert_eq!(mid.end, 56);
         assert_eq!(mid.total, 75);
 
-        let palette = dummy_palette();
+        let palette = theme_palette(ThemeMode::Light);
         let scene = build_library_page_scene(
             "bookmarks",
             &state,
@@ -817,7 +929,7 @@ mod tests {
     #[test]
     fn all_15_library_routes_build_non_empty_scenes() {
         let state = ShellState::new("default", None);
-        let palette = dummy_palette();
+        let palette = theme_palette(ThemeMode::Light);
         assert_eq!(LIBRARY_ROUTES.len(), 15);
         for (route_id, expected_title) in LIBRARY_ROUTES {
             let scene = build_library_page_scene(
@@ -839,5 +951,98 @@ mod tests {
                 "route `{route_id}` missing title `{expected_title}`"
             );
         }
+    }
+
+    #[test]
+    fn library_pages_register_interactive_hits_for_nav_bookmarks_downloads_and_extensions() {
+        let mut state = ShellState::new("default", None);
+        state.bookmarks.push(BookmarkEntry {
+            title: "Docs".to_owned(),
+            url: "https://example.org/docs".to_owned(),
+            folder: None,
+        });
+        state.downloads.push(crate::daily_data::DownloadEntry {
+            id: 42,
+            filename: "archive.tar.gz".to_owned(),
+            dest_path: "/tmp/archive.tar.gz".to_owned(),
+            url: "https://example.org/archive.tar.gz".to_owned(),
+            status: "In Progress".to_owned(),
+            bytes_received: 250,
+            total_bytes: Some(1000),
+            speed_bps: 100,
+            state: axp_browser_proto::DownloadState::InProgress,
+        });
+        state.extensions.push(axp_browser_proto::ExtensionEntry {
+            id: "ext-1".to_owned(),
+            name: "Reader".to_owned(),
+            version: "1.0.0".to_owned(),
+            enabled: true,
+            permissions: Vec::new(),
+        });
+        let palette = theme_palette(ThemeMode::Light);
+        let accent = [0x4e, 0xf7, 0xcf, 0xff];
+
+        let bm_scene = build_library_page_scene(
+            "bookmarks",
+            &state,
+            "",
+            0,
+            rect(1280, 720),
+            &palette,
+            None,
+            accent,
+        );
+        assert!(bm_scene.hits.iter().any(|h| matches!(
+            &h.target,
+            InternalHitTarget::NavigateUrl { url, .. } if url == "https://example.org/docs"
+        )));
+        assert!(
+            bm_scene
+                .hits
+                .iter()
+                .any(|h| h.target == InternalHitTarget::RemoveBookmark(0))
+        );
+
+        let dl_rows = build_library_rows("downloads", &state, "");
+        assert_eq!(dl_rows[0].progress_pct, Some(25));
+        let dl_scene = build_library_page_scene(
+            "downloads",
+            &state,
+            "",
+            0,
+            rect(1280, 720),
+            &palette,
+            None,
+            accent,
+        );
+        assert!(
+            dl_scene
+                .hits
+                .iter()
+                .any(|h| h.target == InternalHitTarget::CancelDownload(42))
+        );
+
+        let ext_scene = build_library_page_scene(
+            "extensions",
+            &state,
+            "",
+            0,
+            rect(1280, 720),
+            &palette,
+            None,
+            accent,
+        );
+        assert!(
+            ext_scene
+                .hits
+                .iter()
+                .any(|h| h.target == InternalHitTarget::ToggleExtensionEnabled(0))
+        );
+        assert!(
+            ext_scene
+                .hits
+                .iter()
+                .any(|h| h.target == InternalHitTarget::RemoveExtension(0))
+        );
     }
 }

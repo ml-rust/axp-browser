@@ -1,14 +1,16 @@
 //! Hit-testing, state mutation, keyboard editing, and persistence for `browsr://` pages.
 
 use std::path::PathBuf;
+use std::sync::mpsc::SyncSender;
+use std::time::Instant;
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, BrokenSiteCategory, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, DownloadState,
-    EXTENSIONS_URL, FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL,
-    SETTINGS_URL, SearchEngine, SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL,
-    save_settings,
+    BOOKMARKS_URL, BrokenSiteCategory, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL,
+    FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL,
+    SearchEngine, SettingsCategory, ThemePreference, WELCOME_URL,
 };
 
+use crate::interaction::{InternalHitKind, InternalPageHit};
 use crate::model::{ShellState, SidebarMode, ThemeMode};
 use crate::shell::layout::PixelRect;
 use crate::tokens::derive_tint_rgb;
@@ -20,11 +22,14 @@ use super::agent_pages::build_agent_page_styled;
 use super::home_page::build_home_page_styled;
 use super::library_pages::{LIBRARY_ROUTES, build_library_page_styled};
 use super::managers::build_manager_scene;
-use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled};
+use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled, onboarding_step};
+use super::pending::{
+    InternalActionOutcome, PendingCommand, SettingsWriteRequest, enqueue_settings_write,
+};
 use super::settings_pages::build_settings_route_styled;
 use super::settings_specs::SETTINGS_ROUTES;
 use super::sync_settings::{SYNC_SETTINGS_URL, SyncBackendOption};
-use super::widgets::{PageScene, dummy_palette};
+use super::widgets::{PageScene, theme_palette};
 
 impl ShellState {
     /// Create a new [`ShellState`] initialized from persisted [`BrowserSettings`].
@@ -93,8 +98,12 @@ pub enum InternalHitTarget {
     ToggleShield,
     /// Toggle automatic update checks.
     ToggleCheckForUpdates,
-    /// Complete onboarding and navigate to `about:blank`.
+    /// Complete onboarding and navigate to `browsr://home`.
     StartBrowsing,
+    /// Skip remaining onboarding steps and navigate to `browsr://home`.
+    OnboardingSkip,
+    /// Advance to the next onboarding step, or complete onboarding on the final step.
+    OnboardingNext,
     /// Switch the active category on `browsr://settings`.
     SelectSettingsCategory(SettingsCategory),
     /// Select a theme preference.
@@ -164,9 +173,28 @@ pub enum InternalHitTarget {
     AgentTakeover,
     /// Revoke all grants and disconnect the active agent session.
     AgentDisconnect,
+    /// Open a modal dialog by its identifier.
+    OpenDialog(String),
+    /// Update a setting key/value pair via authoritative host `SettingsUpdate`.
+    UpdateSetting {
+        /// Canonical setting key name.
+        key: String,
+        /// Canonical string-encoded setting value.
+        value: String,
+    },
+    /// Remove a saved bookmark by 0-based index.
+    RemoveBookmark(usize),
+    /// Remove an installed extension by 0-based index.
+    RemoveExtension(usize),
+    /// Open the browser developer tools dock.
+    OpenDevTools,
 }
 
 pub use super::actions_control::control_command_for_internal_target;
+use super::actions_control::{
+    apply_agent_action, apply_diagnostics_action, apply_list_cleanup_action, apply_settings_action,
+    apply_sync_action,
+};
 
 /// Normalize a `browsr://` or `axp://` URL into a canonical route identifier.
 ///
@@ -233,62 +261,58 @@ pub fn is_internal_url(url: &str) -> bool {
         || ONBOARDING_ROUTES.contains(&route_id)
 }
 
-/// Hit-test a window coordinate `(x, y)` inside an active `browsr://` or `axp://` screen.
+/// Build cached [`InternalPageHit`] entries for the active internal page using active theme tokens.
 #[must_use]
-pub fn hit_test_internal_page(
+pub fn build_internal_page_hits(
     state: &ShellState,
     content_rect: PixelRect,
-    x: f32,
-    y: f32,
-) -> Option<InternalHitTarget> {
-    if !content_rect.contains(x, y) {
-        return None;
+) -> Vec<InternalPageHit> {
+    if !content_rect.is_non_empty() {
+        return Vec::new();
     }
-    let url = state.active_tab().map(|t| t.url.as_str())?;
-    let route_id = normalize_internal_route(url)?;
+    let Some(url) = state.active_tab().map(|t| t.url.as_str()) else {
+        return Vec::new();
+    };
+    let Some(route_id) = normalize_internal_route(url) else {
+        return Vec::new();
+    };
     if let Some(spec) = exception_spec(route_id) {
         let layout = compute_exception_layout(content_rect, spec.cta_label, "Go back", 1.0);
-        if layout.primary_btn.contains(x, y) {
-            return Some(InternalHitTarget::NavigateUrl {
-                url: url.to_owned(),
-                title: spec.title.to_owned(),
-            });
-        }
-        if layout.secondary_btn.contains(x, y) {
-            return Some(InternalHitTarget::GoBack);
-        }
-        return None;
+        return vec![
+            InternalPageHit {
+                id: format!("exception:primary:{route_id}"),
+                rect: layout.primary_btn,
+                kind: InternalHitKind::Button,
+                target: InternalHitTarget::NavigateUrl {
+                    url: url.to_owned(),
+                    title: spec.title.to_owned(),
+                },
+            },
+            InternalPageHit {
+                id: format!("exception:back:{route_id}"),
+                rect: layout.secondary_btn,
+                kind: InternalHitKind::Button,
+                target: InternalHitTarget::GoBack,
+            },
+        ];
     }
-    let palette = dummy_palette();
-    let accent = [
-        state.settings.accent_rgb[0],
-        state.settings.accent_rgb[1],
-        state.settings.accent_rgb[2],
-        255,
-    ];
+    let palette = theme_palette(state.theme_mode);
+    let rgb = state.settings.accent_rgb;
+    let accent = [rgb[0], rgb[1], rgb[2], 255];
+    let scroll = state.internal_page_scroll_y;
     let scene = if route_id == "home" {
         build_home_page_styled(state, content_rect, &palette, None, accent).0
     } else if ONBOARDING_ROUTES.contains(&route_id) {
         build_onboarding_scene_styled(route_id, &state.onboarding, content_rect, &palette, accent).0
     } else if route_id == "settings" {
-        let resolved = settings_route_for_category(state.active_settings_category);
-        build_settings_route_styled(
-            resolved,
-            state,
-            "",
-            state.internal_page_scroll_y,
-            content_rect,
-            &palette,
-            None,
-            accent,
-        )
-        .0
+        let res = settings_route_for_category(state.active_settings_category);
+        build_settings_route_styled(res, state, "", scroll, content_rect, &palette, None, accent).0
     } else if SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id) {
         build_settings_route_styled(
             route_id,
             state,
             "",
-            state.internal_page_scroll_y,
+            scroll,
             content_rect,
             &palette,
             None,
@@ -300,7 +324,7 @@ pub fn hit_test_internal_page(
             route_id,
             state,
             "",
-            state.internal_page_scroll_y,
+            scroll,
             content_rect,
             &palette,
             None,
@@ -314,12 +338,195 @@ pub fn hit_test_internal_page(
         build_manager_scene(url, None, &mut sc, state, content_rect, &palette, accent);
         sc
     };
-    scene
-        .hits
+    scene.to_internal_page_hits()
+}
+
+/// Hit-test a window coordinate `(x, y)` inside an active `browsr://` or `axp://` screen.
+#[must_use]
+pub fn hit_test_internal_page(
+    state: &ShellState,
+    content_rect: PixelRect,
+    x: f32,
+    y: f32,
+) -> Option<InternalHitTarget> {
+    if !content_rect.contains(x, y) {
+        return None;
+    }
+    build_internal_page_hits(state, content_rect)
         .into_iter()
         .rev()
         .find(|hb| hb.rect.contains(x, y))
         .map(|hb| hb.target)
+}
+
+/// Authoritatively dispatch an [`InternalHitTarget`] with zero pre-ack shadow mutations
+/// for host-owned state.
+///
+/// Host-owned targets emit a [`axp_browser_proto::ShellControlCommand`] and [`PendingCommand`]
+/// without mutating local `ShellState` before host acknowledgment (`ANAS-04.01`, `ANAS-05.04`).
+pub fn dispatch_internal_action(
+    state: &mut ShellState,
+    target: InternalHitTarget,
+    base_revision: u64,
+    command_id: u64,
+    settings_tx: Option<&SyncSender<SettingsWriteRequest>>,
+) -> InternalActionOutcome {
+    let blurred = blur_rule_editor_if_needed(state, &target);
+    if let Some(outcome) = dispatch_host_internal_action(state, &target, base_revision, command_id)
+    {
+        return outcome;
+    }
+    let mut persist = false;
+    match target {
+        InternalHitTarget::StartBrowsing
+        | InternalHitTarget::OnboardingSkip
+        | InternalHitTarget::OnboardingNext => {
+            persist = apply_onboarding_local(state, target);
+        }
+        InternalHitTarget::SelectSettingsCategory(cat) => {
+            state.active_settings_category = cat;
+            if cat != SettingsCategory::Sync
+                && state
+                    .active_tab()
+                    .is_some_and(|t| t.url == SYNC_SETTINGS_URL)
+            {
+                navigate_active_tab(state, SETTINGS_URL, "Settings");
+            }
+        }
+        InternalHitTarget::FocusCustomRuleInput => state.custom_rule_editor_focused = true,
+        InternalHitTarget::AddCustomRule => {
+            if !commit_custom_rule(state) {
+                return InternalActionOutcome {
+                    redraw: blurred,
+                    command: None,
+                    extra_commands: Vec::new(),
+                    pending: None,
+                };
+            }
+            persist = true;
+        }
+        InternalHitTarget::RemoveCustomRule(idx) => {
+            if idx < state.settings.content_blocking.custom_rules.len() {
+                state.settings.content_blocking.custom_rules.remove(idx);
+                persist = true;
+            } else {
+                return InternalActionOutcome {
+                    redraw: blurred,
+                    command: None,
+                    extra_commands: Vec::new(),
+                    pending: None,
+                };
+            }
+        }
+        InternalHitTarget::FocusOmnibox => state.omnibox.focused = true,
+        InternalHitTarget::NavigateUrl { url, title } => navigate_active_tab(state, &url, &title),
+        InternalHitTarget::SelectReportCategory(cat) => state.report_site_category = cat,
+        InternalHitTarget::OpenDialog(id) => {
+            if let Some(spec) = crate::dialogs::dialog_spec_for_state(&id, state) {
+                state.modal_dialog.open_from_spec(spec);
+            }
+        }
+        InternalHitTarget::RemoveBookmark(idx) => {
+            if idx < state.bookmarks.len() {
+                state.bookmarks.remove(idx);
+            }
+        }
+        InternalHitTarget::RemoveExtension(idx) => {
+            if idx < state.extensions.len() {
+                state.extensions.remove(idx);
+            }
+        }
+        InternalHitTarget::OpenDevTools => {
+            state.devtools.open = true;
+        }
+        InternalHitTarget::GoBack | InternalHitTarget::ChangeDownloadDir => {}
+        _ => {}
+    }
+    state.sync_from_settings();
+    if persist && let Some(dir) = state.data_dir.as_deref() {
+        let _ = enqueue_settings_write(dir, &state.settings, settings_tx);
+    }
+    InternalActionOutcome {
+        redraw: true,
+        command: None,
+        extra_commands: Vec::new(),
+        pending: None,
+    }
+}
+
+fn dispatch_host_internal_action(
+    state: &mut ShellState,
+    target: &InternalHitTarget,
+    base_revision: u64,
+    command_id: u64,
+) -> Option<InternalActionOutcome> {
+    let completing_onboarding = matches!(
+        target,
+        InternalHitTarget::OnboardingSkip | InternalHitTarget::StartBrowsing
+    ) || (matches!(target, InternalHitTarget::OnboardingNext)
+        && current_onboarding_index(state) >= ONBOARDING_ROUTES.len().saturating_sub(1));
+    let cmd = control_command_for_internal_target(state, target)?;
+    if matches!(target, InternalHitTarget::OnboardingNext) && !completing_onboarding {
+        state.onboarding.step_index = current_onboarding_index(state);
+        let _ = state.onboarding.advance();
+    }
+    let mut extra_commands = Vec::new();
+    if completing_onboarding
+        && let Some(tab_id) = state.active_workspace().and_then(|w| w.active_tab_id)
+    {
+        extra_commands.push(axp_browser_proto::ShellControlCommand::Navigate {
+            tab_id,
+            url: "browsr://home".to_owned(),
+        });
+    }
+    let expected_uri = match target {
+        InternalHitTarget::NavigateUrl { url, .. } => Some(url.clone()),
+        _ if completing_onboarding => Some("browsr://home".to_owned()),
+        _ => None,
+    };
+    Some(InternalActionOutcome {
+        redraw: true,
+        command: Some(cmd),
+        extra_commands,
+        pending: Some(PendingCommand {
+            command_id,
+            target: target.clone(),
+            expected_uri,
+            base_revision,
+            sent_at: Instant::now(),
+        }),
+    })
+}
+
+fn apply_onboarding_local(state: &mut ShellState, target: InternalHitTarget) -> bool {
+    match target {
+        InternalHitTarget::StartBrowsing | InternalHitTarget::OnboardingSkip => {
+            state.settings.onboarding_completed = true;
+            navigate_active_tab(state, "browsr://home", "Home");
+            true
+        }
+        InternalHitTarget::OnboardingNext => {
+            state.onboarding.step_index = current_onboarding_index(state);
+            let next = state.onboarding.advance();
+            if next == "home" {
+                state.settings.onboarding_completed = true;
+                navigate_active_tab(state, "browsr://home", "Home");
+                true
+            } else {
+                navigate_active_tab(state, &format!("browsr://{next}"), "Welcome");
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn current_onboarding_index(state: &ShellState) -> usize {
+    state
+        .active_tab()
+        .and_then(|t| normalize_internal_route(&t.url))
+        .and_then(onboarding_step)
+        .map_or(state.onboarding.step_index, |spec| spec.index)
 }
 
 fn blur_rule_editor_if_needed(state: &mut ShellState, target: &InternalHitTarget) -> bool {
@@ -335,13 +542,23 @@ fn blur_rule_editor_if_needed(state: &mut ShellState, target: &InternalHitTarget
 
 /// Apply an [`InternalHitTarget`] action, sync live chrome, and persist settings when `data_dir` is set.
 pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
-    let mut persist = true;
     let blurred = blur_rule_editor_if_needed(state, &target);
+    let Some(persist) = apply_internal_action_inner(state, target) else {
+        return blurred;
+    };
+    state.sync_from_settings();
+    if persist && let Some(dir) = state.data_dir.as_deref() {
+        persist_settings_logged(dir, &state.settings);
+    }
+    true
+}
+
+fn apply_internal_action_inner(state: &mut ShellState, target: InternalHitTarget) -> Option<bool> {
+    let mut persist = true;
     match target {
-        InternalHitTarget::StartBrowsing => {
-            state.settings.onboarding_completed = true;
-            navigate_active_tab(state, "about:blank", "New Tab");
-        }
+        InternalHitTarget::StartBrowsing
+        | InternalHitTarget::OnboardingSkip
+        | InternalHitTarget::OnboardingNext => persist = apply_onboarding_local(state, target),
         InternalHitTarget::SelectSettingsCategory(cat) => {
             state.active_settings_category = cat;
             if cat != SettingsCategory::Sync
@@ -359,14 +576,14 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
         }
         InternalHitTarget::AddCustomRule => {
             if !commit_custom_rule(state) {
-                return blurred;
+                return None;
             }
         }
         InternalHitTarget::RemoveCustomRule(idx) => {
             if idx < state.settings.content_blocking.custom_rules.len() {
                 state.settings.content_blocking.custom_rules.remove(idx);
             } else {
-                return blurred;
+                return None;
             }
         }
         InternalHitTarget::FocusOmnibox => {
@@ -377,9 +594,7 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
             navigate_active_tab(state, &url, &title);
             persist = false;
         }
-        InternalHitTarget::GoBack => {
-            persist = false;
-        }
+        InternalHitTarget::GoBack => persist = false,
         InternalHitTarget::AgentPause
         | InternalHitTarget::AgentResume
         | InternalHitTarget::AgentTakeover
@@ -387,31 +602,28 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
             apply_agent_action(state, target);
             persist = false;
         }
-        InternalHitTarget::ToggleExtensionEnabled(idx) => {
-            if let Some(ext) = state.extensions.get_mut(idx) {
-                ext.enabled = !ext.enabled;
-            } else {
-                return blurred;
-            }
+        InternalHitTarget::ToggleExtensionEnabled(_)
+        | InternalHitTarget::OpenDialog(_)
+        | InternalHitTarget::RemoveBookmark(_)
+        | InternalHitTarget::RemoveExtension(_)
+        | InternalHitTarget::OpenDevTools
+        | InternalHitTarget::UpdateSetting { .. } => {
+            return apply_library_local_action(state, target);
         }
         InternalHitTarget::ToggleSyncEnabled
         | InternalHitTarget::SelectSyncBackend(_)
-        | InternalHitTarget::SyncNow => {
-            apply_sync_action(state, target);
-        }
+        | InternalHitTarget::SyncNow => apply_sync_action(state, target),
         InternalHitTarget::ChangeDownloadDir
         | InternalHitTarget::PauseDownload(_)
         | InternalHitTarget::ResumeDownload(_)
         | InternalHitTarget::CancelDownload(_)
         | InternalHitTarget::RetryDownload(_)
-        | InternalHitTarget::OpenDownloadFolder(_) => {
-            persist = false;
-        }
+        | InternalHitTarget::OpenDownloadFolder(_) => persist = false,
         InternalHitTarget::ClearFinishedDownloads
         | InternalHitTarget::RevokeSitePermission(_)
         | InternalHitTarget::ClearSitePermissions => {
             if !apply_list_cleanup_action(state, target) {
-                return blurred;
+                return None;
             }
             persist = false;
         }
@@ -419,157 +631,49 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
         | InternalHitTarget::ClearCrashReports
         | InternalHitTarget::SelectReportCategory(_) => {
             if !apply_diagnostics_action(state, target) {
-                return blurred;
+                return None;
             }
             persist = false;
         }
         other => apply_settings_action(state, other),
     }
-    state.sync_from_settings();
-    if persist && let Some(dir) = state.data_dir.as_deref() {
-        persist_settings_logged(dir, &state.settings);
-    }
-    true
+    Some(persist)
 }
 
-fn apply_agent_action(state: &mut ShellState, target: InternalHitTarget) {
+fn apply_library_local_action(state: &mut ShellState, target: InternalHitTarget) -> Option<bool> {
     match target {
-        InternalHitTarget::AgentPause => state.agent_sessions.pause(),
-        InternalHitTarget::AgentResume => state.agent_sessions.resume_approved(),
-        InternalHitTarget::AgentTakeover => {
-            let _new_generation = state.agent_sessions.take_over();
+        InternalHitTarget::ToggleExtensionEnabled(idx) => {
+            state.extensions.get_mut(idx)?.enabled = !state.extensions[idx].enabled;
+            Some(true)
         }
-        InternalHitTarget::AgentDisconnect => state.agent_sessions.disconnect(),
-        _ => {}
-    }
-}
-
-fn apply_list_cleanup_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
-    match target {
-        InternalHitTarget::ClearFinishedDownloads => {
-            state.downloads.retain(|d| {
-                !matches!(
-                    d.state,
-                    DownloadState::Completed
-                        | DownloadState::Failed { .. }
-                        | DownloadState::Canceled
-                )
-            });
-            true
-        }
-        InternalHitTarget::RevokeSitePermission(idx) => {
-            if idx < state.stored_permissions.len() {
-                state.stored_permissions.remove(idx);
-                true
-            } else {
-                false
+        InternalHitTarget::OpenDialog(id) => {
+            if let Some(spec) = crate::dialogs::dialog_spec_for_state(&id, state) {
+                state.modal_dialog.open_from_spec(spec);
             }
+            Some(false)
         }
-        InternalHitTarget::ClearSitePermissions if !state.stored_permissions.is_empty() => {
-            state.stored_permissions.clear();
-            true
+        InternalHitTarget::RemoveBookmark(idx) => (idx < state.bookmarks.len()).then(|| {
+            state.bookmarks.remove(idx);
+            false
+        }),
+        InternalHitTarget::RemoveExtension(idx) => (idx < state.extensions.len()).then(|| {
+            state.extensions.remove(idx);
+            false
+        }),
+        InternalHitTarget::OpenDevTools => {
+            state.devtools.open = true;
+            Some(false)
         }
-        _ => false,
-    }
-}
-
-fn apply_settings_action(state: &mut ShellState, target: InternalHitTarget) {
-    match target {
-        InternalHitTarget::SelectSearchEngine(engine) => state.settings.search_engine = engine,
-        InternalHitTarget::ToggleSearchSuggestions => {
-            state.settings.search_suggestions = !state.settings.search_suggestions;
+        InternalHitTarget::UpdateSetting { key, value } => {
+            let _ = super::settings_specs::apply_settings_change(state, &key, &value);
+            Some(true)
         }
-        InternalHitTarget::SelectLayout(layout) => state.settings.layout = layout,
-        InternalHitTarget::SelectAccent(rgb) => state.settings.accent_rgb = rgb,
-        InternalHitTarget::ToggleShield => {
-            state.settings.content_blocking.shield_mode =
-                if state.settings.content_blocking.shield_mode == ShieldMode::Off {
-                    ShieldMode::Standard
-                } else {
-                    ShieldMode::Off
-                };
-        }
-        InternalHitTarget::ToggleCheckForUpdates => {
-            state.settings.check_for_updates = !state.settings.check_for_updates;
-        }
-        InternalHitTarget::SelectTheme(theme) => state.settings.theme = theme,
-        InternalHitTarget::ZoomOut => {
-            let cur = state.settings.clamped_zoom();
-            state.settings.default_zoom_percent = cur.saturating_sub(ZOOM_STEP).max(ZOOM_MIN);
-        }
-        InternalHitTarget::ZoomIn => {
-            let cur = state.settings.clamped_zoom();
-            state.settings.default_zoom_percent = cur.saturating_add(ZOOM_STEP).min(ZOOM_MAX);
-        }
-        InternalHitTarget::ToggleFilterList(list) => {
-            let lists = &mut state.settings.content_blocking.enabled_lists;
-            if let Some(pos) = lists.iter().position(|item| *item == list) {
-                lists.remove(pos);
-            } else {
-                lists.push(list);
-            }
-        }
-        InternalHitTarget::ToggleAskDownloadLocation => {
-            state.settings.ask_download_location = !state.settings.ask_download_location;
-        }
-        _ => {}
-    }
-}
-
-fn apply_diagnostics_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
-    match target {
-        InternalHitTarget::DeleteCrashReport(idx) => {
-            if idx < state.crash_reports.len() {
-                state.crash_reports.remove(idx);
-                true
-            } else {
-                false
-            }
-        }
-        InternalHitTarget::ClearCrashReports => {
-            if !state.crash_reports.is_empty() {
-                state.crash_reports.clear();
-                true
-            } else {
-                false
-            }
-        }
-        InternalHitTarget::SelectReportCategory(cat) => {
-            state.report_site_category = cat;
-            true
-        }
-        _ => false,
-    }
-}
-
-fn apply_sync_action(state: &mut ShellState, target: InternalHitTarget) {
-    match target {
-        InternalHitTarget::ToggleSyncEnabled => {
-            state.sync_ui.enabled = !state.sync_ui.enabled;
-            state.sync_ui.status_text = if state.sync_ui.enabled {
-                "Ready to sync".to_owned()
-            } else {
-                "Disabled (local only)".to_owned()
-            };
-        }
-        InternalHitTarget::SelectSyncBackend(backend) => {
-            state.sync_ui.backend = backend;
-        }
-        InternalHitTarget::SyncNow => {
-            if state.sync_ui.enabled {
-                state.sync_ui.status_text = "Sync requested".to_owned();
-            } else {
-                state.sync_ui.status_text = "Enable opt-in sync first".to_owned();
-            }
-        }
-        _ => {}
+        _ => None,
     }
 }
 
 fn persist_settings_logged(dir: &std::path::Path, settings: &BrowserSettings) {
-    if let Err(err) = save_settings(dir, settings) {
-        eprintln!("failed to save settings to {}: {err}", dir.display());
-    }
+    let _ = enqueue_settings_write(dir, settings, None);
 }
 
 /// Handle keyboard input when the custom Adblock rule editor on `browsr://settings` is focused.
@@ -648,6 +752,9 @@ pub(crate) fn open_or_focus_settings(state: &mut ShellState) {
         {
             eprintln!("axp-browser-shell: failed to switch to settings tab {tab_id}: {err}");
         }
+        state
+            .pending_control_commands
+            .push(axp_browser_proto::ShellControlCommand::ActivateTab { tab_id });
     } else {
         state.open_tab("Settings", SETTINGS_URL);
     }
@@ -670,8 +777,7 @@ mod tests {
     use super::*;
     use crate::internal_pages::render::build_settings_scene;
     use crate::model::ThemeMode;
-    use axp_browser_proto::ShellControlCommand;
-    use axp_browser_proto::{BrowserSettings, load_settings};
+    use axp_browser_proto::{BrowserSettings, ShellControlCommand};
 
     fn content_area() -> PixelRect {
         PixelRect {
@@ -690,7 +796,7 @@ mod tests {
     }
 
     fn find_hit(state: &ShellState, target: &InternalHitTarget) -> PixelRect {
-        let palette = dummy_palette();
+        let palette = theme_palette(state.theme_mode);
         let accent = [8, 105, 95, 255];
         let url = state.active_tab().map(|t| t.url.as_str()).unwrap_or("");
         let route_id = normalize_internal_route(url).unwrap_or("general");
@@ -717,11 +823,9 @@ mod tests {
     }
 
     #[test]
-    fn welcome_hit_testing_and_start_browsing_persists() {
-        let dir = std::env::temp_dir().join(format!("browsr-internal-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn welcome_hit_testing_and_onboarding_skip_next_emit_host_commands() {
         let settings = BrowserSettings::default();
-        let mut state = ShellState::with_settings("default", None, settings, Some(dir.clone()));
+        let mut state = ShellState::with_settings("default", None, settings, None);
         state.apply_host_tab_sync(
             &[(10, "Welcome".to_owned(), WELCOME_URL.to_owned())],
             Some(10),
@@ -731,20 +835,136 @@ mod tests {
             Some(WELCOME_URL)
         );
 
-        let start_rect = find_hit(&state, &InternalHitTarget::StartBrowsing);
-        let (sx, sy) = center(start_rect);
-        let hit = hit_test_internal_page(&state, content_area(), sx, sy);
-        assert_eq!(hit, Some(InternalHitTarget::StartBrowsing));
-        assert!(apply_internal_action(&mut state, hit.expect("hit")));
-        assert!(state.settings.onboarding_completed);
+        let next_rect = find_hit(&state, &InternalHitTarget::OnboardingNext);
+        let (nx, ny) = center(next_rect);
         assert_eq!(
-            state.active_tab().map(|t| t.url.as_str()),
-            Some("about:blank")
+            hit_test_internal_page(&state, content_area(), nx, ny),
+            Some(InternalHitTarget::OnboardingNext)
+        );
+        let next_out =
+            dispatch_internal_action(&mut state, InternalHitTarget::OnboardingNext, 1, 7, None);
+        assert!(next_out.redraw);
+        assert_eq!(state.onboarding.step_index, 1);
+        assert_eq!(
+            next_out.command,
+            Some(ShellControlCommand::Navigate {
+                tab_id: 10,
+                url: "browsr://on-import".to_owned(),
+            })
+        );
+        assert!(next_out.extra_commands.is_empty());
+
+        let skip_rect = find_hit(&state, &InternalHitTarget::OnboardingSkip);
+        let (sx, sy) = center(skip_rect);
+        assert_eq!(
+            hit_test_internal_page(&state, content_area(), sx, sy),
+            Some(InternalHitTarget::OnboardingSkip)
+        );
+        let skip_out =
+            dispatch_internal_action(&mut state, InternalHitTarget::OnboardingSkip, 2, 8, None);
+        assert!(skip_out.redraw);
+        assert_eq!(
+            skip_out.command,
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "onboarding_completed".to_owned(),
+                value: "true".to_owned(),
+            })
+        );
+        assert_eq!(
+            skip_out.extra_commands,
+            vec![ShellControlCommand::Navigate {
+                tab_id: 10,
+                url: "browsr://home".to_owned(),
+            }]
         );
 
-        let loaded = load_settings(&dir).expect("load persisted settings");
-        assert!(loaded.onboarding_completed);
-        let _ = std::fs::remove_dir_all(&dir);
+        state.apply_host_tab_sync(
+            &[(10, "Complete".to_owned(), "browsr://on-complete".to_owned())],
+            Some(10),
+        );
+        let final_out =
+            dispatch_internal_action(&mut state, InternalHitTarget::OnboardingNext, 3, 9, None);
+        assert_eq!(
+            final_out.command,
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "onboarding_completed".to_owned(),
+                value: "true".to_owned(),
+            })
+        );
+        assert_eq!(
+            final_out.extra_commands,
+            vec![ShellControlCommand::Navigate {
+                tab_id: 10,
+                url: "browsr://home".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn navigate_url_go_back_and_focus_settings_emit_host_commands() {
+        let mut state = ShellState::new("default", Some(SETTINGS_URL));
+        state.apply_host_tab_sync(
+            &[
+                (10, "Settings".to_owned(), SETTINGS_URL.to_owned()),
+                (11, "Home".to_owned(), "browsr://home".to_owned()),
+            ],
+            Some(11),
+        );
+        assert_eq!(
+            control_command_for_internal_target(
+                &state,
+                &InternalHitTarget::NavigateUrl {
+                    url: "browsr://privacy".to_owned(),
+                    title: "Privacy".to_owned(),
+                }
+            ),
+            Some(ShellControlCommand::Navigate {
+                tab_id: 11,
+                url: "browsr://privacy".to_owned(),
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::GoBack),
+            Some(ShellControlCommand::Back { tab_id: 11 })
+        );
+        let _ = state.drain_control_commands();
+        open_or_focus_settings(&mut state);
+        assert_eq!(
+            state.drain_control_commands(),
+            vec![ShellControlCommand::ActivateTab { tab_id: 10 }]
+        );
+    }
+
+    #[test]
+    fn dispatch_internal_action_emits_pending_command_without_shadow_mutation() {
+        let mut state = ShellState::new("default", Some(SETTINGS_URL));
+        state.extensions.push(axp_browser_proto::ExtensionEntry {
+            id: "ext-1".to_owned(),
+            name: "Ext".to_owned(),
+            version: "1.0".to_owned(),
+            enabled: true,
+            permissions: Vec::new(),
+        });
+        let outcome = dispatch_internal_action(
+            &mut state,
+            InternalHitTarget::ToggleExtensionEnabled(0),
+            12,
+            99,
+            None,
+        );
+        assert!(outcome.redraw);
+        assert_eq!(
+            outcome.command,
+            Some(ShellControlCommand::ExtensionSetEnabled {
+                id: "ext-1".to_owned(),
+                enabled: false,
+            })
+        );
+        let pending = outcome.pending.expect("pending command");
+        assert_eq!(pending.command_id, 99);
+        assert_eq!(pending.base_revision, 12);
+        // Zero pre-ack shadow mutation: host snapshot reconciles state.
+        assert!(state.extensions[0].enabled);
     }
 
     #[test]
@@ -825,7 +1045,7 @@ mod tests {
             &[(10, "Audit".to_owned(), "browsr://audit".to_owned())],
             Some(10),
         );
-        let palette = dummy_palette();
+        let palette = theme_palette(state.theme_mode);
         let (scene, _) = build_agent_page_styled(
             "audit",
             &state,

@@ -7,7 +7,7 @@ use axp_browser_ipc::{RendererToHost, WireInputEvent, WireInputOutcome};
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::dom::NodeSlot;
 use crate::error::CoreEngineError;
-use crate::layout::{HitTestOutcome, compute_layout};
+use crate::layout::{HitTestOutcome, compute_layout_with_fonts};
 
 use super::frame_state::{
     FetchCacheMap, FrameState, apply_script_to_frame, dispatch_dom_event_to_frame,
@@ -108,7 +108,8 @@ fn restyle_for_interaction(frame: &mut FrameState) {
         &frame.cosmetic_selectors,
         &interaction,
     );
-    frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    frame.layout =
+        compute_layout_with_fonts(&frame.dom, &frame.styles, frame.viewport, &frame.font_faces);
     frame.styles_dirty = false;
     frame.layout_dirty = false;
     bump_version(frame);
@@ -318,7 +319,8 @@ fn handle_wheel(frame: &mut FrameState, dx: f32, dy: f32) -> WireInputOutcome {
     }
     frame.viewport.scroll_x = next_x;
     frame.viewport.scroll_y = next_y;
-    frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    frame.layout =
+        compute_layout_with_fonts(&frame.dom, &frame.styles, frame.viewport, &frame.font_faces);
     bump_version(frame);
     WireInputOutcome {
         applied: true,

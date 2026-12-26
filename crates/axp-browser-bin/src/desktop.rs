@@ -13,16 +13,17 @@ use axp_browser_host::{
 };
 use axp_browser_ipc::FramedTransport;
 use axp_browser_present::{ViewerInputEvent, validate_canvas_budget};
-use axp_browser_proto::{ControlPrivilege, ShellControlCommand, WELCOME_URL};
+use axp_browser_proto::ShellControlCommand;
 use axp_browser_shell::{ShellLaunchConfig, run_desktop_shell};
 
 use crate::desktop_control::{
     DesktopControlCtx, handle_desktop_control, handle_viewer_input, send_captured_frame,
 };
 use crate::desktop_downloads::{self, DesktopDownloads};
+use crate::desktop_settings::{DesktopControlState, resolve_default_tab_url};
 use crate::desktop_transport::{
-    BoundControlServer, BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession,
-    DesktopTransportConfig, bind_desktop_endpoints,
+    BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession, DesktopTransportConfig,
+    bind_desktop_endpoints, spawn_control_accept_task,
 };
 
 const DESKTOP_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION"));
@@ -37,16 +38,42 @@ pub fn run_desktop(
     allow_loopback: bool,
     allow_degraded_sandbox: bool,
 ) -> ExitCode {
-    crate::panic_hook::install_host_panic_hook(crate::panic_hook::default_crashes_dir(None));
-    let target_url = url.unwrap_or_else(|| WELCOME_URL.to_owned());
-    run_desktop_with_transport(
+    run_desktop_with_transport_override(
         profile,
-        target_url,
+        url,
         width,
         height,
         allow_loopback,
         allow_degraded_sandbox,
-        DesktopTransportConfig::platform_default(),
+        None,
+    )
+}
+
+pub(crate) fn run_desktop_with_transport_override(
+    profile: String,
+    url: Option<String>,
+    width: u32,
+    height: u32,
+    allow_loopback: bool,
+    allow_degraded_sandbox: bool,
+    transport_override: Option<String>,
+) -> ExitCode {
+    crate::panic_hook::install_host_panic_hook(crate::panic_hook::default_crashes_dir(None));
+    let transport = match DesktopTransportConfig::resolve(transport_override.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("axp-browser desktop: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    run_desktop_with_transport(
+        profile,
+        url,
+        width,
+        height,
+        allow_loopback,
+        allow_degraded_sandbox,
+        transport,
     )
 }
 
@@ -70,17 +97,40 @@ impl Drop for HostSessionGuard {
 
 fn run_desktop_with_transport(
     profile: String,
-    target_url: String,
+    url: Option<String>,
     width: u32,
     height: u32,
     allow_loopback: bool,
     allow_degraded_sandbox: bool,
     transport: DesktopTransportConfig,
 ) -> ExitCode {
+    let _ = axp_browser_ipc::set_current_process_app_user_model_id("org.mlrust.browsr");
     if let Err(err) = validate_canvas_budget(width, height) {
         eprintln!("axp-browser desktop: {err}");
         return ExitCode::from(2);
     }
+
+    let (data_dir, settings) = desktop_downloads::load_desktop_profile_and_settings(&profile);
+    let explicit_url = url.is_some();
+    let target_url = url.unwrap_or_else(|| resolve_default_tab_url(&settings));
+    let initial_handoff_url = explicit_url.then_some(target_url.as_str());
+    let (_instance_guard, url_dispatcher) =
+        match crate::desktop_handoff::init_single_instance_and_macos_events(
+            &profile,
+            data_dir.as_deref(),
+            initial_handoff_url,
+        ) {
+            Ok(crate::desktop_handoff::DesktopInstanceState::HandedOff) => {
+                return ExitCode::SUCCESS;
+            }
+            Ok(crate::desktop_handoff::DesktopInstanceState::Primary { _guard, dispatcher }) => {
+                (Some(_guard), Some(dispatcher))
+            }
+            Err(err) => {
+                eprintln!("axp-browser desktop: single-instance init warning: {err}");
+                (None, None)
+            }
+        };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<DesktopLaunchEndpoints, String>>();
@@ -127,8 +177,10 @@ fn run_desktop_with_transport(
         shutdown_tx,
         thread: Some(thread),
     };
+    if let Some(dispatcher) = url_dispatcher {
+        dispatcher.arm(&endpoints);
+    }
 
-    let (data_dir, _) = desktop_downloads::load_desktop_profile_and_settings(&profile);
     let config = ShellLaunchConfig {
         profile,
         initial_url: Some(target_url),
@@ -194,66 +246,6 @@ fn run_host_thread(
     }
 }
 
-fn spawn_control_accept_task(
-    control_server: BoundControlServer,
-    ctrl_tx: tokio::sync::mpsc::Sender<ShellControlCommand>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            if ctrl_tx.is_closed() {
-                break;
-            }
-            let res = control_server
-                .accept_one(|privilege, command| {
-                    if privilege != ControlPrivilege::PrivilegedShell {
-                        return Err("privileged shell token required".to_owned());
-                    }
-                    match &command {
-                        ShellControlCommand::TakeOver { .. }
-                        | ShellControlCommand::ResumeAgent { .. }
-                        | ShellControlCommand::Navigate { .. }
-                        | ShellControlCommand::Back { .. }
-                        | ShellControlCommand::Forward { .. }
-                        | ShellControlCommand::Reload { .. }
-                        | ShellControlCommand::CreateTab { .. }
-                        | ShellControlCommand::CloseTab { .. }
-                        | ShellControlCommand::ActivateTab { .. }
-                        | ShellControlCommand::ApprovePermission { .. }
-                        | ShellControlCommand::SetSitePermission { .. }
-                        | ShellControlCommand::RevokePermission { .. }
-                        | ShellControlCommand::ClearPermissions
-                        | ShellControlCommand::PauseDownload { .. }
-                        | ShellControlCommand::ResumeDownload { .. }
-                        | ShellControlCommand::CancelDownload { .. }
-                        | ShellControlCommand::RetryDownload { .. }
-                        | ShellControlCommand::ClearDownloads
-                        | ShellControlCommand::OpenDownloadFolder { .. }
-                        | ShellControlCommand::DeleteCrashReport { .. }
-                        | ShellControlCommand::ClearCrashReports
-                        | ShellControlCommand::ApplyUpdateOnRestart
-                        | ShellControlCommand::SetDevToolsOpen { .. }
-                        | ShellControlCommand::AgentControl { .. }
-                        | ShellControlCommand::SettingsUpdate { .. }
-                        | ShellControlCommand::SyncConfigure { .. }
-                        | ShellControlCommand::SyncTrigger
-                        | ShellControlCommand::ExtensionSetEnabled { .. } => ctrl_tx
-                            .try_send(command)
-                            .map_err(|err| format!("control channel unavailable: {err}")),
-                        other => Err(format!(
-                            "unsupported desktop control command: {}",
-                            other.kind_name()
-                        )),
-                    }
-                })
-                .await;
-            if let Err(err) = res {
-                eprintln!("axp-browser desktop control error: {err}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-    })
-}
-
 pub(crate) async fn active_tab_frame<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
 ) -> Option<(u64, u64, String)> {
@@ -302,18 +294,17 @@ async fn init_desktop_session(
                 a = a.with_web_storage(storage);
             }
             #[cfg(unix)]
-            let a = {
-                let bridge = crate::oopif_setup::default_oopif_bridge(
-                    profile_id,
-                    cookie_jar,
-                    web_storage,
-                    allow_loopback,
-                    allow_degraded_sandbox,
-                    None,
-                    false,
-                );
-                a.with_oopif_bridge(bridge)
-            };
+            let a = a.with_oopif_bridge(crate::oopif_setup::default_oopif_bridge(
+                profile_id,
+                cookie_jar,
+                web_storage,
+                allow_loopback,
+                allow_degraded_sandbox,
+                None,
+                false,
+            ));
+            #[cfg(not(unix))]
+            let _ = allow_degraded_sandbox;
             Arc::new(a)
         }
         Err(err) => {
@@ -524,6 +515,7 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
     state.set_measured_viewport(width, height, true);
     let mut frame_seq = 1u64;
     let (mut dl_open, mut apply_update_on_restart, mut devtools_open) = (true, false, false);
+    let mut control_state = DesktopControlState::from_host_state(state, profile_dir);
     let (mut crash_count, mut last_crash_at) = (0u64, None);
     let mut scheduler = LiveTabScheduler::new(Arc::clone(state), Some(DESKTOP_WINDOW_ID));
     scheduler.sync_tabs().await;
@@ -552,10 +544,13 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
                 Ok(event) => Box::pin(process_viewer_input(
                     &mut server, state, &mut scheduler, event, (width, height), &mut frame_seq, devtools_open,
                 )).await?,
-                Err(_) => break,
+                Err(err) => {
+                    eprintln!("axp-browser desktop: sideband recv_input ended: {err}");
+                    break;
+                }
             },
             dl_ev = downloads.event_rx.recv(), if dl_open => match dl_ev {
-                Some(ev) => forward_download_event(&mut server, state, ev).await?,
+                Some(ev) => forward_download_event(&mut server, state, &control_state, ev).await?,
                 None => dl_open = false,
             },
             ctrl_cmd = ctrl_rx.recv() => {
@@ -568,6 +563,7 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
                         state,
                         scheduler: &mut scheduler,
                         downloads: &downloads,
+                        control_state: &mut control_state,
                         apply_update_on_restart: &mut apply_update_on_restart,
                         devtools_open: &mut devtools_open,
                         size: (width, height),
@@ -599,15 +595,27 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
 async fn forward_download_event<A: EngineAdapter + 'static>(
     server: &mut DesktopSidebandSession,
     state: &Arc<BrowserServerState<A>>,
+    control_state: &DesktopControlState,
     event: axp_browser_proto::HostEvent,
 ) -> Result<(), String> {
     let event = match event {
         axp_browser_proto::HostEvent::StateChanged { uri, revision } => {
-            match state.build_state_snapshot(&uri).await {
-                Some(payload_json) => {
-                    axp_browser_proto::state_snapshot_bounded(uri, revision, payload_json)
+            if uri == "state://browser/settings" {
+                let payload_json = control_state.settings_snapshot_json(state);
+                axp_browser_proto::state_snapshot_bounded(uri, revision, payload_json)
+            } else {
+                match state.build_state_snapshot(&uri).await {
+                    Some(payload_json) => {
+                        let payload_json = if uri == "state://browser/tabs" {
+                            crate::desktop_settings::enrich_tabs_snapshot_json(state, &payload_json)
+                                .await
+                        } else {
+                            payload_json
+                        };
+                        axp_browser_proto::state_snapshot_bounded(uri, revision, payload_json)
+                    }
+                    None => axp_browser_proto::HostEvent::StateChanged { uri, revision },
                 }
-                None => axp_browser_proto::HostEvent::StateChanged { uri, revision },
             }
         }
         other => other,
@@ -801,6 +809,32 @@ mod tests {
         (addr, task)
     }
 
+    async fn recv_next_tcp_frame(
+        client: &mut TcpSidebandClient,
+        context: &str,
+    ) -> (axp_browser_present::SidebandFrameMeta, Vec<u8>) {
+        let mut skipped_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let packet = tokio::time::timeout_at(deadline, client.recv_packet())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{context}: timed out after 10s waiting for frame (skipped events: {skipped_events:?})"
+                    )
+                })
+                .expect(context);
+            match packet {
+                axp_browser_present::TcpSidebandPacket::Frame(meta, rgba) => {
+                    return (meta, rgba);
+                }
+                axp_browser_present::TcpSidebandPacket::Event(ev) => {
+                    skipped_events.push(format!("{ev:?}"));
+                }
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_tcp_transport_streams_live_devtools_and_control() {
         let (addr, http_task) = spawn_fixture_server().await;
@@ -832,7 +866,7 @@ mod tests {
             TcpSidebandClient::connect_authenticated(sideband_addr, &endpoints.surface_token)
                 .await
                 .expect("connect tcp sideband");
-        let (meta1, _rgba1) = client.recv_frame().await.expect("initial frame");
+        let (meta1, _rgba1) = recv_next_tcp_frame(&mut client, "initial frame").await;
         assert_eq!(meta1.frame_id, 1);
         assert!(
             meta1.devtools.is_none(),
@@ -844,10 +878,7 @@ mod tests {
             command: ShellControlCommand::SetDevToolsOpen { open: true },
         };
         send_control_request_endpoint(&control_endpoint, &open_dt).expect("open devtools ok");
-        let (meta_dt, _) = client
-            .recv_frame()
-            .await
-            .expect("frame after open devtools");
+        let (meta_dt, _) = recv_next_tcp_frame(&mut client, "frame after open devtools").await;
         let dt1 = meta_dt.devtools.expect("live devtools snapshot");
         assert_eq!(dt1.title, "Start Page");
         assert!(dt1.perf.dom_nodes > 0);
@@ -861,7 +892,7 @@ mod tests {
             },
         };
         send_control_request_endpoint(&control_endpoint, &req).expect("control ok");
-        let (meta2, _rgba2) = client.recv_frame().await.expect("frame after navigate");
+        let (meta2, _rgba2) = recv_next_tcp_frame(&mut client, "frame after navigate").await;
         assert!(meta2.frame_id > meta_dt.frame_id);
         let dt2 = meta2.devtools.expect("live devtools after nav");
         assert_eq!(dt2.title, "Next Page");
@@ -871,6 +902,33 @@ mod tests {
         drop(client);
         let _ = host_thread.join();
         http_task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn recv_next_unix_frame(
+        client: &mut axp_browser_present::SidebandClient,
+        context: &str,
+    ) -> (axp_browser_present::SidebandFrameMeta, std::os::fd::OwnedFd) {
+        let mut skipped_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let packet = tokio::time::timeout_at(deadline, client.recv_packet())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{context}: timed out after 10s waiting for frame (skipped events: {skipped_events:?})"
+                    )
+                })
+                .expect(context);
+            match packet {
+                axp_browser_present::SidebandReceivedPacket::Frame(meta, fd) => {
+                    return (meta, fd);
+                }
+                axp_browser_present::SidebandReceivedPacket::Event(ev) => {
+                    skipped_events.push(format!("{ev:?}"));
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -898,7 +956,7 @@ mod tests {
                 .await
                 .expect("control ok");
             assert!(resp.ok);
-            let (meta, _) = client.recv_frame().await.expect("frame after control");
+            let (meta, _) = recv_next_unix_frame(client, "frame after control").await;
             assert!(meta.frame_id > last_frame_id);
             last_frame_id = meta.frame_id;
         }
@@ -938,7 +996,7 @@ mod tests {
         )
         .await
         .expect("connect sideband");
-        let (meta1, _rgba1) = client.recv_frame().await.expect("initial frame");
+        let (meta1, _rgba1) = recv_next_unix_frame(&mut client, "initial frame").await;
         assert_eq!(meta1.frame_id, 1);
         assert!(meta1.devtools.is_none());
 
@@ -950,7 +1008,7 @@ mod tests {
             })
             .await
             .expect("pointer down");
-        let (meta2, _) = client.recv_frame().await.expect("frame after down");
+        let (meta2, _) = recv_next_unix_frame(&mut client, "frame after down").await;
         assert!(meta2.frame_id > meta1.frame_id);
 
         client
@@ -961,14 +1019,14 @@ mod tests {
             })
             .await
             .expect("pointer up");
-        let (meta3, _) = client.recv_frame().await.expect("frame after link click");
+        let (meta3, _) = recv_next_unix_frame(&mut client, "frame after link click").await;
         assert!(meta3.frame_id > meta2.frame_id);
 
         client
             .send_input(&ViewerInputEvent::Wheel { dx: 0.0, dy: 80.0 })
             .await
             .expect("wheel");
-        let (meta4, _) = client.recv_frame().await.expect("frame after wheel");
+        let (meta4, _) = recv_next_unix_frame(&mut client, "frame after wheel").await;
         assert!(meta4.frame_id > meta3.frame_id);
 
         exercise_history_commands(

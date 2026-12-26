@@ -74,8 +74,21 @@ impl UiFont {
         }
     }
 
+    /// Returns a stable numeric font preset identifier for `ChromeGlyphAtlas` keys.
+    #[must_use]
+    pub(crate) const fn font_id(self) -> u32 {
+        match self {
+            Self::Regular => 0,
+            Self::Medium => 1,
+            Self::SemiBold => 3,
+            Self::Bold => 4,
+            Self::Mono => 5,
+            Self::MonoMedium => 6,
+        }
+    }
+
     /// Returns the cached [`FontRef`] backing this preset.
-    fn font_ref(self) -> Option<FontRef<'static>> {
+    pub(crate) fn font_ref(self) -> Option<FontRef<'static>> {
         if self.is_mono() {
             EMBEDDED_MONO_FONT.clone()
         } else {
@@ -88,7 +101,7 @@ impl UiFont {
     /// UI body sizes (`<= 34px` physical, i.e. `<= 17px` logical at 2x) stay on the
     /// `14pt` text optical master so counters and tracking stay crisp instead of
     /// tightening into display mode at 2x HiDPI.
-    fn location_for(self, font: &FontRef<'_>, font_px: f32) -> Location {
+    pub(crate) fn location_for(self, font: &FontRef<'_>, font_px: f32) -> Location {
         let wght = self.weight();
         if self.is_mono() {
             font.axes().location([("wght", wght)])
@@ -470,23 +483,43 @@ fn blit_premul_strip(
     }
 }
 
+/// Precomputed sRGB `u8` (`0..=255`) to linear `f32` lookup table (zero `powf` in hot loops).
+static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let x = (i as f32) / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    })
+});
+
+/// Number of entries in [`LINEAR_TO_SRGB_LUT`] (13-bit quantization guarantees exact `0..=255` round-trip).
+const LINEAR_TO_SRGB_LUT_LEN: usize = 8192;
+
+/// Precomputed linear `[0.0, 1.0]` to sRGB `u8` lookup table (zero `powf` in hot loops).
+static LINEAR_TO_SRGB_LUT: LazyLock<[u8; LINEAR_TO_SRGB_LUT_LEN]> = LazyLock::new(|| {
+    let max_idx = (LINEAR_TO_SRGB_LUT_LEN - 1) as f32;
+    std::array::from_fn(|i| {
+        let x = (i as f32) / max_idx;
+        let s = if x <= 0.003_130_8 {
+            x * 12.92
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    })
+});
+
 fn srgb_u8_to_linear(v: u8) -> f32 {
-    let x = f32::from(v) / 255.0;
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
+    SRGB_TO_LINEAR_LUT[usize::from(v)]
 }
 
 fn linear_to_srgb_u8(v: f32) -> u8 {
-    let x = v.clamp(0.0, 1.0);
-    let s = if x <= 0.003_130_8 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0).round().clamp(0.0, 255.0) as u8
+    let clamped = v.clamp(0.0, 1.0);
+    let idx = (clamped * ((LINEAR_TO_SRGB_LUT_LEN - 1) as f32)).round() as usize;
+    LINEAR_TO_SRGB_LUT[idx.min(LINEAR_TO_SRGB_LUT_LEN - 1)]
 }
 
 fn blend_premul_rgba_over(dst: &mut [u8], src: [u8; 4]) {
@@ -682,6 +715,15 @@ mod tests {
             measure_text_styled(14.0, UiFont::Mono, "iiii")
                 == measure_text_styled(14.0, UiFont::Mono, "MMMM")
         );
+    }
+
+    #[test]
+    fn srgb_linear_luts_round_trip_all_u8_values() {
+        for v in 0..=255u8 {
+            let lin = srgb_u8_to_linear(v);
+            assert!((0.0..=1.0).contains(&lin));
+            assert_eq!(linear_to_srgb_u8(lin), v);
+        }
     }
 
     #[test]

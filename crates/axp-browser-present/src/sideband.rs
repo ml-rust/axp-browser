@@ -15,9 +15,9 @@ use std::collections::VecDeque;
 use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -25,15 +25,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use axp_browser_ipc::{SealedMemfdMap, peer_uid, recv_with_fds, send_with_fds};
+use axp_browser_ipc::{SealedMemfdMap, recv_with_fds, send_with_fds};
+#[cfg(unix)]
+use axp_browser_ipc::{current_euid, peer_uid};
 #[cfg(target_os = "linux")]
 use subtle::ConstantTimeEq;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 #[cfg(target_os = "linux")]
 use crate::capture::validate_canvas_budget;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use crate::error::PresentError;
 
 /// Byte length of the `u32` little-endian frame length prefix.
@@ -52,32 +54,9 @@ const MAX_SIDEBAND_READ_BUF: usize = MAX_SIDEBAND_MSG_BYTES + 16;
 #[cfg(target_os = "linux")]
 const MAX_SIDEBAND_PENDING_FDS: usize = 4;
 
-/// Extract the effective UID (second column of `Uid:`) from `/proc/self/status`.
-#[cfg(target_os = "linux")]
-fn parse_effective_uid(status: &str) -> Result<u32, PresentError> {
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            let euid = rest
-                .split_whitespace()
-                .nth(1)
-                .ok_or(PresentError::AuthFailed(
-                    "malformed Uid line in /proc/self/status",
-                ))?
-                .parse::<u32>()
-                .map_err(|_| {
-                    PresentError::AuthFailed("invalid effective uid in /proc/self/status")
-                })?;
-            return Ok(euid);
-        }
-    }
-    Err(PresentError::AuthFailed(
-        "missing Uid line in /proc/self/status",
-    ))
-}
-
 /// Check that a sideband socket parent directory is a non-symlink, owned by the
 /// current effective UID, and restricted to mode `0o700`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn validate_sideband_dir(dir: &Path) -> Result<(), PresentError> {
     let meta = std::fs::symlink_metadata(dir)
         .map_err(|e| PresentError::Io(format!("stat sideband dir {}: {e}", dir.display())))?;
@@ -93,9 +72,7 @@ pub fn validate_sideband_dir(dir: &Path) -> Result<(), PresentError> {
         ));
     }
 
-    let status = std::fs::read_to_string("/proc/self/status")
-        .map_err(|e| PresentError::Io(format!("read /proc/self/status: {e}")))?;
-    let euid = parse_effective_uid(&status)?;
+    let euid = current_euid();
     if meta.uid() != euid {
         return Err(PresentError::AuthFailed(
             "sideband directory owner does not match effective uid",
@@ -112,7 +89,7 @@ pub fn validate_sideband_dir(dir: &Path) -> Result<(), PresentError> {
 }
 
 /// Verify that the connected Unix peer's kernel `SO_PEERCRED` UID matches `expected_uid`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), PresentError> {
     let actual_uid = peer_uid(stream).map_err(|e| PresentError::Ipc(e.to_string()))?;
     if actual_uid != expected_uid {
@@ -124,7 +101,7 @@ pub fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), Pre
 /// Validate the parent directory of `path` with [`validate_sideband_dir`], reject symlinks or
 /// non-socket files at `path`, unlink any stale Unix socket at `path`, and bind a
 /// `tokio::net::UnixListener`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn bind_validated_listener(path: &Path) -> Result<tokio::net::UnixListener, PresentError> {
     let parent =
         path.parent()

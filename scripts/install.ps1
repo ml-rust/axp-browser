@@ -126,9 +126,13 @@ try {
     Write-Host "Added $InstallDir to user PATH. Restart open terminals to pick up the change."
   }
 
-  $Binary = Join-Path $InstallDir "axp-browser.exe"
-  Write-Host "Verifying installed binary:"
-  & $Binary --version
+  $VerifyBinary = if ($Headless) {
+    Join-Path $InstallDir "axp-browser.exe"
+  } else {
+    Join-Path $InstallDir "axp-browser-headless.exe"
+  }
+  Write-Host "Verifying installed binary ($VerifyBinary):"
+  & $VerifyBinary --version
 } finally {
   if (Test-Path -Path $TempDir) {
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue

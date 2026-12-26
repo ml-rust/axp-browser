@@ -524,7 +524,7 @@ pub(super) fn build_onboarding_scene_styled(
             palette.text_muted,
             SKIP_LABEL,
         );
-        scene.hit(layout.skip, InternalHitTarget::StartBrowsing);
+        scene.hit(layout.skip, InternalHitTarget::OnboardingSkip);
     }
     emit_text_centered(
         &mut scene,
@@ -535,7 +535,7 @@ pub(super) fn build_onboarding_scene_styled(
         palette.on_accent,
         spec.cta_label,
     );
-    scene.hit(layout.cta, InternalHitTarget::StartBrowsing);
+    scene.hit(layout.cta, InternalHitTarget::OnboardingNext);
     (scene, styled)
 }
 
@@ -552,7 +552,7 @@ pub(super) fn build_onboarding_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::internal_pages::widgets::dummy_palette;
+    use crate::internal_pages::widgets::theme_palette;
 
     fn viewport() -> PixelRect {
         PixelRect {
@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn all_eight_steps_build_valid_scenes_and_paint() {
-        let palette = dummy_palette();
+        let palette = theme_palette(ThemeMode::Light);
         let rect = viewport();
         let accent = [0x08, 0x69, 0x5f, 0xff];
         let ob = OnboardingState::default();

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use axp_browser_net::{CookieJar, TransferBroker, TransferLimits};
+use axp_browser_net::{CookieJar, TransferBroker};
 use axp_browser_proto::{
     BrowserSettings, DiscardBlockers, OpaqueRef, OpaqueRefPayload, SessionKey, TabLifecycleState,
 };
@@ -32,7 +32,7 @@ use crate::permissions::SitePermissionBroker;
 use crate::process_pool::{
     CoopCoepGroup, ProcessSwapOutcome, SiteInstanceKey, SiteProcessPool, origin_from_url,
 };
-use crate::profile_registry::{ProfileRegistry, TempDirGuard, create_dir_0700, open_transfer_root};
+use crate::profile_registry::{ProfileRegistry, TempDirGuard, create_dir_0700};
 use crate::receipts::ReceiptLedger;
 use crate::security_policy::ChildProcessSecurityPolicy;
 use crate::server::refs::{encode_hex, validate_profile_id};
@@ -81,10 +81,10 @@ pub struct TabRecord {
     pub muted: bool,
 }
 
-use crate::server::options::init_download_manager;
 pub(crate) use crate::server::options::{
-    BrowserServerOptions, CapturePermitGate, CapturePermitToken,
+    BrowserServerOptions, CapturePermitGate, CapturePermitToken, ChromeFrameRenderer,
 };
+use crate::server::options::{init_download_manager, init_storage_bundle};
 
 /// Shared state owned by the in-process `browser.*` AXP provider and state provider.
 pub struct BrowserServerState<A: EngineAdapter + 'static> {
@@ -137,6 +137,9 @@ pub struct BrowserServerState<A: EngineAdapter + 'static> {
     presentation_token: StdMutex<Option<String>>,
     capture_semaphore: Arc<Semaphore>,
     capture_permit_gate: Option<Arc<dyn CapturePermitGate>>,
+    chrome_frame_renderer: Option<Arc<dyn ChromeFrameRenderer>>,
+    redact_chrome_sensitive_rects: bool,
+    show_agent_takeover_banner: bool,
 }
 
 impl<A: EngineAdapter + 'static> BrowserServerState<A> {
@@ -171,22 +174,11 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             None => Arc::new(ReceiptLedger::in_memory()?),
         };
         let session_key = crate::server::state_tabs::generate_session_key()?;
-        let (transfer_dir, temp_transfers) = open_transfer_root(options.transfer_root)?;
-        let upload_root = transfer_dir.join("uploads");
-        create_dir_0700(&upload_root)?;
-        let download_dir = transfer_dir.join("downloads");
-        let crashes_dir = options
-            .state_dir
-            .as_deref()
-            .unwrap_or(transfer_dir.as_path())
-            .join("crashes");
-        let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
-            .map_err(|err| HostError::Storage(err.to_string()))?;
-        let artifact_store = match options.artifact_dir {
-            Some(dir) => ArtifactStore::on_disk(dir, axp_core::DEFAULT_ARTIFACT_MAX_BYTES)
-                .map_err(|err| HostError::Storage(err.to_string()))?,
-            None => ArtifactStore::new(),
-        };
+        let storage = init_storage_bundle(
+            options.transfer_root,
+            options.state_dir.as_deref(),
+            options.artifact_dir,
+        )?;
         let subsystems = Arc::new(HostSubsystems::new(&options.default_profile_id)?);
         subsystems.set_enforce_agent_grants(options.enforce_agent_grants);
         let persistent_store = crate::server::persistent_store::PersistentStoreHandle::new(
@@ -198,7 +190,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             initial_rev,
         );
         let downloads = init_download_manager(
-            download_dir,
+            storage.download_dir,
             options.state_dir.as_deref(),
             options.allow_loopback_downloads,
             options.download_event_tx.clone(),
@@ -213,9 +205,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             default_profile_id: options.default_profile_id,
             profile_registry: options.profile_registry,
             sandbox_report: options.sandbox_report,
-            transfer_broker: Arc::new(Mutex::new(transfer_broker)),
-            upload_root,
-            _temp_transfers: temp_transfers,
+            transfer_broker: Arc::new(Mutex::new(storage.transfer_broker)),
+            upload_root: storage.upload_root,
+            _temp_transfers: storage.temp_transfers,
             activation: StdMutex::new(UserActivationState::new()),
             observation_cache: StdMutex::new(ObservationCache::new()),
             frame_tree: StdMutex::new(FrameTree::default()),
@@ -238,7 +230,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             downloads: Arc::new(Mutex::new(downloads)),
             permissions: StdMutex::new(permissions),
             permission_prompts: Arc::new(PermissionPromptCoordinator::new()),
-            crash_store: Arc::new(CrashStore::new(crashes_dir)),
+            crash_store: Arc::new(CrashStore::new(storage.crashes_dir)),
             command_idempotency: StdMutex::new(CommandIdempotencyStore::default()),
             next_tab_id: AtomicU64::new(hydrated.next_tab_id),
             rev: AtomicU64::new(initial_rev.max(1)),
@@ -249,7 +241,7 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             persistent_store,
             devtools_snapshots: crate::server::devtools_cache::DevToolsSnapshotCache::default(),
             ephemeral_undo: StdMutex::new(HashMap::new()),
-            artifact_store,
+            artifact_store: storage.artifact_store,
             approved_uploads: StdMutex::new(
                 crate::server::approved_uploads::ApprovedUploadStore::default(),
             ),
@@ -259,6 +251,9 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
             presentation_token: StdMutex::new(None),
             capture_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CAPTURES)),
             capture_permit_gate: options.capture_permit_gate,
+            chrome_frame_renderer: options.chrome_frame_renderer,
+            redact_chrome_sensitive_rects: options.redact_chrome_sensitive_rects,
+            show_agent_takeover_banner: options.show_agent_takeover_banner,
         })
     }
 
@@ -301,6 +296,24 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
     #[must_use]
     pub(crate) fn capture_semaphore(&self) -> &Arc<Semaphore> {
         &self.capture_semaphore
+    }
+
+    /// Borrow the optional real chrome frame renderer registered on server startup.
+    #[must_use]
+    pub(crate) fn chrome_frame_renderer(&self) -> Option<&Arc<dyn ChromeFrameRenderer>> {
+        self.chrome_frame_renderer.as_ref()
+    }
+
+    /// Return whether `browser.capture` must redact chrome sensitive rectangles.
+    #[must_use]
+    pub(crate) const fn redact_chrome_sensitive_rects(&self) -> bool {
+        self.redact_chrome_sensitive_rects
+    }
+
+    /// Return whether `browser.capture` renders the agent takeover banner.
+    #[must_use]
+    pub(crate) const fn show_agent_takeover_banner(&self) -> bool {
+        self.show_agent_takeover_banner
     }
 
     /// Acquire an optional offscreen capture permit from the configured gate.

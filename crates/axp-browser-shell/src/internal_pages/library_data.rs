@@ -35,6 +35,10 @@ pub struct LibraryRow {
     pub subtitle: String,
     /// Target route or action identifier associated with the row.
     pub target_route: String,
+    /// Real progress percentage (`0..=100`) for active downloads, when known.
+    pub progress_pct: Option<u8>,
+    /// Underlying entry identifier or 0-based index in `ShellState` for interactive actions.
+    pub entry_id: Option<u64>,
 }
 
 /// Visible index window for a virtualized vertical list.
@@ -173,6 +177,8 @@ fn make_row(
         title: title.into(),
         subtitle: subtitle.into(),
         target_route: target.to_owned(),
+        progress_pct: None,
+        entry_id: None,
     }
 }
 
@@ -197,6 +203,8 @@ fn profile_rows(state: &ShellState) -> Vec<LibraryRow> {
                 title: profile.meta.display_name.clone(),
                 subtitle,
                 target_route: target,
+                progress_pct: None,
+                entry_id: Some(idx as u64),
             }
         })
         .collect();
@@ -232,6 +240,8 @@ fn space_rows(state: &ShellState) -> Vec<LibraryRow> {
                 title: ws.name.clone(),
                 subtitle: format!("{} tabs", ws.tabs.len()),
                 target_route: target,
+                progress_pct: None,
+                entry_id: Some(idx as u64),
             }
         })
         .collect();
@@ -276,6 +286,8 @@ fn bookmark_rows(state: &ShellState) -> Vec<LibraryRow> {
                 title: entry.title.clone(),
                 subtitle,
                 target_route: entry.url.clone(),
+                progress_pct: None,
+                entry_id: Some(idx as u64),
             }
         })
         .collect()
@@ -291,6 +303,8 @@ fn history_rows(state: &ShellState) -> Vec<LibraryRow> {
             title: entry.title.clone(),
             subtitle: entry.url.clone(),
             target_route: entry.url.clone(),
+            progress_pct: None,
+            entry_id: Some(idx as u64),
         })
         .collect()
 }
@@ -320,12 +334,18 @@ fn download_rows(state: &ShellState) -> Vec<LibraryRow> {
                 DownloadState::Failed { .. } | DownloadState::Canceled => "download-error",
                 DownloadState::Completed => "file-info",
             };
-            make_row(
-                format!("download:{}", entry.id),
-                entry.filename.clone(),
-                progress,
-                target,
-            )
+            let progress_pct = entry
+                .total_bytes
+                .filter(|&t| t > 0)
+                .map(|total| ((entry.bytes_received.min(total).saturating_mul(100)) / total) as u8);
+            LibraryRow {
+                key: format!("download:{}", entry.id),
+                title: entry.filename.clone(),
+                subtitle: progress,
+                target_route: target.to_owned(),
+                progress_pct,
+                entry_id: Some(entry.id),
+            }
         })
         .collect()
 }
@@ -343,14 +363,17 @@ fn extension_rows(state: &ShellState) -> Vec<LibraryRow> {
     state
         .extensions
         .iter()
-        .map(|ext| {
+        .enumerate()
+        .map(|(idx, ext)| {
             let status = if ext.enabled { "Enabled" } else { "Disabled" };
-            make_row(
-                format!("ext:{}", ext.id),
-                ext.name.clone(),
-                format!("v{} \u{00b7} {status}", ext.version),
-                "extension-detail",
-            )
+            LibraryRow {
+                key: format!("ext:{}", ext.id),
+                title: ext.name.clone(),
+                subtitle: format!("v{} \u{00b7} {status}", ext.version),
+                target_route: "extension-detail".to_owned(),
+                progress_pct: None,
+                entry_id: Some(idx as u64),
+            }
         })
         .collect()
 }
@@ -520,5 +543,47 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+/// Resolve the primary click [`super::actions::InternalHitTarget`] for a library row.
+#[must_use]
+pub(super) fn library_row_hit_target(
+    route_id: &str,
+    row: &LibraryRow,
+) -> Option<super::actions::InternalHitTarget> {
+    use super::actions::InternalHitTarget;
+    match route_id {
+        "bookmarks" | "history" if !row.target_route.is_empty() => {
+            Some(InternalHitTarget::NavigateUrl {
+                url: row.target_route.clone(),
+                title: row.title.clone(),
+            })
+        }
+        "downloads" => row.entry_id.map(|dl_id| {
+            if row.target_route == "download-progress" {
+                InternalHitTarget::CancelDownload(dl_id)
+            } else if row.target_route == "download-error" {
+                InternalHitTarget::RetryDownload(dl_id)
+            } else {
+                InternalHitTarget::OpenDownloadFolder(dl_id)
+            }
+        }),
+        "extensions" => row
+            .entry_id
+            .map(|id| InternalHitTarget::ToggleExtensionEnabled(id as usize)),
+        _ => {
+            if crate::dialog_specs::dialog_spec(&row.target_route).is_some() {
+                Some(InternalHitTarget::OpenDialog(row.target_route.clone()))
+            } else {
+                let candidate = format!("browsr://{}", row.target_route);
+                super::actions::is_internal_url(&candidate).then(|| {
+                    InternalHitTarget::NavigateUrl {
+                        url: candidate,
+                        title: row.title.clone(),
+                    }
+                })
+            }
+        }
     }
 }

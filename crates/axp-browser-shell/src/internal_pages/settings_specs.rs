@@ -1,7 +1,8 @@
 //! Unified 19-section Settings route definitions and live state bindings.
 
 use axp_browser_proto::{
-    AutoplayPolicy, LayoutPreference, SearchEngine, ShieldMode, ThemePreference,
+    AutoplayPolicy, LastTabCloseBehavior, LayoutPreference, SearchEngine, ShieldMode,
+    ThemePreference,
 };
 
 use super::sync_settings::SyncBackendOption;
@@ -170,6 +171,11 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
                 "Tab layout",
                 &["Vertical", "Horizontal"],
                 layout_index(state),
+            ),
+            select(
+                "When closing the last tab",
+                &["Show home page", "Close window"],
+                last_tab_close_index(state),
             ),
             select("Space switcher", &["Dropdown", "Icon strip"], 0),
             select(
@@ -356,6 +362,13 @@ fn layout_index(state: &ShellState) -> usize {
     }
 }
 
+fn last_tab_close_index(state: &ShellState) -> usize {
+    match state.settings.last_tab_close_behavior {
+        LastTabCloseBehavior::ShowHomePage => 0,
+        LastTabCloseBehavior::CloseWindow => 1,
+    }
+}
+
 fn engine_index(state: &ShellState) -> usize {
     match state.settings.search_engine {
         SearchEngine::Google => 1,
@@ -479,6 +492,95 @@ const fn sync_backend_index(backend: SyncBackendOption) -> usize {
     }
 }
 
+fn parse_last_tab_close(value: &str) -> Option<LastTabCloseBehavior> {
+    match value.to_ascii_lowercase().as_str() {
+        "show home page" | "show_home_page" => Some(LastTabCloseBehavior::ShowHomePage),
+        "close window" | "close_window" => Some(LastTabCloseBehavior::CloseWindow),
+        _ => None,
+    }
+}
+
+/// Map a settings UI `(key, option)` pair into canonical `(wire_key, wire_value)` for `SettingsUpdate`.
+#[must_use]
+pub(super) fn setting_wire_key_value(key: &str, option: &str) -> (String, String) {
+    match key {
+        "When closing the last tab" => {
+            let v = if option.eq_ignore_ascii_case("close window") {
+                "close_window"
+            } else {
+                "show_home_page"
+            };
+            ("last_tab_close_behavior".to_owned(), v.to_owned())
+        }
+        "Tracker protection" => {
+            let v = match option.to_ascii_lowercase().as_str() {
+                "strict" => "Strict",
+                "off" => "Off",
+                _ => "Standard",
+            };
+            ("shield_mode".to_owned(), v.to_owned())
+        }
+        "Page zoom" => (
+            "default_zoom_percent".to_owned(),
+            option.trim().trim_end_matches('%').to_owned(),
+        ),
+        "Open on startup" => (
+            "open_on_startup".to_owned(),
+            option.to_ascii_lowercase().replace(' ', "_"),
+        ),
+        "Toolbar density" => ("toolbar_density".to_owned(), option.to_ascii_lowercase()),
+        "Show bookmarks bar" => ("bookmarks_bar".to_owned(), option.to_owned()),
+        "Confirm before closing" => ("confirm_before_closing".to_owned(), option.to_owned()),
+        "Show tab previews" => ("show_tab_previews".to_owned(), option.to_owned()),
+        "Restore pinned tabs" => ("restore_pinned_tabs".to_owned(), option.to_owned()),
+        _ => (
+            key.to_ascii_lowercase().replace([' ', '&', '-'], "_"),
+            option.to_ascii_lowercase().replace(' ', "_"),
+        ),
+    }
+}
+
+/// Resolve the [`super::actions::InternalHitTarget`] for a Settings `Select` control option.
+#[must_use]
+pub(super) fn hit_for_select(key: &str, option: &str) -> super::actions::InternalHitTarget {
+    use super::actions::InternalHitTarget;
+    let fallback = || {
+        let (k, v) = setting_wire_key_value(key, option);
+        InternalHitTarget::UpdateSetting { key: k, value: v }
+    };
+    match key {
+        "Theme" => parse_theme(option)
+            .map(InternalHitTarget::SelectTheme)
+            .unwrap_or_else(fallback),
+        "Tab layout" => parse_layout(option)
+            .map(InternalHitTarget::SelectLayout)
+            .unwrap_or_else(fallback),
+        "Accent" => parse_accent(option)
+            .map(InternalHitTarget::SelectAccent)
+            .unwrap_or_else(fallback),
+        "Default engine" => parse_engine(option)
+            .map(InternalHitTarget::SelectSearchEngine)
+            .unwrap_or_else(fallback),
+        _ => fallback(),
+    }
+}
+
+/// Resolve the [`super::actions::InternalHitTarget`] for a Settings `Toggle` control.
+#[must_use]
+pub(super) fn hit_for_toggle(key: &str, checked: bool) -> super::actions::InternalHitTarget {
+    use super::actions::InternalHitTarget;
+    match key {
+        "Block ads" => InternalHitTarget::ToggleShield,
+        "Online suggestions" => InternalHitTarget::ToggleSearchSuggestions,
+        "Ask where to save" => InternalHitTarget::ToggleAskDownloadLocation,
+        _ => {
+            let next = if checked { "false" } else { "true" };
+            let (k, v) = setting_wire_key_value(key, next);
+            InternalHitTarget::UpdateSetting { key: k, value: v }
+        }
+    }
+}
+
 /// Apply a live preference mutation from the unified settings UI to [`ShellState`].
 ///
 /// Returns `true` when `key` and `value` matched a known setting update.
@@ -501,6 +603,9 @@ pub fn apply_settings_change(state: &mut ShellState, key: &str, value: &str) -> 
                 state.settings.layout = layout;
                 state.sync_from_settings();
             })
+            .is_some(),
+        "When closing the last tab" | "last_tab_close_behavior" => parse_last_tab_close(value)
+            .map(|behavior| state.settings.last_tab_close_behavior = behavior)
             .is_some(),
         "Default engine" => parse_engine(value)
             .map(|engine| state.settings.search_engine = engine)

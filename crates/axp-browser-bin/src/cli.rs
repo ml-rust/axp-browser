@@ -37,9 +37,9 @@ pub enum ScreenshotTarget {
     about = "Standalone Rust browser serving AXP 1.0 natively"
 )]
 pub struct Cli {
-    /// Subcommand to execute.
+    /// Subcommand to execute (defaults to launching the desktop shell when built with `desktop`).
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 /// Supported CLI subcommands.
@@ -157,9 +157,9 @@ pub enum Command {
     },
     /// Run as an out-of-process renderer child bound to an inherited IPC descriptor.
     RendererChild {
-        /// Inherited Unix domain socket file descriptor (`>= 3`).
+        /// Inherited IPC descriptor (Unix socket FD `>= 3`, or Windows Named Pipe `HANDLE`).
         #[arg(long)]
-        ipc_fd: i32,
+        ipc_fd: u64,
         /// Apply the strict Linux renderer sandbox before serving IPC.
         #[arg(long)]
         sandbox: bool,
@@ -302,6 +302,9 @@ pub enum Command {
         /// Permit degraded sandbox mode for site processes if Landlock is unsupported.
         #[arg(long)]
         allow_degraded_sandbox: bool,
+        /// Presentation sideband and control transport override (`auto`, `unix`, or `loopback-tcp`; falls back to `AXP_DESKTOP_TRANSPORT`).
+        #[arg(long)]
+        transport: Option<String>,
     },
     /// Export a redacted single-page PDF 1.4 capture of a URL.
     Pdf {
@@ -417,7 +420,8 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match Cli::try_parse_from(args) {
+    let filtered = filter_launch_args(args);
+    let cli = match Cli::try_parse_from(filtered) {
         Ok(parsed) => parsed,
         Err(err) => {
             let _ = err.print();
@@ -428,8 +432,31 @@ where
             };
         }
     };
+    match cli.command {
+        Some(cmd) => dispatch_command(cmd),
+        #[cfg(feature = "desktop")]
+        None => crate::desktop::run_desktop("default".to_owned(), None, 1280, 800, false, false),
+        #[cfg(not(feature = "desktop"))]
+        None => {
+            let _ = <Cli as clap::CommandFactory>::command().print_help();
+            println!();
+            ExitCode::from(2)
+        }
+    }
+}
 
-    dispatch_command(cli.command)
+fn filter_launch_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    args.into_iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let os = a.into();
+            (i == 0 || !os.to_str().is_some_and(|s| s.starts_with("-psn_"))).then_some(os)
+        })
+        .collect()
 }
 
 fn dispatch_command(command: Command) -> ExitCode {
@@ -525,6 +552,7 @@ fn dispatch_capture(command: Command) -> ExitCode {
             dump_ppm,
             gui,
         } => crate::attach::run_attach(session, socket, token, max_frames, dump_ppm, gui),
+        #[cfg(feature = "desktop")]
         Command::Desktop {
             profile,
             url,
@@ -532,14 +560,18 @@ fn dispatch_capture(command: Command) -> ExitCode {
             height,
             allow_loopback,
             allow_degraded_sandbox,
-        } => run_desktop(
+            transport,
+        } => crate::desktop::run_desktop_with_transport_override(
             profile,
             url,
             width,
             height,
             allow_loopback,
             allow_degraded_sandbox,
+            transport,
         ),
+        #[cfg(not(feature = "desktop"))]
+        Command::Desktop { .. } => disabled_feature("desktop"),
         Command::Viewer {
             sideband,
             token,
@@ -759,41 +791,9 @@ fn dispatch_media(command: Command) -> ExitCode {
     }
 }
 
-#[cfg(not(feature = "media"))]
+#[cfg(any(not(feature = "media"), not(feature = "desktop")))]
 fn disabled_feature(feature: &str) -> ExitCode {
     eprintln!("{feature} is disabled in this headless build; rebuild with --features {feature}");
-    ExitCode::from(2)
-}
-
-#[cfg(feature = "desktop")]
-fn run_desktop(
-    profile: String,
-    url: Option<String>,
-    width: u32,
-    height: u32,
-    allow_loopback: bool,
-    allow_degraded_sandbox: bool,
-) -> ExitCode {
-    crate::desktop::run_desktop(
-        profile,
-        url,
-        width,
-        height,
-        allow_loopback,
-        allow_degraded_sandbox,
-    )
-}
-
-#[cfg(not(feature = "desktop"))]
-fn run_desktop(
-    _profile: String,
-    _url: Option<String>,
-    _width: u32,
-    _height: u32,
-    _allow_loopback: bool,
-    _allow_degraded_sandbox: bool,
-) -> ExitCode {
-    eprintln!("desktop shell is disabled in this headless build; rebuild with --features desktop");
     ExitCode::from(2)
 }
 
@@ -802,14 +802,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_bare_invocation_and_filters_psn_args() -> Result<(), clap::Error> {
+        let bare = Cli::try_parse_from(["axp-browser"])?;
+        assert_eq!(bare.command, None);
+
+        let filtered = filter_launch_args(["axp-browser", "-psn_0_12345"]);
+        assert_eq!(filtered, vec![OsString::from("axp-browser")]);
+        let psn = Cli::try_parse_from(filtered)?;
+        assert_eq!(psn.command, None);
+
+        let kept = filter_launch_args(["axp-browser", "-psn_0_99", "version"]);
+        let version = Cli::try_parse_from(kept)?;
+        assert_eq!(version.command, Some(Command::Version));
+
+        // argv[0] itself is never stripped even if it begins with "-psn_".
+        let argv0 = filter_launch_args(["-psn_0_1"]);
+        assert_eq!(argv0, vec![OsString::from("-psn_0_1")]);
+        Ok(())
+    }
+
+    #[test]
     fn parses_version_and_serve_subcommands() -> Result<(), clap::Error> {
         let cli = Cli::try_parse_from(["axp-browser", "version"])?;
-        assert_eq!(cli.command, Command::Version);
+        assert_eq!(cli.command, Some(Command::Version));
 
         let serve = Cli::try_parse_from(["axp-browser", "serve", "--socket", "/tmp/axp.sock"])?;
         assert_eq!(
             serve.command,
-            Command::Serve {
+            Some(Command::Serve {
                 socket: Some(PathBuf::from("/tmp/axp.sock")),
                 sideband_socket: None,
                 multiprocess: false,
@@ -825,7 +845,7 @@ mod tests {
                 unsafe_disable_grants: false,
                 mcp: false,
                 mcp_bootstrap_token: None,
-            }
+            })
         );
         let serve_mp = Cli::try_parse_from([
             "axp-browser",
@@ -844,7 +864,7 @@ mod tests {
         ])?;
         assert_eq!(
             serve_mp.command,
-            Command::Serve {
+            Some(Command::Serve {
                 socket: Some(PathBuf::from("/tmp/axp.sock")),
                 sideband_socket: None,
                 multiprocess: true,
@@ -860,7 +880,7 @@ mod tests {
                 unsafe_disable_grants: false,
                 mcp: false,
                 mcp_bootstrap_token: None,
-            }
+            })
         );
         let bench = Cli::try_parse_from([
             "axp-browser",
@@ -872,10 +892,10 @@ mod tests {
         ])?;
         assert_eq!(
             bench.command,
-            Command::BenchCore {
+            Some(Command::BenchCore {
                 portal: "http://127.0.0.1:9999".to_owned(),
                 fixture: "B01".to_owned(),
-            }
+            })
         );
         Ok(())
     }
@@ -891,7 +911,7 @@ mod tests {
         ])?;
         assert_eq!(
             serve_proxy.command,
-            Command::Serve {
+            Some(Command::Serve {
                 socket: None,
                 sideband_socket: None,
                 multiprocess: false,
@@ -907,7 +927,7 @@ mod tests {
                 unsafe_disable_grants: false,
                 mcp: false,
                 mcp_bootstrap_token: None,
-            }
+            })
         );
         Ok(())
     }
@@ -924,7 +944,7 @@ mod tests {
         ])?;
         assert_eq!(
             viewer_default.command,
-            Command::Viewer {
+            Some(Command::Viewer {
                 sideband: PathBuf::from("/tmp/sideband.sock"),
                 token: "tok-123".to_owned(),
                 dump_ppm: None,
@@ -933,7 +953,7 @@ mod tests {
                 send_key: Vec::new(),
                 send_text: Vec::new(),
                 click: Vec::new(),
-            }
+            })
         );
         let viewer_full = Cli::try_parse_from([
             "axp-browser",
@@ -957,7 +977,7 @@ mod tests {
         ])?;
         assert_eq!(
             viewer_full.command,
-            Command::Viewer {
+            Some(Command::Viewer {
                 sideband: PathBuf::from("/tmp/sideband.sock"),
                 token: "tok-123".to_owned(),
                 dump_ppm: Some(PathBuf::from("/tmp/frame.ppm")),
@@ -966,7 +986,7 @@ mod tests {
                 send_key: vec!["Enter".to_owned()],
                 send_text: vec!["hi".to_owned()],
                 click: vec!["10,20".to_owned()],
-            }
+            })
         );
         Ok(())
     }
@@ -976,13 +996,13 @@ mod tests {
         let minimal = Cli::try_parse_from(["axp-browser", "renderer-child", "--ipc-fd", "3"])?;
         assert_eq!(
             minimal.command,
-            Command::RendererChild {
+            Some(Command::RendererChild {
                 ipc_fd: 3,
                 sandbox: false,
                 allow_degraded_sandbox: false,
                 allow_jit: false,
                 parent_pid: None,
-            }
+            })
         );
 
         let full = Cli::try_parse_from([
@@ -998,13 +1018,31 @@ mod tests {
         ])?;
         assert_eq!(
             full.command,
-            Command::RendererChild {
+            Some(Command::RendererChild {
                 ipc_fd: 3,
                 sandbox: true,
                 allow_degraded_sandbox: true,
                 allow_jit: true,
                 parent_pid: Some(4242),
-            }
+            })
+        );
+
+        let wide_handle: u64 = 0x0000_0001_0000_0040;
+        let win64 = Cli::try_parse_from([
+            "axp-browser",
+            "renderer-child",
+            "--ipc-fd",
+            &wide_handle.to_string(),
+        ])?;
+        assert_eq!(
+            win64.command,
+            Some(Command::RendererChild {
+                ipc_fd: wide_handle,
+                sandbox: false,
+                allow_degraded_sandbox: false,
+                allow_jit: false,
+                parent_pid: None,
+            })
         );
         Ok(())
     }
@@ -1020,10 +1058,10 @@ mod tests {
         ])?;
         assert!(matches!(
             serve.command,
-            Command::Serve {
+            Some(Command::Serve {
                 allow_jit: true,
                 ..
-            }
+            })
         ));
         let child = Cli::try_parse_from([
             "axp-browser",
@@ -1035,10 +1073,10 @@ mod tests {
         ])?;
         assert!(matches!(
             child.command,
-            Command::RendererChild {
+            Some(Command::RendererChild {
                 allow_jit: true,
                 ..
-            }
+            })
         ));
         Ok(())
     }
@@ -1054,11 +1092,11 @@ mod tests {
         ])?;
         assert!(matches!(
             cli.command,
-            Command::Serve {
+            Some(Command::Serve {
                 mcp: true,
                 mcp_bootstrap_token: Some(ref t),
                 ..
-            } if t == "tok-secret-123"
+            }) if t == "tok-secret-123"
         ));
         Ok(())
     }
@@ -1079,7 +1117,7 @@ mod tests {
         ])?;
         assert_eq!(
             extract.command,
-            Command::Extract {
+            Some(Command::Extract {
                 url: "http://127.0.0.1:8080/page".to_owned(),
                 format: ExtractFormat::Json,
                 output: Some(PathBuf::from("/tmp/out.json")),
@@ -1088,7 +1126,7 @@ mod tests {
                 proxy: None,
                 browser_headers: false,
                 no_browser_headers: false,
-            }
+            })
         );
 
         let extract_opts = Cli::try_parse_from([
@@ -1101,7 +1139,7 @@ mod tests {
         ])?;
         assert_eq!(
             extract_opts.command,
-            Command::Extract {
+            Some(Command::Extract {
                 url: "https://example.com".to_owned(),
                 format: ExtractFormat::Markdown,
                 output: None,
@@ -1110,7 +1148,7 @@ mod tests {
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: false,
                 no_browser_headers: true,
-            }
+            })
         );
         Ok(())
     }
@@ -1135,7 +1173,7 @@ mod tests {
         ])?;
         assert_eq!(
             shot.command,
-            Command::Screenshot {
+            Some(Command::Screenshot {
                 url: "http://127.0.0.1:8080/page".to_owned(),
                 target: ScreenshotTarget::Viewport,
                 full_page: true,
@@ -1147,7 +1185,7 @@ mod tests {
                 allow_degraded_sandbox: false,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
-            }
+            })
         );
 
         // --full-page and --selector are mutually exclusive.
@@ -1181,14 +1219,14 @@ mod tests {
         ])?;
         assert_eq!(
             attach.command,
-            Command::Attach {
+            Some(Command::Attach {
                 session: "sess_01-a".to_owned(),
                 socket: Some(PathBuf::from("/tmp/sess.sock")),
                 token: "tok".to_owned(),
                 max_frames: 3,
                 dump_ppm: Some(PathBuf::from("/tmp/frame.ppm")),
                 gui: false,
-            }
+            })
         );
         Ok(())
     }
@@ -1206,10 +1244,10 @@ mod tests {
         ])?;
         assert!(matches!(
             chrome_shot.command,
-            Command::Screenshot {
+            Some(Command::Screenshot {
                 target: ScreenshotTarget::Chrome,
                 ..
-            }
+            })
         ));
 
         let window_shot = Cli::try_parse_from([
@@ -1223,10 +1261,10 @@ mod tests {
         ])?;
         assert!(matches!(
             window_shot.command,
-            Command::Screenshot {
+            Some(Command::Screenshot {
                 target: ScreenshotTarget::Window,
                 ..
-            }
+            })
         ));
         Ok(())
     }
@@ -1236,14 +1274,15 @@ mod tests {
         let default_desktop = Cli::try_parse_from(["axp-browser", "desktop"])?;
         assert_eq!(
             default_desktop.command,
-            Command::Desktop {
+            Some(Command::Desktop {
                 profile: "default".to_owned(),
                 url: None,
                 width: 1280,
                 height: 720,
                 allow_loopback: false,
                 allow_degraded_sandbox: false,
-            }
+                transport: None,
+            })
         );
 
         let custom = Cli::try_parse_from([
@@ -1258,17 +1297,20 @@ mod tests {
             "--height",
             "900",
             "--allow-loopback",
+            "--transport",
+            "loopback-tcp",
         ])?;
         assert_eq!(
             custom.command,
-            Command::Desktop {
+            Some(Command::Desktop {
                 profile: "work".to_owned(),
                 url: Some("https://example.com".to_owned()),
                 width: 1440,
                 height: 900,
                 allow_loopback: true,
                 allow_degraded_sandbox: false,
-            }
+                transport: Some("loopback-tcp".to_owned()),
+            })
         );
         Ok(())
     }
@@ -1292,7 +1334,7 @@ mod tests {
         ])?;
         assert_eq!(
             pdf.command,
-            Command::Pdf {
+            Some(Command::Pdf {
                 url: "http://127.0.0.1:8080/page".to_owned(),
                 width: 800,
                 height: 600,
@@ -1300,7 +1342,7 @@ mod tests {
                 allow_loopback: true,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
-            }
+            })
         );
 
         let record = Cli::try_parse_from([
@@ -1324,7 +1366,7 @@ mod tests {
         ])?;
         assert_eq!(
             record.command,
-            Command::Record {
+            Some(Command::Record {
                 url: "http://127.0.0.1:8080/page".to_owned(),
                 duration_secs: 2,
                 fps: 10,
@@ -1334,7 +1376,7 @@ mod tests {
                 allow_loopback: true,
                 proxy: Some("http://127.0.0.1:8888".to_owned()),
                 browser_headers: true,
-            }
+            })
         );
         Ok(())
     }
@@ -1351,7 +1393,7 @@ mod tests {
         ])?;
         assert_eq!(
             bench_url.command,
-            Command::BenchUrl {
+            Some(Command::BenchUrl {
                 url: "https://example.com/bench".to_owned(),
                 click: None,
                 wait_for: None,
@@ -1373,7 +1415,7 @@ mod tests {
                 clock_start_ms: None,
                 #[cfg(feature = "site-replay")]
                 random_seed: None,
-            }
+            })
         );
 
         let audio = Cli::try_parse_from([
@@ -1390,13 +1432,13 @@ mod tests {
         ])?;
         assert_eq!(
             audio.command,
-            Command::Audio {
+            Some(Command::Audio {
                 url: "http://127.0.0.1:8080/page".to_owned(),
                 duration_secs: 3,
                 sample_rate: 16_000,
                 output: PathBuf::from("/tmp/out.wav"),
                 allow_loopback: true,
-            }
+            })
         );
 
         let stream = Cli::try_parse_from([
@@ -1413,14 +1455,14 @@ mod tests {
         ])?;
         assert_eq!(
             stream.command,
-            Command::Stream {
+            Some(Command::Stream {
                 url: "http://127.0.0.1:8080/page".to_owned(),
                 video: true,
                 audio: true,
                 max_frames: 4,
                 fps: 30,
                 allow_loopback: true,
-            }
+            })
         );
         Ok(())
     }

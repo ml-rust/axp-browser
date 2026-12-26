@@ -30,6 +30,20 @@ pub enum ContextMenuAction {
     ViewSource,
     /// Trigger saving the active page to disk.
     SavePage,
+    /// Undo the last edit in the focused omnibox.
+    OmniboxUndo,
+    /// Cut the active omnibox selection to the clipboard.
+    OmniboxCut,
+    /// Copy the active omnibox selection (or full URL) to the clipboard.
+    OmniboxCopy,
+    /// Paste clipboard text into the focused omnibox.
+    OmniboxPaste,
+    /// Paste clipboard text into the omnibox and immediately navigate.
+    OmniboxPasteAndGo,
+    /// Delete the active omnibox selection.
+    OmniboxDelete,
+    /// Select all text in the focused omnibox.
+    OmniboxSelectAll,
 }
 
 impl ContextMenuAction {
@@ -45,6 +59,13 @@ impl ContextMenuAction {
             Self::InspectElement => "Inspect element",
             Self::ViewSource => "View page source",
             Self::SavePage => "Save page as...",
+            Self::OmniboxUndo => "Undo",
+            Self::OmniboxCut => "Cut",
+            Self::OmniboxCopy => "Copy",
+            Self::OmniboxPaste => "Paste",
+            Self::OmniboxPasteAndGo => "Paste and go",
+            Self::OmniboxDelete => "Delete",
+            Self::OmniboxSelectAll => "Select all",
         }
     }
 }
@@ -64,6 +85,8 @@ pub struct ContextMenuState {
     pub items: Vec<ContextMenuAction>,
     /// Optional hovered row index.
     pub hovered_index: Option<usize>,
+    /// Optional pressed row index.
+    pub pressed_index: Option<usize>,
     /// Optional viewport `(width, height)` in CSS pixels used to clamp menu bounds.
     pub viewport: Option<(u32, u32)>,
 }
@@ -91,6 +114,26 @@ impl ContextMenuState {
         self.link_url = safe_link.map(|url| url.trim().to_owned());
         self.items = items;
         self.hovered_index = None;
+        self.pressed_index = None;
+    }
+
+    /// Open the omnibox editing context menu at `(x, y)`.
+    pub fn open_omnibox_at(&mut self, x: f32, y: f32) {
+        self.open = true;
+        self.x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        self.y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        self.link_url = None;
+        self.items = vec![
+            ContextMenuAction::OmniboxUndo,
+            ContextMenuAction::OmniboxCut,
+            ContextMenuAction::OmniboxCopy,
+            ContextMenuAction::OmniboxPaste,
+            ContextMenuAction::OmniboxPasteAndGo,
+            ContextMenuAction::OmniboxDelete,
+            ContextMenuAction::OmniboxSelectAll,
+        ];
+        self.hovered_index = None;
+        self.pressed_index = None;
     }
 
     /// Close the context menu and clear transient state.
@@ -99,6 +142,33 @@ impl ContextMenuState {
         self.link_url = None;
         self.items.clear();
         self.hovered_index = None;
+        self.pressed_index = None;
+    }
+
+    /// Update `hovered_index` on pointer movement. Returns `true` when hover changed.
+    pub fn update_hover(&mut self, x: f32, y: f32) -> bool {
+        let next = self.hit_test_index(x, y);
+        if self.hovered_index != next {
+            self.hovered_index = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update `pressed_index` on pointer press/release. Returns `true` when pressed row changed.
+    pub fn update_press(&mut self, x: f32, y: f32, pressed: bool) -> bool {
+        let next = if pressed {
+            self.hit_test_index(x, y)
+        } else {
+            None
+        };
+        if self.pressed_index != next {
+            self.pressed_index = next;
+            true
+        } else {
+            false
+        }
     }
 
     /// Return the outer bounding rectangle of the open context menu.
@@ -204,7 +274,14 @@ impl ContextMenuState {
             ContextMenuAction::Back
             | ContextMenuAction::Forward
             | ContextMenuAction::Reload
-            | ContextMenuAction::SavePage => None,
+            | ContextMenuAction::SavePage
+            | ContextMenuAction::OmniboxUndo
+            | ContextMenuAction::OmniboxCut
+            | ContextMenuAction::OmniboxCopy
+            | ContextMenuAction::OmniboxPaste
+            | ContextMenuAction::OmniboxPasteAndGo
+            | ContextMenuAction::OmniboxDelete
+            | ContextMenuAction::OmniboxSelectAll => None,
         }
     }
 }
@@ -261,7 +338,10 @@ pub fn draw_context_menu_scaled(
             width: rect.width.saturating_sub(8),
             height: MENU_ITEM_H_PX,
         };
-        if menu.hovered_index == Some(idx) {
+        if menu.pressed_index == Some(idx) {
+            painter.fill_rounded_rect(row_rect, 8.0, tokens.tint);
+            painter.stroke_rounded_rect(row_rect, 8.0, 1.5, accent);
+        } else if menu.hovered_index == Some(idx) {
             painter.fill_rounded_rect(row_rect, 8.0, tokens.hover);
             painter.stroke_rounded_rect(row_rect, 8.0, 1.0, accent);
         }

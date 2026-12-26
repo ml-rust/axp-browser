@@ -1,7 +1,6 @@
 //! Handler for `browser.capture`: mandatory full-frame split masking, optional
 //! `region`/`target_ref` crop, deterministic `max_side` downscale, and bounded PNG output.
 
-use axp_browser_compositor::{CompositorFrameInput, WebPaneSurface, composite_frame};
 use axp_browser_ipc::WireObservation;
 use axp_browser_net::sha256_hex;
 use axp_browser_present::{
@@ -11,12 +10,12 @@ use axp_browser_present::{
     validate_canvas_budget,
 };
 use axp_browser_proto::{BROWSER_CAPTURE, ModalityKind};
-use axp_browser_ui::{build_chrome_control_tree, compute_chrome_layout};
 use axp_core::{Error as AxpError, InProcessOutput};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::server::provider::capture_chrome::capture_chrome_or_window_surface;
 use crate::server::provider::capture_media::{
     CaptureMediaOptions, CaptureMode, ScreenshotFormat, bounded_record_frame_count,
     encode_mono_wav, encode_rgba_pdf, encode_rgba_ppm, encode_rgba_y4m, negotiate_loopback_stream,
@@ -28,7 +27,6 @@ use crate::server::provider::schemas::{
 };
 use crate::server::refs::decode_hex_opaque_ref;
 use crate::server::state::{BrowserServerState, TabRecord};
-use crate::server::ui_state::ui_sensitive_rects_to_present;
 
 const MAX_OBSERVE_NODES_FOR_TARGET_CROP: u32 = 4_096;
 
@@ -76,8 +74,17 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     };
     validate_canvas_budget(max_width, max_height).map_err(exec_failed)?;
 
-    let (frame_w, frame_h, mut rgba, redacted_regions) =
-        capture_surface(state, &tab, req.target, max_width, max_height, &mut barrier).await?;
+    let explicit_size = req.media.width.zip(req.media.height);
+    let (frame_w, frame_h, mut rgba, redacted_regions) = capture_surface(
+        state,
+        &tab,
+        req.target,
+        max_width,
+        max_height,
+        explicit_size,
+        &mut barrier,
+    )
+    .await?;
 
     let eff_scale_x = f64::from(max_width) / f64::from(DEFAULT_VIEWPORT_WIDTH);
     let eff_scale_y = f64::from(max_height) / f64::from(DEFAULT_VIEWPORT_HEIGHT);
@@ -135,6 +142,7 @@ async fn capture_surface<A: EngineAdapter + 'static>(
     target: RequestedCaptureTarget,
     max_width: u32,
     max_height: u32,
+    explicit_size: Option<(u32, u32)>,
     barrier: &mut CaptureBarrier,
 ) -> Result<(u32, u32, Vec<u8>, usize), AxpError> {
     match target {
@@ -145,67 +153,21 @@ async fn capture_surface<A: EngineAdapter + 'static>(
             Ok((width, height, rgba, redacted))
         }
         RequestedCaptureTarget::Chrome | RequestedCaptureTarget::Window => {
-            let (web_panes, mut redacted) = if target == RequestedCaptureTarget::Window {
-                let (pw, ph, rgba, pane_redacted) =
-                    capture_masked_tab_rgba(state, tab, max_width, max_height).await?;
-                (
-                    vec![WebPaneSurface {
-                        tab_id: tab.tab_id,
-                        width: pw,
-                        height: ph,
-                        rgba,
-                    }],
-                    pane_redacted,
-                )
-            } else {
-                (Vec::new(), 0)
-            };
-            barrier.frame_ready(tab.viewport_rev).map_err(exec_failed)?;
-
-            let live_tabs = state.list_snapshots();
-            let active_tab_id = state.active_tab_id(tab.window_id).or(Some(tab.tab_id));
-            let (layout_input, (win_w, win_h)) = state
-                .with_ui_state(|ui| {
-                    (
-                        ui.layout_input_with_tabs(&live_tabs, active_tab_id),
-                        ui.viewport(),
-                    )
-                })
-                .map_err(map_host_err)?;
-            let layout = compute_chrome_layout(&layout_input, win_w, win_h);
-            let controls = build_chrome_control_tree(&layout, &layout_input);
-
-            let mut composited = composite_frame(&CompositorFrameInput {
-                width: win_w,
-                height: win_h,
-                layout_input: &layout_input,
-                web_panes: &web_panes,
-                overlays: &[],
-                frame_rev: tab.viewport_rev,
-            })
-            .map_err(exec_failed)?;
-
-            // Security invariant: always pass the FULL composited frame through
-            // mask_rgba_for_agent BEFORE any crop, downscale, digest, or PNG encode.
-            let chrome_sensitive_rects = ui_sensitive_rects_to_present(&controls, 1.0);
-            redacted += mask_rgba_for_agent(
-                composited.width,
-                composited.height,
-                &mut composited.rgba,
-                &chrome_sensitive_rects,
+            capture_chrome_or_window_surface(
+                state,
+                tab,
+                target == RequestedCaptureTarget::Window,
+                max_width,
+                max_height,
+                explicit_size,
+                barrier,
             )
-            .map_err(exec_failed)?;
-            Ok((
-                composited.width,
-                composited.height,
-                composited.rgba,
-                redacted,
-            ))
+            .await
         }
     }
 }
 
-async fn capture_masked_tab_rgba<A: EngineAdapter + 'static>(
+pub(crate) async fn capture_masked_tab_rgba<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     max_width: u32,

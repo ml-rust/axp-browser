@@ -215,7 +215,7 @@ pub(crate) use super::control_hit::{
 #[cfg(test)]
 use super::control_hit::{
     POPOVER_HEADER_H_PX, POPOVER_PAD_PX, POPOVER_ROW_H_PX, POPOVER_SEP_H_PX, ShellControlHit,
-    active_popover_rect, toolbar_control_rects,
+    active_popover_rect_for_state, toolbar_control_rects,
 };
 #[cfg(test)]
 mod tests {
@@ -424,18 +424,23 @@ mod tests {
         )
     }
 
-    fn popover_row_center(active_id: &str, layout: &ShellLayout, target: &str) -> (f32, f32) {
-        let spec = crate::popovers::menu_spec(active_id).expect("menu spec");
-        let rect = active_popover_rect(active_id, layout).expect("popover rect");
+    fn popover_row_center(
+        active_id: &str,
+        state: &ShellState,
+        layout: &ShellLayout,
+        target: &str,
+    ) -> (f32, f32) {
+        let spec = crate::popovers::menu_spec_for_state(active_id, state).expect("menu spec");
+        let rect = active_popover_rect_for_state(active_id, state, layout).expect("popover rect");
         let header_h = if spec.title.is_empty() || spec.id == "tooltip" {
             0
         } else {
             POPOVER_HEADER_H_PX
         };
         let mut y = rect.y + POPOVER_PAD_PX + header_h;
-        for row in spec.rows {
-            match *row {
-                crate::popovers::MenuRowKind::Action { target: t, .. } => {
+        for row in &spec.rows {
+            match row {
+                crate::popovers::DynamicMenuRowKind::Action { target: t, .. } => {
                     if t == target {
                         return (
                             rect.x as f32 + rect.width as f32 * 0.5,
@@ -444,7 +449,7 @@ mod tests {
                     }
                     y += POPOVER_ROW_H_PX;
                 }
-                crate::popovers::MenuRowKind::Separator => y += POPOVER_SEP_H_PX,
+                crate::popovers::DynamicMenuRowKind::Separator => y += POPOVER_SEP_H_PX,
             }
         }
         panic!("target {target} not found in menu {active_id}");
@@ -488,7 +493,6 @@ mod tests {
 
         for (rect, expected_id) in [
             (rects.site_identity.expect("identity"), "identity"),
-            (rects.bookmark_star.expect("bookmark"), "bookmark-menu"),
             (rects.extensions.expect("extensions"), "extensions-pop"),
             (rects.app_menu.expect("menu"), "menu"),
             (rects.space_switcher.expect("space"), "space"),
@@ -509,6 +513,22 @@ mod tests {
             );
             assert_eq!(state.popovers.active_id(), Some(expected_id));
         }
+
+        // BookmarkStar saves active page and opens Edit bookmark modal dialog.
+        let (bx, by) = center(rects.bookmark_star.expect("bookmark"));
+        let bhit = hit_test_shell_control(&layout, bx, by).expect("bookmark hit");
+        assert_eq!(bhit, ShellControlHit::BookmarkStar);
+        assert_eq!(
+            apply_chrome_control_click(&mut state, bhit),
+            ChromeControlOutcome::Redraw
+        );
+        assert!(
+            state
+                .bookmarks
+                .iter()
+                .any(|b| b.url == "https://example.com")
+        );
+        assert_eq!(state.modal_dialog.active_id(), Some("bookmark"));
     }
 
     #[test]
@@ -518,11 +538,18 @@ mod tests {
             &[(7, "Example".to_owned(), "https://example.com".to_owned())],
             Some(7),
         );
+        state.extensions.push(axp_browser_proto::ExtensionEntry {
+            id: "reader-ext".to_owned(),
+            name: "Reader".to_owned(),
+            version: "1.0.0".to_owned(),
+            enabled: true,
+            permissions: Vec::new(),
+        });
         let layout = compute_shell_layout(&state, 1280, 800);
 
         // Submenu row opens nested submenu
         state.popovers.open("menu");
-        let (sx, sy) = popover_row_center("menu", &layout, "history-pop");
+        let (sx, sy) = popover_row_center("menu", &state, &layout, "history-pop");
         assert_eq!(
             apply_popover_left_click(&mut state, &layout, sx, sy),
             ChromeControlOutcome::Redraw
@@ -532,7 +559,7 @@ mod tests {
 
         // Action row emits ShellControlCommand::CreateTab
         state.popovers.open("menu");
-        let (nx, ny) = popover_row_center("menu", &layout, "new");
+        let (nx, ny) = popover_row_center("menu", &state, &layout, "new");
         assert_eq!(
             apply_popover_left_click(&mut state, &layout, nx, ny),
             ChromeControlOutcome::Command(axp_browser_proto::ShellControlCommand::CreateTab {
@@ -541,15 +568,29 @@ mod tests {
         );
         assert!(!state.popovers.is_open());
 
-        // Dialog row opens modal dialog
+        // Real extension row in extensions-pop emits ExtensionSetEnabled
         state.popovers.open("extensions-pop");
-        let (dx, dy) = popover_row_center("extensions-pop", &layout, "extension-detail");
+        let (ex, ey) = popover_row_center("extensions-pop", &state, &layout, "ext-toggle:0");
+        assert_eq!(
+            apply_popover_left_click(&mut state, &layout, ex, ey),
+            ChromeControlOutcome::Command(
+                axp_browser_proto::ShellControlCommand::ExtensionSetEnabled {
+                    id: "reader-ext".to_owned(),
+                    enabled: false,
+                }
+            )
+        );
+        assert!(!state.popovers.is_open());
+
+        // Dialog row opens modal dialog
+        state.popovers.open("profile");
+        let (dx, dy) = popover_row_center("profile", &state, &layout, "create-profile");
         assert_eq!(
             apply_popover_left_click(&mut state, &layout, dx, dy),
             ChromeControlOutcome::Redraw
         );
         assert!(!state.popovers.is_open());
-        assert_eq!(state.modal_dialog.active_id(), Some("extension-detail"));
+        assert_eq!(state.modal_dialog.active_id(), Some("create-profile"));
 
         // Outside click dismisses popover
         state.popovers.open("menu");

@@ -1476,6 +1476,7 @@ fn render_rgba_with_resources_paints_rounded_box_border_and_image_pixels() -> Te
     let ctx = PaintContext {
         font_bytes: None,
         images: Some(&cache),
+        base_url: None,
         video_frames: None,
         canvas_frames: None,
     };
@@ -1534,6 +1535,7 @@ fn render_rgba_with_resources_renders_glyphs_and_redacts_sensitive_fields() -> T
     let ctx = PaintContext {
         font_bytes: font_bytes.as_deref(),
         images: None,
+        base_url: None,
         video_frames: None,
         canvas_frames: None,
     };

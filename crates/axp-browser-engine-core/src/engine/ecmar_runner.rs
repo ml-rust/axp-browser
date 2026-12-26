@@ -3,7 +3,7 @@
 use crate::css::{MediaEnv, compute_styles_with_state};
 use crate::error::CoreEngineError;
 use crate::js::{EcmarDomOutcome, execute_dom_script_with_ecmar};
-use crate::layout::compute_layout;
+use crate::layout::compute_layout_with_fonts;
 
 use super::frame_state::FrameState;
 use super::renderer::CoreRenderer;
@@ -19,7 +19,8 @@ fn refresh_frame_after_mutation(frame: &mut FrameState) {
         &frame.cosmetic_selectors,
         &interaction,
     );
-    frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
+    frame.layout =
+        compute_layout_with_fonts(&frame.dom, &frame.styles, frame.viewport, &frame.font_faces);
     frame.styles_dirty = false;
     frame.layout_dirty = false;
     frame.mutation_seq = frame.mutation_seq.saturating_add(1);

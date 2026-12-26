@@ -11,6 +11,8 @@ mod profile;
 mod sandboxr_bridge;
 #[cfg(target_os = "linux")]
 mod seccomp;
+#[cfg(target_os = "windows")]
+mod windows_apply;
 
 pub use apply::{
     SandboxApplyOptions, SandboxReport, apply_landlock_policy, apply_renderer_sandbox,
@@ -33,3 +35,5 @@ pub use sandboxr_bridge::{
 };
 #[cfg(target_os = "linux")]
 pub use seccomp::{build_renderer_seccomp_filter, install_seccomp_filter};
+#[cfg(target_os = "windows")]
+pub use windows_apply::{WindowsJobGuard, apply_windows_job_object_to_process};

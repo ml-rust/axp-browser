@@ -177,7 +177,70 @@ pub struct MenuSpec {
     pub rows: &'static [MenuRowKind],
 }
 
-pub use crate::popover_specs::{POPOVER_MENU_IDS, menu_spec};
+/// Single entry inside a live state-bound popover menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DynamicMenuRowKind {
+    /// Interactive command row with optional shortcut hint and submenu chevron.
+    Action {
+        /// Leading icon from the Browsr `24x24` icon set.
+        icon: UiIcon,
+        /// Display label text.
+        label: String,
+        /// Action, dialog, URL, or submenu target identifier.
+        target: String,
+        /// Optional keyboard shortcut hint (e.g. `"Ctrl T"`).
+        shortcut: Option<String>,
+        /// True when activating this row opens a nested submenu.
+        submenu: bool,
+    },
+    /// Horizontal hairline separator between row groups.
+    Separator,
+}
+
+/// Live state-bound specification for a popover menu surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicMenuSpec {
+    /// Stable menu identifier.
+    pub id: &'static str,
+    /// Accessible menu title.
+    pub title: String,
+    /// Ordered menu rows and separators.
+    pub rows: Vec<DynamicMenuRowKind>,
+}
+
+impl DynamicMenuSpec {
+    /// Convert a static [`MenuSpec`] into an owned [`DynamicMenuSpec`].
+    #[must_use]
+    pub fn from_static(spec: MenuSpec) -> Self {
+        let rows = spec
+            .rows
+            .iter()
+            .map(|r| match *r {
+                MenuRowKind::Action {
+                    icon,
+                    label,
+                    target,
+                    shortcut,
+                    submenu,
+                } => DynamicMenuRowKind::Action {
+                    icon,
+                    label: label.to_owned(),
+                    target: target.to_owned(),
+                    shortcut: shortcut.map(str::to_owned),
+                    submenu,
+                },
+                MenuRowKind::Separator => DynamicMenuRowKind::Separator,
+            })
+            .collect();
+        Self {
+            id: spec.id,
+            title: spec.title.to_owned(),
+            rows,
+        }
+    }
+}
+
+pub use crate::popover_specs::{POPOVER_MENU_IDS, menu_spec, menu_spec_for_state};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PopoverLevel {
@@ -312,6 +375,28 @@ fn first_action_index(menu_id: &str) -> usize {
         .unwrap_or(0)
 }
 
+fn dynamic_menu_header_height(spec: &DynamicMenuSpec) -> u32 {
+    if spec.title.is_empty() || spec.id == "tooltip" {
+        0
+    } else {
+        MENU_HEADER_H_PX
+    }
+}
+
+/// Compute logical `(width, height)` for a live [`DynamicMenuSpec`].
+pub(crate) fn measure_dynamic_menu(spec: &DynamicMenuSpec) -> (u32, u32) {
+    let mut h = MENU_PAD_PX
+        .saturating_mul(2)
+        .saturating_add(dynamic_menu_header_height(spec));
+    for row in &spec.rows {
+        h = h.saturating_add(match row {
+            DynamicMenuRowKind::Action { .. } => MENU_ROW_H_PX,
+            DynamicMenuRowKind::Separator => MENU_SEP_H_PX,
+        });
+    }
+    (POPOVER_MIN_W_PX, h)
+}
+
 /// Compute logical `(width, height)` for a popover menu from its declarative [`MenuSpec`].
 pub(crate) fn measure_menu(spec: &MenuSpec) -> (u32, u32) {
     let mut h = MENU_PAD_PX
@@ -326,18 +411,15 @@ pub(crate) fn measure_menu(spec: &MenuSpec) -> (u32, u32) {
     (POPOVER_MIN_W_PX, h)
 }
 
-/// Paint a popover menu card into an RGBA8 buffer at HiDPI `scale`.
-///
-/// Uses `RADIUS_PANEL_PX` (`16.0`), `panel` background (`palette.panel`), `divider` border,
-/// a bold header row, and highlights the selected row with a `1.5px` `accent` outline.
+/// Paint a live [`DynamicMenuSpec`] popover card into an RGBA8 buffer at HiDPI `scale`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_popover_menu(
+pub(crate) fn paint_dynamic_popover_menu(
     buf: &mut [u8],
     phys_w: u32,
     phys_h: u32,
     rect: PixelRect,
     scale: f32,
-    spec: &MenuSpec,
+    spec: &DynamicMenuSpec,
     selected_idx: usize,
     palette: &ShellPalette,
 ) {
@@ -360,30 +442,32 @@ pub(crate) fn paint_popover_menu(
     let mut cursor_y = rect
         .y
         .saturating_add(MENU_PAD_PX)
-        .saturating_add(menu_header_height(spec));
+        .saturating_add(dynamic_menu_header_height(spec));
 
     for (idx, row) in spec.rows.iter().enumerate() {
         if cursor_y >= rect.y.saturating_add(rect.height) {
             break;
         }
-        match *row {
-            MenuRowKind::Separator => {
+        match row {
+            DynamicMenuRowKind::Separator => {
                 let sep_y = cursor_y.saturating_add(MENU_SEP_H_PX / 2);
                 let sep_color = if dark {
                     [0x44, 0x56, 0x67, 0xff]
                 } else {
                     palette.divider
                 };
-                let sep_rect = PixelRect {
-                    x: inner_x.saturating_add(6),
-                    y: sep_y,
-                    width: inner_w.saturating_sub(12),
-                    height: 1,
-                };
-                painter.fill_rect_alpha(sep_rect, sep_color);
+                painter.fill_rect_alpha(
+                    PixelRect {
+                        x: inner_x.saturating_add(6),
+                        y: sep_y,
+                        width: inner_w.saturating_sub(12),
+                        height: 1,
+                    },
+                    sep_color,
+                );
                 cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX);
             }
-            MenuRowKind::Action { icon, submenu, .. } => {
+            DynamicMenuRowKind::Action { icon, submenu, .. } => {
                 let row_rect = PixelRect {
                     x: inner_x,
                     y: cursor_y,
@@ -393,8 +477,8 @@ pub(crate) fn paint_popover_menu(
                 paint_popover_action_row(
                     &mut painter,
                     row_rect,
-                    icon,
-                    submenu,
+                    *icon,
+                    *submenu,
                     idx == selected_idx,
                     matches!(spec.id, "profile" | "space"),
                     dark,
@@ -406,7 +490,7 @@ pub(crate) fn paint_popover_menu(
         }
     }
     painter.render_into_rgba(buf, phys_w, phys_h);
-    draw_popover_labels(
+    draw_dynamic_popover_labels(
         buf,
         phys_w,
         phys_h,
@@ -417,6 +501,120 @@ pub(crate) fn paint_popover_menu(
         palette,
         accent,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dynamic_popover_labels(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    rect: PixelRect,
+    s: f32,
+    spec: &DynamicMenuSpec,
+    selected_idx: usize,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+) {
+    let inner_x = rect.x.saturating_add(MENU_PAD_PX);
+    let inner_w = rect.width.saturating_sub(MENU_PAD_PX.saturating_mul(2));
+    let header_h = dynamic_menu_header_height(spec);
+    let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
+    if header_h > 0 {
+        let header_y = vertical_center_text_y(
+            scale_u32(cursor_y, s),
+            scale_u32(header_h, s),
+            MENU_HEADER_FONT_PX * s,
+            UiFont::Bold,
+        );
+        draw_text_styled(
+            buf,
+            phys_w,
+            phys_h,
+            scale_u32(rect.x.saturating_add(MENU_HEADER_PAD_X_PX), s),
+            header_y,
+            scale_u32(rect.width.saturating_sub(MENU_HEADER_PAD_X_PX * 2), s),
+            MENU_HEADER_FONT_PX * s,
+            UiFont::Bold,
+            palette.text,
+            &spec.title,
+        );
+        cursor_y = cursor_y.saturating_add(header_h);
+    }
+    let is_switcher = matches!(spec.id, "profile" | "space");
+    for (idx, row) in spec.rows.iter().enumerate() {
+        if cursor_y >= rect.y.saturating_add(rect.height) {
+            break;
+        }
+        match row {
+            DynamicMenuRowKind::Separator => cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX),
+            DynamicMenuRowKind::Action {
+                label,
+                shortcut,
+                submenu,
+                ..
+            } => {
+                let text_color = if is_switcher && idx == selected_idx {
+                    accent
+                } else {
+                    palette.text
+                };
+                let row_y_phys = scale_u32(cursor_y, s);
+                let row_h_phys = scale_u32(MENU_ROW_H_PX, s);
+                let sc_w_opt = shortcut
+                    .as_deref()
+                    .map(|sc| measure_text_styled(SHORTCUT_FONT_PX, UiFont::Mono, sc));
+                let trail_reserve = if *submenu { MENU_TRAIL_PAD_X } else { 12 }
+                    .saturating_add(sc_w_opt.map_or(0, |w| w.saturating_add(16)));
+                draw_text_styled(
+                    buf,
+                    phys_w,
+                    phys_h,
+                    scale_u32(inner_x.saturating_add(MENU_LABEL_OFFSET_X), s),
+                    vertical_center_text_y(
+                        row_y_phys,
+                        row_h_phys,
+                        MENU_FONT_PX * s,
+                        UiFont::Regular,
+                    ),
+                    scale_u32(
+                        inner_w
+                            .saturating_sub(MENU_LABEL_OFFSET_X)
+                            .saturating_sub(trail_reserve),
+                        s,
+                    ),
+                    MENU_FONT_PX * s,
+                    UiFont::Regular,
+                    text_color,
+                    label,
+                );
+                if let (Some(sc), Some(sc_w)) = (shortcut.as_deref(), sc_w_opt) {
+                    let sc_x = inner_x
+                        .saturating_add(inner_w)
+                        .saturating_sub(12)
+                        .saturating_sub(sc_w);
+                    let sc_y = vertical_center_text_y(
+                        row_y_phys,
+                        row_h_phys,
+                        SHORTCUT_FONT_PX * s,
+                        UiFont::Mono,
+                    );
+                    draw_text_styled(
+                        buf,
+                        phys_w,
+                        phys_h,
+                        scale_u32(sc_x, s),
+                        sc_y,
+                        scale_u32(sc_w.saturating_add(4), s),
+                        SHORTCUT_FONT_PX * s,
+                        UiFont::Mono,
+                        palette.text_muted,
+                        sc,
+                    );
+                }
+                cursor_y = cursor_y.saturating_add(MENU_ROW_H_PX);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,122 +672,6 @@ fn paint_popover_action_row(
             f64::from(ICON_STROKE_PX),
             fg,
         );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_popover_labels(
-    buf: &mut [u8],
-    phys_w: u32,
-    phys_h: u32,
-    rect: PixelRect,
-    s: f32,
-    spec: &MenuSpec,
-    selected_idx: usize,
-    palette: &ShellPalette,
-    accent: [u8; 4],
-) {
-    let inner_x = rect.x.saturating_add(MENU_PAD_PX);
-    let inner_w = rect.width.saturating_sub(MENU_PAD_PX.saturating_mul(2));
-    let header_h = menu_header_height(spec);
-    let mut cursor_y = rect.y.saturating_add(MENU_PAD_PX);
-    if header_h > 0 {
-        let header_y = vertical_center_text_y(
-            scale_u32(cursor_y, s),
-            scale_u32(header_h, s),
-            MENU_HEADER_FONT_PX * s,
-            UiFont::Bold,
-        );
-        draw_text_styled(
-            buf,
-            phys_w,
-            phys_h,
-            scale_u32(rect.x.saturating_add(MENU_HEADER_PAD_X_PX), s),
-            header_y,
-            scale_u32(rect.width.saturating_sub(MENU_HEADER_PAD_X_PX * 2), s),
-            MENU_HEADER_FONT_PX * s,
-            UiFont::Bold,
-            palette.text,
-            spec.title,
-        );
-        cursor_y = cursor_y.saturating_add(header_h);
-    }
-
-    let is_switcher = matches!(spec.id, "profile" | "space");
-    for (idx, row) in spec.rows.iter().enumerate() {
-        if cursor_y >= rect.y.saturating_add(rect.height) {
-            break;
-        }
-        match *row {
-            MenuRowKind::Separator => cursor_y = cursor_y.saturating_add(MENU_SEP_H_PX),
-            MenuRowKind::Action {
-                label,
-                shortcut,
-                submenu,
-                ..
-            } => {
-                let text_color = if is_switcher && idx == selected_idx {
-                    accent
-                } else {
-                    palette.text
-                };
-                let row_y_phys = scale_u32(cursor_y, s);
-                let row_h_phys = scale_u32(MENU_ROW_H_PX, s);
-                let sc_w_opt =
-                    shortcut.map(|sc| measure_text_styled(SHORTCUT_FONT_PX, UiFont::Mono, sc));
-                let trail_reserve = if submenu { MENU_TRAIL_PAD_X } else { 12 }
-                    .saturating_add(sc_w_opt.map_or(0, |w| w.saturating_add(16)));
-                draw_text_styled(
-                    buf,
-                    phys_w,
-                    phys_h,
-                    scale_u32(inner_x.saturating_add(MENU_LABEL_OFFSET_X), s),
-                    vertical_center_text_y(
-                        row_y_phys,
-                        row_h_phys,
-                        MENU_FONT_PX * s,
-                        UiFont::Regular,
-                    ),
-                    scale_u32(
-                        inner_w
-                            .saturating_sub(MENU_LABEL_OFFSET_X)
-                            .saturating_sub(trail_reserve),
-                        s,
-                    ),
-                    MENU_FONT_PX * s,
-                    UiFont::Regular,
-                    text_color,
-                    label,
-                );
-
-                if let (Some(sc), Some(sc_w)) = (shortcut, sc_w_opt) {
-                    let sc_x = inner_x
-                        .saturating_add(inner_w)
-                        .saturating_sub(12)
-                        .saturating_sub(sc_w);
-                    let sc_y = vertical_center_text_y(
-                        row_y_phys,
-                        row_h_phys,
-                        SHORTCUT_FONT_PX * s,
-                        UiFont::Mono,
-                    );
-                    draw_text_styled(
-                        buf,
-                        phys_w,
-                        phys_h,
-                        scale_u32(sc_x, s),
-                        sc_y,
-                        scale_u32(sc_w.saturating_add(4), s),
-                        SHORTCUT_FONT_PX * s,
-                        UiFont::Mono,
-                        palette.text_muted,
-                        sc,
-                    );
-                }
-
-                cursor_y = cursor_y.saturating_add(MENU_ROW_H_PX);
-            }
-        }
     }
 }
 
@@ -770,7 +852,63 @@ mod tests {
             overlay_bg: bg,
             overlay_border: fg,
         };
-        paint_popover_menu(&mut buf, w, h, rect, 1.0, &spec, 0, &palette);
+        let dyn_spec = DynamicMenuSpec::from_static(spec);
+        paint_dynamic_popover_menu(&mut buf, w, h, rect, 1.0, &dyn_spec, 0, &palette);
         assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn dynamic_popovers_contain_zero_dummy_strings_for_fresh_state() {
+        let state = crate::model::ShellState::new("default", Some("https://example.org/docs"));
+        let forbidden = [
+            "Tracker guard",
+            "Key ring",
+            "AXP exporter",
+            "Alpine sunrise",
+            "lake.example",
+            "Trail guide.pdf",
+            "Survey.zip",
+            "alex@example.test",
+            "studio@example.test",
+            "North shore trail",
+            "47 MB (Sleeping)",
+        ];
+        for id in [
+            "extensions-pop",
+            "bookmark-menu",
+            "downloads-pop",
+            "identity",
+            "autofill",
+            "history-pop",
+            "profile",
+            "space",
+            "tab-hover",
+        ] {
+            let spec = menu_spec_for_state(id, &state).expect("dynamic spec");
+            for bad in forbidden {
+                assert!(
+                    !spec.title.contains(bad),
+                    "popover `{id}` title leaked dummy string `{bad}`: {}",
+                    spec.title
+                );
+                for row in &spec.rows {
+                    if let DynamicMenuRowKind::Action { label, .. } = row {
+                        assert!(
+                            !label.contains(bad),
+                            "popover `{id}` row leaked dummy string `{bad}`: {label}"
+                        );
+                    }
+                }
+            }
+        }
+        let ext_spec = menu_spec_for_state("extensions-pop", &state).expect("ext spec");
+        assert!(ext_spec.rows.iter().any(|r| matches!(
+            r,
+            DynamicMenuRowKind::Action { label, .. } if label == "No extensions installed"
+        )));
+        assert!(ext_spec.rows.iter().any(|r| matches!(
+            r,
+            DynamicMenuRowKind::Action { label, .. } if label == "Manage extensions"
+        )));
     }
 }

@@ -1,66 +1,42 @@
-//! Async length-capped framed IPC transport over `tokio::net::UnixStream` (Unix)
-//! or loopback `tokio::net::TcpStream` (non-Unix).
+//! Async length-capped framed IPC transport over cross-OS [`IpcStream`].
 
 use std::io::ErrorKind;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-#[cfg(not(unix))]
-use tokio::net::TcpStream as IpcStream;
-#[cfg(unix)]
-use tokio::net::UnixStream as IpcStream;
-#[cfg(not(unix))]
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-#[cfg(unix)]
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::error::IpcError;
 use crate::frame::{FrameHeader, Handshake, MessageTag};
+use crate::ipc_stream::{IpcReadHalf, IpcStream, IpcWriteHalf};
 use crate::limits::FRAME_HEADER_BYTES;
 use crate::messages::{WireRequest, WireResponse};
 
-/// Bidirectional framed IPC transport over a Unix domain `socketpair` (Unix)
-/// or loopback TCP socket pair (non-Unix).
+/// Bidirectional framed IPC transport over a cross-OS [`IpcStream`].
 pub struct FramedTransport {
     stream: IpcStream,
 }
 
 /// Read half of a split `FramedTransport`.
 pub struct FramedReader {
-    reader: OwnedReadHalf,
+    reader: IpcReadHalf,
 }
 
 /// Write half of a split `FramedTransport`.
 pub struct FramedWriter {
-    writer: OwnedWriteHalf,
+    writer: IpcWriteHalf,
 }
 
 impl FramedTransport {
-    /// Wrap an existing connected IPC stream (`UnixStream` on Unix, `TcpStream` otherwise).
+    /// Wrap an existing connected IPC stream (`IpcStream`, `UnixStream` on Unix).
     #[must_use]
-    pub fn new(stream: IpcStream) -> Self {
-        Self { stream }
+    pub fn new(stream: impl Into<IpcStream>) -> Self {
+        Self {
+            stream: stream.into(),
+        }
     }
 
-    /// Create a connected `(host, renderer)` `UnixStream::pair()` wrapped as transports.
-    #[cfg(unix)]
+    /// Create a connected `(host, renderer)` local [`IpcStream`] pair wrapped as transports.
     pub fn pair() -> Result<(Self, Self), IpcError> {
         let (a, b) = IpcStream::pair().map_err(map_io_error)?;
-        Ok((Self::new(a), Self::new(b)))
-    }
-
-    /// Create a connected `(host, renderer)` loopback TCP stream pair wrapped as transports.
-    #[cfg(not(unix))]
-    pub fn pair() -> Result<(Self, Self), IpcError> {
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(map_io_error)?;
-        let addr = std_listener.local_addr().map_err(map_io_error)?;
-        let client_std = std::net::TcpStream::connect(addr).map_err(map_io_error)?;
-        let (server_std, _) = std_listener.accept().map_err(map_io_error)?;
-        client_std.set_nodelay(true).map_err(map_io_error)?;
-        server_std.set_nodelay(true).map_err(map_io_error)?;
-        client_std.set_nonblocking(true).map_err(map_io_error)?;
-        server_std.set_nonblocking(true).map_err(map_io_error)?;
-        let a = IpcStream::from_std(client_std).map_err(map_io_error)?;
-        let b = IpcStream::from_std(server_std).map_err(map_io_error)?;
         Ok((Self::new(a), Self::new(b)))
     }
 
