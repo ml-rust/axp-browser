@@ -69,7 +69,6 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
 
     let w = js_num(DEFAULT_VIEWPORT_WIDTH);
     let h = js_num(DEFAULT_VIEWPORT_HEIGHT);
-    let dpr = js_num(1.0);
     for (name, getter) in [
         (
             "innerWidth",
@@ -91,8 +90,16 @@ pub(crate) fn install_window_extras(vm: &mut Vm, window: Handle) -> EcmaResult<(
     let (sx, sy) = current_scroll_pos(vm);
     sync_scroll_globals(vm, sx, sy);
     sync_active_viewport_globals(vm);
-    if get_prop(vm, window, "devicePixelRatio").is_ok_and(|v| v.is_undefined()) {
-        set_prop(vm, window, "devicePixelRatio", dpr)?;
+    let dpr = get_prop(vm, window, "devicePixelRatio")
+        .ok()
+        .filter(|v| !v.is_undefined())
+        .unwrap_or_else(|| js_num(1.0));
+    set_prop(vm, window, "devicePixelRatio", dpr)?;
+    if vm
+        .get_global("devicePixelRatio")
+        .is_none_or(|v| v.is_undefined())
+    {
+        vm.set_global("devicePixelRatio", dpr);
     }
 
     if let Ok(existing) = get_prop(vm, window, "screen")
@@ -733,5 +740,23 @@ mod tests {
             )
             .expect("eval scrollX/scrollY/scrollIntoView");
         assert_eq!(logs.console_logs, vec!["0,0,0,0|10,20,10,20|15,35|true"]);
+    }
+
+    #[test]
+    fn device_pixel_ratio_is_exposed_as_bare_global_and_on_window() {
+        let mut dom = parse_html_chunked("<!doctype html><html><body></body></html>");
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        let logs = realm
+            .eval_script(
+                &mut dom,
+                "console.log(typeof devicePixelRatio, devicePixelRatio, window.devicePixelRatio === devicePixelRatio);",
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/index.html"),
+                None,
+                &cache,
+            )
+            .expect("eval devicePixelRatio");
+        assert_eq!(logs.console_logs, vec!["number 1 true"]);
     }
 }
