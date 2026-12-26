@@ -129,15 +129,15 @@ mod tests {
             var nonConstructable = [
                 "XMLDocument", "DOMImplementation", "MutationRecord", "NodeIterator",
                 "Location", "History", "Navigator", "Screen",
-                "StyleSheetList", "CSSRule", "CSSRuleList", "CSSStyleRule",
+                "StyleSheetList", "MediaList", "CSSRule", "CSSRuleList", "CSSStyleRule",
+                "CSSImportRule", "CSSMediaRule", "CSSFontFaceRule",
+                "CSSKeyframesRule", "CSSKeyframeRule", "CSSNamespaceRule", "CSSSupportsRule",
                 "MediaQueryList", "ResizeObserverEntry", "Selection", "VisualViewport",
                 "Performance", "PerformanceEntry", "PerformanceMeasure",
                 "Crypto", "SubtleCrypto", "CanvasRenderingContext2D"
             ];
             var skipped = [
-                "SharedWorker", "XPathResult", "XPathEvaluator", "XMLHttpRequestUpload",
-                "MediaList", "CSSMediaRule", "CSSKeyframesRule", "CSSKeyframeRule",
-                "CSSSupportsRule", "CSSImportRule", "CSSNamespaceRule", "CSSFontFaceRule"
+                "SharedWorker", "XPathResult", "XPathEvaluator", "XMLHttpRequestUpload"
             ];
             var failed = [];
             function check(cond, label) { if (!cond) failed.push(label); }

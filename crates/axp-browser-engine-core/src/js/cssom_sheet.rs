@@ -11,10 +11,9 @@ use crate::dom::SlabDom;
 use crate::js::doc_layout_cache::{compute_doc_layout, invalidate_doc_layout_cache};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data,
-    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise,
-    pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
+    arg, arg_str, define_accessor, define_method, dom_exception, get_prop, get_this_data,
+    get_this_data_mut, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_undef,
+    make_resolved_promise, pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe::read_doc_id;
@@ -23,7 +22,7 @@ use super::cssom_owner_sheet::{
     doc_get_stylesheets, el_get_sheet, sheet_get_owner_node, sync_owner_style_element,
 };
 
-const MAX_CSS_RULES: usize = 4_096;
+pub(super) const MAX_CSS_RULES: usize = 4_096;
 const MAX_ADOPTED_SHEETS: usize = 64;
 
 /// Host data attached to each `CSSStyleSheet` JS object.
@@ -32,6 +31,7 @@ pub(super) struct CssStyleSheetData {
     pub(super) rules: Vec<String>,
     disabled: bool,
     pub(super) owner: Option<ElementHandle>,
+    media: Option<Handle>,
 }
 
 impl HostData for CssStyleSheetData {
@@ -40,6 +40,11 @@ impl HostData for CssStyleSheetData {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(h) = self.media {
+            visitor(JsValue::from_handle(h));
+        }
     }
 }
 
@@ -172,6 +177,7 @@ pub(super) fn build_css_stylesheet(
             rules,
             disabled: false,
             owner,
+            media: None,
         },
     )?;
     define_method(vm, obj, "replaceSync", Box::new(sheet_replace_sync))?;
@@ -179,6 +185,7 @@ pub(super) fn build_css_stylesheet(
     define_method(vm, obj, "insertRule", Box::new(sheet_insert_rule))?;
     define_method(vm, obj, "deleteRule", Box::new(sheet_delete_rule))?;
     define_accessor(vm, obj, "cssRules", Some(Box::new(sheet_get_rules)), None)?;
+    define_accessor(vm, obj, "media", Some(Box::new(sheet_get_media)), None)?;
     define_accessor(
         vm,
         obj,
@@ -224,10 +231,6 @@ pub(super) fn split_top_level_rules(css: &str) -> Vec<String> {
     }
     push(&css[start..]);
     rules
-}
-
-fn extract_selector_text(rule: &str) -> &str {
-    rule.split_once('{').map_or("", |(sel, _)| sel.trim())
 }
 
 fn sheet_replace_sync(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -305,27 +308,23 @@ fn sheet_delete_rule(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     Ok(js_undef())
 }
 
+fn sheet_get_media(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(existing) = get_this_data::<CssStyleSheetData>(vm, this).and_then(|d| d.media) {
+        return Ok(JsValue::from_handle(existing));
+    }
+    let media_h = super::cssom_media_list::build_media_list(vm, "")?;
+    if let Some(data) = get_this_data_mut::<CssStyleSheetData>(vm, this) {
+        data.media = Some(media_h);
+    }
+    Ok(JsValue::from_handle(media_h))
+}
+
 fn sheet_get_rules(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let rules = get_this_data::<CssStyleSheetData>(vm, this)
         .map(|d| d.rules.clone())
         .unwrap_or_default();
-    let mut items = Vec::with_capacity(rules.len());
-    for css_text in rules {
-        let obj = alloc_object(vm)?;
-        let sel = extract_selector_text(&css_text).to_owned();
-        let rule_iface = if !sel.is_empty() && !sel.starts_with('@') {
-            "CSSStyleRule"
-        } else {
-            "CSSRule"
-        };
-        crate::js::idl_core_ctors::set_instance_proto(vm, obj, rule_iface);
-        let css_val = js_str(vm, &css_text)?;
-        let sel_val = js_str(vm, &sel)?;
-        define_readonly_prop(vm, obj, "cssText", css_val)?;
-        define_readonly_prop(vm, obj, "selectorText", sel_val)?;
-        items.push(JsValue::from_handle(obj));
-    }
-    let arr = crate::js::idl_core_ctors::alloc_dom_list(vm, items, "CSSRuleList")?;
+    let parent_sheet = this.as_handle();
+    let arr = super::cssom_rules::build_css_rule_list(vm, &rules, parent_sheet, None)?;
     Ok(JsValue::from_handle(arr))
 }
 

@@ -14,8 +14,14 @@ mod class_list_proxy;
 mod cross_origin;
 mod crypto;
 mod css_api;
+mod cssom_at_rules;
 mod cssom_fonts;
+mod cssom_media_list;
 mod cssom_owner_sheet;
+mod cssom_rule_style;
+mod cssom_rules;
+#[cfg(test)]
+mod cssom_rules_tests;
 mod cssom_sheet;
 mod data_url;
 mod doc_layout_cache;

@@ -25,9 +25,17 @@ const NON_CONSTRUCTABLE_CORE: &[&str] = &[
     "Navigator",
     "Screen",
     "StyleSheetList",
+    "MediaList",
     "CSSRule",
     "CSSRuleList",
     "CSSStyleRule",
+    "CSSImportRule",
+    "CSSMediaRule",
+    "CSSFontFaceRule",
+    "CSSKeyframesRule",
+    "CSSKeyframeRule",
+    "CSSNamespaceRule",
+    "CSSSupportsRule",
     "MediaQueryList",
     "ResizeObserverEntry",
     "Selection",
@@ -437,6 +445,7 @@ pub(crate) fn install_core_idl_constructors(vm: &mut Vm, window: Handle) -> Ecma
     for &name in NON_CONSTRUCTABLE_CORE {
         let _ = install_one_ctor(vm, window, name, illegal_ctor)?;
     }
+    crate::js::cssom_rules::install_css_rule_constants(vm, window)?;
     if let Some((ctor, _)) =
         install_one_ctor(vm, window, "DOMRectReadOnly", dom_rect_readonly_ctor)?
     {
