@@ -370,8 +370,8 @@ pub(crate) fn take_overlay_bar_click(
 pub(crate) struct ContentLeftPressOutcome {
     /// Whether chrome should be redrawn.
     pub(crate) redraw: bool,
-    /// Optional control command emitted by an internal page action.
-    pub(crate) command: Option<ShellControlCommand>,
+    /// Control commands emitted by an internal page action (in dispatch order).
+    pub(crate) commands: Vec<ShellControlCommand>,
 }
 
 /// Handle omnibox blur, internal page clicks, and custom-rule editor unfocus on left-press.
@@ -393,9 +393,9 @@ pub(crate) fn apply_content_left_press(
     host_revision: u64,
 ) -> ContentLeftPressOutcome {
     let mut redraw = crate::omnibox::blur_omnibox_for_content_click(state);
-    let mut command = None;
+    let mut commands = Vec::new();
     if on_internal {
-        let (r, cmd) = apply_internal_page_click(
+        let (r, cmds) = apply_internal_page_click(
             state,
             content,
             hit_map,
@@ -410,13 +410,13 @@ pub(crate) fn apply_content_left_press(
             pending_commands,
             host_revision,
         );
-        command = cmd;
+        commands = cmds;
         redraw |= r;
     } else if state.custom_rule_editor_focused {
         state.custom_rule_editor_focused = false;
         redraw = true;
     }
-    ContentLeftPressOutcome { redraw, command }
+    ContentLeftPressOutcome { redraw, commands }
 }
 
 /// Round a finite positive CSS coordinate to `u32`, clamping non-positive/NaN to `0`.
@@ -428,7 +428,7 @@ pub(crate) fn css_coord_u32(v: f32) -> u32 {
     }
 }
 
-/// Handle a left-click inside an internal page (`axp://` / `browsr://`), returning `(redraw, control_cmd)`.
+/// Handle a left-click inside an internal page (`axp://` / `browsr://`), returning `(redraw, control_cmds)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_internal_page_click(
     state: &mut ShellState,
@@ -444,11 +444,11 @@ pub(crate) fn apply_internal_page_click(
     dialog_cancellation: &Arc<FileDialogCancellation>,
     pending_commands: &mut PendingCommandTracker,
     host_revision: u64,
-) -> (bool, Option<ShellControlCommand>) {
+) -> (bool, Vec<ShellControlCommand>) {
     let Some(content) = content else {
         let redraw = state.custom_rule_editor_focused;
         state.custom_rule_editor_focused = false;
-        return (redraw, None);
+        return (redraw, Vec::new());
     };
     let cached_target = match hit_map.hit_test(cx, cy) {
         Some(entry) => match &entry.target {
@@ -467,7 +467,7 @@ pub(crate) fn apply_internal_page_click(
     let Some(target) = target else {
         let redraw = state.custom_rule_editor_focused;
         state.custom_rule_editor_focused = false;
-        return (redraw, None);
+        return (redraw, Vec::new());
     };
     let pick_dir = matches!(target, InternalHitTarget::ChangeDownloadDir);
     let cmd_id = *next_dialog_request_id;
@@ -508,7 +508,12 @@ pub(crate) fn apply_internal_page_click(
             proxy,
         );
     }
-    (outcome.redraw, outcome.command)
+    let mut cmds = Vec::new();
+    if let Some(cmd) = outcome.command {
+        cmds.push(cmd);
+    }
+    cmds.extend(outcome.extra_commands);
+    (outcome.redraw, cmds)
 }
 
 /// Coalesce consecutive `PointerMove` events and flush queued viewer inputs to `sideband`.

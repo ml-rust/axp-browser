@@ -524,7 +524,7 @@ pub(super) fn build_onboarding_scene_styled(
             palette.text_muted,
             SKIP_LABEL,
         );
-        scene.hit(layout.skip, InternalHitTarget::StartBrowsing);
+        scene.hit(layout.skip, InternalHitTarget::OnboardingSkip);
     }
     emit_text_centered(
         &mut scene,
@@ -535,7 +535,7 @@ pub(super) fn build_onboarding_scene_styled(
         palette.on_accent,
         spec.cta_label,
     );
-    scene.hit(layout.cta, InternalHitTarget::StartBrowsing);
+    scene.hit(layout.cta, InternalHitTarget::OnboardingNext);
     (scene, styled)
 }
 

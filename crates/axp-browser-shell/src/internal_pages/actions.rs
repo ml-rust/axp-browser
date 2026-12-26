@@ -5,9 +5,9 @@ use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, BrokenSiteCategory, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, DownloadState,
-    EXTENSIONS_URL, FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL,
-    SETTINGS_URL, SearchEngine, SettingsCategory, ShieldMode, ThemePreference, WELCOME_URL,
+    BOOKMARKS_URL, BrokenSiteCategory, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL,
+    FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL,
+    SearchEngine, SettingsCategory, ThemePreference, WELCOME_URL,
 };
 
 use crate::interaction::{InternalHitKind, InternalPageHit};
@@ -22,7 +22,7 @@ use super::agent_pages::build_agent_page_styled;
 use super::home_page::build_home_page_styled;
 use super::library_pages::{LIBRARY_ROUTES, build_library_page_styled};
 use super::managers::build_manager_scene;
-use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled};
+use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled, onboarding_step};
 use super::pending::{
     InternalActionOutcome, PendingCommand, SettingsWriteRequest, enqueue_settings_write,
 };
@@ -98,8 +98,12 @@ pub enum InternalHitTarget {
     ToggleShield,
     /// Toggle automatic update checks.
     ToggleCheckForUpdates,
-    /// Complete onboarding and navigate to `about:blank`.
+    /// Complete onboarding and navigate to `browsr://home`.
     StartBrowsing,
+    /// Skip remaining onboarding steps and navigate to `browsr://home`.
+    OnboardingSkip,
+    /// Advance to the next onboarding step, or complete onboarding on the final step.
+    OnboardingNext,
     /// Switch the active category on `browsr://settings`.
     SelectSettingsCategory(SettingsCategory),
     /// Select a theme preference.
@@ -172,6 +176,10 @@ pub enum InternalHitTarget {
 }
 
 pub use super::actions_control::control_command_for_internal_target;
+use super::actions_control::{
+    apply_agent_action, apply_diagnostics_action, apply_list_cleanup_action, apply_settings_action,
+    apply_sync_action,
+};
 
 /// Normalize a `browsr://` or `axp://` URL into a canonical route identifier.
 ///
@@ -349,29 +357,16 @@ pub fn dispatch_internal_action(
     settings_tx: Option<&SyncSender<SettingsWriteRequest>>,
 ) -> InternalActionOutcome {
     let blurred = blur_rule_editor_if_needed(state, &target);
-    if let Some(cmd) = control_command_for_internal_target(state, &target) {
-        let expected_uri = match &target {
-            InternalHitTarget::NavigateUrl { url, .. } => Some(url.clone()),
-            _ => None,
-        };
-        return InternalActionOutcome {
-            redraw: true,
-            command: Some(cmd),
-            pending: Some(PendingCommand {
-                command_id,
-                target,
-                expected_uri,
-                base_revision,
-                sent_at: Instant::now(),
-            }),
-        };
+    if let Some(outcome) = dispatch_host_internal_action(state, &target, base_revision, command_id)
+    {
+        return outcome;
     }
     let mut persist = false;
     match target {
-        InternalHitTarget::StartBrowsing => {
-            state.settings.onboarding_completed = true;
-            navigate_active_tab(state, "about:blank", "New Tab");
-            persist = true;
+        InternalHitTarget::StartBrowsing
+        | InternalHitTarget::OnboardingSkip
+        | InternalHitTarget::OnboardingNext => {
+            persist = apply_onboarding_local(state, target);
         }
         InternalHitTarget::SelectSettingsCategory(cat) => {
             state.active_settings_category = cat;
@@ -389,6 +384,7 @@ pub fn dispatch_internal_action(
                 return InternalActionOutcome {
                     redraw: blurred,
                     command: None,
+                    extra_commands: Vec::new(),
                     pending: None,
                 };
             }
@@ -402,6 +398,7 @@ pub fn dispatch_internal_action(
                 return InternalActionOutcome {
                     redraw: blurred,
                     command: None,
+                    extra_commands: Vec::new(),
                     pending: None,
                 };
             }
@@ -419,8 +416,84 @@ pub fn dispatch_internal_action(
     InternalActionOutcome {
         redraw: true,
         command: None,
+        extra_commands: Vec::new(),
         pending: None,
     }
+}
+
+fn dispatch_host_internal_action(
+    state: &mut ShellState,
+    target: &InternalHitTarget,
+    base_revision: u64,
+    command_id: u64,
+) -> Option<InternalActionOutcome> {
+    let completing_onboarding = matches!(
+        target,
+        InternalHitTarget::OnboardingSkip | InternalHitTarget::StartBrowsing
+    ) || (matches!(target, InternalHitTarget::OnboardingNext)
+        && current_onboarding_index(state) >= ONBOARDING_ROUTES.len().saturating_sub(1));
+    let cmd = control_command_for_internal_target(state, target)?;
+    if matches!(target, InternalHitTarget::OnboardingNext) && !completing_onboarding {
+        state.onboarding.step_index = current_onboarding_index(state);
+        let _ = state.onboarding.advance();
+    }
+    let mut extra_commands = Vec::new();
+    if completing_onboarding
+        && let Some(tab_id) = state.active_workspace().and_then(|w| w.active_tab_id)
+    {
+        extra_commands.push(axp_browser_proto::ShellControlCommand::Navigate {
+            tab_id,
+            url: "browsr://home".to_owned(),
+        });
+    }
+    let expected_uri = match target {
+        InternalHitTarget::NavigateUrl { url, .. } => Some(url.clone()),
+        _ if completing_onboarding => Some("browsr://home".to_owned()),
+        _ => None,
+    };
+    Some(InternalActionOutcome {
+        redraw: true,
+        command: Some(cmd),
+        extra_commands,
+        pending: Some(PendingCommand {
+            command_id,
+            target: target.clone(),
+            expected_uri,
+            base_revision,
+            sent_at: Instant::now(),
+        }),
+    })
+}
+
+fn apply_onboarding_local(state: &mut ShellState, target: InternalHitTarget) -> bool {
+    match target {
+        InternalHitTarget::StartBrowsing | InternalHitTarget::OnboardingSkip => {
+            state.settings.onboarding_completed = true;
+            navigate_active_tab(state, "browsr://home", "Home");
+            true
+        }
+        InternalHitTarget::OnboardingNext => {
+            state.onboarding.step_index = current_onboarding_index(state);
+            let next = state.onboarding.advance();
+            if next == "home" {
+                state.settings.onboarding_completed = true;
+                navigate_active_tab(state, "browsr://home", "Home");
+                true
+            } else {
+                navigate_active_tab(state, &format!("browsr://{next}"), "Welcome");
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn current_onboarding_index(state: &ShellState) -> usize {
+    state
+        .active_tab()
+        .and_then(|t| normalize_internal_route(&t.url))
+        .and_then(onboarding_step)
+        .map_or(state.onboarding.step_index, |spec| spec.index)
 }
 
 fn blur_rule_editor_if_needed(state: &mut ShellState, target: &InternalHitTarget) -> bool {
@@ -439,9 +512,10 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
     let mut persist = true;
     let blurred = blur_rule_editor_if_needed(state, &target);
     match target {
-        InternalHitTarget::StartBrowsing => {
-            state.settings.onboarding_completed = true;
-            navigate_active_tab(state, "about:blank", "New Tab");
+        InternalHitTarget::StartBrowsing
+        | InternalHitTarget::OnboardingSkip
+        | InternalHitTarget::OnboardingNext => {
+            persist = apply_onboarding_local(state, target);
         }
         InternalHitTarget::SelectSettingsCategory(cat) => {
             state.active_settings_category = cat;
@@ -533,140 +607,6 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
     true
 }
 
-fn apply_agent_action(state: &mut ShellState, target: InternalHitTarget) {
-    match target {
-        InternalHitTarget::AgentPause => state.agent_sessions.pause(),
-        InternalHitTarget::AgentResume => state.agent_sessions.resume_approved(),
-        InternalHitTarget::AgentTakeover => {
-            let _new_generation = state.agent_sessions.take_over();
-        }
-        InternalHitTarget::AgentDisconnect => state.agent_sessions.disconnect(),
-        _ => {}
-    }
-}
-
-fn apply_list_cleanup_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
-    match target {
-        InternalHitTarget::ClearFinishedDownloads => {
-            state.downloads.retain(|d| {
-                !matches!(
-                    d.state,
-                    DownloadState::Completed
-                        | DownloadState::Failed { .. }
-                        | DownloadState::Canceled
-                )
-            });
-            true
-        }
-        InternalHitTarget::RevokeSitePermission(idx) => {
-            if idx < state.stored_permissions.len() {
-                state.stored_permissions.remove(idx);
-                true
-            } else {
-                false
-            }
-        }
-        InternalHitTarget::ClearSitePermissions if !state.stored_permissions.is_empty() => {
-            state.stored_permissions.clear();
-            true
-        }
-        _ => false,
-    }
-}
-
-fn apply_settings_action(state: &mut ShellState, target: InternalHitTarget) {
-    match target {
-        InternalHitTarget::SelectSearchEngine(engine) => state.settings.search_engine = engine,
-        InternalHitTarget::ToggleSearchSuggestions => {
-            state.settings.search_suggestions = !state.settings.search_suggestions;
-        }
-        InternalHitTarget::SelectLayout(layout) => state.settings.layout = layout,
-        InternalHitTarget::SelectAccent(rgb) => state.settings.accent_rgb = rgb,
-        InternalHitTarget::ToggleShield => {
-            state.settings.content_blocking.shield_mode =
-                if state.settings.content_blocking.shield_mode == ShieldMode::Off {
-                    ShieldMode::Standard
-                } else {
-                    ShieldMode::Off
-                };
-        }
-        InternalHitTarget::ToggleCheckForUpdates => {
-            state.settings.check_for_updates = !state.settings.check_for_updates;
-        }
-        InternalHitTarget::SelectTheme(theme) => state.settings.theme = theme,
-        InternalHitTarget::ZoomOut => {
-            let cur = state.settings.clamped_zoom();
-            state.settings.default_zoom_percent = cur.saturating_sub(ZOOM_STEP).max(ZOOM_MIN);
-        }
-        InternalHitTarget::ZoomIn => {
-            let cur = state.settings.clamped_zoom();
-            state.settings.default_zoom_percent = cur.saturating_add(ZOOM_STEP).min(ZOOM_MAX);
-        }
-        InternalHitTarget::ToggleFilterList(list) => {
-            let lists = &mut state.settings.content_blocking.enabled_lists;
-            if let Some(pos) = lists.iter().position(|item| *item == list) {
-                lists.remove(pos);
-            } else {
-                lists.push(list);
-            }
-        }
-        InternalHitTarget::ToggleAskDownloadLocation => {
-            state.settings.ask_download_location = !state.settings.ask_download_location;
-        }
-        _ => {}
-    }
-}
-
-fn apply_diagnostics_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
-    match target {
-        InternalHitTarget::DeleteCrashReport(idx) => {
-            if idx < state.crash_reports.len() {
-                state.crash_reports.remove(idx);
-                true
-            } else {
-                false
-            }
-        }
-        InternalHitTarget::ClearCrashReports => {
-            if !state.crash_reports.is_empty() {
-                state.crash_reports.clear();
-                true
-            } else {
-                false
-            }
-        }
-        InternalHitTarget::SelectReportCategory(cat) => {
-            state.report_site_category = cat;
-            true
-        }
-        _ => false,
-    }
-}
-
-fn apply_sync_action(state: &mut ShellState, target: InternalHitTarget) {
-    match target {
-        InternalHitTarget::ToggleSyncEnabled => {
-            state.sync_ui.enabled = !state.sync_ui.enabled;
-            state.sync_ui.status_text = if state.sync_ui.enabled {
-                "Ready to sync".to_owned()
-            } else {
-                "Disabled (local only)".to_owned()
-            };
-        }
-        InternalHitTarget::SelectSyncBackend(backend) => {
-            state.sync_ui.backend = backend;
-        }
-        InternalHitTarget::SyncNow => {
-            if state.sync_ui.enabled {
-                state.sync_ui.status_text = "Sync requested".to_owned();
-            } else {
-                state.sync_ui.status_text = "Enable opt-in sync first".to_owned();
-            }
-        }
-        _ => {}
-    }
-}
-
 fn persist_settings_logged(dir: &std::path::Path, settings: &BrowserSettings) {
     let _ = enqueue_settings_write(dir, settings, None);
 }
@@ -747,6 +687,9 @@ pub(crate) fn open_or_focus_settings(state: &mut ShellState) {
         {
             eprintln!("axp-browser-shell: failed to switch to settings tab {tab_id}: {err}");
         }
+        state
+            .pending_control_commands
+            .push(axp_browser_proto::ShellControlCommand::ActivateTab { tab_id });
     } else {
         state.open_tab("Settings", SETTINGS_URL);
     }
@@ -815,11 +758,9 @@ mod tests {
     }
 
     #[test]
-    fn welcome_hit_testing_and_start_browsing_persists() {
-        let dir = std::env::temp_dir().join(format!("browsr-internal-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn welcome_hit_testing_and_onboarding_skip_next_emit_host_commands() {
         let settings = BrowserSettings::default();
-        let mut state = ShellState::with_settings("default", None, settings, Some(dir.clone()));
+        let mut state = ShellState::with_settings("default", None, settings, None);
         state.apply_host_tab_sync(
             &[(10, "Welcome".to_owned(), WELCOME_URL.to_owned())],
             Some(10),
@@ -829,23 +770,104 @@ mod tests {
             Some(WELCOME_URL)
         );
 
-        let (tx, rx) = std::sync::mpsc::sync_channel(4);
-        let start_rect = find_hit(&state, &InternalHitTarget::StartBrowsing);
-        let (sx, sy) = center(start_rect);
-        let hit = hit_test_internal_page(&state, content_area(), sx, sy);
-        assert_eq!(hit, Some(InternalHitTarget::StartBrowsing));
-        let outcome = dispatch_internal_action(&mut state, hit.expect("hit"), 1, 7, Some(&tx));
-        assert!(outcome.redraw);
-        assert!(outcome.command.is_none());
-        assert!(state.settings.onboarding_completed);
+        let next_rect = find_hit(&state, &InternalHitTarget::OnboardingNext);
+        let (nx, ny) = center(next_rect);
         assert_eq!(
-            state.active_tab().map(|t| t.url.as_str()),
-            Some("about:blank")
+            hit_test_internal_page(&state, content_area(), nx, ny),
+            Some(InternalHitTarget::OnboardingNext)
+        );
+        let next_out =
+            dispatch_internal_action(&mut state, InternalHitTarget::OnboardingNext, 1, 7, None);
+        assert!(next_out.redraw);
+        assert_eq!(state.onboarding.step_index, 1);
+        assert_eq!(
+            next_out.command,
+            Some(ShellControlCommand::Navigate {
+                tab_id: 10,
+                url: "browsr://on-import".to_owned(),
+            })
+        );
+        assert!(next_out.extra_commands.is_empty());
+
+        let skip_rect = find_hit(&state, &InternalHitTarget::OnboardingSkip);
+        let (sx, sy) = center(skip_rect);
+        assert_eq!(
+            hit_test_internal_page(&state, content_area(), sx, sy),
+            Some(InternalHitTarget::OnboardingSkip)
+        );
+        let skip_out =
+            dispatch_internal_action(&mut state, InternalHitTarget::OnboardingSkip, 2, 8, None);
+        assert!(skip_out.redraw);
+        assert_eq!(
+            skip_out.command,
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "onboarding_completed".to_owned(),
+                value: "true".to_owned(),
+            })
+        );
+        assert_eq!(
+            skip_out.extra_commands,
+            vec![ShellControlCommand::Navigate {
+                tab_id: 10,
+                url: "browsr://home".to_owned(),
+            }]
         );
 
-        let queued = rx.try_recv().expect("queued async settings write");
-        assert!(queued.settings.onboarding_completed);
-        assert_eq!(queued.data_dir, dir);
+        state.apply_host_tab_sync(
+            &[(10, "Complete".to_owned(), "browsr://on-complete".to_owned())],
+            Some(10),
+        );
+        let final_out =
+            dispatch_internal_action(&mut state, InternalHitTarget::OnboardingNext, 3, 9, None);
+        assert_eq!(
+            final_out.command,
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "onboarding_completed".to_owned(),
+                value: "true".to_owned(),
+            })
+        );
+        assert_eq!(
+            final_out.extra_commands,
+            vec![ShellControlCommand::Navigate {
+                tab_id: 10,
+                url: "browsr://home".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn navigate_url_go_back_and_focus_settings_emit_host_commands() {
+        let mut state = ShellState::new("default", Some(SETTINGS_URL));
+        state.apply_host_tab_sync(
+            &[
+                (10, "Settings".to_owned(), SETTINGS_URL.to_owned()),
+                (11, "Home".to_owned(), "browsr://home".to_owned()),
+            ],
+            Some(11),
+        );
+        assert_eq!(
+            control_command_for_internal_target(
+                &state,
+                &InternalHitTarget::NavigateUrl {
+                    url: "browsr://privacy".to_owned(),
+                    title: "Privacy".to_owned(),
+                }
+            ),
+            Some(ShellControlCommand::Navigate {
+                tab_id: 11,
+                url: "browsr://privacy".to_owned(),
+            })
+        );
+        assert_eq!(
+            control_command_for_internal_target(&state, &InternalHitTarget::GoBack),
+            Some(ShellControlCommand::Back { tab_id: 11 })
+        );
+        let _ = state.drain_control_commands();
+        open_or_focus_settings(&mut state);
+        assert_eq!(
+            state.drain_control_commands(),
+            vec![ShellControlCommand::ActivateTab { tab_id: 10 }]
+        );
     }
 
     #[test]

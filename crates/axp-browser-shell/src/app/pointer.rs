@@ -29,7 +29,10 @@ use crate::app_windows::{
 use crate::file_dialog::spawn_native_file_dialog;
 use crate::interaction::{FrameHitTarget, PendingFileDialogKind};
 use crate::omnibox::{OmniboxKeyOutcome, handle_omnibox_key};
-use crate::shell::layout::{ChromeControlOutcome, ShellHitTarget, hit_test_shell};
+use crate::shell::layout::{
+    ChromeControlOutcome, PixelRect, ShellHitTarget, apply_modal_dialog_left_click,
+    apply_popover_left_click, hit_test_shell,
+};
 
 use super::handler::ShellApp;
 
@@ -203,6 +206,9 @@ impl ShellApp {
                     .union(DirtyFlags::A11Y);
             }
         }
+        if is_left && let Some(flags) = self.try_dispatch_overlay_or_tab_close_click(ctx, cx, cy) {
+            return flags;
+        }
         let Some(hit) = ctx.last_layout.as_ref().map(|l| hit_test_shell(l, cx, cy)) else {
             return DirtyFlags::NONE;
         };
@@ -228,7 +234,7 @@ impl ShellApp {
             local_x, local_y, ..
         } = hit
         {
-            let (redraw, cmd) = dispatch_content_pane_button(
+            let (redraw, cmds) = dispatch_content_pane_button(
                 &mut self.state,
                 &ctx.transform,
                 ctx.last_pointer_phys,
@@ -248,7 +254,7 @@ impl ShellApp {
                 local_x,
                 local_y,
             );
-            if let Some(cmd) = cmd {
+            for cmd in cmds {
                 self.send_control_command(cmd);
             }
             return if redraw {
@@ -258,22 +264,50 @@ impl ShellApp {
             };
         }
         if is_left {
-            return match apply_chrome_left_click_with_layout(
+            let outcome = apply_chrome_left_click_with_layout(
                 &mut self.state,
                 ctx.last_layout.as_ref(),
                 cx,
                 cy,
                 hit,
-            ) {
-                ChromeControlOutcome::None => DirtyFlags::NONE,
-                ChromeControlOutcome::Redraw => DirtyFlags::CHROME.union(DirtyFlags::A11Y),
-                ChromeControlOutcome::Command(cmd) => {
-                    self.send_control_command(cmd);
-                    DirtyFlags::CHROME.union(DirtyFlags::A11Y)
-                }
-            };
+            );
+            return self.finish_chrome_control_outcome(
+                outcome,
+                DirtyFlags::CHROME.union(DirtyFlags::A11Y),
+            );
         }
         DirtyFlags::NONE
+    }
+
+    fn try_dispatch_overlay_or_tab_close_click(
+        &mut self,
+        ctx: &WindowCtx,
+        cx: f32,
+        cy: f32,
+    ) -> Option<DirtyFlags> {
+        let (outcome, flags) = dispatch_overlay_or_tab_close_left_click(
+            &mut self.state,
+            ctx.last_layout.as_ref(),
+            &ctx.interaction.hit_map,
+            cx,
+            cy,
+        )?;
+        Some(self.finish_chrome_control_outcome(outcome, flags))
+    }
+
+    fn finish_chrome_control_outcome(
+        &mut self,
+        outcome: ChromeControlOutcome,
+        flags: DirtyFlags,
+    ) -> DirtyFlags {
+        match outcome {
+            ChromeControlOutcome::None => DirtyFlags::NONE,
+            ChromeControlOutcome::Redraw => flags,
+            ChromeControlOutcome::Command(cmd) => {
+                self.send_control_command(cmd);
+                flags
+            }
+        }
     }
 
     fn spawn_save_page_dialog(&mut self, ctx: &mut WindowCtx) {
@@ -582,6 +616,49 @@ impl ShellApp {
     }
 }
 
+fn dispatch_overlay_or_tab_close_left_click(
+    state: &mut crate::model::ShellState,
+    layout: Option<&crate::shell::layout::ShellLayout>,
+    hit_map: &crate::interaction::FrameHitMap,
+    cx: f32,
+    cy: f32,
+) -> Option<(ChromeControlOutcome, DirtyFlags)> {
+    let overlay_flags = DirtyFlags::CHROME
+        .union(DirtyFlags::OVERLAY)
+        .union(DirtyFlags::A11Y);
+    if state.modal_dialog.is_open()
+        && let Some(layout) = layout
+    {
+        let viewport = PixelRect {
+            x: 0,
+            y: 0,
+            width: layout.window_w,
+            height: layout.window_h,
+        };
+        return Some((
+            apply_modal_dialog_left_click(state, viewport, cx, cy),
+            overlay_flags,
+        ));
+    }
+    if state.popovers.is_open()
+        && let Some(layout) = layout
+    {
+        return Some((
+            apply_popover_left_click(state, layout, cx, cy),
+            overlay_flags,
+        ));
+    }
+    if let Some(entry) = hit_map.hit_test(cx, cy)
+        && let FrameHitTarget::TabClose(tab_id) = entry.target
+    {
+        return Some((
+            ChromeControlOutcome::Command(ShellControlCommand::CloseTab { tab_id }),
+            DirtyFlags::CHROME.union(DirtyFlags::A11Y),
+        ));
+    }
+    None
+}
+
 fn try_handle_csd_press(ctx: &mut WindowCtx, cx: f32, cy: f32) -> bool {
     let Some(entry) = ctx.interaction.hit_map.hit_test(cx, cy) else {
         return false;
@@ -606,5 +683,88 @@ fn try_handle_csd_press(ctx: &mut WindowCtx, cx: f32, cy: f32) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interaction::FrameHitMap;
+    use crate::model::ShellState;
+    use crate::shell::control_hit::{
+        POPOVER_HEADER_H_PX, POPOVER_PAD_PX, POPOVER_ROW_H_PX, POPOVER_SEP_H_PX,
+        active_popover_rect,
+    };
+    use crate::shell::layout::compute_shell_layout;
+
+    #[test]
+    fn tab_close_hit_emits_close_tab_command() {
+        let mut state = ShellState::new("default", Some("browsr://home"));
+        state.apply_host_tab_sync(
+            &[
+                (1, "Home".to_owned(), "browsr://home".to_owned()),
+                (2, "Docs".to_owned(), "https://example.com".to_owned()),
+            ],
+            Some(2),
+        );
+        let layout = compute_shell_layout(&state, 1280, 800);
+        let mut hit_map = FrameHitMap::new();
+        hit_map.populate_from_layout_with_internal(&layout, &state, 1, Vec::new());
+        let close_entry = hit_map
+            .entries
+            .iter()
+            .find(|e| matches!(e.target, FrameHitTarget::TabClose(2)))
+            .expect("TabClose(2) hit entry");
+        let cx = close_entry.rect.x as f32 + close_entry.rect.width as f32 * 0.5;
+        let cy = close_entry.rect.y as f32 + close_entry.rect.height as f32 * 0.5;
+        let (outcome, _) =
+            dispatch_overlay_or_tab_close_left_click(&mut state, Some(&layout), &hit_map, cx, cy)
+                .expect("handled tab close");
+        assert_eq!(
+            outcome,
+            ChromeControlOutcome::Command(ShellControlCommand::CloseTab { tab_id: 2 })
+        );
+    }
+
+    #[test]
+    fn popover_click_over_content_pane_dispatches_popover_action() {
+        let mut state = ShellState::new("default", Some("browsr://home"));
+        state.apply_host_tab_sync(
+            &[(1, "Home".to_owned(), "browsr://home".to_owned())],
+            Some(1),
+        );
+        state.popovers.open("extensions-pop");
+        let layout = compute_shell_layout(&state, 1280, 800);
+        let hit_map = FrameHitMap::new();
+        let pop_rect = active_popover_rect("extensions-pop", &layout).expect("extensions popover");
+        let manage_y = pop_rect.y
+            + POPOVER_PAD_PX
+            + POPOVER_HEADER_H_PX
+            + POPOVER_ROW_H_PX * 3
+            + POPOVER_SEP_H_PX
+            + POPOVER_ROW_H_PX / 2;
+        let cx = (pop_rect.x + pop_rect.width / 2) as f32;
+        let cy = manage_y as f32;
+        assert!(
+            matches!(
+                hit_test_shell(&layout, cx, cy),
+                ShellHitTarget::ContentPane { .. }
+            ),
+            "popover row floats over ContentPane"
+        );
+        let _ = state.drain_control_commands();
+        let (outcome, _) =
+            dispatch_overlay_or_tab_close_left_click(&mut state, Some(&layout), &hit_map, cx, cy)
+                .expect("popover click must intercept before ContentPane");
+        assert_eq!(outcome, ChromeControlOutcome::Redraw);
+        assert!(!state.popovers.is_open());
+        let cmds = state.drain_control_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                ShellControlCommand::CreateTab { url: Some(u) } if u == "browsr://extensions"
+            )),
+            "Manage extensions must emit CreateTab(browsr://extensions), got {cmds:?}"
+        );
     }
 }

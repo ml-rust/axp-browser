@@ -535,11 +535,11 @@ pub(super) fn dispatch_content_pane_button(
     button: winit::event::MouseButton,
     local_x: f32,
     local_y: f32,
-) -> (bool, Option<axp_browser_proto::ShellControlCommand>) {
+) -> (bool, Vec<axp_browser_proto::ShellControlCommand>) {
     let on_internal = state
         .active_tab()
         .is_some_and(|t| crate::internal_pages::is_internal_url(&t.url));
-    let (mut redraw, mut command) = (false, None);
+    let (mut redraw, mut commands) = (false, Vec::new());
     if button_state == winit::event::ElementState::Pressed
         && button == winit::event::MouseButton::Left
     {
@@ -562,7 +562,7 @@ pub(super) fn dispatch_content_pane_button(
             host_revision,
         );
         redraw = outcome.redraw;
-        command = outcome.command;
+        commands = outcome.commands;
     }
     if !on_internal {
         let (x, y) = (
@@ -580,5 +580,5 @@ pub(super) fn dispatch_content_pane_button(
         };
         pending_inputs.push(ev);
     }
-    (redraw, command)
+    (redraw, commands)
 }

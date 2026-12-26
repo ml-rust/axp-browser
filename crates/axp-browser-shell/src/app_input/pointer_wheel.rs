@@ -216,6 +216,7 @@ pub(crate) fn translate_page_key(event: &KeyEvent, out: &mut Vec<ViewerInputEven
 pub(crate) enum ChromeClickOutcome {
     None,
     Redraw,
+    Command(ShellControlCommand),
     Takeover { tab_id: u64, agent_active: bool },
 }
 
@@ -232,7 +233,7 @@ pub(crate) fn apply_chrome_left_click(
             if let Some(ws_id) = state.active_workspace().map(|ws| ws.id.clone()) {
                 let _ = state.switch_to(&profile_id, &ws_id, Some(tab_id));
             }
-            ChromeClickOutcome::Redraw
+            ChromeClickOutcome::Command(ShellControlCommand::ActivateTab { tab_id })
         }
         ShellHitTarget::Omnibox => {
             state.custom_rule_editor_focused = false;
@@ -331,6 +332,7 @@ pub(crate) fn apply_chrome_left_click_with_layout(
     match apply_chrome_left_click(state, hit) {
         ChromeClickOutcome::None => ChromeControlOutcome::None,
         ChromeClickOutcome::Redraw => ChromeControlOutcome::Redraw,
+        ChromeClickOutcome::Command(cmd) => ChromeControlOutcome::Command(cmd),
         ChromeClickOutcome::Takeover {
             tab_id,
             agent_active,
@@ -415,4 +417,27 @@ pub(crate) fn apply_chrome_wheel(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_click_emits_activate_tab_command() {
+        let mut state = ShellState::new("default", Some("browsr://home"));
+        state.apply_host_tab_sync(
+            &[
+                (1, "Home".to_owned(), "browsr://home".to_owned()),
+                (2, "Docs".to_owned(), "https://example.com".to_owned()),
+            ],
+            Some(1),
+        );
+        let outcome =
+            apply_chrome_left_click_with_layout(&mut state, None, 0.0, 0.0, ShellHitTarget::Tab(2));
+        assert_eq!(
+            outcome,
+            ChromeControlOutcome::Command(ShellControlCommand::ActivateTab { tab_id: 2 })
+        );
+    }
 }

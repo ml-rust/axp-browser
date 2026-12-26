@@ -40,6 +40,8 @@ pub struct InternalActionOutcome {
     pub redraw: bool,
     /// Privileged host command to send over `ControlSender`, if host-owned.
     pub command: Option<ShellControlCommand>,
+    /// Additional follow-up host commands to send after `command` (e.g. onboarding completion navigate).
+    pub extra_commands: Vec<ShellControlCommand>,
     /// In-flight pending tracker for host-owned commands (zero pre-ack shadow mutation).
     pub pending: Option<PendingCommand>,
 }

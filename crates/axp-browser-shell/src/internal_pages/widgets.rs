@@ -110,6 +110,8 @@ pub(super) fn internal_hit_id(target: &InternalHitTarget) -> String {
         InternalHitTarget::ToggleShield => "toggle:shield".to_owned(),
         InternalHitTarget::ToggleCheckForUpdates => "toggle:updates".to_owned(),
         InternalHitTarget::StartBrowsing => "action:start_browsing".to_owned(),
+        InternalHitTarget::OnboardingSkip => "action:onboarding_skip".to_owned(),
+        InternalHitTarget::OnboardingNext => "action:onboarding_next".to_owned(),
         InternalHitTarget::SelectSettingsCategory(c) => format!("cat:{c:?}"),
         InternalHitTarget::SelectTheme(t) => format!("theme:{t:?}"),
         InternalHitTarget::ZoomOut => "zoom:out".to_owned(),
