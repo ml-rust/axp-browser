@@ -343,6 +343,7 @@ fn emit_sidebar_labels_gpu(
                 s,
             );
         }
+        emit_sidebar_section_header_gpu(scene, shared_gpu, state, layout, pill, palette, s);
     }
     let prof = layout.profile_button;
     if prof.is_non_empty()
@@ -392,6 +393,52 @@ fn emit_sidebar_labels_gpu(
             );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sidebar_section_header_gpu(
+    scene: &mut SceneDrawList,
+    shared_gpu: &GpuSharedContext,
+    state: &ShellState,
+    layout: &ShellLayout,
+    pill: PixelRect,
+    palette: &ShellPalette,
+    s: f32,
+) {
+    if !pill.is_non_empty() {
+        return;
+    }
+    let Some((_, first_tab)) = layout.tab_rects.first() else {
+        return;
+    };
+    let section_top = pill.y.saturating_add(pill.height);
+    let section_h = first_tab.y.saturating_sub(section_top);
+    if section_h < 16 {
+        return;
+    }
+    let any_pinned = state
+        .active_workspace()
+        .is_some_and(|ws| ws.tabs.iter().any(|t| t.is_pinned));
+    let label = if any_pinned { "Pinned" } else { "Today" };
+    let section_rect = PixelRect {
+        x: first_tab.x,
+        y: section_top.saturating_add(2),
+        width: first_tab.width,
+        height: section_h.saturating_sub(2),
+    };
+    emit_text_run_gpu(
+        scene,
+        DrawLayer::Chrome,
+        shared_gpu,
+        scale_u32(first_tab.x.saturating_add(10), s),
+        centered_text_top_y(section_rect, 11.0, UiFont::Medium, s),
+        scale_u32(first_tab.width.saturating_sub(14), s),
+        11.0 * s,
+        UiFont::Medium,
+        palette.text_muted,
+        label,
+        s,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

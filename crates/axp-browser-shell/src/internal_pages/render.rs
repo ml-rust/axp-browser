@@ -198,28 +198,44 @@ fn emit_exception_page_gpu(
     );
 }
 
-fn emit_internal_page_labels_gpu(
-    scene: &mut SceneDrawList,
-    shared_gpu: &GpuSharedContext,
-    page: RenderedInternalPage,
-    s: f32,
-) {
-    for op in &page.styled {
-        emit_text_run_gpu(
-            scene,
-            DrawLayer::Chrome,
-            shared_gpu,
-            scale_u32(op.x, s),
-            scale_u32(op.y, s),
-            scale_u32(op.max_w, s),
-            op.font_px * s,
-            op.font,
-            op.color,
-            &op.text,
-            s,
-        );
+struct GpuLabelRun<'a> {
+    x: u32,
+    y: u32,
+    max_w: u32,
+    font_px: f32,
+    font: UiFont,
+    color: [u8; 4],
+    text: &'a str,
+}
+
+fn collect_gpu_label_runs(page: &RenderedInternalPage, s: f32) -> Vec<GpuLabelRun<'_>> {
+    let mut out = Vec::with_capacity(page.styled.len());
+    if page.legacy_heading.is_none() && !page.styled.is_empty() {
+        for op in &page.styled {
+            out.push(GpuLabelRun {
+                x: scale_u32(op.x, s),
+                y: scale_u32(op.y, s),
+                max_w: scale_u32(op.max_w, s),
+                font_px: op.font_px * s,
+                font: op.font,
+                color: op.color,
+                text: op.text.as_str(),
+            });
+        }
+        return out;
     }
-    for op in page.scene.labels {
+    for op in &page.styled {
+        out.push(GpuLabelRun {
+            x: scale_u32(op.x, s),
+            y: scale_u32(op.y, s),
+            max_w: scale_u32(op.max_w, s),
+            font_px: op.font_px * s,
+            font: op.font,
+            color: op.color,
+            text: op.text.as_str(),
+        });
+    }
+    for op in &page.scene.labels {
         if page
             .styled
             .iter()
@@ -227,17 +243,37 @@ fn emit_internal_page_labels_gpu(
         {
             continue;
         }
+        out.push(GpuLabelRun {
+            x: scale_u32(op.x, s),
+            y: scale_u32(op.y, s),
+            max_w: scale_u32(op.max_w, s),
+            font_px: (11.0 * op.scale.max(1) as f32) * s,
+            font: UiFont::Regular,
+            color: op.color,
+            text: op.text.as_str(),
+        });
+    }
+    out
+}
+
+fn emit_internal_page_labels_gpu(
+    scene: &mut SceneDrawList,
+    shared_gpu: &GpuSharedContext,
+    page: RenderedInternalPage,
+    s: f32,
+) {
+    for run in collect_gpu_label_runs(&page, s) {
         emit_text_run_gpu(
             scene,
             DrawLayer::Chrome,
             shared_gpu,
-            scale_u32(op.x, s),
-            scale_u32(op.y, s),
-            scale_u32(op.max_w, s),
-            (11.0 * op.scale.max(1) as f32) * s,
-            UiFont::Regular,
-            op.color,
-            &op.text,
+            run.x,
+            run.y,
+            run.max_w,
+            run.font_px,
+            run.font,
+            run.color,
+            run.text,
             s,
         );
     }
@@ -463,4 +499,37 @@ pub(super) fn build_settings_scene(
         accent,
     );
     *scene = sc;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ThemeMode;
+    use crate::shell::paint::resolve_palette;
+    use axp_browser_proto::WELCOME_URL;
+
+    #[test]
+    fn gpu_internal_page_labels_do_not_duplicate_centered_button_text() {
+        let state = ShellState::new("default", Some(WELCOME_URL));
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+        };
+        let palette = resolve_palette(ThemeMode::Light);
+        let accent = [0x08, 0x69, 0x5f, 0xff];
+        let mut painter = VectorPainter::new_sdf_recorder(1.0);
+        let page =
+            dispatch_internal_route(WELCOME_URL, &mut painter, &state, rect, &palette, accent)
+                .expect("welcome page");
+        let runs = collect_gpu_label_runs(&page, 1.0);
+        let skip_count = runs.iter().filter(|r| r.text == "Skip").count();
+        let cta_count = runs.iter().filter(|r| r.text == "Get started").count();
+        assert_eq!(skip_count, 1, "Skip button label must render once");
+        assert_eq!(cta_count, 1, "Get started button label must render once");
+        let rec = painter.into_sdf_recorder().expect("sdf recorder");
+        let (_, _, logos) = rec.into_parts();
+        assert_eq!(logos.len(), 1, "browsr brand logo must be recorded for GPU");
+    }
 }

@@ -9,6 +9,7 @@ mod icon_atlas;
 mod pipelines;
 mod scene_emit;
 mod scene_overlays;
+mod scene_popovers;
 mod scene_text;
 mod sdf_recorder;
 mod shaders;
@@ -36,7 +37,7 @@ pub use pipelines::{
 };
 pub(crate) use scene_emit::emit_gpu_scene_and_hit_map;
 pub(crate) use scene_text::{emit_text_run_gpu, flush_vector_recorder_to_scene};
-pub(crate) use sdf_recorder::{RecordedIcon, SdfRecorder};
+pub(crate) use sdf_recorder::SdfRecorder;
 pub use shaders::{CONTENT_LAYER_WGSL, GLYPH_ATLAS_WGSL, RGBA_ICON_WGSL, SDF_CHROME_WGSL};
 pub use text_cache::{
     ChromeGlyphAtlas, ChromeTextCache, DEFAULT_R8_ATLAS_DIM, GlyphAtlasEntry, GlyphAtlasKey,

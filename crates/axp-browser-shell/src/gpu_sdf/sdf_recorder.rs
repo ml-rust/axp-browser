@@ -22,12 +22,24 @@ pub(crate) struct RecordedIcon {
     pub(crate) color: [u8; 4],
 }
 
+/// Multi-color Browsr brand logo recorded during a GPU SDF paint pass for `RgbaIconAtlas` emission.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RecordedBrandLogo {
+    /// Center X in physical pixels.
+    pub(crate) cx: f64,
+    /// Center Y in physical pixels.
+    pub(crate) cy: f64,
+    /// Rendered logo square size in physical pixels.
+    pub(crate) size: f64,
+}
+
 /// GPU SDF primitive recorder embedded in `VectorPainter` when rendering live frames.
 #[derive(Debug, Default)]
 pub(crate) struct SdfRecorder {
     scale: f32,
     rects: Vec<SdfRectInstance>,
     icons: Vec<RecordedIcon>,
+    logos: Vec<RecordedBrandLogo>,
 }
 
 impl SdfRecorder {
@@ -42,6 +54,7 @@ impl SdfRecorder {
             },
             rects: Vec::new(),
             icons: Vec::new(),
+            logos: Vec::new(),
         }
     }
 
@@ -52,10 +65,16 @@ impl SdfRecorder {
         }
     }
 
-    /// Consume this recorder and return its `(sdf_rects, icons)` in physical pixel coordinates.
+    /// Consume this recorder and return its `(sdf_rects, icons, logos)` in physical pixel coordinates.
     #[must_use]
-    pub(crate) fn into_parts(self) -> (Vec<SdfRectInstance>, Vec<RecordedIcon>) {
-        (self.rects, self.icons)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<SdfRectInstance>,
+        Vec<RecordedIcon>,
+        Vec<RecordedBrandLogo>,
+    ) {
+        (self.rects, self.icons, self.logos)
     }
 
     /// Record a filled rounded rectangle with uniform corner radius.
@@ -220,6 +239,19 @@ impl SdfRecorder {
             size: size * s,
             stroke_w,
             color,
+        });
+    }
+
+    /// Record the multi-color Browsr brand logo for `RgbaIconAtlas` emission.
+    pub(crate) fn record_brand_logo(&mut self, cx: f64, cy: f64, size: f64) {
+        if size <= 0.0 || !size.is_finite() {
+            return;
+        }
+        let s = f64::from(self.scale);
+        self.logos.push(RecordedBrandLogo {
+            cx: cx * s,
+            cy: cy * s,
+            size: size * s,
         });
     }
 }

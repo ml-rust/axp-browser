@@ -343,11 +343,10 @@ pub fn popover_anchor_for_id(active_id: &str, layout: &ShellLayout) -> (PixelRec
             (anchor, false, false)
         }
         "extensions-pop" => {
-            let anchor = if non_empty(layout.layout_toggle_button) {
-                layout.layout_toggle_button
-            } else {
-                right_toolbar_btn
-            };
+            let anchor = toolbar_control_rects(layout)
+                .extensions
+                .filter(|&r| non_empty(r))
+                .unwrap_or(right_toolbar_btn);
             (anchor, false, true)
         }
         "identity" | "permission" | "autofill" | "search-options" | "tooltip" => {

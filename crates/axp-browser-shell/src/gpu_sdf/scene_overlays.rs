@@ -3,9 +3,6 @@
 
 use crate::interaction::UiInteractionState;
 use crate::model::ShellState;
-use crate::shell::control_hit::{
-    POPOVER_HEADER_H_PX, POPOVER_PAD_PX, POPOVER_ROW_H_PX, POPOVER_SEP_H_PX, active_popover_rect,
-};
 use crate::shell::font_vector::{UiFont, vertical_center_text_y};
 use crate::shell::icons::{UiIcon, draw_icon};
 use crate::shell::layout::{PixelRect, ShellHitTarget, ShellLayout};
@@ -15,6 +12,7 @@ use crate::tokens::{ICON_STROKE_PX, POPOVER_RADIUS_PX, RADIUS_CONTROL_PX, RADIUS
 
 use super::context::GpuSharedContext;
 use super::draw_list::{DrawLayer, SceneDrawList};
+use super::scene_popovers::emit_active_popover_gpu;
 use super::scene_text::{emit_text_run_gpu, flush_vector_recorder_to_scene};
 
 /// Emit all active floating overlays into `scene` (`DrawLayer::Overlay`).
@@ -459,117 +457,6 @@ fn emit_context_menu_gpu(
                 s,
             );
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_active_popover_gpu(
-    scene: &mut SceneDrawList,
-    shared_gpu: &GpuSharedContext,
-    active_id: &str,
-    state: &ShellState,
-    layout: &ShellLayout,
-    palette: &ShellPalette,
-    accent: [u8; 4],
-    s: f32,
-) {
-    let Some(spec) = crate::popovers::menu_spec(active_id) else {
-        return;
-    };
-    let Some(rect) = active_popover_rect(active_id, layout) else {
-        return;
-    };
-    let header_h = if spec.title.is_empty() || spec.id == "tooltip" {
-        0
-    } else {
-        POPOVER_HEADER_H_PX
-    };
-    let inner_x = rect.x.saturating_add(POPOVER_PAD_PX);
-    let inner_w = rect.width.saturating_sub(POPOVER_PAD_PX.saturating_mul(2));
-    let mut vp = VectorPainter::new_sdf_recorder(s);
-    vp.draw_shadow_stack(rect, f64::from(POPOVER_RADIUS_PX), 1.0);
-    vp.fill_rounded_rect(rect, f64::from(POPOVER_RADIUS_PX), palette.panel);
-    vp.stroke_rounded_rect(rect, f64::from(POPOVER_RADIUS_PX), 1.0, palette.divider);
-
-    let selected = state.popovers.selected_idx();
-    let mut cy = rect
-        .y
-        .saturating_add(POPOVER_PAD_PX)
-        .saturating_add(header_h);
-    let mut labels: Vec<(PixelRect, &str, bool)> = Vec::new();
-    for (idx, row) in spec.rows.iter().enumerate() {
-        match *row {
-            crate::popovers::MenuRowKind::Action { label, .. } => {
-                let rr = PixelRect {
-                    x: inner_x,
-                    y: cy,
-                    width: inner_w,
-                    height: POPOVER_ROW_H_PX,
-                };
-                let is_sel = selected == idx;
-                if is_sel {
-                    vp.fill_rounded_rect(rr, f64::from(RADIUS_CONTROL_PX), palette.tint);
-                }
-                labels.push((rr, label, is_sel));
-                cy = cy.saturating_add(POPOVER_ROW_H_PX);
-            }
-            crate::popovers::MenuRowKind::Separator => {
-                vp.fill_rounded_rect(
-                    PixelRect {
-                        x: inner_x,
-                        y: cy.saturating_add(4),
-                        width: inner_w,
-                        height: 1,
-                    },
-                    0.0,
-                    palette.divider,
-                );
-                cy = cy.saturating_add(POPOVER_SEP_H_PX);
-            }
-        }
-    }
-    flush_vector_recorder_to_scene(vp, scene, DrawLayer::Overlay, shared_gpu, s);
-    if header_h > 0 {
-        let hy = vertical_center_text_y(
-            scale_u32(rect.y.saturating_add(POPOVER_PAD_PX), s),
-            scale_u32(header_h, s),
-            12.5 * s,
-            UiFont::SemiBold,
-        );
-        emit_text_run_gpu(
-            scene,
-            DrawLayer::Overlay,
-            shared_gpu,
-            scale_u32(inner_x.saturating_add(10), s),
-            hy,
-            scale_u32(inner_w.saturating_sub(20), s),
-            12.5 * s,
-            UiFont::SemiBold,
-            palette.text_muted,
-            spec.title,
-            s,
-        );
-    }
-    for (rr, label, is_sel) in labels {
-        let ty = vertical_center_text_y(
-            scale_u32(rr.y, s),
-            scale_u32(rr.height, s),
-            13.0 * s,
-            UiFont::Regular,
-        );
-        emit_text_run_gpu(
-            scene,
-            DrawLayer::Overlay,
-            shared_gpu,
-            scale_u32(rr.x.saturating_add(10), s),
-            ty,
-            scale_u32(rr.width.saturating_sub(20), s),
-            13.0 * s,
-            UiFont::Regular,
-            if is_sel { accent } else { palette.text },
-            label,
-            s,
-        );
     }
 }
 
