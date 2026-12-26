@@ -4,17 +4,23 @@ use std::any::Any;
 use std::collections::HashMap;
 
 use ecmar::heap::{HeapObject, JsProxy};
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::dom::NodeSlot;
 use crate::js::ecmar_rt::{
     alloc_object, alloc_object_with_proto, arg, arg_str, define_method, define_readonly_prop,
-    get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_undef,
-    pin_internal_gc_root, set_prop, set_vm_data,
+    define_symbol_iterator, get_vm_data, install_host_data_object, js_bool, js_null, js_num,
+    js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::web_apis::find_all_matching;
+
+fn is_symbol_key(key_val: JsValue) -> bool {
+    key_val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+}
 
 const MAX_COLLECTION_RESULTS: usize = 16_384;
 
@@ -55,6 +61,12 @@ impl HostData for LiveDocCollections {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &handle in self.entries.values() {
+            visitor(JsValue::from_handle(handle));
+        }
     }
 }
 
@@ -126,6 +138,83 @@ fn is_canonical_index(prop: &str) -> Option<usize> {
     }
 }
 
+fn build_collection_handler(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    kind: DocCollectionKind,
+) -> EcmaResult<Handle> {
+    let handler = alloc_object(vm)?;
+    define_method(
+        vm,
+        handler,
+        "get",
+        Box::new(move |vm, _this, args| {
+            let target = arg(args, 0);
+            let key_val = arg(args, 1);
+            if is_symbol_key(key_val) {
+                if let Some(reflect) = vm.get_global("Reflect")
+                    && let Ok(get_fn) = vm.get_property(reflect, "get")
+                {
+                    return vm.call_value(get_fn, reflect, &[target, key_val, target]);
+                }
+                return Ok(js_undef());
+            }
+            let prop = arg_str(vm, args, 1);
+            if prop == "length" {
+                let len = snapshot_handles(vm, doc_id, kind)?.len();
+                return Ok(js_num(len as f64));
+            }
+            if let Some(idx) = is_canonical_index(&prop) {
+                let list = snapshot_handles(vm, doc_id, kind)?;
+                return match list.get(idx).cloned() {
+                    Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+                    None => Ok(js_undef()),
+                };
+            }
+            let from_target = vm.get_property(target, &prop)?;
+            if !from_target.is_undefined() {
+                return Ok(from_target);
+            }
+            match find_named_handle(vm, doc_id, kind, &prop)? {
+                Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+                None => Ok(js_undef()),
+            }
+        }),
+    )?;
+    define_method(
+        vm,
+        handler,
+        "has",
+        Box::new(move |vm, _this, args| {
+            let target = arg(args, 0);
+            let key_val = arg(args, 1);
+            if is_symbol_key(key_val) {
+                if let Some(reflect) = vm.get_global("Reflect")
+                    && let Ok(has_fn) = vm.get_property(reflect, "has")
+                {
+                    return vm.call_value(has_fn, reflect, &[target, key_val]);
+                }
+                return Ok(js_bool(false));
+            }
+            let prop = arg_str(vm, args, 1);
+            if prop == "length" {
+                return Ok(js_bool(true));
+            }
+            if let Some(idx) = is_canonical_index(&prop) {
+                let len = snapshot_handles(vm, doc_id, kind)?.len();
+                return Ok(js_bool(idx < len));
+            }
+            if !vm.get_property(target, &prop)?.is_undefined() {
+                return Ok(js_bool(true));
+            }
+            Ok(js_bool(
+                find_named_handle(vm, doc_id, kind, &prop)?.is_some(),
+            ))
+        }),
+    )?;
+    Ok(handler)
+}
+
 /// Return a cached live `HTMLCollection` proxy for `(doc_id, kind)`.
 pub(super) fn live_doc_collection(
     vm: &mut Vm,
@@ -171,57 +260,19 @@ pub(super) fn live_doc_collection(
             }
         }),
     )?;
-    let handler = alloc_object(vm)?;
-    define_method(
+    define_symbol_iterator(
         vm,
-        handler,
-        "get",
-        Box::new(move |vm, _this, args| {
-            let target = arg(args, 0);
-            let prop = arg_str(vm, args, 1);
-            if prop == "length" {
-                let len = snapshot_handles(vm, doc_id, kind)?.len();
-                return Ok(js_num(len as f64));
+        target,
+        Box::new(move |vm, _this, _args| {
+            let list = snapshot_handles(vm, doc_id, kind)?;
+            let mut vals = Vec::with_capacity(list.len());
+            for h in list {
+                vals.push(JsValue::from_handle(make_element_object(h, vm)?));
             }
-            if let Some(idx) = is_canonical_index(&prop) {
-                let list = snapshot_handles(vm, doc_id, kind)?;
-                return match list.get(idx).cloned() {
-                    Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-                    None => Ok(js_undef()),
-                };
-            }
-            let from_target = vm.get_property(target, &prop)?;
-            if !from_target.is_undefined() {
-                return Ok(from_target);
-            }
-            match find_named_handle(vm, doc_id, kind, &prop)? {
-                Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-                None => Ok(js_undef()),
-            }
+            crate::js::dom_extras::child_nodes::alloc_js_values_iterator(vm, vals)
         }),
     )?;
-    define_method(
-        vm,
-        handler,
-        "has",
-        Box::new(move |vm, _this, args| {
-            let target = arg(args, 0);
-            let prop = arg_str(vm, args, 1);
-            if prop == "length" {
-                return Ok(js_bool(true));
-            }
-            if let Some(idx) = is_canonical_index(&prop) {
-                let len = snapshot_handles(vm, doc_id, kind)?.len();
-                return Ok(js_bool(idx < len));
-            }
-            if !vm.get_property(target, &prop)?.is_undefined() {
-                return Ok(js_bool(true));
-            }
-            Ok(js_bool(
-                find_named_handle(vm, doc_id, kind, &prop)?.is_some(),
-            ))
-        }),
-    )?;
+    let handler = build_collection_handler(vm, doc_id, kind)?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
         handler: JsValue::from_handle(handler),
@@ -284,6 +335,30 @@ pub(super) fn alloc_doc_all(vm: &mut Vm, this: JsValue) -> EcmaResult<JsValue> {
                     Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
                     None => Ok(js_null()),
                 }
+            }),
+        );
+        let _ = define_symbol_iterator(
+            vm,
+            obj,
+            Box::new(move |vm, _this, _args| {
+                let list = with_doc_dom(vm, doc_id, |state| {
+                    find_all_matching(
+                        &state.dom,
+                        |slot| slot.is_real_element(),
+                        MAX_COLLECTION_RESULTS,
+                    )
+                    .into_iter()
+                    .map(|mut h| {
+                        h.doc_id = doc_id;
+                        h
+                    })
+                    .collect::<Vec<_>>()
+                })?;
+                let mut vals = Vec::with_capacity(list.len());
+                for h in list {
+                    vals.push(JsValue::from_handle(make_element_object(h, vm)?));
+                }
+                crate::js::dom_extras::child_nodes::alloc_js_values_iterator(vm, vals)
             }),
         );
     }
@@ -400,5 +475,79 @@ document.getElementById('result-number').textContent = F.length + ' of ' + N + '
             .expect("result-number element");
         let text = dom.text_content(res_slot.slot_index);
         assert!(text.starts_with("0 of 72"), "failures: {text}");
+    }
+
+    #[test]
+    fn live_collections_and_child_nodes_iterate_and_survive_gc() {
+        let mut dom = parse_html_chunked(
+            "<!doctype html><html><body><div id='box' data-k='v1'><b>a</b><i>b</i></div><form name='f1'></form><form name='f2'></form><p id='out'></p></body></html>",
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var box = document.getElementById('box');
+                window._cn = box.childNodes;
+                window._forms = document.forms;
+                window._attr = box.getAttributeNode('data-k');
+                var cnFor = [];
+                for (var n of box.childNodes) cnFor.push(n.tagName);
+                var cnSpread = [...box.childNodes].map(function(n) { return n.tagName; });
+                var cnFrom = Array.from(box.childNodes).map(function(n) { return n.tagName; });
+                var fFor = [];
+                for (var f of document.forms) fFor.push(f.getAttribute('name'));
+                var fSpread = [...document.forms].map(function(f) { return f.getAttribute('name'); });
+                var fFrom = Array.from(document.forms).map(function(f) { return f.getAttribute('name'); });
+                var allFor = 0;
+                for (var a of document.all) allFor++;
+                var allSpread = [...document.all].length;
+                document.getElementById('out').textContent = [
+                    cnFor.join(','),
+                    cnSpread.join(','),
+                    cnFrom.join(','),
+                    fFor.join(','),
+                    fSpread.join(','),
+                    fFrom.join(','),
+                    allFor > 0 && allFor === allSpread,
+                ].join('|');
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval iteration test");
+        let _ = realm.realm.as_mut().expect("realm").collect_garbage();
+        let _ = realm.realm.as_mut().expect("realm").collect_garbage();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var box = document.getElementById('box');
+                var sameOk = box.childNodes === window._cn
+                    && document.forms === window._forms
+                    && box.getAttributeNode('data-k') === window._attr
+                    && window._attr.value === 'v1';
+                var extra = document.createElement('span');
+                box.appendChild(extra);
+                var liveOk = window._cn.length === 3 && [...window._cn][2] === extra;
+                document.getElementById('out').textContent += '|' + sameOk + '|' + liveOk;
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval post-gc survival check");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out element");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "B,I|B,I|B,I|f1,f2|f1,f2|f1,f2|true|true|true"
+        );
     }
 }

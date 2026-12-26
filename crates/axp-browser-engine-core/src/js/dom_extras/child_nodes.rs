@@ -4,15 +4,84 @@ use std::any::Any;
 use std::collections::HashMap;
 
 use ecmar::heap::{HeapObject, JsProxy};
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
     MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, alloc_object_with_proto, arg, arg_str,
-    define_method, get_prop, get_vm_data, install_host_data_object, js_bool, js_null, js_num,
-    js_undef, pin_internal_gc_root, set_vm_data,
+    define_method, define_symbol_iterator, get_prop, get_vm_data, install_host_data_object,
+    js_bool, js_null, js_num, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::iframe::with_doc_dom;
+
+/// Allocate a GC-safe JS iterator yielding each `JsValue` in `items` sequentially.
+pub(in crate::js::dom_extras) fn alloc_js_values_iterator(
+    vm: &mut Vm,
+    items: Vec<JsValue>,
+) -> EcmaResult<JsValue> {
+    struct ValueIterData {
+        items: std::cell::RefCell<Vec<JsValue>>,
+        idx: std::cell::Cell<usize>,
+    }
+    impl HostData for ValueIterData {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+            if let Ok(items) = self.items.try_borrow() {
+                for &v in items.iter() {
+                    visitor(v);
+                }
+            }
+        }
+    }
+    let iter = install_host_data_object(
+        vm,
+        vm.object_proto(),
+        ValueIterData {
+            items: std::cell::RefCell::new(items),
+            idx: std::cell::Cell::new(0),
+        },
+    )?;
+    define_method(
+        vm,
+        iter,
+        "next",
+        Box::new(|vm, this, _args| {
+            let res = alloc_object(vm)?;
+            let next_val =
+                crate::js::ecmar_rt::get_this_data::<ValueIterData>(vm, this).and_then(|data| {
+                    let i = data.idx.get();
+                    let items = data.items.try_borrow().ok()?;
+                    let v = items.get(i).copied()?;
+                    data.idx.set(i + 1);
+                    Some(v)
+                });
+            match next_val {
+                Some(v) => {
+                    set_prop(vm, res, "value", v)?;
+                    set_prop(vm, res, "done", js_bool(false))?;
+                }
+                None => {
+                    set_prop(vm, res, "value", js_undef())?;
+                    set_prop(vm, res, "done", js_bool(true))?;
+                }
+            }
+            Ok(JsValue::from_handle(res))
+        }),
+    )?;
+    define_symbol_iterator(vm, iter, Box::new(|_vm, this, _args| Ok(this)))?;
+    Ok(JsValue::from_handle(iter))
+}
+
+fn is_symbol_key(key_val: JsValue) -> bool {
+    key_val
+        .as_handle()
+        .is_some_and(|h| h.kind() == HeapKind::Symbol)
+}
 
 #[derive(Default)]
 struct ChildNodesProxyCache {
@@ -26,6 +95,12 @@ impl HostData for ChildNodesProxyCache {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &handle in self.entries.values() {
+            visitor(JsValue::from_handle(handle));
+        }
     }
 }
 
@@ -59,6 +134,76 @@ fn child_nodes_snapshot(vm: &mut Vm, h: &ElementHandle) -> EcmaResult<Vec<Elemen
             })
             .collect()
     })
+}
+
+fn build_child_nodes_handler(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Handle> {
+    let h_get = handle.clone();
+    let h_has = handle;
+    let handler = alloc_object(vm)?;
+    define_method(
+        vm,
+        handler,
+        "get",
+        Box::new(move |vm, _this, args| {
+            let target = arg(args, 0);
+            let key_val = arg(args, 1);
+            if is_symbol_key(key_val) {
+                if let Some(reflect) = vm.get_global("Reflect")
+                    && let Ok(get_fn) = vm.get_property(reflect, "get")
+                {
+                    return vm.call_value(get_fn, reflect, &[target, key_val, target]);
+                }
+                return Ok(js_undef());
+            }
+            let prop = arg_str(vm, args, 1);
+            if prop == "length" {
+                let len = child_nodes_snapshot(vm, &h_get)?.len();
+                return Ok(js_num(len as f64));
+            }
+            if !prop.is_empty()
+                && prop.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(idx) = prop.parse::<usize>()
+            {
+                let list = child_nodes_snapshot(vm, &h_get)?;
+                return match list.get(idx).cloned() {
+                    Some(ch) => Ok(JsValue::from_handle(make_element_object(ch, vm)?)),
+                    None => Ok(js_undef()),
+                };
+            }
+            vm.get_property(target, &prop)
+        }),
+    )?;
+    define_method(
+        vm,
+        handler,
+        "has",
+        Box::new(move |vm, _this, args| {
+            let target = arg(args, 0);
+            let key_val = arg(args, 1);
+            if is_symbol_key(key_val) {
+                if let Some(reflect) = vm.get_global("Reflect")
+                    && let Ok(has_fn) = vm.get_property(reflect, "has")
+                {
+                    return vm.call_value(has_fn, reflect, &[target, key_val]);
+                }
+                return Ok(js_bool(false));
+            }
+            let prop = arg_str(vm, args, 1);
+            if prop == "length" {
+                return Ok(js_bool(true));
+            }
+            if !prop.is_empty()
+                && prop.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(idx) = prop.parse::<usize>()
+            {
+                let len = child_nodes_snapshot(vm, &h_has)?.len();
+                return Ok(js_bool(idx < len));
+            }
+            let v = vm.get_property(target, &prop)?;
+            Ok(js_bool(!v.is_undefined()))
+        }),
+    )?;
+    Ok(handler)
 }
 
 fn build_child_nodes_proxy(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Handle> {
@@ -101,54 +246,31 @@ fn build_child_nodes_proxy(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Han
             Ok(js_undef())
         }),
     )?;
-    let h_get = handle.clone();
-    let h_has = handle;
-    let handler = alloc_object(vm)?;
+    let h_iter = handle.clone();
+    let iter_fn = move |vm: &mut Vm, _this: JsValue, _args: &[JsValue]| {
+        let list = child_nodes_snapshot(vm, &h_iter)?;
+        let mut vals = Vec::with_capacity(list.len());
+        for ch in list {
+            vals.push(JsValue::from_handle(make_element_object(ch, vm)?));
+        }
+        alloc_js_values_iterator(vm, vals)
+    };
+    define_symbol_iterator(vm, target, Box::new(iter_fn))?;
+    let h_vals = handle.clone();
     define_method(
         vm,
-        handler,
-        "get",
-        Box::new(move |vm, _this, args| {
-            let target = arg(args, 0);
-            let prop = arg_str(vm, args, 1);
-            if prop == "length" {
-                let len = child_nodes_snapshot(vm, &h_get)?.len();
-                return Ok(js_num(len as f64));
+        target,
+        "values",
+        Box::new(move |vm, _this, _args| {
+            let list = child_nodes_snapshot(vm, &h_vals)?;
+            let mut vals = Vec::with_capacity(list.len());
+            for ch in list {
+                vals.push(JsValue::from_handle(make_element_object(ch, vm)?));
             }
-            if !prop.is_empty()
-                && prop.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(idx) = prop.parse::<usize>()
-            {
-                let list = child_nodes_snapshot(vm, &h_get)?;
-                return match list.get(idx).cloned() {
-                    Some(ch) => Ok(JsValue::from_handle(make_element_object(ch, vm)?)),
-                    None => Ok(js_undef()),
-                };
-            }
-            vm.get_property(target, &prop)
+            alloc_js_values_iterator(vm, vals)
         }),
     )?;
-    define_method(
-        vm,
-        handler,
-        "has",
-        Box::new(move |vm, _this, args| {
-            let target = arg(args, 0);
-            let prop = arg_str(vm, args, 1);
-            if prop == "length" {
-                return Ok(js_bool(true));
-            }
-            if !prop.is_empty()
-                && prop.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(idx) = prop.parse::<usize>()
-            {
-                let len = child_nodes_snapshot(vm, &h_has)?.len();
-                return Ok(js_bool(idx < len));
-            }
-            let v = vm.get_property(target, &prop)?;
-            Ok(js_bool(!v.is_undefined()))
-        }),
-    )?;
+    let handler = build_child_nodes_handler(vm, handle)?;
     vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
         handler: JsValue::from_handle(handler),

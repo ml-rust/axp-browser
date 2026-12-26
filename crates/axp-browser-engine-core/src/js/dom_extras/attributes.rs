@@ -317,6 +317,12 @@ impl HostData for AttrObjectCache {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &handle in self.entries.values() {
+            visitor(JsValue::from_handle(handle));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
