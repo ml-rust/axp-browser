@@ -64,6 +64,67 @@ fn node_get_base_uri(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     js_str(vm, &url)
 }
 
+/// Compact namespace classification returned without heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElementNsKind {
+    Html,
+    Svg,
+    Other,
+}
+
+/// Resolve an element's effective namespace without allocating a `String`.
+pub(crate) fn inferred_element_ns_kind<S: std::hash::BuildHasher>(
+    dom: &SlabDom,
+    explicit: &HashMap<(Option<u32>, u32, u32), Option<String>, S>,
+    doc_id: Option<u32>,
+    slot: u32,
+) -> ElementNsKind {
+    let Some(node) = dom.get(slot) else {
+        return ElementNsKind::Other;
+    };
+    let NodeKind::Element { tag } = &node.kind else {
+        return ElementNsKind::Other;
+    };
+    if tag == "#fragment" || tag == "#doctype" {
+        return ElementNsKind::Other;
+    }
+    if !explicit.is_empty()
+        && let Some(ns) = explicit.get(&(doc_id, slot, node.generation))
+    {
+        return match ns.as_deref() {
+            Some(HTML_NS) => ElementNsKind::Html,
+            Some(SVG_NS) => ElementNsKind::Svg,
+            _ => ElementNsKind::Other,
+        };
+    }
+    if tag.eq_ignore_ascii_case("svg") {
+        return ElementNsKind::Svg;
+    }
+    if tag.eq_ignore_ascii_case("math") {
+        return ElementNsKind::Other;
+    }
+    if node.parent == NO_NODE {
+        return ElementNsKind::Html;
+    }
+    let mut cur = node.parent;
+    for _ in 0..MAX_ANCESTOR_HOPS {
+        let Some(anc) = dom.get(cur) else { break };
+        if let Some(t) = anc.tag() {
+            if t.eq_ignore_ascii_case("foreignobject") {
+                return ElementNsKind::Html;
+            }
+            if t.eq_ignore_ascii_case("svg") {
+                return ElementNsKind::Svg;
+            }
+            if t.eq_ignore_ascii_case("math") {
+                return ElementNsKind::Other;
+            }
+        }
+        cur = anc.parent;
+    }
+    ElementNsKind::Html
+}
+
 /// Resolve an element's effective namespace URI using explicit records or
 /// enclosing `<svg>` / `<math>` / `<foreignObject>` ancestors.
 pub(crate) fn inferred_element_ns<S: std::hash::BuildHasher>(
@@ -79,7 +140,9 @@ pub(crate) fn inferred_element_ns<S: std::hash::BuildHasher>(
     if tag == "#fragment" || tag == "#doctype" {
         return None;
     }
-    if let Some(ns) = explicit.get(&(doc_id, slot, node.generation)) {
+    if !explicit.is_empty()
+        && let Some(ns) = explicit.get(&(doc_id, slot, node.generation))
+    {
         return ns.clone();
     }
     if tag.eq_ignore_ascii_case("svg") {
@@ -87,6 +150,9 @@ pub(crate) fn inferred_element_ns<S: std::hash::BuildHasher>(
     }
     if tag.eq_ignore_ascii_case("math") {
         return Some(MATHML_NS.to_owned());
+    }
+    if node.parent == NO_NODE {
+        return Some(HTML_NS.to_owned());
     }
     let mut cur = node.parent;
     for _ in 0..MAX_ANCESTOR_HOPS {

@@ -5,6 +5,7 @@
 //! primitive can replace the proxy backend in one place.
 
 mod cache;
+mod fast_queries;
 mod protos;
 mod proxy;
 mod queries;

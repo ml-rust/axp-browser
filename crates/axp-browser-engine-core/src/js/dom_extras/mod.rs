@@ -40,8 +40,8 @@ pub(crate) use node_ops::{
     node_normalize,
 };
 pub(crate) use node_std::{
-    build_dom_rect_obj, inferred_element_ns, install_std_node_protos,
-    validate_document_child_insert,
+    ElementNsKind, build_dom_rect_obj, inferred_element_ns, inferred_element_ns_kind,
+    install_std_node_protos, validate_document_child_insert,
 };
 pub(crate) use std_members::{form_associated_value, install_std_members_apis};
 pub(crate) use style::{camel_to_kebab, evict_doc_style_proxies, set_style_prop};

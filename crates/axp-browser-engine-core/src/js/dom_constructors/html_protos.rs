@@ -6,10 +6,240 @@ use ecmar::{Handle, Vm};
 
 use crate::js::ecmar_rt::{get_vm_data, pin_internal_gc_root, set_vm_data};
 
-/// Cached `HTML*Element.prototype` handles stored on [`Vm`] during `install_dom_constructors`.
-#[derive(Clone, Default)]
+/// Indexed HTML interface prototype slot for O(1) lookup without hashing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum HtmlProtoId {
+    Anchor = 0,
+    Area,
+    Audio,
+    Base,
+    Quote,
+    Body,
+    Br,
+    Button,
+    Canvas,
+    TableCaption,
+    TableCol,
+    Data,
+    DataList,
+    Mod,
+    Details,
+    Dialog,
+    Directory,
+    Div,
+    DList,
+    Embed,
+    FencedFrame,
+    FieldSet,
+    Font,
+    Form,
+    Frame,
+    FrameSet,
+    Heading,
+    Head,
+    Hr,
+    Html,
+    IFrame,
+    Image,
+    Input,
+    Label,
+    Legend,
+    Li,
+    Link,
+    Map,
+    Marquee,
+    Menu,
+    Meta,
+    Meter,
+    Object,
+    OList,
+    OptGroup,
+    Option,
+    Output,
+    Paragraph,
+    Param,
+    Picture,
+    Pre,
+    Progress,
+    Script,
+    Select,
+    SelectedContent,
+    Slot,
+    Source,
+    Span,
+    Style,
+    Table,
+    TableSection,
+    TableCell,
+    Template,
+    TextArea,
+    Time,
+    Title,
+    TableRow,
+    Track,
+    UList,
+    Video,
+    HtmlElement,
+    Unknown,
+}
+
+const HTML_PROTO_COUNT: usize = HtmlProtoId::Unknown as usize + 1;
+
+const HTML_PROTO_CTOR_NAMES: [&str; HTML_PROTO_COUNT] = [
+    "HTMLAnchorElement",
+    "HTMLAreaElement",
+    "HTMLAudioElement",
+    "HTMLBaseElement",
+    "HTMLQuoteElement",
+    "HTMLBodyElement",
+    "HTMLBRElement",
+    "HTMLButtonElement",
+    "HTMLCanvasElement",
+    "HTMLTableCaptionElement",
+    "HTMLTableColElement",
+    "HTMLDataElement",
+    "HTMLDataListElement",
+    "HTMLModElement",
+    "HTMLDetailsElement",
+    "HTMLDialogElement",
+    "HTMLDirectoryElement",
+    "HTMLDivElement",
+    "HTMLDListElement",
+    "HTMLEmbedElement",
+    "HTMLFencedFrameElement",
+    "HTMLFieldSetElement",
+    "HTMLFontElement",
+    "HTMLFormElement",
+    "HTMLFrameElement",
+    "HTMLFrameSetElement",
+    "HTMLHeadingElement",
+    "HTMLHeadElement",
+    "HTMLHRElement",
+    "HTMLHtmlElement",
+    "HTMLIFrameElement",
+    "HTMLImageElement",
+    "HTMLInputElement",
+    "HTMLLabelElement",
+    "HTMLLegendElement",
+    "HTMLLIElement",
+    "HTMLLinkElement",
+    "HTMLMapElement",
+    "HTMLMarqueeElement",
+    "HTMLMenuElement",
+    "HTMLMetaElement",
+    "HTMLMeterElement",
+    "HTMLObjectElement",
+    "HTMLOListElement",
+    "HTMLOptGroupElement",
+    "HTMLOptionElement",
+    "HTMLOutputElement",
+    "HTMLParagraphElement",
+    "HTMLParamElement",
+    "HTMLPictureElement",
+    "HTMLPreElement",
+    "HTMLProgressElement",
+    "HTMLScriptElement",
+    "HTMLSelectElement",
+    "HTMLSelectedContentElement",
+    "HTMLSlotElement",
+    "HTMLSourceElement",
+    "HTMLSpanElement",
+    "HTMLStyleElement",
+    "HTMLTableElement",
+    "HTMLTableSectionElement",
+    "HTMLTableCellElement",
+    "HTMLTemplateElement",
+    "HTMLTextAreaElement",
+    "HTMLTimeElement",
+    "HTMLTitleElement",
+    "HTMLTableRowElement",
+    "HTMLTrackElement",
+    "HTMLUListElement",
+    "HTMLVideoElement",
+    "HTMLElement",
+    "HTMLUnknownElement",
+];
+
+/// Indexed SVG interface prototype slot for O(1) lookup without hashing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum SvgProtoId {
+    SvgSvg = 0,
+    G,
+    Circle,
+    Ellipse,
+    Rect,
+    Line,
+    Path,
+    Polygon,
+    Polyline,
+    Text,
+    TSpan,
+    Defs,
+    Use,
+    Image,
+    ForeignObject,
+    Switch,
+    A,
+    Style,
+    Title,
+    Desc,
+    Metadata,
+    LinearGradient,
+    RadialGradient,
+    Stop,
+    ClipPath,
+    Mask,
+    Pattern,
+    Marker,
+    Symbol,
+    Filter,
+    SvgElement,
+}
+
+const SVG_PROTO_COUNT: usize = SvgProtoId::SvgElement as usize + 1;
+
+const SVG_PROTO_CTOR_NAMES: [&str; SVG_PROTO_COUNT] = [
+    "SVGSVGElement",
+    "SVGGElement",
+    "SVGCircleElement",
+    "SVGEllipseElement",
+    "SVGRectElement",
+    "SVGLineElement",
+    "SVGPathElement",
+    "SVGPolygonElement",
+    "SVGPolylineElement",
+    "SVGTextElement",
+    "SVGTSpanElement",
+    "SVGDefsElement",
+    "SVGUseElement",
+    "SVGImageElement",
+    "SVGForeignObjectElement",
+    "SVGSwitchElement",
+    "SVGAElement",
+    "SVGStyleElement",
+    "SVGTitleElement",
+    "SVGDescElement",
+    "SVGMetadataElement",
+    "SVGLinearGradientElement",
+    "SVGRadialGradientElement",
+    "SVGStopElement",
+    "SVGClipPathElement",
+    "SVGMaskElement",
+    "SVGPatternElement",
+    "SVGMarkerElement",
+    "SVGSymbolElement",
+    "SVGFilterElement",
+    "SVGElement",
+];
+
+/// Cached `HTML*Element.prototype` and `SVG*Element.prototype` handles stored on [`Vm`].
+#[derive(Clone)]
 pub(crate) struct HtmlElementProtos {
     by_ctor: HashMap<&'static str, Handle>,
+    html_by_id: [Option<Handle>; HTML_PROTO_COUNT],
+    svg_by_id: [Option<Handle>; SVG_PROTO_COUNT],
 }
 
 /// Persist all installed `HTML*Element.prototype` and `SVG*Element.prototype` handles on `vm` and root them for GC.
@@ -21,7 +251,22 @@ pub(super) fn store_html_element_protos(vm: &mut Vm, protos: &HashMap<&'static s
             by_ctor.insert(name, handle);
         }
     }
-    set_vm_data(vm, HtmlElementProtos { by_ctor });
+    let mut html_by_id = [None; HTML_PROTO_COUNT];
+    for (slot, name) in html_by_id.iter_mut().zip(HTML_PROTO_CTOR_NAMES) {
+        *slot = by_ctor.get(name).copied();
+    }
+    let mut svg_by_id = [None; SVG_PROTO_COUNT];
+    for (slot, name) in svg_by_id.iter_mut().zip(SVG_PROTO_CTOR_NAMES) {
+        *slot = by_ctor.get(name).copied();
+    }
+    set_vm_data(
+        vm,
+        HtmlElementProtos {
+            by_ctor,
+            html_by_id,
+            svg_by_id,
+        },
+    );
 }
 
 /// Retrieve the cached prototype handle for an HTML interface constructor name.
@@ -30,141 +275,192 @@ pub(crate) fn html_proto_for_ctor(vm: &Vm, ctor_name: &str) -> Option<Handle> {
     get_vm_data::<HtmlElementProtos>(vm).and_then(|p| p.by_ctor.get(ctor_name).copied())
 }
 
+/// Retrieve the cached prototype handle for an indexed HTML element prototype in O(1).
+#[must_use]
+#[inline]
+pub(crate) fn html_proto_for_id(vm: &Vm, id: HtmlProtoId) -> Option<Handle> {
+    get_vm_data::<HtmlElementProtos>(vm)
+        .and_then(|p| p.html_by_id.get(id as usize).copied().flatten())
+}
+
+/// Retrieve the cached prototype handle for an indexed SVG element prototype in O(1).
+#[must_use]
+#[inline]
+pub(crate) fn svg_proto_for_id(vm: &Vm, id: SvgProtoId) -> Option<Handle> {
+    get_vm_data::<HtmlElementProtos>(vm)
+        .and_then(|p| p.svg_by_id.get(id as usize).copied().flatten())
+}
+
 /// Retrieve the cached prototype handle for an HTML element tag name.
 #[must_use]
+#[inline]
 pub(crate) fn html_proto_for_tag(vm: &Vm, tag: &str) -> Option<Handle> {
-    html_proto_for_ctor(vm, html_ctor_name_for_tag(tag))
+    html_proto_for_id(vm, html_proto_id_for_tag(tag))
 }
 
-/// Retrieve the cached prototype handle for an SVG element tag name.
+/// Return the indexed SVG prototype slot for an SVG tag without heap allocation.
 #[must_use]
-pub(crate) fn svg_proto_for_tag(vm: &Vm, tag: &str) -> Option<Handle> {
-    html_proto_for_ctor(vm, svg_ctor_name_for_tag(tag))
+pub(crate) fn svg_proto_id_for_tag(tag: &str) -> SvgProtoId {
+    let bytes = tag.as_bytes();
+    if bytes.iter().any(u8::is_ascii_uppercase) {
+        if bytes.len() > 24 {
+            return SvgProtoId::SvgElement;
+        }
+        let mut buf = [0u8; 24];
+        for (dst, &src) in buf.iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return svg_proto_id_from_lower(&buf[..bytes.len()]);
+    }
+    svg_proto_id_from_lower(bytes)
 }
 
-/// Return the standard SVG interface constructor name for an SVG element tag name.
+fn svg_proto_id_from_lower(lower: &[u8]) -> SvgProtoId {
+    match lower {
+        b"svg" => SvgProtoId::SvgSvg,
+        b"g" => SvgProtoId::G,
+        b"circle" => SvgProtoId::Circle,
+        b"ellipse" => SvgProtoId::Ellipse,
+        b"rect" => SvgProtoId::Rect,
+        b"line" => SvgProtoId::Line,
+        b"path" => SvgProtoId::Path,
+        b"polygon" => SvgProtoId::Polygon,
+        b"polyline" => SvgProtoId::Polyline,
+        b"text" => SvgProtoId::Text,
+        b"tspan" => SvgProtoId::TSpan,
+        b"defs" => SvgProtoId::Defs,
+        b"use" => SvgProtoId::Use,
+        b"image" => SvgProtoId::Image,
+        b"foreignobject" => SvgProtoId::ForeignObject,
+        b"switch" => SvgProtoId::Switch,
+        b"a" => SvgProtoId::A,
+        b"style" => SvgProtoId::Style,
+        b"title" => SvgProtoId::Title,
+        b"desc" => SvgProtoId::Desc,
+        b"metadata" => SvgProtoId::Metadata,
+        b"lineargradient" => SvgProtoId::LinearGradient,
+        b"radialgradient" => SvgProtoId::RadialGradient,
+        b"stop" => SvgProtoId::Stop,
+        b"clippath" => SvgProtoId::ClipPath,
+        b"mask" => SvgProtoId::Mask,
+        b"pattern" => SvgProtoId::Pattern,
+        b"marker" => SvgProtoId::Marker,
+        b"symbol" => SvgProtoId::Symbol,
+        b"filter" => SvgProtoId::Filter,
+        _ => SvgProtoId::SvgElement,
+    }
+}
+
+/// Return the indexed HTML prototype slot for an HTML tag without heap allocation.
 #[must_use]
-pub(crate) fn svg_ctor_name_for_tag(tag: &str) -> &'static str {
-    let lower = tag.to_ascii_lowercase();
-    match lower.as_str() {
-        "svg" => "SVGSVGElement",
-        "g" => "SVGGElement",
-        "circle" => "SVGCircleElement",
-        "ellipse" => "SVGEllipseElement",
-        "rect" => "SVGRectElement",
-        "line" => "SVGLineElement",
-        "path" => "SVGPathElement",
-        "polygon" => "SVGPolygonElement",
-        "polyline" => "SVGPolylineElement",
-        "text" => "SVGTextElement",
-        "tspan" => "SVGTSpanElement",
-        "defs" => "SVGDefsElement",
-        "use" => "SVGUseElement",
-        "image" => "SVGImageElement",
-        "foreignobject" => "SVGForeignObjectElement",
-        "switch" => "SVGSwitchElement",
-        "a" => "SVGAElement",
-        "style" => "SVGStyleElement",
-        "title" => "SVGTitleElement",
-        "desc" => "SVGDescElement",
-        "metadata" => "SVGMetadataElement",
-        "lineargradient" => "SVGLinearGradientElement",
-        "radialgradient" => "SVGRadialGradientElement",
-        "stop" => "SVGStopElement",
-        "clippath" => "SVGClipPathElement",
-        "mask" => "SVGMaskElement",
-        "pattern" => "SVGPatternElement",
-        "marker" => "SVGMarkerElement",
-        "symbol" => "SVGSymbolElement",
-        "filter" => "SVGFilterElement",
-        _ => "SVGElement",
+pub(crate) fn html_proto_id_for_tag(tag: &str) -> HtmlProtoId {
+    let bytes = tag.as_bytes();
+    if bytes.iter().any(u8::is_ascii_uppercase) {
+        if bytes.len() > 24 {
+            return if bytes.contains(&b'-') {
+                HtmlProtoId::HtmlElement
+            } else {
+                HtmlProtoId::Unknown
+            };
+        }
+        let mut buf = [0u8; 24];
+        for (dst, &src) in buf.iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return html_proto_id_from_lower(&buf[..bytes.len()]);
+    }
+    html_proto_id_from_lower(bytes)
+}
+
+fn html_proto_id_from_lower(lower: &[u8]) -> HtmlProtoId {
+    match lower {
+        b"a" => HtmlProtoId::Anchor,
+        b"area" => HtmlProtoId::Area,
+        b"audio" => HtmlProtoId::Audio,
+        b"base" => HtmlProtoId::Base,
+        b"blockquote" | b"q" => HtmlProtoId::Quote,
+        b"body" => HtmlProtoId::Body,
+        b"br" => HtmlProtoId::Br,
+        b"button" => HtmlProtoId::Button,
+        b"canvas" => HtmlProtoId::Canvas,
+        b"caption" => HtmlProtoId::TableCaption,
+        b"col" | b"colgroup" => HtmlProtoId::TableCol,
+        b"data" => HtmlProtoId::Data,
+        b"datalist" => HtmlProtoId::DataList,
+        b"del" | b"ins" => HtmlProtoId::Mod,
+        b"details" => HtmlProtoId::Details,
+        b"dialog" => HtmlProtoId::Dialog,
+        b"dir" => HtmlProtoId::Directory,
+        b"div" => HtmlProtoId::Div,
+        b"dl" => HtmlProtoId::DList,
+        b"embed" => HtmlProtoId::Embed,
+        b"fencedframe" => HtmlProtoId::FencedFrame,
+        b"fieldset" => HtmlProtoId::FieldSet,
+        b"font" => HtmlProtoId::Font,
+        b"form" => HtmlProtoId::Form,
+        b"frame" => HtmlProtoId::Frame,
+        b"frameset" => HtmlProtoId::FrameSet,
+        b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => HtmlProtoId::Heading,
+        b"head" => HtmlProtoId::Head,
+        b"hr" => HtmlProtoId::Hr,
+        b"html" => HtmlProtoId::Html,
+        b"iframe" => HtmlProtoId::IFrame,
+        b"img" => HtmlProtoId::Image,
+        b"input" => HtmlProtoId::Input,
+        b"label" => HtmlProtoId::Label,
+        b"legend" => HtmlProtoId::Legend,
+        b"li" => HtmlProtoId::Li,
+        b"link" => HtmlProtoId::Link,
+        b"map" => HtmlProtoId::Map,
+        b"marquee" => HtmlProtoId::Marquee,
+        b"menu" => HtmlProtoId::Menu,
+        b"meta" => HtmlProtoId::Meta,
+        b"meter" => HtmlProtoId::Meter,
+        b"object" => HtmlProtoId::Object,
+        b"ol" => HtmlProtoId::OList,
+        b"optgroup" => HtmlProtoId::OptGroup,
+        b"option" => HtmlProtoId::Option,
+        b"output" => HtmlProtoId::Output,
+        b"p" => HtmlProtoId::Paragraph,
+        b"param" => HtmlProtoId::Param,
+        b"picture" => HtmlProtoId::Picture,
+        b"pre" | b"listing" | b"xmp" => HtmlProtoId::Pre,
+        b"progress" => HtmlProtoId::Progress,
+        b"script" => HtmlProtoId::Script,
+        b"select" => HtmlProtoId::Select,
+        b"selectedcontent" => HtmlProtoId::SelectedContent,
+        b"slot" => HtmlProtoId::Slot,
+        b"source" => HtmlProtoId::Source,
+        b"span" => HtmlProtoId::Span,
+        b"style" => HtmlProtoId::Style,
+        b"table" => HtmlProtoId::Table,
+        b"tbody" | b"tfoot" | b"thead" => HtmlProtoId::TableSection,
+        b"td" | b"th" => HtmlProtoId::TableCell,
+        b"template" => HtmlProtoId::Template,
+        b"textarea" => HtmlProtoId::TextArea,
+        b"time" => HtmlProtoId::Time,
+        b"title" => HtmlProtoId::Title,
+        b"tr" => HtmlProtoId::TableRow,
+        b"track" => HtmlProtoId::Track,
+        b"ul" => HtmlProtoId::UList,
+        b"video" => HtmlProtoId::Video,
+        b"abbr" | b"acronym" | b"address" | b"article" | b"aside" | b"b" | b"bdi" | b"bdo"
+        | b"big" | b"center" | b"cite" | b"code" | b"dd" | b"dfn" | b"dt" | b"em"
+        | b"figcaption" | b"figure" | b"footer" | b"header" | b"hgroup" | b"i" | b"kbd"
+        | b"main" | b"mark" | b"nav" | b"nobr" | b"noembed" | b"noframes" | b"noscript"
+        | b"plaintext" | b"rb" | b"rp" | b"rt" | b"rtc" | b"ruby" | b"s" | b"samp" | b"search"
+        | b"section" | b"small" | b"strike" | b"strong" | b"sub" | b"summary" | b"sup" | b"tt"
+        | b"u" | b"var" | b"wbr" => HtmlProtoId::HtmlElement,
+        _ if lower.contains(&b'-') => HtmlProtoId::HtmlElement,
+        _ => HtmlProtoId::Unknown,
     }
 }
 
 /// Return the standard HTML interface constructor name for an HTML element tag name.
 #[must_use]
 pub(crate) fn html_ctor_name_for_tag(tag: &str) -> &'static str {
-    let lower = tag.to_ascii_lowercase();
-    match lower.as_str() {
-        "a" => "HTMLAnchorElement",
-        "area" => "HTMLAreaElement",
-        "audio" => "HTMLAudioElement",
-        "base" => "HTMLBaseElement",
-        "blockquote" | "q" => "HTMLQuoteElement",
-        "body" => "HTMLBodyElement",
-        "br" => "HTMLBRElement",
-        "button" => "HTMLButtonElement",
-        "canvas" => "HTMLCanvasElement",
-        "caption" => "HTMLTableCaptionElement",
-        "col" | "colgroup" => "HTMLTableColElement",
-        "data" => "HTMLDataElement",
-        "datalist" => "HTMLDataListElement",
-        "del" | "ins" => "HTMLModElement",
-        "details" => "HTMLDetailsElement",
-        "dialog" => "HTMLDialogElement",
-        "dir" => "HTMLDirectoryElement",
-        "div" => "HTMLDivElement",
-        "dl" => "HTMLDListElement",
-        "embed" => "HTMLEmbedElement",
-        "fencedframe" => "HTMLFencedFrameElement",
-        "fieldset" => "HTMLFieldSetElement",
-        "font" => "HTMLFontElement",
-        "form" => "HTMLFormElement",
-        "frame" => "HTMLFrameElement",
-        "frameset" => "HTMLFrameSetElement",
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "HTMLHeadingElement",
-        "head" => "HTMLHeadElement",
-        "hr" => "HTMLHRElement",
-        "html" => "HTMLHtmlElement",
-        "iframe" => "HTMLIFrameElement",
-        "img" => "HTMLImageElement",
-        "input" => "HTMLInputElement",
-        "label" => "HTMLLabelElement",
-        "legend" => "HTMLLegendElement",
-        "li" => "HTMLLIElement",
-        "link" => "HTMLLinkElement",
-        "map" => "HTMLMapElement",
-        "marquee" => "HTMLMarqueeElement",
-        "menu" => "HTMLMenuElement",
-        "meta" => "HTMLMetaElement",
-        "meter" => "HTMLMeterElement",
-        "object" => "HTMLObjectElement",
-        "ol" => "HTMLOListElement",
-        "optgroup" => "HTMLOptGroupElement",
-        "option" => "HTMLOptionElement",
-        "output" => "HTMLOutputElement",
-        "p" => "HTMLParagraphElement",
-        "param" => "HTMLParamElement",
-        "picture" => "HTMLPictureElement",
-        "pre" | "listing" | "xmp" => "HTMLPreElement",
-        "progress" => "HTMLProgressElement",
-        "script" => "HTMLScriptElement",
-        "select" => "HTMLSelectElement",
-        "selectedcontent" => "HTMLSelectedContentElement",
-        "slot" => "HTMLSlotElement",
-        "source" => "HTMLSourceElement",
-        "span" => "HTMLSpanElement",
-        "style" => "HTMLStyleElement",
-        "table" => "HTMLTableElement",
-        "tbody" | "tfoot" | "thead" => "HTMLTableSectionElement",
-        "td" | "th" => "HTMLTableCellElement",
-        "template" => "HTMLTemplateElement",
-        "textarea" => "HTMLTextAreaElement",
-        "time" => "HTMLTimeElement",
-        "title" => "HTMLTitleElement",
-        "tr" => "HTMLTableRowElement",
-        "track" => "HTMLTrackElement",
-        "ul" => "HTMLUListElement",
-        "video" => "HTMLVideoElement",
-        "abbr" | "acronym" | "address" | "article" | "aside" | "b" | "bdi" | "bdo" | "big"
-        | "center" | "cite" | "code" | "dd" | "dfn" | "dt" | "em" | "figcaption" | "figure"
-        | "footer" | "header" | "hgroup" | "i" | "kbd" | "main" | "mark" | "nav" | "nobr"
-        | "noembed" | "noframes" | "noscript" | "plaintext" | "rb" | "rp" | "rt" | "rtc"
-        | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strike" | "strong" | "sub"
-        | "summary" | "sup" | "tt" | "u" | "var" | "wbr" => "HTMLElement",
-        _ if lower.contains('-') => "HTMLElement",
-        _ => "HTMLUnknownElement",
-    }
+    let id = html_proto_id_for_tag(tag);
+    HTML_PROTO_CTOR_NAMES[id as usize]
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use crate::js::element::{ElementHandle, make_element_object, require_live_handle
 use crate::js::iframe::read_doc_id;
 
 use super::cache::{get_cached, insert_cached};
+use super::fast_queries::{fast_item_count, fast_nth_item};
 use super::protos::{
     collection_html_collection_proto, collection_node_list_proto, collection_shared_handler,
     is_symbol_value, symbol_key_from_value,
@@ -146,31 +147,63 @@ fn trap_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         };
         return vm.get_property(target, &sym_key);
     }
-    let Some(spec) = spec_from_target(vm, target) else {
+    let Some(target_h) = target.as_handle() else {
         return Ok(js_undef());
     };
-    let prop = arg_str(vm, args, 1);
+    let Some(spec_ref) = vm.host_data::<LiveCollectionSpec>(target_h) else {
+        return Ok(js_undef());
+    };
+    let prop_cow = crate::js::web_apis::arg_str_cow(vm, args, 1);
+    let prop = prop_cow.as_ref();
     if prop == "length" {
-        let len = snapshot_handles(vm, &spec)?.len();
+        let len = match fast_item_count(
+            vm,
+            spec_ref.doc_id,
+            spec_ref.slot,
+            spec_ref.generation,
+            &spec_ref.kind,
+        ) {
+            Some(res) => res?,
+            None => {
+                let spec = spec_ref.clone();
+                snapshot_handles(vm, &spec)?.len()
+            }
+        };
         return Ok(js_num(len as f64));
     }
-    if matches!(spec.kind, LiveCollectionKind::SelectOptions) && prop == "selectedIndex" {
+    if matches!(spec_ref.kind, LiveCollectionKind::SelectOptions) && prop == "selectedIndex" {
+        let spec = spec_ref.clone();
         let idx = select_selected_index(vm, &spec)?;
         return Ok(js_num(f64::from(idx)));
     }
-    if let Some(idx) = parse_canonical_index(&prop) {
-        let list = snapshot_handles(vm, &spec)?;
-        return match list.get(idx).cloned() {
+    if let Some(idx) = parse_canonical_index(prop) {
+        let found = match fast_nth_item(
+            vm,
+            spec_ref.doc_id,
+            spec_ref.slot,
+            spec_ref.generation,
+            &spec_ref.kind,
+            idx,
+        ) {
+            Some(res) => res?,
+            None => {
+                let spec = spec_ref.clone();
+                snapshot_handles(vm, &spec)?.get(idx).cloned()
+            }
+        };
+        return match found {
             Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
             None => Ok(js_undef()),
         };
     }
-    let from_target = vm.get_property(target, &prop)?;
+    let prop_owned = prop_cow.into_owned();
+    let is_html_collection = spec_ref.kind.is_html_collection();
+    let from_target = vm.get_property(target, &prop_owned)?;
     if !from_target.is_undefined() {
         return Ok(from_target);
     }
-    if spec.kind.is_html_collection() {
-        return match find_named_handle(vm, &spec, &prop)? {
+    if is_html_collection && let Some(spec) = spec_from_target(vm, target) {
+        return match find_named_handle(vm, &spec, &prop_owned)? {
             Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
             None => Ok(js_undef()),
         };
@@ -437,13 +470,13 @@ pub(crate) fn get_element_collection_cached(
     cache_slot: LiveCollectionSlot,
     kind: LiveCollectionKind,
 ) -> EcmaResult<JsValue> {
-    let handle: ElementHandle = require_live_handle(vm, this)?;
     let owner = this.as_handle();
     if let Some(owner_h) = owner
         && let Some(cached) = get_cached(vm, owner_h, cache_slot)
     {
         return Ok(JsValue::from_handle(cached));
     }
+    let handle: ElementHandle = require_live_handle(vm, this)?;
     let spec = LiveCollectionSpec::new(handle.doc_id, handle.slot, handle.generation, kind);
     let proxy = make_live_collection_proxy(vm, spec)?;
     if let Some(owner_h) = owner {

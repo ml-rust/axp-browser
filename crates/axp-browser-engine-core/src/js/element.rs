@@ -48,6 +48,39 @@ impl HostData for ElementHandle {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NodeProtoKind {
+    Shadow,
+    DocType,
+    Fragment,
+    CData,
+    Text,
+    ProcessingInstruction,
+    Comment,
+    Html(crate::js::dom_constructors::HtmlProtoId),
+    Svg(crate::js::dom_constructors::SvgProtoId),
+    Element,
+    DefaultHtml,
+}
+
+/// Fast-path wrapper builder for newly created disconnected HTML elements.
+///
+/// Skips wrapper cache lookup and second DOM borrow because the node was just allocated.
+pub(crate) fn wrap_new_html_element(
+    handle: ElementHandle,
+    tag: &str,
+    vm: &mut Vm,
+) -> EcmaResult<Handle> {
+    let cache_key = (handle.doc_id, handle.slot, handle.generation);
+    let proto = crate::js::dom_constructors::html_proto_for_tag(vm, tag)
+        .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
+        .or_else(|| vm.object_proto());
+    let obj = alloc_object_with_proto(vm, proto)?;
+    vm.set_host_data(obj, Box::new(handle))?;
+    cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
+    Ok(obj)
+}
+
 /// Construct or reuse a cached JS element wrapper backed by [`ElementHandle`] data.
 ///
 /// Wrappers inherit from the shared `HTMLElement.prototype` chain, avoiding per-instance
@@ -59,86 +92,58 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         return Ok(cached);
     }
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
-    let (
-        is_shadow,
-        is_text,
-        is_cdata,
-        is_pi,
-        is_comment,
-        is_doctype,
-        is_fragment,
-        tag_name,
-        ns_uri,
-    ) = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .map(|n| {
-                let t = n.tag();
-                let is_special = matches!(
-                    n.kind,
-                    NodeKind::ShadowRoot(_)
-                        | NodeKind::Text(_)
-                        | NodeKind::CDataSection(_)
-                        | NodeKind::ProcessingInstruction { .. }
-                        | NodeKind::Comment(_)
-                ) || t == Some("#doctype")
-                    || t == Some("#fragment");
-                let ns = if is_special || t.is_none() {
-                    None
-                } else {
-                    crate::js::dom_extras::inferred_element_ns(
-                        &state.dom,
-                        &state.element_namespaces,
-                        handle.doc_id,
-                        handle.slot,
-                    )
-                };
-                (
-                    matches!(n.kind, NodeKind::ShadowRoot(_)),
-                    matches!(n.kind, NodeKind::Text(_)),
-                    matches!(n.kind, NodeKind::CDataSection(_)),
-                    matches!(n.kind, NodeKind::ProcessingInstruction { .. }),
-                    matches!(n.kind, NodeKind::Comment(_)),
-                    t == Some("#doctype"),
-                    t == Some("#fragment"),
-                    t.map(str::to_owned),
-                    ns,
-                )
-            })
+    let kind = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(n) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return NodeProtoKind::DefaultHtml;
+        };
+        match &n.kind {
+            NodeKind::ShadowRoot(_) => NodeProtoKind::Shadow,
+            NodeKind::Text(_) => NodeProtoKind::Text,
+            NodeKind::CDataSection(_) => NodeProtoKind::CData,
+            NodeKind::ProcessingInstruction { .. } => NodeProtoKind::ProcessingInstruction,
+            NodeKind::Comment(_) => NodeProtoKind::Comment,
+            NodeKind::Element { tag } if tag == "#doctype" => NodeProtoKind::DocType,
+            NodeKind::Element { tag } if tag == "#fragment" => NodeProtoKind::Fragment,
+            NodeKind::Element { tag } => {
+                match crate::js::dom_extras::inferred_element_ns_kind(
+                    &state.dom,
+                    &state.element_namespaces,
+                    handle.doc_id,
+                    handle.slot,
+                ) {
+                    crate::js::dom_extras::ElementNsKind::Html => {
+                        NodeProtoKind::Html(crate::js::dom_constructors::html_proto_id_for_tag(tag))
+                    }
+                    crate::js::dom_extras::ElementNsKind::Svg => {
+                        NodeProtoKind::Svg(crate::js::dom_constructors::svg_proto_id_for_tag(tag))
+                    }
+                    crate::js::dom_extras::ElementNsKind::Other => NodeProtoKind::Element,
+                }
+            }
+            _ => NodeProtoKind::DefaultHtml,
+        }
     })
-    .unwrap_or(None)
-    .unwrap_or((false, false, false, false, false, false, false, None, None));
-    if is_shadow {
+    .unwrap_or(NodeProtoKind::DefaultHtml);
+    if matches!(kind, NodeProtoKind::Shadow) {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
 
     let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
-    let proto = if is_doctype {
-        iface_protos.and_then(|p| p.doc_type_proto)
-    } else if is_fragment {
-        iface_protos.and_then(|p| p.doc_fragment_proto)
-    } else if is_cdata {
-        iface_protos.and_then(|p| p.cdata_section_proto.or(p.text_proto))
-    } else if is_text {
-        iface_protos.and_then(|p| p.text_proto)
-    } else if is_pi {
-        iface_protos.and_then(|p| p.processing_instruction_proto)
-    } else if is_comment {
-        iface_protos.and_then(|p| p.comment_proto)
-    } else if let Some(ref tag) = tag_name {
-        match ns_uri.as_deref() {
-            Some("http://www.w3.org/2000/svg") => {
-                crate::js::dom_constructors::svg_proto_for_tag(vm, tag)
-                    .or_else(|| crate::js::dom_constructors::html_proto_for_ctor(vm, "SVGElement"))
-            }
-            Some("http://www.w3.org/1999/xhtml") => {
-                crate::js::dom_constructors::html_proto_for_tag(vm, tag)
-            }
-            _ => dom_prototypes(vm).map(|p| p.element_proto),
+    let proto = match kind {
+        NodeProtoKind::Shadow => None,
+        NodeProtoKind::DocType => iface_protos.and_then(|p| p.doc_type_proto),
+        NodeProtoKind::Fragment => iface_protos.and_then(|p| p.doc_fragment_proto),
+        NodeProtoKind::CData => iface_protos.and_then(|p| p.cdata_section_proto.or(p.text_proto)),
+        NodeProtoKind::Text => iface_protos.and_then(|p| p.text_proto),
+        NodeProtoKind::ProcessingInstruction => {
+            iface_protos.and_then(|p| p.processing_instruction_proto)
         }
-    } else {
-        None
+        NodeProtoKind::Comment => iface_protos.and_then(|p| p.comment_proto),
+        NodeProtoKind::Html(id) => crate::js::dom_constructors::html_proto_for_id(vm, id),
+        NodeProtoKind::Svg(id) => crate::js::dom_constructors::svg_proto_for_id(vm, id)
+            .or_else(|| crate::js::dom_constructors::html_proto_for_ctor(vm, "SVGElement")),
+        NodeProtoKind::Element => dom_prototypes(vm).map(|p| p.element_proto),
+        NodeProtoKind::DefaultHtml => None,
     }
     .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
     .or_else(|| vm.object_proto());

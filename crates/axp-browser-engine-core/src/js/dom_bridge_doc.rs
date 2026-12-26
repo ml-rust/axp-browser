@@ -626,9 +626,7 @@ fn resolve_document_object(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<JsVal
 
 fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
-    let raw_tag = read_str_arg(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&raw_tag, max_bytes, "tag name")?;
+    let raw_tag = crate::js::web_apis::arg_str_cow(vm, args, 0);
     if !crate::js::dom_extras::is_valid_element_local_name(&raw_tag) {
         return Err(throw_dom_exception(
             vm,
@@ -636,39 +634,58 @@ fn document_create_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
             "invalid tag name",
         ));
     }
-    let tag = raw_tag.to_ascii_lowercase();
-    let is_attr = args
-        .get(1)
-        .and_then(|v| v.as_handle())
-        .and_then(|o| vm.get_property(JsValue::from_handle(o), "is").ok())
-        .filter(|v| !v.is_undefined() && !v.is_null())
-        .map(|v| vm.format_value(v));
+    let tag: String = if raw_tag.bytes().any(|b| b.is_ascii_uppercase()) {
+        raw_tag.to_ascii_lowercase()
+    } else {
+        raw_tag.into_owned()
+    };
+    let is_attr = if args.len() > 1 {
+        args.get(1)
+            .and_then(|v| v.as_handle())
+            .and_then(|o| vm.get_property(JsValue::from_handle(o), "is").ok())
+            .filter(|v| !v.is_undefined() && !v.is_null())
+            .map(|v| vm.format_value(v))
+    } else {
+        None
+    };
     let is_custom = tag.contains('-') || is_attr.is_some();
     let is_script = tag == "script";
-    let el = alloc_dom_node(
-        vm,
-        doc_id,
-        NodeKind::Element { tag },
-        "createElement limit exceeded",
-    )?;
-    if let Some(ref is_val) = is_attr
-        && let Some(ref h) = read_handle_from_value(vm, el)
-    {
-        let _ = with_doc_dom(vm, h.doc_id, |state| {
-            if let Some(node) = state.dom.get_mut(h.slot)
-                && node.generation == h.generation
-            {
-                node.set_attr("is", is_val.clone());
+    let handle = with_bridge(vm, |state| {
+        check_string_limit(&tag, state.limits.max_string_bytes, "tag name")?;
+        if state.created_elements >= state.limits.max_created_elements {
+            return Ok(None);
+        }
+        let Some((dom, mutated, _, _)) = state.target_dom_mut_parts(doc_id) else {
+            return Err(ecmar::EcmaError::TypeError(
+                "detached iframe document".into(),
+            ));
+        };
+        let slot = dom.alloc_slot(NodeKind::Element { tag: tag.clone() }, Vec::new());
+        let generation = if let Some(node) = dom.get_mut(slot) {
+            if let Some(is_val) = is_attr {
+                node.set_attr("is", is_val);
             }
-        });
+            node.generation
+        } else {
+            0
+        };
+        *mutated = true;
+        state.created_elements = state.created_elements.saturating_add(1);
+        Ok(Some(ElementHandle {
+            slot,
+            generation,
+            doc_id,
+        }))
+    })??
+    .ok_or_else(|| crate::js::ecmar_rt::range_error("createElement limit exceeded"))?;
+    let el_obj = crate::js::element::wrap_new_html_element(handle.clone(), &tag, vm)?;
+    if is_script {
+        crate::js::focus_forms::mark_script_force_async(vm, &handle);
     }
-    if is_script && let Some(h) = read_handle_from_value(vm, el) {
-        crate::js::focus_forms::mark_script_force_async(vm, &h);
+    if is_custom {
+        crate::js::dom_constructors::try_upgrade_custom_element(vm, handle)?;
     }
-    if is_custom && let Some(h) = read_handle_from_value(vm, el) {
-        crate::js::dom_constructors::try_upgrade_custom_element(vm, h)?;
-    }
-    Ok(el)
+    Ok(JsValue::from_handle(el_obj))
 }
 
 fn document_create_cdata_section(

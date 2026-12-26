@@ -307,28 +307,36 @@ pub(crate) fn element_append_child_impl(
         }
         let handles = collect_insert_handles(&state.dom, parent.slot, child)?;
         let slice = handles.as_slice();
+        let (base_idx, parent_has_shadow) = state
+            .dom
+            .get(parent.slot)
+            .map_or((0, false), |n| (n.children.len(), n.shadow_root.is_some()));
+        let mut any_script = false;
         let mut removed_list = Vec::new();
         for h in slice {
-            if let Some(n) = state.dom.get(h.slot)
-                && n.parent != NO_NODE
-                && let Some(idx) = state
-                    .dom
-                    .get(n.parent)
-                    .and_then(|p| p.children.iter().position(|&c| c == h.slot))
-            {
-                removed_list.push((h.slot, n.parent, idx));
+            if let Some(n) = state.dom.get(h.slot) {
+                any_script |= n.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"));
+                if n.parent != NO_NODE
+                    && let Some(idx) = state
+                        .dom
+                        .get(n.parent)
+                        .and_then(|p| p.children.iter().position(|&c| c == h.slot))
+                {
+                    removed_list.push((h.slot, n.parent, idx));
+                }
             }
-        }
-        let base_idx = state.dom.get(parent.slot).map_or(0, |n| n.children.len());
-        for h in slice {
             state.dom.append_child(parent.slot, h.slot);
         }
-        if !slice.is_empty() {
-            state.dom_mutated = true;
-        }
-        Ok((handles, removed_list, base_idx))
+        state.dom_mutated |= !slice.is_empty();
+        Ok((
+            handles,
+            removed_list,
+            base_idx,
+            any_script,
+            parent_has_shadow,
+        ))
     })?;
-    let (moved, removed_list, base_idx) =
+    let (moved, removed_list, base_idx, any_script, parent_has_shadow) =
         outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
     if !removed_list.is_empty() {
         let _ = with_doc_dom(vm, parent.doc_id, |state| {
@@ -346,10 +354,14 @@ pub(crate) fn element_append_child_impl(
             moved.as_slice().len(),
         );
         notify_custom_elements_connected(vm, parent.clone(), moved.as_slice())?;
-        for h in moved.as_slice() {
-            crate::js::dom_extras::maybe_exec_inline_script(vm, h);
+        if any_script {
+            for h in moved.as_slice() {
+                crate::js::dom_extras::maybe_exec_inline_script(vm, h);
+            }
         }
-        crate::js::dom_extras::notify_slotchange(vm, &parent);
+        if parent_has_shadow {
+            crate::js::dom_extras::notify_slotchange(vm, &parent);
+        }
         if crate::js::observer::has_active_child_list_observer(vm) {
             record_child_list_mutation(vm, parent, moved.as_slice().to_vec(), Vec::new());
         }

@@ -412,11 +412,9 @@ pub(crate) fn element_remove_attribute_node(
 }
 
 fn element_get_first_child(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let child_handle = with_doc_dom(vm, handle.doc_id, |state| {
-        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+    let child_handle = crate::js::element::with_live_node(vm, this, |dom, handle, node| {
         let &first = node.children.first()?;
-        let child = state.dom.get(first)?;
+        let child = dom.get(first)?;
         Some(ElementHandle {
             slot: child.slot_index,
             generation: child.generation,
@@ -467,22 +465,25 @@ pub(crate) fn element_remove_child(
 
 pub(crate) fn element_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let parent = require_live_handle(vm, this)?;
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    let mut appended_text = false;
     for &item in args {
-        if let Some(child_handle) = read_handle_from_value(vm, item) {
+        if read_handle_from_value(vm, item).is_some() {
             element_append_child_impl(vm, this, &[item])?;
-            super::inline_script::maybe_exec_inline_script(vm, &child_handle);
         } else {
             let text = vm.format_value(item);
+            let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
             check_string_limit(&text, max_bytes, "append text")?;
             with_doc_dom(vm, parent.doc_id, |state| {
                 let txt_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
                 state.dom.append_child(parent.slot, txt_slot);
                 state.dom_mutated = true;
             })?;
+            appended_text = true;
         }
     }
-    super::inline_script::notify_slotchange(vm, &parent);
+    if appended_text {
+        super::inline_script::notify_slotchange(vm, &parent);
+    }
     Ok(js_undef())
 }
 

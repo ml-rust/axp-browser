@@ -7,7 +7,8 @@ mod registry;
 mod types;
 
 pub(crate) use html_protos::{
-    html_ctor_name_for_tag, html_proto_for_ctor, html_proto_for_tag, svg_proto_for_tag,
+    HtmlProtoId, SvgProtoId, html_ctor_name_for_tag, html_proto_for_ctor, html_proto_for_id,
+    html_proto_for_tag, html_proto_id_for_tag, svg_proto_for_id, svg_proto_id_for_tag,
 };
 
 pub(crate) use interfaces::{
