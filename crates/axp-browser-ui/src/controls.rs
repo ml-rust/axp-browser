@@ -3,10 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::commands::UiCommand;
-use crate::layout::{
-    ChromeHitTarget, ChromeLayout, LayoutInput, PixelRect, omnibox_input_rect,
-    toolbar_overflow_button_rect,
-};
+use crate::controls_chrome::{push_tab_and_close_nodes, push_toolbar_and_sidebar_nodes};
+use crate::layout::{ChromeHitTarget, ChromeLayout, LayoutInput, PixelRect, omnibox_input_rect};
 
 /// Surface owning a [`ControlNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,14 +321,14 @@ fn push_node(registry: &mut ControlRegistry, input: &LayoutInput, spec: NodeSpec
     });
 }
 
-/// Build a [`ControlRegistry`] covering all 13 interactive [`ChromeHitTarget`] variants
-/// in hit-test priority order. [`ChromeHitTarget::ChromeBackground`] is excluded.
+/// Build a [`ControlRegistry`] covering all interactive toolbar, sidebar, tab, overlay,
+/// DevTools, and pane controls in hit-test priority order.
 #[must_use]
 pub fn build_chrome_control_tree(layout: &ChromeLayout, input: &LayoutInput) -> ControlRegistry {
     let mut reg = ControlRegistry::new();
     push_overlay_nodes(&mut reg, layout, input);
-    push_toolbar_nodes(&mut reg, layout, input);
-    push_tab_nodes(&mut reg, layout, input);
+    push_toolbar_and_sidebar_nodes(&mut reg, layout, input);
+    push_tab_and_close_nodes(&mut reg, layout, input);
     push_omnibox_and_banner_nodes(&mut reg, layout, input);
     push_devtools_and_pane_nodes(&mut reg, layout, input);
     reg
@@ -363,186 +361,6 @@ fn push_overlay_nodes(reg: &mut ControlRegistry, layout: &ChromeLayout, input: &
                 shortcut: None,
             },
         );
-    }
-}
-
-struct ToolbarButtonSpec {
-    key: &'static str,
-    name: String,
-    command: &'static str,
-    bounds: PixelRect,
-    selected: Option<bool>,
-    expanded: Option<bool>,
-    actions: [ControlNodeAction; 2],
-    shortcut: Option<&'static str>,
-}
-
-fn push_toolbar_button(
-    reg: &mut ControlRegistry,
-    input: &LayoutInput,
-    parent_id: Option<String>,
-    spec: ToolbarButtonSpec,
-) {
-    push_node(
-        reg,
-        input,
-        NodeSpec {
-            key: spec.key.to_owned(),
-            layer: ControlLayer::Base,
-            parent_id,
-            sensitive: None,
-            role: "button",
-            name: spec.name,
-            command: spec.command,
-            bounds: spec.bounds,
-            focused: false,
-            selected: spec.selected,
-            expanded: spec.expanded,
-            value: None,
-            actions: spec.actions.to_vec(),
-            shortcut: spec.shortcut,
-        },
-    );
-}
-
-fn toolbar_buttons(layout: &ChromeLayout, input: &LayoutInput) -> [ToolbarButtonSpec; 5] {
-    let activate_hover = [ControlNodeAction::Activate, ControlNodeAction::Hover];
-    let toggle_activate = [ControlNodeAction::Toggle, ControlNodeAction::Activate];
-    [
-        ToolbarButtonSpec {
-            key: "new_tab_button",
-            name: "New Tab".to_owned(),
-            command: "tabs.create",
-            bounds: layout.new_tab_button,
-            selected: None,
-            expanded: None,
-            actions: activate_hover,
-            shortcut: Some("Ctrl+T"),
-        },
-        ToolbarButtonSpec {
-            key: "theme_toggle",
-            name: "Toggle Theme".to_owned(),
-            command: "ui.theme.toggle",
-            bounds: layout.theme_button,
-            selected: Some(input.theme_dark),
-            expanded: None,
-            actions: toggle_activate,
-            shortcut: None,
-        },
-        ToolbarButtonSpec {
-            key: "settings_button",
-            name: "Settings".to_owned(),
-            command: "app.open_internal",
-            bounds: layout.settings_button,
-            selected: None,
-            expanded: None,
-            actions: activate_hover,
-            shortcut: Some("Ctrl+,"),
-        },
-        ToolbarButtonSpec {
-            key: "layout_toggle",
-            name: "Toggle Tab Layout".to_owned(),
-            command: "ui.sidebar.toggle_mode",
-            bounds: layout.layout_toggle_button,
-            selected: None,
-            expanded: None,
-            actions: toggle_activate,
-            shortcut: Some("Ctrl+Shift+S"),
-        },
-        ToolbarButtonSpec {
-            key: "profile_button",
-            name: format!("Profile: {}", input.active_profile_name),
-            command: "ui.profile_switcher.toggle",
-            bounds: layout.profile_button,
-            selected: None,
-            expanded: Some(input.profile_switcher_open),
-            actions: toggle_activate,
-            shortcut: Some("Ctrl+Shift+P"),
-        },
-    ]
-}
-
-fn push_toolbar_nodes(reg: &mut ControlRegistry, layout: &ChromeLayout, input: &LayoutInput) {
-    let omnibox_parent = opaque_control_id(input.window_id, "omnibox");
-    if let Some(overflow_rect) = toolbar_overflow_button_rect(layout, input.show_home_button) {
-        push_toolbar_button(
-            reg,
-            input,
-            Some(omnibox_parent.clone()),
-            ToolbarButtonSpec {
-                key: "toolbar_overflow_button",
-                name: "More Toolbar Actions".to_owned(),
-                command: "app.open_internal",
-                bounds: overflow_rect,
-                selected: None,
-                expanded: Some(false),
-                actions: [ControlNodeAction::Activate, ControlNodeAction::Hover],
-                shortcut: None,
-            },
-        );
-    }
-    for spec in toolbar_buttons(layout, input) {
-        if spec.key == "layout_toggle"
-            && let Some(home_rect) = layout.home_button
-        {
-            push_toolbar_button(
-                reg,
-                input,
-                Some(omnibox_parent.clone()),
-                ToolbarButtonSpec {
-                    key: "home_button",
-                    name: "Home".to_owned(),
-                    command: "tabs.navigate_home",
-                    bounds: home_rect,
-                    selected: None,
-                    expanded: None,
-                    actions: [ControlNodeAction::Activate, ControlNodeAction::Hover],
-                    shortcut: Some("Alt+Home"),
-                },
-            );
-        }
-        let in_sidebar = spec.key == "new_tab_button"
-            || (spec.key == "profile_button" && layout.sidebar.is_some());
-        let parent_id = (!in_sidebar).then(|| omnibox_parent.clone());
-        push_toolbar_button(reg, input, parent_id, spec);
-    }
-}
-
-fn push_tab_nodes(reg: &mut ControlRegistry, layout: &ChromeLayout, input: &LayoutInput) {
-    for (idx, (tab_id, rect)) in layout.tab_rects.iter().enumerate() {
-        let tab = input.tabs.iter().find(|t| t.tab_id == *tab_id);
-        let name = tab.map_or_else(|| format!("Tab {tab_id}"), |t| t.title.clone());
-        let selected = tab.is_some_and(|t| t.active);
-        let shortcut = (idx < 9).then(|| format!("Ctrl+{}", idx + 1));
-        if !rect.is_non_empty() {
-            continue;
-        }
-        reg.push(ControlNode {
-            id: opaque_control_id(input.window_id, &format!("tab:{tab_id}")),
-            window_id: input.window_id,
-            surface: ControlSurface::Chrome,
-            layer: ControlLayer::Base,
-            parent_id: None,
-            sensitive: None,
-            role: "tab".to_owned(),
-            name,
-            command: Some("tabs.activate".to_owned()),
-            bounds: *rect,
-            visible: true,
-            enabled: true,
-            focused: false,
-            selected: Some(selected),
-            expanded: None,
-            value: None,
-            actions: vec![
-                ControlNodeAction::Activate,
-                ControlNodeAction::Hover,
-                ControlNodeAction::SecondaryClick,
-                ControlNodeAction::Drag,
-            ],
-            shortcut,
-            revision: input.revision,
-        });
     }
 }
 
@@ -797,7 +615,6 @@ mod tests {
             let all_targets = [
                 ChromeHitTarget::Tab(10),
                 ChromeHitTarget::Omnibox,
-                ChromeHitTarget::ThemeToggle,
                 ChromeHitTarget::SettingsButton,
                 ChromeHitTarget::Home,
                 ChromeHitTarget::NewTabButton,
@@ -828,6 +645,7 @@ mod tests {
             }
 
             assert!(command_for_hit(&ChromeHitTarget::ChromeBackground).is_none());
+            assert_toolbar_and_sidebar_controls_present(&reg, input.window_id, mode);
 
             // Spot-check hit_test_chrome round-trip on non-overlapping control centers.
             let profile_btn = reg
@@ -840,6 +658,54 @@ mod tests {
                 hit_test_chrome(&layout, px, py),
                 ChromeHitTarget::ProfileButton
             );
+        }
+    }
+
+    fn assert_toolbar_and_sidebar_controls_present(
+        reg: &ControlRegistry,
+        window_id: u64,
+        mode: SidebarMode,
+    ) {
+        for key in [
+            "nav.back",
+            "nav.forward",
+            "nav.reload",
+            "nav.home",
+            "site.identity",
+            "bookmark.star",
+            "split.toggle",
+            "extensions.button",
+            "menu.overflow",
+            "sidebar.toggle",
+        ] {
+            assert!(
+                reg.find_by_id(&opaque_control_id(window_id, key)).is_some(),
+                "missing toolbar control `{key}` in {mode:?}"
+            );
+        }
+        if mode != SidebarMode::TopTabStrip {
+            for key in [
+                "space.switcher",
+                "dock.overview",
+                "dock.bookmarks",
+                "dock.downloads",
+                "dock.settings",
+            ] {
+                assert!(
+                    reg.find_by_id(&opaque_control_id(window_id, key)).is_some(),
+                    "missing sidebar control `{key}` in {mode:?}"
+                );
+            }
+        }
+        if mode != SidebarMode::VerticalCompact {
+            for tab_id in [10u64, 11u64] {
+                let key = format!("tabs.close.{tab_id}");
+                assert!(
+                    reg.find_by_id(&opaque_control_id(window_id, &key))
+                        .is_some(),
+                    "missing tab close control `{key}` in {mode:?}"
+                );
+            }
         }
     }
 
@@ -947,10 +813,16 @@ mod tests {
                 "omnibox rect mismatch in {label}"
             );
             for btn_key in [
-                "home_button",
-                "theme_toggle",
-                "settings_button",
-                "layout_toggle",
+                "nav.back",
+                "nav.forward",
+                "nav.reload",
+                "nav.home",
+                "site.identity",
+                "bookmark.star",
+                "split.toggle",
+                "extensions.button",
+                "menu.overflow",
+                "sidebar.toggle",
                 "profile_button",
             ] {
                 if let Some(btn) = reg.find_by_id(&opaque_control_id(input.window_id, btn_key)) {
@@ -981,16 +853,13 @@ mod tests {
         let reg = build_chrome_control_tree(&layout, &input);
 
         assert!(
-            reg.find_by_id(&opaque_control_id(
-                input.window_id,
-                "toolbar_overflow_button"
-            ))
-            .is_some(),
-            "expected toolbar_overflow_button on narrow viewport"
+            reg.find_by_id(&opaque_control_id(input.window_id, "menu.overflow"))
+                .is_some(),
+            "expected menu.overflow on narrow viewport"
         );
         let layout_btn = reg
-            .find_by_id(&opaque_control_id(input.window_id, "layout_toggle"))
-            .expect("layout_toggle present");
+            .find_by_id(&opaque_control_id(input.window_id, "sidebar.toggle"))
+            .expect("sidebar.toggle present");
         assert_eq!(layout_btn.shortcut.as_deref(), Some("Ctrl+Shift+S"));
         let profile_btn = reg
             .find_by_id(&opaque_control_id(input.window_id, "profile_button"))
