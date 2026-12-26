@@ -46,7 +46,10 @@ pub(crate) fn tag_ns(tag: &str) -> Option<&'static str> {
         b"svg" | b"g" | b"path" | b"rect" | b"circle" | b"line" | b"polyline" | b"polygon"
         | b"ellipse" | b"text" | b"tspan" | b"defs" | b"clippath" | b"mask" | b"lineargradient"
         | b"radialgradient" | b"stop" | b"use" | b"symbol" | b"title" | b"desc"
-        | b"foreignobject" | b"marker" | b"pattern" | b"filter" | b"image" => Some(SVG_NS),
+        | b"foreignobject" | b"marker" | b"pattern" | b"filter" | b"image" | b"a" | b"style"
+        | b"switch" | b"metadata" | b"set" | b"animate" | b"animatetransform"
+        | b"animatemotion" | b"mpath" | b"view" | b"script" => Some(SVG_NS),
+        s if s.starts_with(b"fe") => Some(SVG_NS),
         _ => None,
     }
 }
@@ -114,7 +117,11 @@ pub(crate) fn inferred_element_ns_kind<S: std::hash::BuildHasher>(
                 return ElementNsKind::Html;
             }
             if t.eq_ignore_ascii_case("svg") {
-                return ElementNsKind::Svg;
+                return if tag_ns(tag) == Some(SVG_NS) {
+                    ElementNsKind::Svg
+                } else {
+                    ElementNsKind::Html
+                };
             }
             if t.eq_ignore_ascii_case("math") {
                 return ElementNsKind::Other;
@@ -162,7 +169,11 @@ pub(crate) fn inferred_element_ns<S: std::hash::BuildHasher>(
                 return Some(HTML_NS.to_owned());
             }
             if t.eq_ignore_ascii_case("svg") {
-                return Some(SVG_NS.to_owned());
+                return if tag_ns(tag) == Some(SVG_NS) {
+                    Some(SVG_NS.to_owned())
+                } else {
+                    Some(HTML_NS.to_owned())
+                };
             }
             if t.eq_ignore_ascii_case("math") {
                 return Some(MATHML_NS.to_owned());
