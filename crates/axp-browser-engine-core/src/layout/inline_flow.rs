@@ -256,6 +256,7 @@ struct FlatTextPiece {
 enum FlatPiece {
     Text(FlatTextPiece),
     Break { line_h: f32 },
+    Anchor { ancestors: Vec<u32> },
 }
 
 fn flatten_inline_children(dom: &SlabDom, styles: &StyleMap, children: &[u32]) -> Vec<FlatPiece> {
@@ -317,8 +318,14 @@ fn flatten_recursive(
                     out.push(FlatPiece::Break { line_h: lh });
                 } else {
                     let bg = style.background.or(inherited_bg);
+                    let before_len = out.len();
                     ancestors.push(child_idx);
                     flatten_recursive(dom, styles, &slot.children, bg, depth + 1, ancestors, out);
+                    if out.len() == before_len {
+                        out.push(FlatPiece::Anchor {
+                            ancestors: ancestors.clone(),
+                        });
+                    }
                     let _ = ancestors.pop();
                 }
             }
@@ -334,6 +341,7 @@ fn collapse_boundary_spaces(pieces: &mut Vec<FlatPiece>) {
             FlatPiece::Break { .. } => {
                 prev_ended_space = true;
             }
+            FlatPiece::Anchor { .. } => {}
             FlatPiece::Text(t) => {
                 if matches!(t.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap) {
                     if prev_ended_space && t.text.starts_with(' ') {
@@ -341,6 +349,10 @@ fn collapse_boundary_spaces(pieces: &mut Vec<FlatPiece>) {
                     }
                     if !t.text.is_empty() {
                         prev_ended_space = t.text.ends_with(' ');
+                    } else if !t.ancestors.is_empty() {
+                        *piece = FlatPiece::Anchor {
+                            ancestors: std::mem::take(&mut t.ancestors),
+                        };
                     }
                 } else if !t.text.is_empty() {
                     prev_ended_space = t.text.ends_with('\n');
@@ -352,7 +364,14 @@ fn collapse_boundary_spaces(pieces: &mut Vec<FlatPiece>) {
         if matches!(last.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap) {
             let trimmed = last.text.trim_end_matches(' ');
             if trimmed.is_empty() {
-                let _ = pieces.pop();
+                if let Some(FlatPiece::Text(popped)) = pieces.pop()
+                    && !popped.ancestors.is_empty()
+                {
+                    pieces.push(FlatPiece::Anchor {
+                        ancestors: popped.ancestors,
+                    });
+                    break;
+                }
                 continue;
             }
             if trimmed.len() != last.text.len() {
@@ -446,6 +465,7 @@ pub(super) fn measure_inline_group_min_content<'f>(
 struct LineBuilder {
     runs: Vec<InlineRun>,
     line_runs: Vec<(InlineRun, Vec<u32>)>,
+    line_anchors: Vec<(f32, Vec<u32>)>,
     elem_bounds: Vec<(u32, Rect)>,
     cursor_x: f32,
     line_y: f32,
@@ -458,6 +478,7 @@ impl LineBuilder {
         Self {
             runs: Vec::new(),
             line_runs: Vec::new(),
+            line_anchors: Vec::new(),
             elem_bounds: Vec::new(),
             cursor_x: 0.0,
             line_y: 0.0,
@@ -484,18 +505,33 @@ impl LineBuilder {
         }
         let h = self.line_h.max(min_height);
         for (mut run, ancestors) in self.line_runs.drain(..) {
+            let own_h = run.height.min(h);
+            let run_y = self.line_y + (h - own_h).max(0.0);
             run.y = self.line_y;
             run.height = h;
             let run_rect = Rect {
                 x: run.x,
-                y: run.y,
+                y: run_y,
                 width: run.width,
-                height: run.height,
+                height: own_h,
             };
             for anc in ancestors {
                 record_elem_rect(&mut self.elem_bounds, anc, run_rect);
             }
             self.runs.push(run);
+        }
+        for (ax, ancestors) in self.line_anchors.drain(..) {
+            let anchor_rect = Rect {
+                x: ax,
+                y: self.line_y,
+                width: 0.0,
+                height: 0.0,
+            };
+            for anc in ancestors {
+                if !self.elem_bounds.iter().any(|(id, _)| *id == anc) {
+                    self.elem_bounds.push((anc, anchor_rect));
+                }
+            }
         }
         self.max_line_w = self.max_line_w.max(self.cursor_x);
         self.line_y += h;
@@ -539,6 +575,10 @@ impl LineBuilder {
 
 fn record_elem_rect(bounds: &mut Vec<(u32, Rect)>, slot_idx: u32, r: Rect) {
     if let Some((_, existing)) = bounds.iter_mut().find(|(id, _)| *id == slot_idx) {
+        if existing.width == 0.0 && existing.height == 0.0 {
+            *existing = r;
+            return;
+        }
         let x0 = existing.x.min(r.x);
         let y0 = existing.y.min(r.y);
         let x1 = (existing.x + existing.width).max(r.x + r.width);
@@ -582,6 +622,11 @@ pub(super) fn layout_inline_group<'f>(
     for piece in &pieces {
         match piece {
             FlatPiece::Break { line_h } => builder.flush_line(*line_h),
+            FlatPiece::Anchor { ancestors } => {
+                builder
+                    .line_anchors
+                    .push((builder.cursor_x, ancestors.clone()));
+            }
             FlatPiece::Text(t) => {
                 let style = styles.get(&t.slot_index).unwrap_or(&default_style);
                 let axes = VariableAxisConfig::from_css(t.font_weight, t.font_stretch)
@@ -595,7 +640,7 @@ pub(super) fn layout_inline_group<'f>(
             }
         }
     }
-    if !builder.line_runs.is_empty() {
+    if !builder.line_runs.is_empty() || !builder.line_anchors.is_empty() {
         builder.flush_line(0.0);
     }
     let width = if builder.max_line_w > 0.0 {
@@ -833,6 +878,95 @@ mod tests {
             "title link ({}) must fit inside title box ({}) without right-clipping",
             link_box.bounds.width,
             title_box.bounds.width
+        );
+    }
+
+    #[test]
+    fn empty_and_leading_space_inlines_match_following_span_offsets() {
+        let vp = Viewport::default();
+        let cases = [
+            (
+                "empty-offset",
+                r#"<div class="container">offset<br>offset<span id="target"></span><span id="ref">ref</span></div>"#,
+                true,
+            ),
+            (
+                "empty",
+                r#"<div class="container"><br><span id="target"></span><span id="ref">ref</span></div>"#,
+                false,
+            ),
+            (
+                "leading-space",
+                r#"<div class="container"><br><span id="target"> </span><span id="ref">ref</span></div>"#,
+                false,
+            ),
+        ];
+        for (name, body, expect_past_padding) in cases {
+            let html = format!(
+                r#"<!doctype html><html><head><style>
+                    .container {{ position: relative; width: 8em; height: 7em; padding: 1em; }}
+                </style></head><body>{body}</body></html>"#
+            );
+            let dom = parse_html_chunked(&html);
+            let styles = compute_styles(&dom);
+            let layout = compute_layout(&dom, &styles, vp);
+            let target = layout
+                .offset_metrics(find_slot_by_id(&dom, "target"))
+                .unwrap_or_else(|| panic!("{name}: target offset metrics missing"));
+            let ref_m = layout
+                .offset_metrics(find_slot_by_id(&dom, "ref"))
+                .unwrap_or_else(|| panic!("{name}: ref offset metrics missing"));
+            assert!(
+                (target.offset_left - ref_m.offset_left).abs() < 0.01,
+                "{name}: offsetLeft mismatch target={} ref={}",
+                target.offset_left,
+                ref_m.offset_left
+            );
+            assert!(
+                (target.offset_top - ref_m.offset_top).abs() < 0.01,
+                "{name}: offsetTop mismatch target={} ref={}",
+                target.offset_top,
+                ref_m.offset_top
+            );
+            if expect_past_padding {
+                assert!(
+                    target.offset_left > 16.0,
+                    "{name}: expected offsetLeft > 16.0, got {}",
+                    target.offset_left
+                );
+            } else {
+                assert!(
+                    (target.offset_left - 16.0).abs() < 0.01,
+                    "{name}: expected offsetLeft == 16.0, got {}",
+                    target.offset_left
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn element_from_point_hits_container_span_above_smaller_child_span() {
+        let html = r#"<!doctype html><html><body>
+            <div style="font-size: 40px">
+                <span id="target">XXX <span id="small" style="font-size:10px">small</span> YYY</span>
+            </div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, Viewport::default());
+
+        let target_slot = find_slot_by_id(&dom, "target");
+        let small_slot = find_slot_by_id(&dom, "small");
+        let rect = layout
+            .bounding_client_rect(small_slot, 0.0, 0.0)
+            .expect("small rect");
+        let x = rect.x + rect.width / 2.0;
+        let y = rect.y - 5.0;
+        assert_eq!(
+            layout.element_from_point(x, y),
+            Some(target_slot),
+            "expected container span above small span (small={rect:?}, target={:?})",
+            layout.bounding_client_rect(target_slot, 0.0, 0.0)
         );
     }
 }
