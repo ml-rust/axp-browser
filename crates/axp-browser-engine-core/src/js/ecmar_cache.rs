@@ -146,18 +146,20 @@ impl EcmarWrapperCache {
         }
     }
 
-    fn write_entry(&mut self, key: WrapperCacheKey, handle: Handle, strong: bool) {
+    fn write_entry(&mut self, key: WrapperCacheKey, handle: Handle, strong: bool, in_group: bool) {
         let (doc_id, slot, generation) = key;
         let idx = slot as usize;
+        let base_flags =
+            (if strong { FLAG_STRONG } else { 0 }) | (if in_group { FLAG_IN_GROUP } else { 0 });
         if idx >= MAX_ELEMENT_WRAPPERS {
-            let new_flags = if strong { FLAG_STRONG } else { 0 };
             let entry = WrapperEntry {
                 generation,
                 handle,
-                flags: new_flags,
+                flags: base_flags,
             };
             if let Some(old) = self.overflow.insert(key, entry) {
-                if old.handle == handle
+                if !in_group
+                    && old.handle == handle
                     && old.is_in_group()
                     && let Some(cur) = self.overflow.get_mut(&key)
                 {
@@ -181,14 +183,18 @@ impl EcmarWrapperCache {
         let Some(cell) = slots.get_mut(idx) else {
             return;
         };
-        let mut flags = if strong { FLAG_STRONG } else { 0 };
+        let mut flags = base_flags;
         let old = cell.replace(WrapperEntry {
             generation,
             handle,
             flags,
         });
         if let Some(prev) = old {
-            if prev.generation == generation && prev.handle == handle && prev.is_in_group() {
+            if !in_group
+                && prev.generation == generation
+                && prev.handle == handle
+                && prev.is_in_group()
+            {
                 flags |= FLAG_IN_GROUP;
                 if let Some(cur) = cell.as_mut() {
                     cur.flags = flags;
@@ -225,12 +231,22 @@ impl EcmarWrapperCache {
 
     /// Store or overwrite a strongly-rooted wrapper handle.
     pub fn insert(&mut self, key: WrapperCacheKey, handle: Handle) {
-        self.write_entry(key, handle, true);
+        self.write_entry(key, handle, true, false);
     }
 
     /// Store or overwrite a weakly-tracked wrapper handle (not visited by `HostData::trace`).
     pub fn insert_weak(&mut self, key: WrapperCacheKey, handle: Handle) {
-        self.write_entry(key, handle, false);
+        self.write_entry(key, handle, false, false);
+    }
+
+    /// Store or overwrite a weakly-tracked wrapper handle with an explicit `FLAG_IN_GROUP` bit.
+    pub(crate) fn insert_weak_with_group(
+        &mut self,
+        key: WrapperCacheKey,
+        handle: Handle,
+        in_group: bool,
+    ) {
+        self.write_entry(key, handle, false, in_group);
     }
 
     /// Update the `FLAG_IN_GROUP` bit on an existing cached entry.
@@ -407,6 +423,16 @@ pub(crate) fn is_strongly_cached(vm: &Vm, key: WrapperCacheKey) -> bool {
         .is_some_and(|c| c.get(&key).is_some())
 }
 
+/// Update `FLAG_IN_GROUP` on the cached entry for `key`.
+pub(crate) fn set_cache_in_group(vm: &mut Vm, key: WrapperCacheKey, in_group: bool) {
+    let Some(root) = vm.host_state::<WrapperCacheRoot>().copied() else {
+        return;
+    };
+    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0) {
+        cache.set_in_group(&key, in_group);
+    }
+}
+
 /// Update `FLAG_IN_GROUP` on the cached entry belonging to `wrapper`.
 pub(crate) fn set_wrapper_in_group(vm: &mut Vm, wrapper: Handle, in_group: bool) {
     let target = crate::js::element::unwrap_proxy_target(vm, wrapper);
@@ -416,12 +442,7 @@ pub(crate) fn set_wrapper_in_group(vm: &mut Vm, wrapper: Handle, in_group: bool)
     else {
         return;
     };
-    let Some(root) = vm.host_state::<WrapperCacheRoot>().copied() else {
-        return;
-    };
-    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0) {
-        cache.set_in_group(&key, in_group);
-    }
+    set_cache_in_group(vm, key, in_group);
 }
 
 /// Return the number of weakly-tracked detached wrapper entries on `vm`.
@@ -521,13 +542,23 @@ pub(crate) fn cache_weak_wrapper(
     key: WrapperCacheKey,
     wrapper: Handle,
 ) -> EcmaResult<()> {
+    cache_weak_wrapper_with_flags(vm, key, wrapper, false)
+}
+
+/// Insert or overwrite a weakly-tracked detached wrapper handle with explicit `in_group` flag.
+pub(crate) fn cache_weak_wrapper_with_flags(
+    vm: &mut Vm,
+    key: WrapperCacheKey,
+    wrapper: Handle,
+    in_group: bool,
+) -> EcmaResult<()> {
     let root = ensure_wrapper_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root) {
-        cache.insert_weak(key, wrapper);
+        cache.insert_weak_with_group(key, wrapper, in_group);
         return Ok(());
     }
     let mut cache = EcmarWrapperCache::new();
-    cache.insert_weak(key, wrapper);
+    cache.insert_weak_with_group(key, wrapper, in_group);
     vm.set_host_data(root, Box::new(cache))
 }
 

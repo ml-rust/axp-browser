@@ -14,13 +14,44 @@ use ecmar::{Handle, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{MAX_CONNECT_HOPS, is_node_connected, with_bridge};
-use crate::js::ecmar_cache::{WrapperCacheKey, demote_cached_wrapper_in_place, get_cached_wrapper};
+use crate::js::dom_index::FxBuildHasher;
+use crate::js::ecmar_cache::{
+    WrapperCacheKey, cache_weak_wrapper_with_flags, demote_cached_wrapper_in_place,
+    get_cached_wrapper,
+};
 use crate::js::ecmar_tree_group_store::{
     TreeGroupData, TreeGroupTable, get_live_group, get_or_create_tree_group, insert_group_member,
-    is_live_tree_group, merge_two_groups, move_wrapper_to_group, remove_group_member,
-    remove_wrapper_from_group, set_table_entry, set_wrapper_tree_group, take_all_group_members,
+    is_live_tree_group, merge_two_groups, move_wrapper_to_group, move_wrapper_to_group_with_key,
+    remove_group_member, remove_wrapper_from_group, set_table_entry, set_wrapper_tree_group,
+    set_wrapper_tree_group_no_flag, take_all_group_members,
 };
 use crate::js::element::ElementHandle;
+
+type FxHashSet<T> = HashSet<T, FxBuildHasher>;
+
+/// Result of a single upward walk classifying a node's connection state and detached root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachedRootInfo {
+    /// Connected to the document root (or exceeded `MAX_CONNECT_HOPS`).
+    Connected,
+    /// Inside a `<template>.content` fragment whose owning `<template>` is connected.
+    ConnectedTemplateContent,
+    /// Detached tree rooted at `(root_slot, root_gen)`.
+    Detached {
+        root_slot: u32,
+        root_gen: u32,
+        standalone_leaf: bool,
+    },
+}
+
+/// Optional precomputed DOM state passed into [`merge_detached_tree_groups_with_ctx`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MergeDetachedCtx {
+    pub(crate) parent_root: (u32, u32),
+    pub(crate) parent_only_has_moved: bool,
+    pub(crate) parent_wrapper: Option<Handle>,
+    pub(crate) single_child_wrapper: Option<Handle>,
+}
 
 /// Return `true` when `(doc_id, root_slot, root_gen)` currently has a live `TreeGroup`.
 #[must_use]
@@ -120,22 +151,29 @@ pub(crate) fn clear_root_tree_group(
     true
 }
 
-/// Walk upward from `slot` across `parent`, `ShadowRoot -> host`, and
-/// `<template>.content -> <template>` edges to find the detached tree root.
+/// Classify `slot` as connected, inside a connected `<template>.content`, or detached with its
+/// tree root `(root_slot, root_gen)` in a single upward walk.
 #[must_use]
-pub(crate) fn find_detached_tree_root(
+pub(crate) fn detached_tree_root_for_wrapper(
     vm: &Vm,
     dom: &SlabDom,
     doc_id: Option<u32>,
     slot: u32,
-) -> Option<(u32, u32)> {
+) -> DetachedRootInfo {
     let doc_slot = dom.document_slot();
     let mut cur = slot;
+    let mut crossed_template = false;
     for _ in 0..MAX_CONNECT_HOPS {
         if cur == doc_slot {
-            return None;
+            return if crossed_template {
+                DetachedRootInfo::ConnectedTemplateContent
+            } else {
+                DetachedRootInfo::Connected
+            };
         }
-        let node = dom.get(cur)?;
+        let Some(node) = dom.get(cur) else {
+            return DetachedRootInfo::Connected;
+        };
         if node.parent != NO_NODE {
             cur = node.parent;
             continue;
@@ -146,18 +184,61 @@ pub(crate) fn find_detached_tree_root(
             cur = host;
             continue;
         }
-        if let Some((tpl_slot, _)) = crate::js::focus_forms::template_owner_slot(
-            vm,
-            doc_id,
-            node.slot_index,
-            node.generation,
-        ) {
+        if node.tag() == Some("#fragment")
+            && let Some((tpl_slot, _)) = crate::js::focus_forms::template_owner_slot(
+                vm,
+                doc_id,
+                node.slot_index,
+                node.generation,
+            )
+        {
+            crossed_template = true;
             cur = tpl_slot;
             continue;
         }
-        return Some((node.slot_index, node.generation));
+        let standalone_leaf = cur == slot
+            && node.shadow_host.is_none()
+            && node.children.is_empty()
+            && node.shadow_root.is_none()
+            && !has_template_content(vm, doc_id, node.tag(), node.slot_index, node.generation);
+        return DetachedRootInfo::Detached {
+            root_slot: node.slot_index,
+            root_gen: node.generation,
+            standalone_leaf,
+        };
     }
-    None
+    DetachedRootInfo::Connected
+}
+
+/// Walk upward from `slot` across `parent`, `ShadowRoot -> host`, and
+/// `<template>.content -> <template>` edges to find the detached tree root.
+#[must_use]
+pub(crate) fn find_detached_tree_root(
+    vm: &Vm,
+    dom: &SlabDom,
+    doc_id: Option<u32>,
+    slot: u32,
+) -> Option<(u32, u32)> {
+    match detached_tree_root_for_wrapper(vm, dom, doc_id, slot) {
+        DetachedRootInfo::Detached {
+            root_slot,
+            root_gen,
+            ..
+        } => Some((root_slot, root_gen)),
+        DetachedRootInfo::Connected | DetachedRootInfo::ConnectedTemplateContent => None,
+    }
+}
+
+#[inline]
+fn has_template_content(
+    vm: &Vm,
+    doc_id: Option<u32>,
+    tag: Option<&str>,
+    slot: u32,
+    generation: u32,
+) -> bool {
+    tag.is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        && crate::js::focus_forms::template_content_slot(vm, doc_id, slot, generation).is_some()
 }
 
 fn is_leaf_node(vm: &Vm, dom: &SlabDom, doc_id: Option<u32>, slot: u32) -> bool {
@@ -166,13 +247,7 @@ fn is_leaf_node(vm: &Vm, dom: &SlabDom, doc_id: Option<u32>, slot: u32) -> bool 
     };
     node.children.is_empty()
         && node.shadow_root.is_none()
-        && crate::js::focus_forms::template_content_slot(
-            vm,
-            doc_id,
-            node.slot_index,
-            node.generation,
-        )
-        .is_none()
+        && !has_template_content(vm, doc_id, node.tag(), node.slot_index, node.generation)
 }
 
 fn is_standalone_leaf(
@@ -219,10 +294,10 @@ fn collect_subtree_keys_with_skip(
     dom: &SlabDom,
     doc_id: Option<u32>,
     roots: &[u32],
-    skip: Option<&HashSet<u32>>,
+    skip: Option<&FxHashSet<u32>>,
 ) -> Vec<(u32, u32)> {
     let mut keys = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default();
     let mut stack = Vec::new();
     for &root in roots {
         stack.push(root);
@@ -235,12 +310,16 @@ fn collect_subtree_keys_with_skip(
             if let Some(sr) = node.shadow_root {
                 stack.push(sr);
             }
-            if let Some((frag_slot, _)) = crate::js::focus_forms::template_content_slot(
-                vm,
-                doc_id,
-                node.slot_index,
-                node.generation,
-            ) {
+            if node
+                .tag()
+                .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+                && let Some((frag_slot, _)) = crate::js::focus_forms::template_content_slot(
+                    vm,
+                    doc_id,
+                    node.slot_index,
+                    node.generation,
+                )
+            {
                 stack.push(frag_slot);
             }
             stack.extend(node.children.iter().copied());
@@ -264,6 +343,75 @@ fn populate_group_from_subtree(
     for h in handles {
         move_wrapper_to_group(vm, h, group);
     }
+}
+
+/// Cache a newly built DOM wrapper according to its precomputed [`DetachedRootInfo`].
+pub(crate) fn cache_wrapper_for_root(
+    vm: &mut Vm,
+    key: WrapperCacheKey,
+    wrapper: Handle,
+    root_info: DetachedRootInfo,
+) -> ecmar::EcmaResult<()> {
+    match root_info {
+        DetachedRootInfo::Connected => crate::js::ecmar_cache::cache_wrapper(vm, key, wrapper),
+        DetachedRootInfo::ConnectedTemplateContent => {
+            cache_weak_wrapper_with_flags(vm, key, wrapper, false)
+        }
+        DetachedRootInfo::Detached {
+            root_slot,
+            root_gen,
+            standalone_leaf,
+        } => cache_and_register_detached_wrapper(
+            vm,
+            key,
+            wrapper,
+            root_slot,
+            root_gen,
+            standalone_leaf,
+        ),
+    }
+}
+
+/// Cache a newly built detached wrapper and register it with its precomputed tree root
+/// `(root_slot, root_gen)` in a single pass with zero redundant parent walks or flag lookups.
+pub(crate) fn cache_and_register_detached_wrapper(
+    vm: &mut Vm,
+    cache_key: WrapperCacheKey,
+    wrapper: Handle,
+    root_slot: u32,
+    root_gen: u32,
+    standalone_leaf: bool,
+) -> ecmar::EcmaResult<()> {
+    let doc_id = cache_key.0;
+    let root_key = (doc_id, root_slot, root_gen);
+    if standalone_leaf {
+        let Some(group) = get_live_group(vm, root_key) else {
+            return cache_weak_wrapper_with_flags(vm, cache_key, wrapper, false);
+        };
+        if set_wrapper_tree_group_no_flag(vm, wrapper, Some(group)) {
+            insert_group_member(vm, group, wrapper);
+        }
+        return cache_weak_wrapper_with_flags(vm, cache_key, wrapper, true);
+    }
+    let Some((group, created)) = get_or_create_tree_group(vm, root_key) else {
+        return cache_weak_wrapper_with_flags(vm, cache_key, wrapper, false);
+    };
+    if created {
+        let keys = with_bridge(vm, |state| {
+            state.dom_for(doc_id).map_or_else(Vec::new, |dom| {
+                collect_detached_subtree_keys(vm, dom, doc_id, &[root_slot])
+            })
+        })
+        .unwrap_or_default();
+        populate_group_from_subtree(vm, doc_id, group, &keys);
+    }
+    let in_group = if set_wrapper_tree_group_no_flag(vm, wrapper, Some(group)) {
+        insert_group_member(vm, group, wrapper);
+        true
+    } else {
+        false
+    };
+    cache_weak_wrapper_with_flags(vm, cache_key, wrapper, in_group)
 }
 
 /// Register a DOM node wrapper with its detached tree's unified `TreeGroup`.
@@ -338,36 +486,6 @@ fn find_largest_moved_group(
     best.map(|(idx, group, _)| (idx, group))
 }
 
-fn parent_only_has_moved(
-    vm: &Vm,
-    doc_id: Option<u32>,
-    root_slot: u32,
-    parent_slot: u32,
-    moved_len: usize,
-) -> bool {
-    if root_slot != parent_slot {
-        return false;
-    }
-    with_bridge(vm, |state| {
-        let Some(dom) = state.dom_for(doc_id) else {
-            return false;
-        };
-        let Some(node) = dom.get(root_slot) else {
-            return false;
-        };
-        node.children.len() == moved_len
-            && node.shadow_root.is_none()
-            && crate::js::focus_forms::template_content_slot(
-                vm,
-                doc_id,
-                node.slot_index,
-                node.generation,
-            )
-            .is_none()
-    })
-    .unwrap_or(false)
-}
-
 fn merge_moved_into_group(
     vm: &mut Vm,
     doc_id: Option<u32>,
@@ -412,37 +530,25 @@ fn merge_moved_into_group(
     }
 }
 
-/// Merge `moved` detached subtrees into `parent_slot`'s detached `TreeGroup`.
-///
-/// Uses O(1) insertion for single leaves, O(1) group adoption when wrapping a detached subtree
-/// in a new parent, O(min(|A|, |B|)) small-to-large merge when a moved subtree root already has
-/// a live `TreeGroup`, and only walks subtrees without an existing group.
-pub(crate) fn merge_detached_tree_groups(
+/// Merge `moved` detached subtrees into `parent_slot`'s detached `TreeGroup` using precomputed
+/// root and wrapper handles to skip redundant DOM walks and cache lookups.
+pub(crate) fn merge_detached_tree_groups_with_ctx(
     vm: &mut Vm,
     doc_id: Option<u32>,
-    parent_slot: u32,
     moved: &[ElementHandle],
     is_single_leaf: bool,
+    ctx: MergeDetachedCtx,
 ) {
-    let Ok(root_opt) = with_bridge(vm, |state| {
-        let dom = state.dom_for(doc_id)?;
-        let (root_slot, root_gen) = find_detached_tree_root(vm, dom, doc_id, parent_slot)?;
-        if is_node_connected(dom, root_slot) {
-            return None;
-        }
-        Some((root_slot, root_gen))
-    }) else {
-        return;
-    };
-    let Some((root_slot, root_gen)) = root_opt else {
-        return;
-    };
-
+    let (root_slot, root_gen) = ctx.parent_root;
     let parent_key = (doc_id, root_slot, root_gen);
     if let Some(parent_group) = get_live_group(vm, parent_key) {
         if is_single_leaf && let Some(child) = moved.first() {
-            if let Some(cw) = get_cached_wrapper(vm, (doc_id, child.slot, child.generation)) {
-                move_wrapper_to_group(vm, cw, parent_group);
+            let child_key = (doc_id, child.slot, child.generation);
+            if let Some(cw) = ctx
+                .single_child_wrapper
+                .or_else(|| get_cached_wrapper(vm, child_key))
+            {
+                move_wrapper_to_group_with_key(vm, cw, child_key, parent_group);
             }
             return;
         }
@@ -454,11 +560,14 @@ pub(crate) fn merge_detached_tree_groups(
         let adopted_child = &moved[adopted_idx];
         remove_tree_group_entry(vm, doc_id, adopted_child.slot, adopted_child.generation);
         set_table_entry(vm, parent_key, adopted_group);
-        if let Some(pw) = get_cached_wrapper(vm, parent_key) {
-            move_wrapper_to_group(vm, pw, adopted_group);
+        if let Some(pw) = ctx
+            .parent_wrapper
+            .or_else(|| get_cached_wrapper(vm, parent_key))
+        {
+            move_wrapper_to_group_with_key(vm, pw, parent_key, adopted_group);
         }
-        if !parent_only_has_moved(vm, doc_id, root_slot, parent_slot, moved.len()) {
-            let skip: HashSet<u32> = moved.iter().map(|c| c.slot).collect();
+        if !ctx.parent_only_has_moved {
+            let skip: FxHashSet<u32> = moved.iter().map(|c| c.slot).collect();
             let extra_keys = with_bridge(vm, |state| {
                 state.dom_for(doc_id).map_or_else(Vec::new, |dom| {
                     collect_subtree_keys_with_skip(vm, dom, doc_id, &[root_slot], Some(&skip))
@@ -485,13 +594,20 @@ pub(crate) fn merge_detached_tree_groups(
     };
     if is_single_leaf
         && let Some(child) = moved.first()
-        && parent_only_has_moved(vm, doc_id, root_slot, parent_slot, 1)
+        && ctx.parent_only_has_moved
     {
-        if let Some(pw) = get_cached_wrapper(vm, parent_key) {
-            move_wrapper_to_group(vm, pw, parent_group);
+        if let Some(pw) = ctx
+            .parent_wrapper
+            .or_else(|| get_cached_wrapper(vm, parent_key))
+        {
+            move_wrapper_to_group_with_key(vm, pw, parent_key, parent_group);
         }
-        if let Some(cw) = get_cached_wrapper(vm, (doc_id, child.slot, child.generation)) {
-            move_wrapper_to_group(vm, cw, parent_group);
+        let child_key = (doc_id, child.slot, child.generation);
+        if let Some(cw) = ctx
+            .single_child_wrapper
+            .or_else(|| get_cached_wrapper(vm, child_key))
+        {
+            move_wrapper_to_group_with_key(vm, cw, child_key, parent_group);
         }
         return;
     }
@@ -502,6 +618,57 @@ pub(crate) fn merge_detached_tree_groups(
     })
     .unwrap_or_default();
     populate_group_from_subtree(vm, doc_id, parent_group, &keys);
+}
+
+/// Merge `moved` detached subtrees into `parent_slot`'s detached `TreeGroup`.
+///
+/// Uses O(1) insertion for single leaves, O(1) group adoption when wrapping a detached subtree
+/// in a new parent, O(min(|A|, |B|)) small-to-large merge when a moved subtree root already has
+/// a live `TreeGroup`, and only walks subtrees without an existing group.
+pub(crate) fn merge_detached_tree_groups(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    parent_slot: u32,
+    moved: &[ElementHandle],
+    is_single_leaf: bool,
+) {
+    let Ok(info) = with_bridge(vm, |state| {
+        let dom = state.dom_for(doc_id)?;
+        let (root_slot, root_gen) = find_detached_tree_root(vm, dom, doc_id, parent_slot)?;
+        if is_node_connected(dom, root_slot) {
+            return None;
+        }
+        let only_moved = root_slot == parent_slot
+            && dom.get(root_slot).is_some_and(|node| {
+                node.children.len() == moved.len()
+                    && node.shadow_root.is_none()
+                    && !has_template_content(
+                        vm,
+                        doc_id,
+                        node.tag(),
+                        node.slot_index,
+                        node.generation,
+                    )
+            });
+        Some(((root_slot, root_gen), only_moved))
+    }) else {
+        return;
+    };
+    let Some((parent_root, only_moved)) = info else {
+        return;
+    };
+    merge_detached_tree_groups_with_ctx(
+        vm,
+        doc_id,
+        moved,
+        is_single_leaf,
+        MergeDetachedCtx {
+            parent_root,
+            parent_only_has_moved: only_moved,
+            parent_wrapper: None,
+            single_child_wrapper: None,
+        },
+    );
 }
 
 /// Demote a detached child subtree out of `parent_slot`, remove its wrappers from the old

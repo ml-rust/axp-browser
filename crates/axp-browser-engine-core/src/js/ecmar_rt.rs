@@ -21,10 +21,11 @@ pub(crate) use crate::js::ecmar_cache::{
     sweep_dead_weak_wrappers, update_detached_reclaim_threshold,
 };
 pub(crate) use crate::js::ecmar_tree_group::{
-    clear_root_tree_group, detach_subtree_tree_group, detach_subtrees_tree_group,
-    detach_wrapper_from_tree_group, detach_wrappers_from_tree_groups, has_live_tree_group,
-    merge_detached_tree_groups, register_detached_tree_member, remove_tree_group_entry,
-    sweep_dead_tree_groups,
+    DetachedRootInfo, MergeDetachedCtx, cache_wrapper_for_root, clear_root_tree_group,
+    detach_subtree_tree_group, detach_subtrees_tree_group, detach_wrapper_from_tree_group,
+    detach_wrappers_from_tree_groups, detached_tree_root_for_wrapper, has_live_tree_group,
+    merge_detached_tree_groups, merge_detached_tree_groups_with_ctx, register_detached_tree_member,
+    remove_tree_group_entry, sweep_dead_tree_groups,
 };
 pub(crate) use crate::js::internal_roots::pin_internal_gc_root;
 

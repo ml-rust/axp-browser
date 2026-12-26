@@ -12,7 +12,8 @@ use crate::js::dom_constructors::{
 };
 use crate::js::dom_extras::validate_document_child_insert;
 use crate::js::dom_insert_helpers::{
-    clone_node_across_docs, finish_dom_append, inspect_insert_handles, notify_removed_ranges,
+    build_merge_ctx, clone_node_across_docs, compute_insert_tree_meta, finish_dom_append,
+    inspect_insert_handles, notify_removed_ranges,
 };
 use crate::js::ecmar_rt::{
     StatelessMethodFn, alloc_array, alloc_object_with_proto, arg, arg_f64,
@@ -210,19 +211,17 @@ pub(crate) fn element_append_child_impl(
         }
         let handles = collect_insert_handles(&state.dom, parent.slot, child)?;
         let slice = handles.as_slice();
-        let (base_idx, parent_has_shadow, parent_connected) =
-            state.dom.get(parent.slot).map_or((0, false, false), |n| {
-                (
-                    n.children.len(),
-                    n.shadow_root.is_some(),
-                    crate::js::dom_bridge::is_node_connected(&state.dom, parent.slot),
-                )
-            });
+        let (base_idx, parent_has_shadow) = state
+            .dom
+            .get(parent.slot)
+            .map_or((0, false), |n| (n.children.len(), n.shadow_root.is_some()));
         let (is_single_leaf, any_script, removed_list) = inspect_insert_handles(&state.dom, slice);
         for h in slice {
             state.dom.append_child(parent.slot, h.slot);
         }
         state.dom_mutated |= !slice.is_empty();
+        let (parent_connected, parent_detached_root, parent_only_has_moved) =
+            compute_insert_tree_meta(vm, &state.dom, &parent, slice.len());
         Ok((
             handles,
             removed_list,
@@ -231,6 +230,8 @@ pub(crate) fn element_append_child_impl(
             parent_has_shadow,
             parent_connected,
             is_single_leaf,
+            parent_detached_root,
+            parent_only_has_moved,
         ))
     })?;
     let (
@@ -241,10 +242,19 @@ pub(crate) fn element_append_child_impl(
         parent_has_shadow,
         parent_connected,
         is_single_leaf,
+        parent_detached_root,
+        parent_only_has_moved,
     ) = outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
+    let merge_ctx = build_merge_ctx(
+        &parent,
+        this,
+        child_val,
+        matches!(&moved, InsertHandles::Single(_)),
+        parent_detached_root,
+        parent_only_has_moved,
+    );
     finish_dom_append(
         vm,
-        this,
         parent,
         moved.as_slice(),
         removed_list,
@@ -253,8 +263,91 @@ pub(crate) fn element_append_child_impl(
         parent_has_shadow,
         parent_connected,
         is_single_leaf,
+        merge_ctx,
     )?;
     Ok(child_val)
+}
+
+struct InsertBeforeOutcome {
+    mutated: bool,
+    handles: InsertHandles,
+    removed_list: Vec<(u32, u32, usize)>,
+    insert_idx: usize,
+    connected: bool,
+    single_leaf: bool,
+    root: Option<(u32, u32)>,
+    only_moved: bool,
+}
+
+fn insert_before_in_dom(
+    vm: &Vm,
+    state: &mut crate::js::dom_bridge::DomBridgeState,
+    parent: &ElementHandle,
+    new_child: ElementHandle,
+    ref_child: Option<&ElementHandle>,
+) -> Result<InsertBeforeOutcome, (&'static str, &'static str)> {
+    if let Some(before) = ref_child {
+        let is_child = before.doc_id == parent.doc_id
+            && state
+                .dom
+                .get_checked(parent.slot, parent.generation)
+                .is_some()
+            && state
+                .dom
+                .get(before.slot)
+                .is_some_and(|n| n.parent == parent.slot);
+        if !is_child {
+            return Err(("NotFoundError", "refChild is not a child of this node"));
+        }
+    }
+    if state
+        .dom
+        .get_checked(new_child.slot, new_child.generation)
+        .is_none()
+    {
+        return Err((
+            "NotFoundError",
+            "insertBefore target child is stale or removed",
+        ));
+    }
+    let handles = collect_insert_handles(&state.dom, parent.slot, new_child)?;
+    let slice = handles.as_slice();
+    let (is_single_leaf, _any_script, removed_list) = inspect_insert_handles(&state.dom, slice);
+    let insert_idx = if let Some(before) = ref_child {
+        state
+            .dom
+            .get(parent.slot)
+            .and_then(|p| p.children.iter().position(|&c| c == before.slot))
+            .unwrap_or(0)
+    } else {
+        state.dom.get(parent.slot).map_or(0, |p| p.children.len())
+    };
+    let mutated = if let Some(before) = ref_child {
+        for h in slice {
+            state.dom.insert_before(parent.slot, h.slot, before.slot);
+        }
+        !slice.is_empty() && !(slice.len() == 1 && slice[0].slot == before.slot)
+    } else {
+        for h in slice {
+            state.dom.append_child(parent.slot, h.slot);
+        }
+        !slice.is_empty()
+    };
+    if mutated {
+        state.dom_mutated = true;
+    }
+    let (connected, root, only_moved) =
+        compute_insert_tree_meta(vm, &state.dom, parent, slice.len());
+    Ok(InsertBeforeOutcome {
+        mutated,
+        handles,
+        removed_list,
+        insert_idx,
+        connected,
+        single_leaf: is_single_leaf,
+        root,
+        only_moved,
+    })
 }
 
 /// Fragment-aware `Node.prototype.insertBefore(newChild, refChild)` scoped to `parent.doc_id`.
@@ -278,78 +371,29 @@ pub(crate) fn element_insert_before_impl(
     };
     let new_child = adopt_node_into_doc(vm, new_child_val, new_child, parent.doc_id)?;
     let outcome = with_doc_dom(vm, parent.doc_id, |state| {
-        if let Some(before) = &ref_child {
-            let is_child = before.doc_id == parent.doc_id
-                && state
-                    .dom
-                    .get_checked(parent.slot, parent.generation)
-                    .is_some()
-                && state
-                    .dom
-                    .get(before.slot)
-                    .is_some_and(|n| n.parent == parent.slot);
-            if !is_child {
-                return Err(("NotFoundError", "refChild is not a child of this node"));
-            }
-        }
-        if state
-            .dom
-            .get_checked(new_child.slot, new_child.generation)
-            .is_none()
-        {
-            return Err((
-                "NotFoundError",
-                "insertBefore target child is stale or removed",
-            ));
-        }
-        let handles = collect_insert_handles(&state.dom, parent.slot, new_child)?;
-        let slice = handles.as_slice();
-        let (is_single_leaf, _any_script, removed_list) = inspect_insert_handles(&state.dom, slice);
-        let insert_idx = if let Some(before) = &ref_child {
-            state
-                .dom
-                .get(parent.slot)
-                .and_then(|p| p.children.iter().position(|&c| c == before.slot))
-                .unwrap_or(0)
-        } else {
-            state.dom.get(parent.slot).map_or(0, |p| p.children.len())
-        };
-        let mutated = if let Some(before) = &ref_child {
-            for h in slice {
-                state.dom.insert_before(parent.slot, h.slot, before.slot);
-            }
-            !slice.is_empty() && !(slice.len() == 1 && slice[0].slot == before.slot)
-        } else {
-            for h in slice {
-                state.dom.append_child(parent.slot, h.slot);
-            }
-            !slice.is_empty()
-        };
-        if mutated {
-            state.dom_mutated = true;
-        }
-        let parent_connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent.slot);
-        Ok((
-            mutated,
-            handles,
-            removed_list,
-            insert_idx,
-            parent_connected,
-            is_single_leaf,
-        ))
-    })?;
-    let (mutated, moved, removed_list, insert_idx, parent_connected, is_single_leaf) =
-        outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
-    if mutated {
+        insert_before_in_dom(vm, state, &parent, new_child, ref_child.as_ref())
+    })?
+    .map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
+    if outcome.mutated {
+        let single_node = matches!(&outcome.handles, InsertHandles::Single(_));
+        let merge_ctx = build_merge_ctx(
+            &parent,
+            this,
+            new_child_val,
+            single_node,
+            outcome.root,
+            outcome.only_moved,
+        );
+        let moved = outcome.handles.as_slice();
         sync_inserted_wrapper_lifetimes(
             vm,
-            this,
             &parent,
-            moved.as_slice(),
-            parent_connected,
-            is_single_leaf,
+            moved,
+            outcome.connected,
+            outcome.single_leaf,
+            merge_ctx,
         );
-        notify_insert_before(vm, parent, moved.as_slice(), removed_list, insert_idx)?;
+        notify_insert_before(vm, parent, moved, outcome.removed_list, outcome.insert_idx)?;
     }
     Ok(new_child_val)
 }

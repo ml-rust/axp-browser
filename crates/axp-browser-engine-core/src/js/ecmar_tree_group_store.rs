@@ -1,12 +1,15 @@
 //! Low-level `ElementWrapperData`, `TreeGroupData`, and `TreeGroupTable` storage for detached DOM trees.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use ecmar::{Handle, HostData, JsValue, Vm};
 
+use crate::js::dom_index::{FxBuildHasher, FxHashMap};
 use crate::js::ecmar_cache::WrapperCacheKey;
 use crate::js::element::ElementHandle;
+
+type FxHashSet<T> = HashSet<T, FxBuildHasher>;
 
 /// GC-traced wrapper metadata attached as [`HostData`] on cached DOM node wrappers.
 #[derive(Clone, Debug)]
@@ -44,13 +47,13 @@ impl HostData for ElementWrapperData {
 /// GC-traced lifetime group holding all cached DOM wrappers for one detached tree.
 pub(super) struct TreeGroupData {
     /// All cached DOM wrapper handles belonging to this detached tree.
-    members: HashSet<Handle>,
+    members: FxHashSet<Handle>,
 }
 
 impl TreeGroupData {
     pub(super) fn new() -> Self {
         Self {
-            members: HashSet::new(),
+            members: FxHashSet::default(),
         }
     }
 
@@ -78,7 +81,7 @@ impl HostData for TreeGroupData {
 /// Untraced map from `(doc_id, root_slot, root_gen)` to its `TreeGroup` handle.
 #[derive(Default)]
 pub(super) struct TreeGroupTable {
-    pub(super) groups: HashMap<WrapperCacheKey, Handle>,
+    pub(super) groups: FxHashMap<WrapperCacheKey, Handle>,
 }
 
 const TREE_GROUP_SWEEP_THRESHOLD: usize = 4_096;
@@ -97,6 +100,21 @@ pub(super) fn get_group_for_wrapper(vm: &Vm, wrapper: Handle) -> Option<Handle> 
     let target = element_host_data_target(vm, wrapper);
     let group = vm.host_data::<ElementWrapperData>(target)?.tree_group?;
     is_live_tree_group(vm, group).then_some(group)
+}
+
+/// Set `wrapper`'s direct `tree_group` edge without updating `EcmarWrapperCache`'s `FLAG_IN_GROUP`.
+#[inline]
+pub(super) fn set_wrapper_tree_group_no_flag(
+    vm: &mut Vm,
+    wrapper: Handle,
+    group: Option<Handle>,
+) -> bool {
+    let target = element_host_data_target(vm, wrapper);
+    let Some(data) = vm.host_data_mut::<ElementWrapperData>(target) else {
+        return false;
+    };
+    data.tree_group = group;
+    true
 }
 
 /// Set `wrapper`'s direct `tree_group` edge and fire the generational write barrier via `host_data_mut`.
@@ -149,6 +167,33 @@ pub(super) fn move_wrapper_to_group(vm: &mut Vm, wrapper: Handle, target_group: 
         remove_group_member(vm, old_group, wrapper);
     }
     set_wrapper_tree_group(vm, wrapper, Some(target_group));
+    insert_group_member(vm, target_group, wrapper);
+}
+
+/// Move `wrapper` into `target_group` using a single `ElementWrapperData` lookup and known `key`.
+pub(super) fn move_wrapper_to_group_with_key(
+    vm: &mut Vm,
+    wrapper: Handle,
+    key: WrapperCacheKey,
+    target_group: Handle,
+) {
+    let target = element_host_data_target(vm, wrapper);
+    let prev = {
+        let Some(data) = vm.host_data_mut::<ElementWrapperData>(target) else {
+            return;
+        };
+        if data.tree_group == Some(target_group) {
+            return;
+        }
+        data.tree_group.replace(target_group)
+    };
+    if let Some(old_group) = prev {
+        if is_live_tree_group(vm, old_group) {
+            remove_group_member(vm, old_group, wrapper);
+        }
+    } else {
+        crate::js::ecmar_cache::set_cache_in_group(vm, key, true);
+    }
     insert_group_member(vm, target_group, wrapper);
 }
 

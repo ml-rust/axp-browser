@@ -156,11 +156,65 @@ pub(crate) fn notify_removed_ranges(
     }
 }
 
+/// Compute `(parent_connected, parent_detached_root, parent_only_has_moved)` for an insertion
+/// inside the caller's existing `with_doc_dom` borrow.
+pub(crate) fn compute_insert_tree_meta(
+    vm: &Vm,
+    dom: &SlabDom,
+    parent: &ElementHandle,
+    moved_len: usize,
+) -> (bool, Option<(u32, u32)>, bool) {
+    let parent_root =
+        crate::js::ecmar_rt::detached_tree_root_for_wrapper(vm, dom, parent.doc_id, parent.slot);
+    let parent_connected = matches!(
+        parent_root,
+        crate::js::ecmar_rt::DetachedRootInfo::Connected
+    );
+    let parent_detached_root = match parent_root {
+        crate::js::ecmar_rt::DetachedRootInfo::Detached {
+            root_slot,
+            root_gen,
+            ..
+        } => Some((root_slot, root_gen)),
+        _ => None,
+    };
+    let parent_only_has_moved = parent_detached_root
+        .is_some_and(|(root_slot, _)| root_slot == parent.slot)
+        && dom.get(parent.slot).is_some_and(|n| {
+            n.children.len() == moved_len
+                && n.shadow_root.is_none()
+                && !n.tag().is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        });
+    (
+        parent_connected,
+        parent_detached_root,
+        parent_only_has_moved,
+    )
+}
+
+/// Build an optional [`MergeDetachedCtx`] from precomputed insert metadata and JS wrappers.
+pub(crate) fn build_merge_ctx(
+    parent: &ElementHandle,
+    parent_val: JsValue,
+    child_val: JsValue,
+    is_single_node: bool,
+    parent_detached_root: Option<(u32, u32)>,
+    parent_only_has_moved: bool,
+) -> Option<crate::js::ecmar_rt::MergeDetachedCtx> {
+    parent_detached_root.map(|parent_root| crate::js::ecmar_rt::MergeDetachedCtx {
+        parent_root,
+        parent_only_has_moved,
+        parent_wrapper: (parent_root == (parent.slot, parent.generation))
+            .then(|| parent_val.as_handle())
+            .flatten(),
+        single_child_wrapper: is_single_node.then(|| child_val.as_handle()).flatten(),
+    })
+}
+
 /// Sync wrapper lifetimes and run post-insert notifications for `appendChild`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_dom_append(
     vm: &mut Vm,
-    this: JsValue,
     parent: ElementHandle,
     moved: &[ElementHandle],
     removed_list: Vec<(u32, u32, usize)>,
@@ -169,9 +223,17 @@ pub(crate) fn finish_dom_append(
     parent_has_shadow: bool,
     parent_connected: bool,
     is_single_leaf: bool,
+    merge_ctx: Option<crate::js::ecmar_rt::MergeDetachedCtx>,
 ) -> EcmaResult<()> {
     if !moved.is_empty() {
-        sync_inserted_wrapper_lifetimes(vm, this, &parent, moved, parent_connected, is_single_leaf);
+        sync_inserted_wrapper_lifetimes(
+            vm,
+            &parent,
+            moved,
+            parent_connected,
+            is_single_leaf,
+            merge_ctx,
+        );
     }
     notify_removed_ranges(vm, &parent, removed_list);
     if !moved.is_empty() {

@@ -747,11 +747,11 @@ pub(super) fn alloc_dom_node(
 /// Promote or merge tree-group lifetimes for nodes inserted into `parent`.
 pub(crate) fn sync_inserted_wrapper_lifetimes(
     vm: &mut Vm,
-    _parent_val: JsValue,
     parent: &ElementHandle,
     moved: &[ElementHandle],
     parent_connected: bool,
     is_single_leaf: bool,
+    merge_ctx: Option<crate::js::ecmar_rt::MergeDetachedCtx>,
 ) {
     if parent_connected {
         if is_single_leaf && let Some(h) = moved.first() {
@@ -768,13 +768,23 @@ pub(crate) fn sync_inserted_wrapper_lifetimes(
         promote_subtree_wrappers(vm, parent.doc_id, &slots);
         return;
     }
-    crate::js::ecmar_rt::merge_detached_tree_groups(
-        vm,
-        parent.doc_id,
-        parent.slot,
-        moved,
-        is_single_leaf,
-    );
+    if let Some(ctx) = merge_ctx {
+        crate::js::ecmar_rt::merge_detached_tree_groups_with_ctx(
+            vm,
+            parent.doc_id,
+            moved,
+            is_single_leaf,
+            ctx,
+        );
+    } else {
+        crate::js::ecmar_rt::merge_detached_tree_groups(
+            vm,
+            parent.doc_id,
+            parent.slot,
+            moved,
+            is_single_leaf,
+        );
+    }
 }
 
 pub(super) use super::dom_bridge_query::{

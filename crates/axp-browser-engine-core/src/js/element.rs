@@ -11,12 +11,12 @@ pub(crate) use super::element_proto::{
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::backend::JsLimits;
 use crate::js::dom_bridge::{
-    DomBridgeState, cache_detached_element_wrapper, cache_element_wrapper, check_string_limit,
-    get_cached_element_wrapper, is_node_connected,
+    DomBridgeState, cache_detached_element_wrapper, check_string_limit, get_cached_element_wrapper,
 };
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object_with_proto, arg_bool, arg_str, get_this_data, js_bool, js_str,
+    DetachedRootInfo, alloc_array, alloc_object_with_proto, arg_bool, arg_str,
+    cache_wrapper_for_root, detached_tree_root_for_wrapper, get_this_data, js_bool, js_str,
     throw_dom_exception, type_error,
 };
 use crate::js::iframe::{with_doc_dom, with_target_dom, with_target_dom_mut};
@@ -101,11 +101,11 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         return Ok(cached);
     }
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
-    let (kind, connected) = with_doc_dom(vm, handle.doc_id, |state| {
+    let (kind, root_info) = with_doc_dom(vm, handle.doc_id, |state| {
         let Some(n) = state.dom.get_checked(handle.slot, handle.generation) else {
-            return (NodeProtoKind::DefaultHtml, true);
+            return (NodeProtoKind::DefaultHtml, DetachedRootInfo::Connected);
         };
-        let connected = is_node_connected(&state.dom, handle.slot);
+        let root_info = detached_tree_root_for_wrapper(vm, &state.dom, handle.doc_id, handle.slot);
         let kind = match &n.kind {
             NodeKind::ShadowRoot(_) => NodeProtoKind::Shadow,
             NodeKind::Text(_) => NodeProtoKind::Text,
@@ -132,9 +132,9 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
             }
             _ => NodeProtoKind::DefaultHtml,
         };
-        (kind, connected)
+        (kind, root_info)
     })
-    .unwrap_or((NodeProtoKind::DefaultHtml, true));
+    .unwrap_or((NodeProtoKind::DefaultHtml, DetachedRootInfo::Connected));
     if matches!(kind, NodeProtoKind::Shadow) {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
@@ -173,12 +173,7 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         _ => obj,
     };
 
-    if connected {
-        cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
-    } else {
-        cache_detached_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
-        crate::js::ecmar_rt::register_detached_tree_member(vm, cache_key.0, cache_key.1, wrapped);
-    }
+    cache_wrapper_for_root(vm, cache_key, wrapped, root_info)?;
     Ok(wrapped)
 }
 
