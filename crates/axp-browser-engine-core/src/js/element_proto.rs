@@ -29,7 +29,7 @@ use crate::js::observer::{
 };
 use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
 use crate::js::web_apis::{element_get_class_list, element_remove_attribute};
-use crate::js::web_std::element_get_context;
+use crate::js::web_std::{element_get_context, element_to_data_url};
 
 /// Shared DOM prototype hierarchy (`EventTarget -> Node -> Element -> HTMLElement`).
 ///
@@ -254,6 +254,7 @@ pub(crate) fn install_specific_element_proto_members(vm: &mut Vm) -> EcmaResult<
     }
     if let Some(proto) = html_proto_for_ctor(vm, "HTMLCanvasElement") {
         define_stateless_method(vm, proto, "getContext", element_get_context)?;
+        define_stateless_method(vm, proto, "toDataURL", element_to_data_url)?;
     }
     if let Some(proto) = html_proto_for_ctor(vm, "HTMLSelectElement") {
         define_stateless_accessor(vm, proto, "options", Some(element_get_options), None)?;

@@ -110,6 +110,48 @@ pub(crate) fn snapshot_canvas_frames(vm: &mut Vm) -> HashMap<u32, (u32, u32, Vec
     frames
 }
 
+/// Implementation of `canvas.toDataURL(type?, quality?)` wired on `HTMLCanvasElement.prototype`.
+pub(crate) fn element_to_data_url(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let handle = require_live_handle(vm, this)?;
+    let dims = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        if !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("canvas")) {
+            return None;
+        }
+        let width = parse_canvas_dim(node.attr("width"), DEFAULT_CANVAS_WIDTH);
+        let height = parse_canvas_dim(node.attr("height"), DEFAULT_CANVAS_HEIGHT);
+        Some((width, height))
+    })?;
+    let Some((width, height)) = dims else {
+        return Err(type_error("toDataURL requires an HTMLCanvasElement"));
+    };
+    if width == 0 || height == 0 {
+        return js_str(vm, "data:,");
+    }
+    if !arg(args, 0).is_undefined() {
+        let _ = arg_str(vm, args, 0);
+    }
+    // Per HTML spec, unsupported MIME types fall back to `image/png`.
+    let mime = "image/png";
+    let key = (handle.doc_id, handle.slot, handle.generation);
+    let url = if let Some(store) = get_vm_data_mut::<CanvasStore>(vm)
+        && let Some(surface) = store.surfaces.get_mut(&key)
+    {
+        surface
+            .to_data_url(mime)
+            .map_err(|e| type_error(&e.to_string()))?
+    } else {
+        let mut temp = Canvas2D::new(width, height).map_err(|e| range_error(&e.to_string()))?;
+        temp.to_data_url(mime)
+            .map_err(|e| type_error(&e.to_string()))?
+    };
+    js_str(vm, &url)
+}
+
 /// Implementation of `canvas.getContext(contextId)` wired on `ElementHandle`.
 pub(crate) fn element_get_context(
     vm: &mut Vm,
@@ -787,6 +829,48 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "3|2|24|srgb|true|3|2|24|0|4|1|16|IndexSizeError:true"
+        );
+    }
+
+    #[test]
+    fn canvas_to_data_url_encodes_png_and_handles_zero_size() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body><canvas id="c" width="2" height="2"></canvas><canvas id="z" width="0" height="2"></canvas><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r##"
+                var blank = document.getElementById("c").toDataURL();
+                var ctx = document.getElementById("c").getContext("2d");
+                ctx.fillStyle = "#ff0000";
+                ctx.fillRect(0, 0, 2, 2);
+                var drawn = document.getElementById("c").toDataURL("image/png");
+                var fallback = document.getElementById("c").toDataURL("image/unknown");
+                var zero = document.getElementById("z").toDataURL();
+                document.getElementById("out").textContent = [
+                    blank.startsWith("data:image/png;base64,"),
+                    drawn.startsWith("data:image/png;base64,"),
+                    drawn !== blank,
+                    fallback.startsWith("data:image/png;base64,"),
+                    zero === "data:,"
+                ].join("|");
+                "##,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval toDataURL");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|true|true|true|true"
         );
     }
 }
