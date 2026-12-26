@@ -25,7 +25,7 @@ vidr = { git = "https://github.com/ml-rust/vidr.git", rev = "80991bd", default-f
 voxr = { git = "https://github.com/ml-rust/voxr.git", rev = "c787e35", default-features = false, features = ["realtime", "decode", "audio-out"] }
 sandboxr = { git = "https://github.com/ml-rust/sandboxr.git", rev = "efef8ca", default-features = false, features = ["all-os"] }
 rtcr = { git = "https://github.com/ml-rust/rtcr.git", rev = "a816de7", default-features = false }
-ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "682af6f", default-features = false, features = ["jit"] }
+ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "a6e3379", default-features = false, features = ["jit"] }
 
 # External dependencies
 accesskit = "0.25.2"
