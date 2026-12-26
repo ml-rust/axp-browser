@@ -9,7 +9,6 @@ use crate::js::iframe::with_target_dom;
 use super::queries::LiveCollectionKind;
 
 const MAX_COLLECTION_RESULTS: usize = 16_384;
-const MAX_TRAVERSAL_NODES: usize = 16_384;
 
 fn has_tag_ci(dom: &SlabDom, slot: u32, tag: &str) -> bool {
     dom.get(slot)
@@ -136,108 +135,6 @@ fn direct_children_pred_nth(
     None
 }
 
-fn table_rows_count(dom: &SlabDom, table_slot: u32) -> usize {
-    let Some(table) = dom.get(table_slot) else {
-        return 0;
-    };
-    let mut total = 0usize;
-    for &child in &table.children {
-        let Some(tag) = dom.get(child).and_then(|n| n.tag()) else {
-            continue;
-        };
-        if tag.eq_ignore_ascii_case("thead")
-            || tag.eq_ignore_ascii_case("tbody")
-            || tag.eq_ignore_ascii_case("tfoot")
-        {
-            total += direct_children_pred_count(dom, child, |t| t.eq_ignore_ascii_case("tr"));
-        } else if tag.eq_ignore_ascii_case("tr") {
-            total += 1;
-        }
-    }
-    total
-}
-
-fn table_rows_nth(
-    dom: &SlabDom,
-    table_slot: u32,
-    doc_id: Option<u32>,
-    mut idx: usize,
-) -> Option<ElementHandle> {
-    let table = dom.get(table_slot)?;
-    for phase in 0u8..3u8 {
-        for &child in &table.children {
-            let Some(n) = dom.get(child) else { continue };
-            let Some(tag) = n.tag() else { continue };
-            let in_phase = match phase {
-                0 => tag.eq_ignore_ascii_case("thead"),
-                1 => tag.eq_ignore_ascii_case("tbody") || tag.eq_ignore_ascii_case("tr"),
-                _ => tag.eq_ignore_ascii_case("tfoot"),
-            };
-            if !in_phase {
-                continue;
-            }
-            if phase == 1 && tag.eq_ignore_ascii_case("tr") {
-                if idx == 0 {
-                    return Some(ElementHandle {
-                        slot: n.slot_index,
-                        generation: n.generation,
-                        doc_id,
-                    });
-                }
-                idx -= 1;
-            } else {
-                let c = direct_children_pred_count(dom, child, |t| t.eq_ignore_ascii_case("tr"));
-                if idx < c {
-                    return direct_children_pred_nth(
-                        dom,
-                        child,
-                        doc_id,
-                        |t| t.eq_ignore_ascii_case("tr"),
-                        idx,
-                    );
-                }
-                idx -= c;
-            }
-        }
-    }
-    None
-}
-
-fn select_options_visit(
-    dom: &SlabDom,
-    root: u32,
-    doc_id: Option<u32>,
-    target: Option<usize>,
-) -> (usize, Option<ElementHandle>) {
-    let Some(start) = dom.get(root) else {
-        return (0, None);
-    };
-    let mut stack: Vec<u32> = start.children.iter().rev().copied().collect();
-    let (mut seen, mut count) = (0usize, 0usize);
-    while let Some(slot) = stack.pop() {
-        seen += 1;
-        if seen > MAX_TRAVERSAL_NODES {
-            break;
-        }
-        let Some(node) = dom.get(slot) else { continue };
-        if node.tag().is_some_and(|t| t.eq_ignore_ascii_case("option")) {
-            if target == Some(count) {
-                return (
-                    count + 1,
-                    Some(ElementHandle {
-                        slot,
-                        generation: node.generation,
-                        doc_id,
-                    }),
-                );
-            }
-            count += 1;
-        }
-        stack.extend(node.children.iter().rev().copied());
-    }
-    (count, None)
-}
-
 /// Zero-allocation item count for direct/structural live collection kinds.
 pub(super) fn fast_item_count(
     vm: &Vm,
@@ -257,25 +154,11 @@ pub(super) fn fast_item_count(
             let doc_slot = dom.document_slot();
             count_direct_children(dom, doc_slot, None, 2)
         })),
-        LiveCollectionKind::TableRows => Some(with_target_dom(vm, doc_id, |dom, _, _| {
-            if has_tag_ci(dom, slot, "table") {
-                table_rows_count(dom, slot)
-            } else {
-                direct_children_pred_count(dom, slot, |t| t.eq_ignore_ascii_case("tr"))
-            }
-        })),
         LiveCollectionKind::TrCells => Some(with_target_dom(vm, doc_id, |dom, _, _| {
             if has_tag_ci(dom, slot, "tr") {
                 direct_children_pred_count(dom, slot, |t| {
                     t.eq_ignore_ascii_case("td") || t.eq_ignore_ascii_case("th")
                 })
-            } else {
-                0
-            }
-        })),
-        LiveCollectionKind::SelectOptions => Some(with_target_dom(vm, doc_id, |dom, _, _| {
-            if has_tag_ci(dom, slot, "select") {
-                select_options_visit(dom, slot, doc_id, None).0
             } else {
                 0
             }
@@ -304,13 +187,6 @@ pub(super) fn fast_nth_item(
             let doc_slot = dom.document_slot();
             nth_direct_child(dom, doc_slot, None, doc_id, 2, idx)
         })),
-        LiveCollectionKind::TableRows => Some(with_target_dom(vm, doc_id, |dom, _, _| {
-            if has_tag_ci(dom, slot, "table") {
-                table_rows_nth(dom, slot, doc_id, idx)
-            } else {
-                direct_children_pred_nth(dom, slot, doc_id, |t| t.eq_ignore_ascii_case("tr"), idx)
-            }
-        })),
         LiveCollectionKind::TrCells => Some(with_target_dom(vm, doc_id, |dom, _, _| {
             if has_tag_ci(dom, slot, "tr") {
                 direct_children_pred_nth(
@@ -320,13 +196,6 @@ pub(super) fn fast_nth_item(
                     |t| t.eq_ignore_ascii_case("td") || t.eq_ignore_ascii_case("th"),
                     idx,
                 )
-            } else {
-                None
-            }
-        })),
-        LiveCollectionKind::SelectOptions => Some(with_target_dom(vm, doc_id, |dom, _, _| {
-            if has_tag_ci(dom, slot, "select") {
-                select_options_visit(dom, slot, doc_id, Some(idx)).1
             } else {
                 None
             }

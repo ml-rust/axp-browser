@@ -1,6 +1,7 @@
 //! Shared `HostCollection` backend and factory helpers for all live DOM collections.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use ecmar::{EcmaResult, Handle, HostCollection, HostData, JsValue, PropertyAttributes, Vm};
@@ -19,8 +20,10 @@ use super::protos::{
 use super::queries::{
     DocCollectionKind, LiveCollectionKind, LiveCollectionSlot, collect_named_keys,
     find_named_form_controls, find_named_handle, select_selected_index, select_set_option_at,
-    select_set_options_length, set_select_selected_index, snapshot_handles,
+    select_set_options_length, set_select_selected_index, with_snapshot,
 };
+
+type SnapshotCache = Rc<RefCell<Option<(u64, Vec<ElementHandle>)>>>;
 
 /// Backing specification stored as [`HostCollection`] on a live collection object.
 #[derive(Clone, Debug)]
@@ -31,6 +34,8 @@ pub(crate) struct LiveCollectionSpec {
     pub(crate) kind: LiveCollectionKind,
     /// Owner DOM node wrapper handle traced directly by GC.
     pub(crate) owner_wrapper: Option<Handle>,
+    /// Snapshot cache keyed by `SlabDom::mutation_epoch()`.
+    pub(crate) cache: SnapshotCache,
 }
 
 impl LiveCollectionSpec {
@@ -46,6 +51,7 @@ impl LiveCollectionSpec {
             generation,
             kind,
             owner_wrapper: None,
+            cache: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -99,7 +105,7 @@ impl HostCollection for LiveCollectionSpec {
     fn length(&self, vm: &mut Vm, _this: Handle) -> EcmaResult<u32> {
         let len = match fast_item_count(vm, self.doc_id, self.slot, self.generation, &self.kind) {
             Some(res) => res?,
-            None => snapshot_handles(vm, self)?.len(),
+            None => with_snapshot(vm, self, |_, items| items.len())?,
         };
         Ok(u32::try_from(len).unwrap_or(u32::MAX))
     }
@@ -109,7 +115,7 @@ impl HostCollection for LiveCollectionSpec {
         let found =
             match fast_nth_item(vm, self.doc_id, self.slot, self.generation, &self.kind, idx) {
                 Some(res) => res?,
-                None => snapshot_handles(vm, self)?.get(idx).cloned(),
+                None => with_snapshot(vm, self, |_, items| items.get(idx).cloned())?,
             };
         match found {
             Some(h) => Ok(Some(JsValue::from_handle(make_element_object(h, vm)?))),
@@ -198,7 +204,7 @@ fn select_options_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     };
     let len = match fast_item_count(vm, spec.doc_id, spec.slot, spec.generation, &spec.kind) {
         Some(res) => res?,
-        None => snapshot_handles(vm, &spec)?.len(),
+        None => with_snapshot(vm, &spec, |_, items| items.len())?,
     };
     Ok(js_num(len as f64))
 }

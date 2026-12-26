@@ -8,7 +8,7 @@ use crate::dom::{NodeKind, NodeSlot, SlabDom};
 use crate::js::dom_index::{find_descendants, try_descendants_by_name_indexed};
 use crate::js::element::ElementHandle;
 use crate::js::focus_forms::collect_listed_form_controls;
-use crate::js::iframe::with_doc_dom;
+use crate::js::iframe::{with_doc_dom, with_target_dom};
 use crate::js::web_apis::{SimpleSelector, find_all_matching, slot_to_handle};
 
 use super::proxy::LiveCollectionSpec;
@@ -129,6 +129,13 @@ impl LiveCollectionKind {
             self,
             Self::ChildNodes | Self::DocByName(_) | Self::FormNamedControls(_)
         )
+    }
+
+    /// Return `true` when snapshots depend strictly on `SlabDom` state tracked by `mutation_epoch`.
+    ///
+    /// `SelectSelectedOptions` reads `dirty_selected` from VM side state and is always recomputed.
+    pub(crate) fn is_snapshot_cacheable(&self) -> bool {
+        !matches!(self, Self::SelectSelectedOptions)
     }
 }
 
@@ -473,11 +480,8 @@ fn snapshot_direct_children(
         .collect()
 }
 
-/// Produce the current live snapshot of DOM handles matching `spec`.
-pub(super) fn snapshot_handles(
-    vm: &mut Vm,
-    spec: &LiveCollectionSpec,
-) -> EcmaResult<Vec<ElementHandle>> {
+/// Compute a fresh live snapshot of DOM handles matching `spec`.
+fn compute_snapshot(vm: &mut Vm, spec: &LiveCollectionSpec) -> EcmaResult<Vec<ElementHandle>> {
     let doc_id = spec.doc_id;
     with_doc_dom(vm, doc_id, |state| match &spec.kind {
         LiveCollectionKind::ChildNodes => {
@@ -578,6 +582,59 @@ pub(super) fn snapshot_handles(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SNAPSHOT_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_snapshot_rebuilds() {
+    TEST_SNAPSHOT_REBUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn snapshot_rebuilds() -> usize {
+    TEST_SNAPSHOT_REBUILDS.with(std::cell::Cell::get)
+}
+
+/// Invoke `f` with the cached snapshot for `spec`, recomputing only when `mutation_epoch` changes.
+pub(super) fn with_snapshot<R>(
+    vm: &mut Vm,
+    spec: &LiveCollectionSpec,
+    f: impl FnOnce(&mut Vm, &[ElementHandle]) -> R,
+) -> EcmaResult<R> {
+    if !spec.kind.is_snapshot_cacheable() {
+        #[cfg(test)]
+        TEST_SNAPSHOT_REBUILDS.with(|c| c.set(c.get() + 1));
+        let fresh = compute_snapshot(vm, spec)?;
+        return Ok(f(vm, &fresh));
+    }
+    let epoch = with_target_dom(vm, spec.doc_id, |dom, _, _| dom.mutation_epoch())?;
+    {
+        let cached = spec.cache.borrow();
+        if let Some((cached_epoch, ref items)) = *cached
+            && cached_epoch == epoch
+        {
+            return Ok(f(vm, items));
+        }
+    }
+    #[cfg(test)]
+    TEST_SNAPSHOT_REBUILDS.with(|c| c.set(c.get() + 1));
+    let fresh = compute_snapshot(vm, spec)?;
+    *spec.cache.borrow_mut() = Some((epoch, fresh));
+    let cached = spec.cache.borrow();
+    let items = cached.as_ref().map_or(&[][..], |(_, v)| v.as_slice());
+    Ok(f(vm, items))
+}
+
+/// Return a cloned live snapshot of DOM handles matching `spec`, using the epoch cache when valid.
+pub(super) fn snapshot_handles(
+    vm: &mut Vm,
+    spec: &LiveCollectionSpec,
+) -> EcmaResult<Vec<ElementHandle>> {
+    with_snapshot(vm, spec, |_, items| items.to_vec())
+}
+
 /// Find the first element in `spec` whose `id` or `name` equals `name`.
 pub(super) fn find_named_handle(
     vm: &mut Vm,
@@ -587,17 +644,18 @@ pub(super) fn find_named_handle(
     if name.is_empty() || !spec.kind.is_html_collection() {
         return Ok(None);
     }
-    let list = snapshot_handles(vm, spec)?;
-    with_doc_dom(vm, spec.doc_id, |state| {
-        list.into_iter().find(|h| {
-            state
-                .dom
-                .get_checked(h.slot, h.generation)
-                .is_some_and(|slot| {
-                    slot.attr("id") == Some(name) || slot.attr("name") == Some(name)
+    with_snapshot(vm, spec, |vm, list| {
+        with_target_dom(vm, spec.doc_id, |dom, _, _| {
+            list.iter()
+                .find(|h| {
+                    dom.get_checked(h.slot, h.generation)
+                        .is_some_and(|slot| {
+                            slot.attr("id") == Some(name) || slot.attr("name") == Some(name)
+                        })
                 })
+                .cloned()
         })
-    })
+    })?
 }
 
 /// Collect unique `id` / `name` keys exposed by an `HTMLCollection`, preserving tree order.
@@ -608,25 +666,26 @@ pub(super) fn collect_named_keys(
     if !spec.kind.is_html_collection() {
         return Ok(Vec::new());
     }
-    let list = snapshot_handles(vm, spec)?;
-    with_doc_dom(vm, spec.doc_id, |state| {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for h in list {
-            let Some(slot) = state.dom.get_checked(h.slot, h.generation) else {
-                continue;
-            };
-            for attr in ["id", "name"] {
-                if let Some(val) = slot.attr(attr)
-                    && !val.is_empty()
-                    && seen.insert(val.to_owned())
-                {
-                    out.push(val.to_owned());
+    with_snapshot(vm, spec, |vm, list| {
+        with_target_dom(vm, spec.doc_id, |dom, _, _| {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for h in list {
+                let Some(slot) = dom.get_checked(h.slot, h.generation) else {
+                    continue;
+                };
+                for attr in ["id", "name"] {
+                    if let Some(val) = slot.attr(attr)
+                        && !val.is_empty()
+                        && seen.insert(val.to_owned())
+                    {
+                        out.push(val.to_owned());
+                    }
                 }
             }
-        }
-        out
-    })
+            out
+        })
+    })?
 }
 
 /// Compute `selectedIndex` for a `<select>` element (used by `select.options.selectedIndex`).
@@ -654,18 +713,19 @@ pub(super) fn find_named_form_controls(
     if name.is_empty() {
         return Ok(Vec::new());
     }
-    with_doc_dom(vm, spec.doc_id, |state| {
-        if !has_tag_ci(&state.dom, spec.slot, "form") {
-            return Vec::new();
-        }
-        collect_listed_form_controls(&state.dom, spec.slot, spec.doc_id)
-            .into_iter()
-            .filter(|(_, ctrl_name, ctrl_id)| {
-                ctrl_name.as_deref() == Some(name) || ctrl_id.as_deref() == Some(name)
-            })
-            .map(|(h, _, _)| h)
-            .collect()
-    })
+    with_snapshot(vm, spec, |vm, list| {
+        with_target_dom(vm, spec.doc_id, |dom, _, _| {
+            list.iter()
+                .filter(|h| {
+                    dom.get_checked(h.slot, h.generation)
+                        .is_some_and(|slot| {
+                            slot.attr("name") == Some(name) || slot.attr("id") == Some(name)
+                        })
+                })
+                .cloned()
+                .collect()
+        })
+    })?
 }
 
 /// Replace or append an `<option>` at `idx` in `select.options`, or remove when `opt` is `None`.

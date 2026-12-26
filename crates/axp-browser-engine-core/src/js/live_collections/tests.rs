@@ -499,3 +499,128 @@ fn child_nodes_host_collection_semantics() {
     );
     assert_eq!(res, "OK");
 }
+
+#[test]
+fn snapshot_cache_invalidates_on_tree_attr_and_select_mutations() {
+    let html = r#"<!doctype html><body>
+        <div id=box></div>
+        <a id=lnk>link</a>
+        <select id=sel><option id=o1 value=a>A</option><option id=o2 value=b>B</option></select>
+        <div id=out></div>
+    </body>"#;
+    let res = eval_out(
+        html,
+        r#"
+        var box = document.getElementById('box');
+        var lnk = document.getElementById('lnk');
+        var sel = document.getElementById('sel');
+        var byTag = box.getElementsByTagName('p');
+        var byCls = box.getElementsByClassName('hot');
+        var byName = document.getElementsByName('target');
+        var links = document.links;
+        var anchors = document.anchors;
+        var selOpts = sel.selectedOptions;
+        var R = [];
+        function check(name, ok) { if (!ok) R.push(name); }
+
+        // Prime caches with initial empty results.
+        check('init', byTag.length === 0 && byCls.length === 0 && byName.length === 0 && links.length === 0 && anchors.length === 0);
+        check('init sel', selOpts.length === 1 && selOpts[0].value === 'a');
+
+        // appendChild invalidates tag cache.
+        var p = document.createElement('p');
+        box.appendChild(p);
+        check('appendChild', byTag.length === 1 && byTag[0] === p);
+
+        // setAttribute('class', ...) invalidates class cache.
+        p.setAttribute('class', 'hot');
+        check('setAttribute class', byCls.length === 1 && byCls[0] === p);
+
+        // setAttribute('id', ...) updates named lookup on HTMLCollection.
+        p.setAttribute('id', 'pid');
+        check('setAttribute id', byTag.pid === p && byTag.namedItem('pid') === p);
+
+        // setAttribute('name', ...) invalidates getElementsByName and document.anchors.
+        p.setAttribute('name', 'target');
+        check('setAttribute name', byName.length === 1 && byName[0] === p);
+        lnk.setAttribute('name', 'anc');
+        check('setAttribute anchor name', anchors.length === 1 && anchors[0] === lnk);
+
+        // setAttribute('href', ...) invalidates document.links.
+        lnk.setAttribute('href', 'https://example.test/');
+        check('setAttribute href', links.length === 1 && links[0] === lnk);
+
+        // removeChild invalidates tag/class/name caches.
+        box.removeChild(p);
+        check('removeChild', byTag.length === 0 && byCls.length === 0 && byName.length === 0);
+
+        // option.selected = true and select.selectedIndex = ... stay live.
+        document.getElementById('o2').selected = true;
+        check('option.selected', selOpts.length === 1 && selOpts[0].value === 'b');
+        sel.selectedIndex = 0;
+        check('select.selectedIndex', selOpts.length === 1 && selOpts[0].value === 'a');
+
+        document.getElementById('out').textContent = R.length === 0 ? 'OK' : R.join(', ');
+        "#,
+    );
+    assert_eq!(res, "OK");
+}
+
+#[test]
+fn snapshot_cache_reuses_snapshot_across_500_element_loop() {
+    let mut html = String::from("<!doctype html><body><div id=box>");
+    for i in 0..500 {
+        html.push_str("<p class=item id=p");
+        html.push_str(&i.to_string());
+        html.push_str("></p>");
+    }
+    html.push_str("</div><div id=out></div></body>");
+
+    let mut dom = parse_html_chunked(&html);
+    let mut realm = FrameJsRealm::new(1);
+    let cache = FetchCacheMap::default();
+    realm
+        .eval_script(
+            &mut dom,
+            r#"
+            window._byTag = document.getElementById('box').getElementsByTagName('p');
+            window._byCls = document.getElementById('box').getElementsByClassName('item');
+            "#,
+            JsLimits::default(),
+            Some("https://example.test/"),
+            None,
+            &cache,
+        )
+        .expect("init collections");
+
+    super::queries::reset_snapshot_rebuilds();
+    realm
+        .eval_script(
+            &mut dom,
+            r#"
+            var n1 = 0, n2 = 0;
+            for (var i = 0; i < window._byTag.length; i++) {
+                if (window._byTag[i]) n1++;
+            }
+            for (var j = 0; j < window._byCls.length; j++) {
+                if (window._byCls[j]) n2++;
+            }
+            document.getElementById('out').textContent = n1 + ',' + n2;
+            "#,
+            JsLimits::default(),
+            Some("https://example.test/"),
+            None,
+            &cache,
+        )
+        .expect("loop 500 elements");
+    let rebuilds = super::queries::snapshot_rebuilds();
+    let out_slot = dom
+        .iter_slots()
+        .find(|s| s.attr("id") == Some("out"))
+        .expect("out element");
+    assert_eq!(dom.text_content(out_slot.slot_index), "500,500");
+    assert_eq!(
+        rebuilds, 2,
+        "expected exactly 1 snapshot build per 500-element collection loop, got {rebuilds}"
+    );
+}
