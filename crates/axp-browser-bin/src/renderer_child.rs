@@ -6,7 +6,7 @@ use std::process::ExitCode;
 /// and serve `CoreRenderer` commands until the host closes the transport.
 #[cfg(unix)]
 pub fn run_renderer_child(
-    ipc_fd: i32,
+    ipc_fd: u64,
     sandbox: bool,
     allow_degraded_sandbox: bool,
     allow_jit: bool,
@@ -31,7 +31,7 @@ pub fn run_renderer_child(
 /// Windows sandbox, and serve `CoreRenderer` commands until the host closes the transport.
 #[cfg(windows)]
 pub fn run_renderer_child(
-    ipc_fd: i32,
+    ipc_fd: u64,
     sandbox: bool,
     allow_degraded_sandbox: bool,
     allow_jit: bool,
@@ -55,7 +55,7 @@ pub fn run_renderer_child(
 /// Reject `renderer-child` on platforms without native IPC adoption support.
 #[cfg(not(any(unix, windows)))]
 pub fn run_renderer_child(
-    _ipc_fd: i32,
+    _ipc_fd: u64,
     _sandbox: bool,
     _allow_degraded_sandbox: bool,
     _allow_jit: bool,
@@ -67,7 +67,7 @@ pub fn run_renderer_child(
 
 #[cfg(windows)]
 fn run_renderer_child_windows(
-    ipc_handle: i32,
+    ipc_handle: u64,
     sandbox: bool,
     allow_degraded_sandbox: bool,
     allow_jit: bool,
@@ -83,6 +83,9 @@ fn run_renderer_child_windows(
     }
     let raw_handle = usize::try_from(ipc_handle)
         .map_err(|_| format!("invalid inherited Windows pipe handle {ipc_handle}"))?;
+    if raw_handle == 0 {
+        return Err("invalid null inherited Windows pipe handle".to_owned());
+    }
 
     if sandbox {
         let profile = SandboxProfile {
@@ -193,7 +196,7 @@ fn load_renderer_font_slab() -> Option<axp_browser_ipc::SharedFontSlab> {
 
 #[cfg(unix)]
 fn run_renderer_child_inner(
-    ipc_fd: i32,
+    ipc_fd: u64,
     sandbox: bool,
     allow_degraded_sandbox: bool,
     allow_jit: bool,
@@ -212,9 +215,11 @@ fn run_renderer_child_inner(
     if allow_degraded_sandbox && !sandbox {
         return Err("--allow-degraded-sandbox requires --sandbox".to_owned());
     }
+    let raw_fd =
+        i32::try_from(ipc_fd).map_err(|_| format!("invalid inherited Unix ipc fd {ipc_fd}"))?;
 
-    let stream = adopt_inherited_stream(ipc_fd)
-        .map_err(|err| format!("failed to adopt inherited ipc fd {ipc_fd}: {err}"))?;
+    let stream = adopt_inherited_stream(raw_fd)
+        .map_err(|err| format!("failed to adopt inherited ipc fd {raw_fd}: {err}"))?;
     stream
         .set_nonblocking(false)
         .map_err(|err| format!("failed to set ipc stream blocking: {err}"))?;
@@ -282,8 +287,15 @@ mod tests {
 
     #[test]
     fn rejects_allow_degraded_sandbox_without_sandbox() {
-        let err = run_renderer_child_inner(-1, false, true, false, None)
+        let err = run_renderer_child_inner(0, false, true, false, None)
             .expect_err("degraded sandbox without --sandbox must fail");
         assert!(err.contains("--allow-degraded-sandbox requires --sandbox"));
+    }
+
+    #[test]
+    fn rejects_out_of_range_unix_fd() {
+        let err = run_renderer_child_inner(u64::MAX, false, false, false, None)
+            .expect_err("out-of-range unix fd must fail");
+        assert!(err.contains("invalid inherited Unix ipc fd"));
     }
 }

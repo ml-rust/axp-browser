@@ -20,6 +20,7 @@ use crate::desktop_control::{
     DesktopControlCtx, handle_desktop_control, handle_viewer_input, send_captured_frame,
 };
 use crate::desktop_downloads::{self, DesktopDownloads};
+use crate::desktop_settings::DesktopControlState;
 use crate::desktop_transport::{
     BoundControlServer, BoundSidebandListener, DesktopLaunchEndpoints, DesktopSidebandSession,
     DesktopTransportConfig, bind_desktop_endpoints,
@@ -77,6 +78,7 @@ fn run_desktop_with_transport(
     allow_degraded_sandbox: bool,
     transport: DesktopTransportConfig,
 ) -> ExitCode {
+    let _ = axp_browser_ipc::set_current_process_app_user_model_id("org.mlrust.browsr");
     if let Err(err) = validate_canvas_budget(width, height) {
         eprintln!("axp-browser desktop: {err}");
         return ExitCode::from(2);
@@ -548,6 +550,7 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
     state.set_measured_viewport(width, height, true);
     let mut frame_seq = 1u64;
     let (mut dl_open, mut apply_update_on_restart, mut devtools_open) = (true, false, false);
+    let mut control_state = DesktopControlState::from_host_state(state, profile_dir);
     let (mut crash_count, mut last_crash_at) = (0u64, None);
     let mut scheduler = LiveTabScheduler::new(Arc::clone(state), Some(DESKTOP_WINDOW_ID));
     scheduler.sync_tabs().await;
@@ -579,7 +582,7 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
                 Err(_) => break,
             },
             dl_ev = downloads.event_rx.recv(), if dl_open => match dl_ev {
-                Some(ev) => forward_download_event(&mut server, state, ev).await?,
+                Some(ev) => forward_download_event(&mut server, state, &control_state, ev).await?,
                 None => dl_open = false,
             },
             ctrl_cmd = ctrl_rx.recv() => {
@@ -592,6 +595,7 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
                         state,
                         scheduler: &mut scheduler,
                         downloads: &downloads,
+                        control_state: &mut control_state,
                         apply_update_on_restart: &mut apply_update_on_restart,
                         devtools_open: &mut devtools_open,
                         size: (width, height),
@@ -623,15 +627,21 @@ async fn stream_frames_to_viewer<A: EngineAdapter + 'static>(
 async fn forward_download_event<A: EngineAdapter + 'static>(
     server: &mut DesktopSidebandSession,
     state: &Arc<BrowserServerState<A>>,
+    control_state: &DesktopControlState,
     event: axp_browser_proto::HostEvent,
 ) -> Result<(), String> {
     let event = match event {
         axp_browser_proto::HostEvent::StateChanged { uri, revision } => {
-            match state.build_state_snapshot(&uri).await {
-                Some(payload_json) => {
-                    axp_browser_proto::state_snapshot_bounded(uri, revision, payload_json)
+            if uri == "state://browser/settings" {
+                let payload_json = control_state.settings_snapshot_json(state);
+                axp_browser_proto::state_snapshot_bounded(uri, revision, payload_json)
+            } else {
+                match state.build_state_snapshot(&uri).await {
+                    Some(payload_json) => {
+                        axp_browser_proto::state_snapshot_bounded(uri, revision, payload_json)
+                    }
+                    None => axp_browser_proto::HostEvent::StateChanged { uri, revision },
                 }
-                None => axp_browser_proto::HostEvent::StateChanged { uri, revision },
             }
         }
         other => other,

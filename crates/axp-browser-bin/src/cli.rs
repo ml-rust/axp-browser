@@ -157,9 +157,9 @@ pub enum Command {
     },
     /// Run as an out-of-process renderer child bound to an inherited IPC descriptor.
     RendererChild {
-        /// Inherited Unix domain socket file descriptor (`>= 3`).
+        /// Inherited IPC descriptor (Unix socket FD `>= 3`, or Windows Named Pipe `HANDLE`).
         #[arg(long)]
-        ipc_fd: i32,
+        ipc_fd: u64,
         /// Apply the strict Linux renderer sandbox before serving IPC.
         #[arg(long)]
         sandbox: bool,
@@ -1025,6 +1025,24 @@ mod tests {
                 allow_degraded_sandbox: true,
                 allow_jit: true,
                 parent_pid: Some(4242),
+            })
+        );
+
+        let wide_handle: u64 = 0x0000_0001_0000_0040;
+        let win64 = Cli::try_parse_from([
+            "axp-browser",
+            "renderer-child",
+            "--ipc-fd",
+            &wide_handle.to_string(),
+        ])?;
+        assert_eq!(
+            win64.command,
+            Some(Command::RendererChild {
+                ipc_fd: wide_handle,
+                sandbox: false,
+                allow_degraded_sandbox: false,
+                allow_jit: false,
+                parent_pid: None,
             })
         );
         Ok(())

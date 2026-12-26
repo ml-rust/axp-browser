@@ -9,6 +9,7 @@ use std::time::Duration;
 use axp_browser_host::mint_surface_token;
 use axp_browser_proto::{check_path_not_symlink, unique_temp_path, write_and_sync_temp};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
@@ -272,16 +273,24 @@ fn read_token_file(profile_data_dir: &Path) -> Result<String, SingleInstanceErro
     Ok(trimmed)
 }
 
+fn hash_bytes_fnv1a(parts: &[&[u8]]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for &byte in *part {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 fn hash_profile_dir(profile_data_dir: &Path) -> String {
     let canonical =
         fs::canonicalize(profile_data_dir).unwrap_or_else(|_| profile_data_dir.to_path_buf());
     let text = canonical.to_string_lossy();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in text.as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    hash_bytes_fnv1a(&[text.as_bytes()])
 }
 
 #[cfg(unix)]
@@ -290,21 +299,22 @@ fn unix_socket_path(profile_data_dir: &Path, runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(format!("axp-browser-{hash}.sock"))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_pipe_name(profile_data_dir: &Path, user_domain: &str, user_name: &str) -> String {
+    let user_hash = hash_bytes_fnv1a(&[user_domain.as_bytes(), user_name.as_bytes()]);
+    let profile_hash = hash_profile_dir(profile_data_dir);
+    format!(r"\\.\pipe\axp-browser-{user_hash}-{profile_hash}")
+}
+
 #[cfg(windows)]
 fn windows_pipe_name(profile_data_dir: &Path) -> String {
-    let hash = hash_profile_dir(profile_data_dir);
-    format!(r"\\.\pipe\axp-browser-{hash}")
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    format_windows_pipe_name(profile_data_dir, &domain, &user)
 }
 
 fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&a, &b) in lhs.iter().zip(rhs.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    bool::from(lhs.ct_eq(rhs))
 }
 
 fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, SingleInstanceError> {
@@ -561,6 +571,7 @@ async fn run_windows_listener(
 
     let mut server = match ServerOptions::new()
         .first_pipe_instance(true)
+        .reject_remote_clients(true)
         .create(&pipe_name)
     {
         Ok(pipe) => pipe,
@@ -586,8 +597,13 @@ async fn run_windows_listener(
         };
         if connected.is_ok() {
             handle_incoming_stream(server, &expected_token, &on_handoff).await;
+        } else {
+            drop(server);
         }
-        match ServerOptions::new().create(&pipe_name) {
+        match ServerOptions::new()
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+        {
             Ok(next) => server = next,
             Err(_) => break,
         }
@@ -817,5 +833,24 @@ mod tests {
 
         drop(guard);
         let _ = fs::remove_dir_all(profile.parent().expect("base dir"));
+    }
+
+    #[test]
+    fn constant_time_eq_uses_subtle_semantics() {
+        assert!(constant_time_eq(b"abc123", b"abc123"));
+        assert!(!constant_time_eq(b"abc123", b"abc124"));
+        assert!(!constant_time_eq(b"abc123", b"abc12"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn windows_pipe_name_isolates_user_identity_and_profile() {
+        let profile = Path::new("/tmp/axp-profile-a");
+        let alice = format_windows_pipe_name(profile, "WORKGROUP", "alice");
+        let bob = format_windows_pipe_name(profile, "WORKGROUP", "bob");
+        let domain_b = format_windows_pipe_name(profile, "CORP", "alice");
+        assert!(alice.starts_with(r"\\.\pipe\axp-browser-"));
+        assert_ne!(alice, bob);
+        assert_ne!(alice, domain_b);
     }
 }

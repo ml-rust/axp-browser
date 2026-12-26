@@ -8,11 +8,15 @@ use axp_browser_host::{
 };
 use axp_browser_ipc::WireInputEvent;
 use axp_browser_present::{DamageRect, SidebandFrameMeta, ViewerInputEvent};
-use axp_browser_proto::{DevToolsPerfMetrics, DevToolsSnapshot, ShellControlCommand, WELCOME_URL};
+use axp_browser_proto::{
+    DevToolsPerfMetrics, DevToolsSnapshot, HostEvent, ShellControlCommand, WELCOME_URL,
+    state_snapshot_bounded,
+};
 
 use crate::desktop::{DESKTOP_WINDOW_ID, active_tab_frame};
 use crate::desktop_downloads::{self, DesktopDownloads};
 use crate::desktop_permissions;
+use crate::desktop_settings::{DesktopControlState, NormalizedSetting, normalize_setting_for_host};
 use crate::desktop_transport::DesktopSidebandSession;
 
 /// Borrowed context for handling a single [`ShellControlCommand`] in the desktop host loop.
@@ -22,6 +26,7 @@ pub(crate) struct DesktopControlCtx<'a, A: EngineAdapter + 'static = SocketPairA
     pub(crate) state: &'a Arc<BrowserServerState<A>>,
     pub(crate) scheduler: &'a mut LiveTabScheduler<A>,
     pub(crate) downloads: &'a DesktopDownloads,
+    pub(crate) control_state: &'a mut DesktopControlState,
     pub(crate) apply_update_on_restart: &'a mut bool,
     pub(crate) devtools_open: &'a mut bool,
     pub(crate) size: (u32, u32),
@@ -302,64 +307,66 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
     }
 }
 
-fn normalize_setting_for_host(
+async fn apply_settings_update<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    control_state: &mut DesktopControlState,
+    event_tx: Option<&tokio::sync::mpsc::Sender<HostEvent>>,
     key: &str,
     value: &str,
-) -> Result<Option<(&'static str, serde_json::Value)>, String> {
-    match key {
-        "theme" => match value.to_ascii_lowercase().as_str() {
-            "dark" | "true" => Ok(Some(("theme_dark", serde_json::Value::Bool(true)))),
-            "light" | "false" => Ok(Some(("theme_dark", serde_json::Value::Bool(false)))),
-            "system" => Ok(None),
-            _ => Err(format!("unsupported theme value `{value}`")),
-        },
-        "theme_dark" => parse_bool_setting("theme_dark", value),
-        "default_zoom_percent" | "default_zoom" => {
-            let zoom: u64 = value
-                .parse()
-                .map_err(|err| format!("invalid zoom value `{value}`: {err}"))?;
-            Ok(Some(("default_zoom", serde_json::Value::from(zoom))))
+) {
+    let normalized = match normalize_setting_for_host(key, value) {
+        Ok(setting) => setting,
+        Err(err) => {
+            eprintln!("axp-browser desktop: SettingsUpdate({key}={value}) invalid: {err}");
+            return;
         }
-        "search_suggestions" => parse_bool_setting("search_suggestions", value),
-        "show_home_button" => parse_bool_setting("show_home_button", value),
-        "check_for_updates" => parse_bool_setting("check_for_updates", value),
-        "ask_download_location" => parse_bool_setting("ask_download_location", value),
-        "javascript_enabled" => parse_bool_setting("javascript_enabled", value),
-        "do_not_track" => parse_bool_setting("do_not_track", value),
-        "onboarding_completed" => parse_bool_setting("onboarding_completed", value),
-        "max_concurrent_downloads" => {
-            let max: u64 = value
-                .parse()
-                .map_err(|err| format!("invalid max_concurrent_downloads `{value}`: {err}"))?;
-            Ok(Some((
-                "max_concurrent_downloads",
-                serde_json::Value::from(max),
-            )))
+    };
+    match normalized {
+        NormalizedSetting::HostCommand {
+            key: host_key,
+            value: host_val,
+        } => {
+            if let Err(err) = state.commands().set_setting(
+                &ActorContext::Human,
+                host_key,
+                host_val.clone(),
+                &ExecOptions::default(),
+            ) {
+                eprintln!("axp-browser desktop: set_setting({host_key}) failed: {err}");
+                return;
+            }
+            control_state.sync_host_setting(host_key, &host_val);
         }
-        "home_url" => Ok(Some((
-            "home_url",
-            serde_json::Value::String(value.to_owned()),
-        ))),
-        "download_dir" => {
-            let v = if value.is_empty() {
-                serde_json::Value::Null
+        NormalizedSetting::Desktop(mutation) => {
+            control_state.apply_desktop_mutation(&mutation);
+            let rev = state.next_rev();
+            let payload = control_state.settings_snapshot_json(state);
+            let snapshot =
+                state_snapshot_bounded("state://browser/settings".to_owned(), rev, payload);
+            if let Some(tx) = event_tx {
+                let _ = tx.try_send(snapshot);
             } else {
-                serde_json::Value::String(value.to_owned())
-            };
-            Ok(Some(("download_dir", v)))
+                state.notify_state_changed("state://browser/settings", rev);
+            }
         }
-        _ => Ok(None),
     }
 }
 
-fn parse_bool_setting(
-    key: &'static str,
-    value: &str,
-) -> Result<Option<(&'static str, serde_json::Value)>, String> {
-    let parsed: bool = value
-        .parse()
-        .map_err(|err| format!("invalid boolean value `{value}` for `{key}`: {err}"))?;
-    Ok(Some((key, serde_json::Value::Bool(parsed))))
+fn emit_ui_snapshot<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    control_state: &DesktopControlState,
+    event_tx: Option<&tokio::sync::mpsc::Sender<HostEvent>>,
+    tab_id: Option<u64>,
+    window_id: Option<u64>,
+) {
+    let rev = state.next_rev();
+    let payload = control_state.ui_snapshot_json(tab_id, window_id);
+    let snapshot = state_snapshot_bounded("state://browser/ui".to_owned(), rev, payload);
+    if let Some(tx) = event_tx {
+        let _ = tx.try_send(snapshot);
+    } else {
+        state.notify_state_changed("state://browser/ui", rev);
+    }
 }
 
 async fn apply_agent_action<A: EngineAdapter + 'static>(
@@ -482,6 +489,8 @@ fn apply_sync_trigger<A: EngineAdapter + 'static>(state: &BrowserServerState<A>)
 
 async fn apply_control_command<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
+    control_state: &mut DesktopControlState,
+    event_tx: Option<&tokio::sync::mpsc::Sender<HostEvent>>,
     command: ShellControlCommand,
 ) {
     match command {
@@ -499,29 +508,19 @@ async fn apply_control_command<A: EngineAdapter + 'static>(
             apply_agent_action(state, tab_id, &action).await;
         }
         ShellControlCommand::SettingsUpdate { key, value } => {
-            let normalized = match normalize_setting_for_host(&key, &value) {
-                Ok(Some(pair)) => pair,
-                Ok(None) => {
-                    eprintln!(
-                        "axp-browser desktop: SettingsUpdate({key}={value}) has no host mapping"
-                    );
-                    return;
-                }
-                Err(err) => {
-                    eprintln!("axp-browser desktop: SettingsUpdate({key}={value}) invalid: {err}");
-                    return;
-                }
-            };
-            if let Err(err) = state.commands().set_setting(
-                &ActorContext::Human,
-                normalized.0,
-                normalized.1,
-                &ExecOptions::default(),
-            ) {
-                eprintln!(
-                    "axp-browser desktop: set_setting({}) failed: {err}",
-                    normalized.0
-                );
+            apply_settings_update(state, control_state, event_tx, &key, &value).await;
+        }
+        ShellControlCommand::SetZoom {
+            tab_id,
+            delta_milli,
+        } => match control_state.apply_zoom(tab_id, delta_milli) {
+            Ok(_) => emit_ui_snapshot(state, control_state, event_tx, Some(tab_id), None),
+            Err(err) => eprintln!("axp-browser desktop: SetZoom failed: {err}"),
+        },
+        ShellControlCommand::ToggleSplitPane { window_id } => {
+            match control_state.toggle_split_pane(window_id) {
+                Ok(_) => emit_ui_snapshot(state, control_state, event_tx, None, Some(window_id)),
+                Err(err) => eprintln!("axp-browser desktop: ToggleSplitPane failed: {err}"),
             }
         }
         ShellControlCommand::SyncConfigure {
@@ -567,7 +566,12 @@ async fn apply_control_command<A: EngineAdapter + 'static>(
                 }
             }
         }
-        _ => {}
+        other => {
+            eprintln!(
+                "axp-browser desktop: unhandled control command {}",
+                other.kind_name()
+            );
+        }
     }
 }
 
@@ -594,7 +598,13 @@ async fn handle_tab_control<A: EngineAdapter + 'static>(
             None
         }
         _ => {
-            apply_control_command(ctx.state, command).await;
+            apply_control_command(
+                ctx.state,
+                ctx.control_state,
+                Some(&ctx.downloads.event_tx),
+                command,
+            )
+            .await;
             None
         }
     };
@@ -686,28 +696,35 @@ pub(crate) async fn send_captured_frame<A: EngineAdapter + 'static>(
 mod tests {
     use super::*;
     use axp_browser_host::{BrowserServerOptions, InProcessTestAdapter};
-    use axp_browser_proto::{ControlOwner, HostEvent};
+    use axp_browser_proto::{
+        AutoplayPolicy, ControlOwner, FilterListKind, HostEvent, LayoutPreference, SearchEngine,
+        ShieldMode, ThemePreference,
+    };
 
     fn test_state() -> (
         Arc<BrowserServerState<InProcessTestAdapter>>,
+        tokio::sync::mpsc::Sender<HostEvent>,
         tokio::sync::mpsc::Receiver<HostEvent>,
     ) {
         let adapter = Arc::new(InProcessTestAdapter::new());
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         let mut opts = BrowserServerOptions::insecure_for_tests();
-        opts.download_event_tx = Some(tx);
+        opts.download_event_tx = Some(tx.clone());
         let state = Arc::new(
             BrowserServerState::with_options(adapter, opts).expect("create test server state"),
         );
-        (state, rx)
+        (state, tx, rx)
     }
 
     #[tokio::test]
     async fn settings_update_persists_and_emits_state_changed() {
-        let (state, mut rx) = test_state();
+        let (state, tx, mut rx) = test_state();
+        let mut control_state = DesktopControlState::default();
 
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::SettingsUpdate {
                 key: "theme".to_owned(),
                 value: "Dark".to_owned(),
@@ -716,6 +733,7 @@ mod tests {
         .await;
         let snap = state.commands().get_settings().expect("get_settings");
         assert!(snap.theme_dark);
+        assert_eq!(control_state.settings.theme, ThemePreference::Dark);
 
         let mut saw_settings = false;
         while let Ok(ev) = rx.try_recv() {
@@ -731,6 +749,8 @@ mod tests {
 
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::SettingsUpdate {
                 key: "default_zoom_percent".to_owned(),
                 value: "120".to_owned(),
@@ -739,11 +759,184 @@ mod tests {
         .await;
         let snap = state.commands().get_settings().expect("get_settings");
         assert_eq!(snap.settings.default_zoom_percent, 120);
+        assert_eq!(control_state.settings.default_zoom_percent, 120);
+    }
+
+    #[tokio::test]
+    async fn browsr_settings_keys_apply_persist_and_broadcast_snapshot() {
+        let (state, tx, mut rx) = test_state();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "axp-desktop-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create settings temp dir");
+        let mut control_state = DesktopControlState {
+            settings_dir: Some(temp_dir.clone()),
+            ..DesktopControlState::default()
+        };
+
+        let updates = [
+            ("search_engine", "Kagi"),
+            ("layout", "UnifiedSidebar"),
+            ("accent_rgb", "#3656c6"),
+            ("shield_mode", "Strict"),
+            ("filter_list.EasyList", "false"),
+            ("filter_list.FanboyAnnoyance", "true"),
+            ("theme", "System"),
+            ("autoplay_policy", "BlockAll"),
+            ("crash_report_endpoint", "https://crashes.example/upload"),
+        ];
+        for (key, value) in updates {
+            apply_control_command(
+                &state,
+                &mut control_state,
+                Some(&tx),
+                ShellControlCommand::SettingsUpdate {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                },
+            )
+            .await;
+        }
+
+        assert_eq!(control_state.settings.search_engine, SearchEngine::Kagi);
+        assert_eq!(
+            control_state.settings.layout,
+            LayoutPreference::UnifiedSidebar
+        );
+        assert_eq!(control_state.settings.accent_rgb, [0x36, 0x56, 0xc6]);
+        assert_eq!(
+            control_state.settings.content_blocking.shield_mode,
+            ShieldMode::Strict
+        );
+        assert!(
+            !control_state
+                .settings
+                .content_blocking
+                .enabled_lists
+                .contains(&FilterListKind::EasyList)
+        );
+        assert!(
+            control_state
+                .settings
+                .content_blocking
+                .enabled_lists
+                .contains(&FilterListKind::FanboyAnnoyance)
+        );
+        assert_eq!(control_state.settings.theme, ThemePreference::System);
+        assert_eq!(
+            control_state.settings.autoplay_policy,
+            AutoplayPolicy::BlockAll
+        );
+        assert_eq!(
+            control_state.settings.crash_report_endpoint.as_deref(),
+            Some("https://crashes.example/upload")
+        );
+
+        let persisted = axp_browser_proto::load_settings(&temp_dir).expect("load persisted");
+        assert_eq!(persisted, control_state.settings);
+
+        let mut last_snapshot = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let HostEvent::StateSnapshot {
+                uri,
+                revision,
+                payload_json,
+            } = ev
+                && uri == "state://browser/settings"
+                && revision > 0
+            {
+                last_snapshot = Some(payload_json);
+            }
+        }
+        let payload = last_snapshot.expect("expected StateSnapshot for state://browser/settings");
+        let parsed: serde_json::Value = serde_json::from_str(&payload).expect("valid json");
+        assert_eq!(parsed["settings"]["search_engine"], "Kagi");
+        assert_eq!(parsed["settings"]["layout"], "UnifiedSidebar");
+        assert_eq!(parsed["settings"]["theme"], "System");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn set_zoom_and_toggle_split_pane_update_state_and_broadcast_snapshots() {
+        let (state, tx, mut rx) = test_state();
+        let mut control_state = DesktopControlState::default();
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SetZoom {
+                tab_id: 7,
+                delta_milli: 250,
+            },
+        )
+        .await;
+        assert_eq!(control_state.tab_zoom_milli.get(&7), Some(&1250));
+
+        // Clamping check: subtracting 2000 from 1250 clamps to 250.
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SetZoom {
+                tab_id: 7,
+                delta_milli: -2000,
+            },
+        )
+        .await;
+        assert_eq!(control_state.tab_zoom_milli.get(&7), Some(&250));
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::ToggleSplitPane { window_id: 1 },
+        )
+        .await;
+        assert!(control_state.split_pane_windows.contains(&1));
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::ToggleSplitPane { window_id: 1 },
+        )
+        .await;
+        assert!(!control_state.split_pane_windows.contains(&1));
+
+        let mut snapshots = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let HostEvent::StateSnapshot {
+                uri,
+                revision,
+                payload_json,
+            } = ev
+                && uri == "state://browser/ui"
+                && revision > 0
+            {
+                snapshots.push(payload_json);
+            }
+        }
+        assert_eq!(snapshots.len(), 4);
+        let first: serde_json::Value = serde_json::from_str(&snapshots[0]).expect("valid json");
+        assert_eq!(first["tab_id"], 7);
+        assert_eq!(first["zoom_milli"], 1250);
+        let third: serde_json::Value = serde_json::from_str(&snapshots[2]).expect("valid json");
+        assert_eq!(third["window_id"], 1);
+        assert_eq!(third["split_pane_enabled"], true);
+        let fourth: serde_json::Value = serde_json::from_str(&snapshots[3]).expect("valid json");
+        assert_eq!(fourth["split_pane_enabled"], false);
     }
 
     #[tokio::test]
     async fn agent_control_takeover_pause_resume_disconnect_updates_arbiter() {
-        let (state, _rx) = test_state();
+        let (state, tx, _rx) = test_state();
+        let mut control_state = DesktopControlState::default();
         let tab = state
             .commands()
             .create_tab(
@@ -758,6 +951,8 @@ mod tests {
 
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::AgentControl {
                 action: "takeover".to_owned(),
             },
@@ -768,6 +963,8 @@ mod tests {
 
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::AgentControl {
                 action: "resume".to_owned(),
             },
@@ -778,6 +975,8 @@ mod tests {
 
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::AgentControl {
                 action: "pause".to_owned(),
             },
@@ -788,6 +987,8 @@ mod tests {
 
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::AgentControl {
                 action: "disconnect".to_owned(),
             },
@@ -799,9 +1000,12 @@ mod tests {
 
     #[tokio::test]
     async fn sync_and_extension_commands_dispatch_without_panicking() {
-        let (state, _rx) = test_state();
+        let (state, tx, _rx) = test_state();
+        let mut control_state = DesktopControlState::default();
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::SyncConfigure {
                 enabled: true,
                 backend: "local_dir".to_owned(),
@@ -811,9 +1015,17 @@ mod tests {
             },
         )
         .await;
-        apply_control_command(&state, ShellControlCommand::SyncTrigger).await;
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SyncTrigger,
+        )
+        .await;
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::ExtensionSetEnabled {
                 id: "missing-ext".to_owned(),
                 enabled: false,
@@ -825,7 +1037,8 @@ mod tests {
     #[cfg(feature = "sync")]
     #[tokio::test]
     async fn sync_configure_local_backend_and_trigger_emit_state_changed() {
-        let (state, mut rx) = test_state();
+        let (state, tx, mut rx) = test_state();
+        let mut control_state = DesktopControlState::default();
         let sync_dir = std::env::temp_dir().join(format!(
             "axp-desktop-sync-test-{}-{}",
             std::process::id(),
@@ -837,6 +1050,8 @@ mod tests {
 
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::SyncConfigure {
                 enabled: true,
                 backend: "local_dir".to_owned(),
@@ -862,7 +1077,13 @@ mod tests {
             "expected StateChanged for state://browser/sync after SyncConfigure"
         );
 
-        apply_control_command(&state, ShellControlCommand::SyncTrigger).await;
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SyncTrigger,
+        )
+        .await;
         let mut saw_trigger_event = false;
         while let Ok(ev) = rx.try_recv() {
             if matches!(ev, HostEvent::StateChanged { ref uri, revision } if uri == "state://browser/sync" && revision > 0)
@@ -877,6 +1098,8 @@ mod tests {
 
         apply_control_command(
             &state,
+            &mut control_state,
+            Some(&tx),
             ShellControlCommand::SyncConfigure {
                 enabled: false,
                 backend: "local_dir".to_owned(),
