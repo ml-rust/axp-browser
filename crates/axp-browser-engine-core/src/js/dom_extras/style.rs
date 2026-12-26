@@ -105,6 +105,33 @@ pub(crate) fn element_get_style(
     Ok(JsValue::from_handle(proxy))
 }
 
+struct StyleProxyData {
+    element: ElementHandle,
+    owner_wrapper: Option<Handle>,
+}
+
+impl HostData for StyleProxyData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(h) = self.owner_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
+    }
+}
+
+fn read_style_handle(vm: &Vm, val: JsValue) -> Option<ElementHandle> {
+    let h = val.as_handle()?;
+    let target = crate::js::element::unwrap_proxy_target(vm, h);
+    vm.host_data::<StyleProxyData>(target)
+        .map(|d| d.element.clone())
+        .or_else(|| read_handle_from_value(vm, val))
+}
+
 pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Handle> {
     let key: WrapperCacheKey = (handle.doc_id, handle.slot, handle.generation);
     if let Some(root) = get_vm_data::<StyleProxyCacheRoot>(vm).copied()
@@ -114,7 +141,14 @@ pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> E
         return Ok(cached);
     }
     let shared = ensure_style_shared(vm)?;
-    let target = install_host_data_object(vm, Some(shared.proto), handle.clone())?;
+    let target = install_host_data_object(
+        vm,
+        Some(shared.proto),
+        StyleProxyData {
+            element: handle.clone(),
+            owner_wrapper: crate::js::ecmar_rt::get_cached_wrapper(vm, key),
+        },
+    )?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
         handler: JsValue::from_handle(shared.handler),
@@ -128,12 +162,6 @@ pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> E
     {
         cache.insert(key, proxy);
     }
-    crate::js::ecmar_rt::register_detached_helper_if_detached(
-        vm,
-        handle.doc_id,
-        handle.slot,
-        proxy,
-    );
     Ok(proxy)
 }
 
@@ -160,7 +188,7 @@ fn style_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     ) {
         return get_prop(vm, target_obj, &prop_str);
     }
-    let Some(handle) = read_handle_from_value(vm, target) else {
+    let Some(handle) = read_style_handle(vm, target) else {
         return Ok(js_undef());
     };
     if prop_str == "cssText" {
@@ -191,7 +219,7 @@ fn style_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
         vm.set_property(target, &sym_key, val)?;
         return Ok(js_bool(true));
     }
-    let Some(handle) = read_handle_from_value(vm, target) else {
+    let Some(handle) = read_style_handle(vm, target) else {
         return Ok(js_bool(false));
     };
     let prop_str = arg_str(vm, args, 1);
@@ -206,7 +234,7 @@ fn style_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn style_get_property_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(handle) = read_handle_from_value(vm, this) else {
+    let Some(handle) = read_style_handle(vm, this) else {
         return js_str(vm, "");
     };
     let name = arg_str(vm, args, 0);
@@ -215,7 +243,7 @@ fn style_get_property_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 }
 
 fn style_set_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(handle) = read_handle_from_value(vm, this) else {
+    let Some(handle) = read_style_handle(vm, this) else {
         return Ok(js_undef());
     };
     let name = arg_str(vm, args, 0);
@@ -225,7 +253,7 @@ fn style_set_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 }
 
 fn style_remove_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(handle) = read_handle_from_value(vm, this) else {
+    let Some(handle) = read_style_handle(vm, this) else {
         return js_str(vm, "");
     };
     let name = arg_str(vm, args, 0);
@@ -235,7 +263,7 @@ fn style_remove_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
 }
 
 fn style_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(handle) = read_handle_from_value(vm, this) else {
+    let Some(handle) = read_style_handle(vm, this) else {
         return js_str(vm, "");
     };
     let raw_idx = arg(args, 0);

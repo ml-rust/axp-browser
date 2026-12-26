@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 
-use ecmar::{EcmaResult, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::node_handle_to_js;
@@ -24,7 +24,9 @@ const MAX_SERIALIZE_NODES: usize = 16_384;
 
 struct NodeIteratorState {
     root: ElementHandle,
+    root_wrapper: Option<Handle>,
     reference: RefCell<ElementHandle>,
+    reference_wrapper: RefCell<Option<Handle>>,
     pointer_before: Cell<bool>,
     what_to_show: u32,
     filter: JsValue,
@@ -41,6 +43,12 @@ impl HostData for NodeIteratorState {
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         visitor(self.filter);
+        if let Some(h) = self.root_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
+        if let Some(h) = *self.reference_wrapper.borrow() {
+            visitor(JsValue::from_handle(h));
+        }
     }
 }
 
@@ -62,7 +70,10 @@ fn read_iter_meta(
 fn set_iter_pos(vm: &Vm, this: JsValue, node: ElementHandle, before: bool) -> EcmaResult<()> {
     let st = get_this_data::<NodeIteratorState>(vm, this)
         .ok_or_else(|| type_error("invalid NodeIterator handle"))?;
+    let wrapper =
+        crate::js::ecmar_rt::get_cached_wrapper(vm, (node.doc_id, node.slot, node.generation));
     *st.reference.borrow_mut() = node;
+    *st.reference_wrapper.borrow_mut() = wrapper;
     st.pointer_before.set(before);
     Ok(())
 }
@@ -234,12 +245,20 @@ pub(crate) fn document_create_node_iterator(
     } else {
         raw_filter
     };
+    let root_wrapper = root_val.as_handle().or_else(|| {
+        crate::js::ecmar_rt::get_cached_wrapper(
+            vm,
+            (root_handle.doc_id, root_handle.slot, root_handle.generation),
+        )
+    });
     let obj = install_host_data_object(
         vm,
         vm.object_proto(),
         NodeIteratorState {
             root: root_handle.clone(),
+            root_wrapper,
             reference: RefCell::new(root_handle),
+            reference_wrapper: RefCell::new(root_wrapper),
             pointer_before: Cell::new(true),
             what_to_show,
             filter,

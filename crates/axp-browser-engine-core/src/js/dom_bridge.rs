@@ -18,9 +18,10 @@ pub(crate) use crate::js::dom_bridge_install::{RootWindowRef, install_dom_global
 pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event_obj};
 use crate::js::dom_index::FxHashMap;
 use crate::js::ecmar_rt::{
-    arg_str, cache_weak_wrapper, cache_wrapper, evict_wrappers, get_cached_wrapper, get_vm_data,
-    has_cached_wrapper, range_error, should_trigger_detached_reclaim, sweep_dead_weak_wrappers,
-    update_detached_reclaim_threshold,
+    arg_str, cache_weak_wrapper, cache_wrapper, detached_reclaim_threshold, evict_wrappers,
+    get_cached_wrapper, get_vm_data, has_cached_wrapper, range_error,
+    should_trigger_detached_reclaim, sweep_dead_weak_wrappers, update_detached_reclaim_threshold,
+    weak_wrapper_count,
 };
 
 pub(super) const MAX_CONNECT_HOPS: usize = 65_536;
@@ -195,8 +196,9 @@ pub(crate) fn ensure_dom_node_budget(
     let (live, limit) = live_and_limit(vm, doc_id)?;
     if live.saturating_add(needed) <= limit {
         if should_trigger_detached_reclaim(vm) {
+            let threshold = detached_reclaim_threshold(vm);
             reclaim_dead_detached_dom_nodes(vm);
-            if should_trigger_detached_reclaim(vm) {
+            if weak_wrapper_count(vm) >= threshold / 2 {
                 let _ = vm.collect_garbage();
                 reclaim_dead_detached_dom_nodes(vm);
             }
@@ -222,8 +224,9 @@ pub(crate) fn remaining_dom_node_budget(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
     let (live, limit) = live_and_limit(vm, doc_id)?;
     if live < limit {
         if should_trigger_detached_reclaim(vm) {
+            let threshold = detached_reclaim_threshold(vm);
             reclaim_dead_detached_dom_nodes(vm);
-            if should_trigger_detached_reclaim(vm) {
+            if weak_wrapper_count(vm) >= threshold / 2 {
                 let _ = vm.collect_garbage();
                 reclaim_dead_detached_dom_nodes(vm);
             }
@@ -746,10 +749,12 @@ pub(crate) fn sync_inserted_wrapper_lifetimes(
     if parent_connected {
         if is_single_leaf && let Some(h) = moved.first() {
             let key = (h.doc_id, h.slot, h.generation);
-            if crate::js::ecmar_rt::is_strongly_cached(vm, key) {
-                return;
+            if !crate::js::ecmar_rt::is_strongly_cached(vm, key) {
+                crate::js::ecmar_rt::promote_cached_wrapper(vm, key);
             }
-            crate::js::ecmar_rt::promote_cached_wrapper(vm, key);
+            if let Some(wrapper) = get_cached_wrapper(vm, key) {
+                crate::js::ecmar_rt::detach_wrapper_from_tree_group(vm, wrapper);
+            }
             crate::js::ecmar_rt::remove_tree_group_entry(vm, h.doc_id, h.slot, h.generation);
             return;
         }
@@ -757,7 +762,13 @@ pub(crate) fn sync_inserted_wrapper_lifetimes(
         promote_subtree_wrappers(vm, parent.doc_id, &slots);
         return;
     }
-    crate::js::ecmar_rt::merge_detached_tree_groups(vm, parent.doc_id, parent.slot, moved);
+    crate::js::ecmar_rt::merge_detached_tree_groups(
+        vm,
+        parent.doc_id,
+        parent.slot,
+        moved,
+        is_single_leaf,
+    );
 }
 
 pub(super) use super::dom_bridge_query::{

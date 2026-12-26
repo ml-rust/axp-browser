@@ -29,15 +29,14 @@ use super::queries::{
 };
 
 /// Backing specification stored as [`HostData`] on a live collection proxy's target object.
-///
-/// Contains only plain Rust data (zero JS [`Handle`]s) so an ephemeron `WeakMap`
-/// keyed by the owner node's JS wrapper never creates a strong reference cycle.
 #[derive(Clone, Debug)]
 pub(crate) struct LiveCollectionSpec {
     pub(crate) doc_id: Option<u32>,
     pub(crate) slot: u32,
     pub(crate) generation: u32,
     pub(crate) kind: LiveCollectionKind,
+    /// Owner DOM node wrapper handle traced directly by GC.
+    pub(crate) owner_wrapper: Option<Handle>,
     /// Expando property keys explicitly written by JS onto this collection object.
     expandos: RefCell<Vec<String>>,
 }
@@ -54,6 +53,7 @@ impl LiveCollectionSpec {
             slot,
             generation,
             kind,
+            owner_wrapper: None,
             expandos: RefCell::new(Vec::new()),
         }
     }
@@ -87,6 +87,12 @@ impl HostData for LiveCollectionSpec {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(h) = self.owner_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
     }
 }
 
@@ -587,7 +593,7 @@ pub(super) fn make_node_list_host_collection(
 /// `NodeList.prototype` or `HTMLCollection.prototype`.
 pub(crate) fn make_live_collection_proxy(
     vm: &mut Vm,
-    spec: LiveCollectionSpec,
+    mut spec: LiveCollectionSpec,
 ) -> EcmaResult<Handle> {
     let proto = if matches!(spec.kind, LiveCollectionKind::FormNamedControls(_)) {
         collection_radio_node_list_proto(vm)
@@ -600,8 +606,10 @@ pub(crate) fn make_live_collection_proxy(
         spec.kind,
         LiveCollectionKind::DocCollection(_) | LiveCollectionKind::DocumentChildren
     );
-    let root_doc_id = spec.doc_id;
-    let root_slot = spec.slot;
+    if !is_doc_collection && spec.owner_wrapper.is_none() {
+        spec.owner_wrapper =
+            crate::js::ecmar_rt::get_cached_wrapper(vm, (spec.doc_id, spec.slot, spec.generation));
+    }
     let target = alloc_object_with_proto(vm, proto)?;
     vm.set_host_data(target, Box::new(spec))?;
     let handler = match collection_shared_handler(vm) {
@@ -615,14 +623,6 @@ pub(crate) fn make_live_collection_proxy(
         callable: false,
         private_bag: None,
     }))?;
-    if !is_doc_collection {
-        crate::js::ecmar_rt::register_detached_helper_if_detached(
-            vm,
-            root_doc_id,
-            root_slot,
-            proxy,
-        );
-    }
     Ok(proxy)
 }
 

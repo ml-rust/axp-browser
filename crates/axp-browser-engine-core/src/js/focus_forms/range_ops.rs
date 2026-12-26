@@ -225,7 +225,7 @@ fn clone_slot_subtree(dom: &mut SlabDom, slot: u32, depth: usize) -> Option<u32>
 fn range_extract_or_clone(vm: &mut Vm, this: JsValue, delete_source: bool) -> EcmaResult<JsValue> {
     let r = read_range(vm, this)?;
     let doc_id = r.doc_id;
-    let frag_handle =
+    let (frag_handle, extracted_children, start_parent_connected) =
         with_doc_dom(vm, doc_id, |state| {
             let frag = state.dom.alloc_slot(
                 NodeKind::Element {
@@ -233,9 +233,12 @@ fn range_extract_or_clone(vm: &mut Vm, this: JsValue, delete_source: bool) -> Ec
                 },
                 Vec::new(),
             );
+            let mut extracted = Vec::new();
+            let mut connected = false;
             if let (Some(start), Some(end)) = (&r.start_container, &r.end_container)
                 && start == end
             {
+                connected = crate::js::dom_bridge::is_node_connected(&state.dom, start.slot);
                 if state.dom.get(start.slot).is_some_and(|n| {
                     matches!(n.kind, NodeKind::Text(_) | NodeKind::CDataSection(_))
                 }) {
@@ -278,6 +281,7 @@ fn range_extract_or_clone(vm: &mut Vm, this: JsValue, delete_source: bool) -> Ec
                     for child in children {
                         if delete_source {
                             state.dom.append_child(frag, child);
+                            extracted.push(child);
                         } else if let Some(cloned) = clone_slot_subtree(&mut state.dom, child, 0) {
                             state.dom.append_child(frag, cloned);
                         }
@@ -286,13 +290,28 @@ fn range_extract_or_clone(vm: &mut Vm, this: JsValue, delete_source: bool) -> Ec
             }
             state.dom_mutated = true;
             let generation = state.dom.get(frag).map_or(0, |n| n.generation);
-            ElementHandle {
-                slot: frag,
-                generation,
-                doc_id,
-            }
+            (
+                ElementHandle {
+                    slot: frag,
+                    generation,
+                    doc_id,
+                },
+                extracted,
+                connected,
+            )
         })?;
     if delete_source {
+        if !extracted_children.is_empty()
+            && let Some(ref start) = r.start_container
+        {
+            crate::js::ecmar_rt::detach_subtrees_tree_group(
+                vm,
+                doc_id,
+                start.slot,
+                start_parent_connected,
+                &extracted_children,
+            );
+        }
         update_range(vm, this, |inner| {
             inner.end_container = inner.start_container.clone();
             inner.end_offset = inner.start_offset;
@@ -324,7 +343,9 @@ pub(crate) fn range_delete_contents(
 ) -> EcmaResult<JsValue> {
     let r = read_range(vm, this)?;
     if let (Some(start), Some(end)) = (&r.start_container, &r.end_container) {
-        with_doc_dom(vm, start.doc_id, |state| {
+        let (removed, parent_connected) = with_doc_dom(vm, start.doc_id, |state| {
+            let connected = crate::js::dom_bridge::is_node_connected(&state.dom, start.slot);
+            let mut removed = Vec::new();
             if start == end {
                 let is_text = state.dom.get(start.slot).is_some_and(|n| {
                     matches!(n.kind, NodeKind::Text(_) | NodeKind::CDataSection(_))
@@ -350,6 +371,7 @@ pub(crate) fn range_delete_contents(
                         .unwrap_or_default();
                     for child in to_remove {
                         state.dom.detach(child);
+                        removed.push(child);
                         state.dom_mutated = true;
                     }
                 }
@@ -362,7 +384,17 @@ pub(crate) fn range_delete_contents(
             ) {
                 state.dom_mutated = true;
             }
+            (removed, connected)
         })?;
+        if !removed.is_empty() {
+            crate::js::ecmar_rt::detach_subtrees_tree_group(
+                vm,
+                start.doc_id,
+                start.slot,
+                parent_connected,
+                &removed,
+            );
+        }
     }
     update_range(vm, this, |inner| {
         inner.end_container = inner.start_container.clone();

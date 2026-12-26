@@ -669,14 +669,22 @@ fn doc_replace_children(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
             return Err("Only one element and one doctype allowed on Document.");
         }
         let existing = state.dom.clear_children(doc_slot);
-        let _ = existing;
+        let kept_slots: Vec<u32> = new_handles.iter().map(|h| h.slot).collect();
+        let dropped: Vec<u32> = existing
+            .into_iter()
+            .filter(|s| !kept_slots.contains(s))
+            .collect();
         for child in new_handles {
             state.dom.append_child(doc_slot, child.slot);
         }
         state.dom_mutated = true;
-        Ok(())
+        Ok((doc_slot, dropped))
     })?;
-    outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?;
+    let (doc_slot, dropped) =
+        outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?;
+    if !dropped.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(vm, doc_id, doc_slot, true, &dropped);
+    }
     Ok(js_undef())
 }
 

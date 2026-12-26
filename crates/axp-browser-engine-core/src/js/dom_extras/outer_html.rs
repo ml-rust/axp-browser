@@ -86,14 +86,14 @@ pub(super) fn element_set_outer_html(
     let is_plain_text = !is_empty && !html.contains('<') && !html.contains('&');
     let outcome = with_doc_dom(vm, handle.doc_id, |state| {
         let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), NO_NODE, false));
         };
         let parent = node.parent;
         if parent == NO_NODE {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), NO_NODE, false));
         }
         let Some(parent_slot) = state.dom.get(parent) else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), NO_NODE, false));
         };
         if matches!(parent_slot.kind, NodeKind::Document) {
             return Err("This element has no parent node or its parent is a Document.");
@@ -125,6 +125,7 @@ pub(super) fn element_set_outer_html(
                 });
             }
         }
+        let parent_connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent);
         let iframes = if !state.child_frames.is_empty() {
             crate::js::iframe_globals::collect_removed_iframes(&state.dom, &[handle.slot])
         } else {
@@ -133,13 +134,22 @@ pub(super) fn element_set_outer_html(
         state.dom.detach(handle.slot);
         reclaim_unwrapped_subtrees(vm, &mut state.dom, handle.doc_id, &[handle.slot]);
         state.dom_mutated = true;
-        Ok((iframes, inserted_elements))
+        Ok((iframes, inserted_elements, parent, parent_connected))
     })?;
-    let (removed_iframes, inserted_elements) = match outcome {
-        Ok(pair) => pair,
+    let (removed_iframes, inserted_elements, parent_slot, parent_connected) = match outcome {
+        Ok(val) => val,
         Err(msg) => return Err(dom_exception("NoModificationAllowedError", msg)),
     };
     crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
+    if parent_slot != NO_NODE {
+        crate::js::ecmar_rt::detach_subtree_tree_group(
+            vm,
+            handle.doc_id,
+            parent_slot,
+            parent_connected,
+            handle.slot,
+        );
+    }
     for elem in inserted_elements {
         upgrade_custom_elements_in_subtree(vm, elem)?;
     }

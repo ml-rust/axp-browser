@@ -384,15 +384,21 @@ pub(crate) fn weak_wrapper_count(vm: &Vm) -> usize {
 /// Minimum weak detached wrapper count before triggering periodic reclamation.
 pub(crate) const DETACHED_RECLAIM_MIN_BATCH: usize = 16_384;
 
+/// Return the current adaptive weak-wrapper reclamation threshold.
+#[must_use]
+pub(crate) fn detached_reclaim_threshold(vm: &Vm) -> usize {
+    let Some(root) = vm.host_state::<WrapperCacheRoot>() else {
+        return DETACHED_RECLAIM_MIN_BATCH;
+    };
+    vm.host_data::<EcmarWrapperCache>(root.0)
+        .map_or(DETACHED_RECLAIM_MIN_BATCH, |c| {
+            c.weak_reclaim_threshold.max(DETACHED_RECLAIM_MIN_BATCH)
+        })
+}
+
 /// Return whether weak detached wrappers reached the current adaptive reclamation threshold.
 pub(crate) fn should_trigger_detached_reclaim(vm: &Vm) -> bool {
-    let Some(root) = vm.host_state::<WrapperCacheRoot>() else {
-        return false;
-    };
-    vm.host_data::<EcmarWrapperCache>(root.0).is_some_and(|c| {
-        let threshold = c.weak_reclaim_threshold.max(DETACHED_RECLAIM_MIN_BATCH);
-        c.weak_len >= threshold
-    })
+    weak_wrapper_count(vm) >= detached_reclaim_threshold(vm)
 }
 
 /// Update the adaptive reclamation threshold to `max(weak_len * 2, DETACHED_RECLAIM_MIN_BATCH)`.
@@ -460,6 +466,56 @@ pub(crate) fn promote_cached_wrapper(vm: &mut Vm, key: WrapperCacheKey) {
     {
         cache.insert(key, handle);
     }
+}
+
+/// Batch-promote cached wrappers for `(slot, generation)` pairs in `doc_id` from the weak table
+/// into the strongly-rooted table. Returns all live cached handles for `keys`.
+pub(crate) fn promote_cached_wrappers(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+    keys: &[(u32, u32)],
+) -> Vec<Handle> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let Some(root) = vm.host_state::<WrapperCacheRoot>().copied() else {
+        return Vec::new();
+    };
+    let (to_promote, handles) = {
+        let Some(cache) = vm.host_data::<EcmarWrapperCache>(root.0) else {
+            return Vec::new();
+        };
+        let mut to_promote = Vec::new();
+        let mut handles = Vec::new();
+        let mut strong_len = cache.len();
+        for &(slot, generation) in keys {
+            let key = (doc_id, slot, generation);
+            if let Some(h) = cache.get(&key) {
+                handles.push(h);
+                continue;
+            }
+            if strong_len >= MAX_ELEMENT_WRAPPERS {
+                continue;
+            }
+            if let Some(h) = cache
+                .get_weak(&key)
+                .filter(|&h| is_weak_wrapper_live(vm, key, h))
+            {
+                to_promote.push((key, h));
+                handles.push(h);
+                strong_len += 1;
+            }
+        }
+        (to_promote, handles)
+    };
+    if !to_promote.is_empty()
+        && let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0)
+    {
+        for (key, handle) in to_promote {
+            cache.insert(key, handle);
+        }
+    }
+    handles
 }
 
 /// Move a cached wrapper for `key` from the strongly-rooted table into the weak table.

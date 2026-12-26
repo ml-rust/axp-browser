@@ -20,6 +20,33 @@ struct DatasetSharedRoot(Handle);
 #[derive(Clone, Copy)]
 struct DatasetProxyCacheRoot(Handle);
 
+struct DatasetProxyData {
+    element: crate::js::element::ElementHandle,
+    owner_wrapper: Option<Handle>,
+}
+
+impl HostData for DatasetProxyData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(h) = self.owner_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
+    }
+}
+
+fn read_dataset_handle(vm: &Vm, val: JsValue) -> Option<crate::js::element::ElementHandle> {
+    let h = val.as_handle()?;
+    let target = crate::js::element::unwrap_proxy_target(vm, h);
+    vm.host_data::<DatasetProxyData>(target)
+        .map(|d| d.element.clone())
+        .or_else(|| read_handle_from_value(vm, val))
+}
+
 #[derive(Default)]
 struct DatasetProxyCache {
     entries: HashMap<WrapperCacheKey, Handle>,
@@ -89,7 +116,7 @@ fn dataset_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         let receiver = args.get(2).copied().unwrap_or(target);
         return crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &sym_key, receiver);
     }
-    let Some(h) = read_handle_from_value(vm, target) else {
+    let Some(h) = read_dataset_handle(vm, target) else {
         return Ok(js_undef());
     };
     let prop = arg_str(vm, args, 1);
@@ -117,7 +144,7 @@ fn dataset_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         vm.set_property(target, &sym_key, val)?;
         return Ok(js_bool(true));
     }
-    let Some(h) = read_handle_from_value(vm, target) else {
+    let Some(h) = read_dataset_handle(vm, target) else {
         return Ok(js_bool(false));
     };
     let prop = arg_str(vm, args, 1);
@@ -174,7 +201,7 @@ fn dataset_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     {
         return Ok(js_bool(false));
     }
-    let Some(h) = read_handle_from_value(vm, target) else {
+    let Some(h) = read_dataset_handle(vm, target) else {
         return Ok(js_bool(false));
     };
     let prop = arg_str(vm, args, 1);
@@ -199,7 +226,7 @@ fn dataset_delete(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     {
         return Ok(js_bool(true));
     }
-    let Some(h) = read_handle_from_value(vm, target) else {
+    let Some(h) = read_dataset_handle(vm, target) else {
         return Ok(js_bool(false));
     };
     let prop = arg_str(vm, args, 1);
@@ -221,7 +248,7 @@ fn dataset_delete(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn dataset_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+    let Some(h) = read_dataset_handle(vm, arg(args, 0)) else {
         return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     };
     let names = with_doc_dom(vm, h.doc_id, |st| {
@@ -251,7 +278,7 @@ fn dataset_get_own_prop_desc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> E
     {
         return Ok(js_undef());
     }
-    let Some(h) = read_handle_from_value(vm, target) else {
+    let Some(h) = read_dataset_handle(vm, target) else {
         return Ok(js_undef());
     };
     let prop = arg_str(vm, args, 1);
@@ -330,7 +357,14 @@ pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     let proto = crate::js::dom_constructors::dom_interface_protos(vm)
         .and_then(|p| p.dom_string_map_proto)
         .or_else(|| vm.object_proto());
-    let target = install_host_data_object(vm, proto, handle.clone())?;
+    let target = install_host_data_object(
+        vm,
+        proto,
+        DatasetProxyData {
+            element: handle.clone(),
+            owner_wrapper: this.as_handle(),
+        },
+    )?;
     let handler = ensure_dataset_handler(vm)?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
@@ -345,12 +379,6 @@ pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     {
         cache.entries.insert(key, proxy);
     }
-    crate::js::ecmar_rt::register_detached_helper_if_detached(
-        vm,
-        handle.doc_id,
-        handle.slot,
-        proxy,
-    );
     Ok(JsValue::from_handle(proxy))
 }
 

@@ -286,8 +286,6 @@ pub(crate) fn range_set_start_spec(
             Some(-1 | 0)
         ),
     };
-    let reg_doc = node.doc_id;
-    let reg_slot = node.slot;
     update_range(vm, this, |r| {
         r.doc_id = node.doc_id;
         r.start_container = Some(node.clone());
@@ -297,9 +295,6 @@ pub(crate) fn range_set_start_spec(
             r.end_offset = offset;
         }
     })?;
-    if let Some(range_h) = this.as_handle() {
-        crate::js::ecmar_rt::register_detached_helper_if_detached(vm, reg_doc, reg_slot, range_h);
-    }
     Ok(js_undef())
 }
 
@@ -320,8 +315,6 @@ pub(crate) fn range_set_end_spec(
             Some(-1 | 0)
         ),
     };
-    let reg_doc = node.doc_id;
-    let reg_slot = node.slot;
     update_range(vm, this, |r| {
         r.doc_id = node.doc_id;
         r.end_container = Some(node.clone());
@@ -331,9 +324,6 @@ pub(crate) fn range_set_end_spec(
             r.start_offset = offset;
         }
     })?;
-    if let Some(range_h) = this.as_handle() {
-        crate::js::ecmar_rt::register_detached_helper_if_detached(vm, reg_doc, reg_slot, range_h);
-    }
     Ok(js_undef())
 }
 
@@ -379,8 +369,6 @@ fn set_boundary_relative(
     let (parent, idx) = parent_and_index(vm, &node, api)?;
     let offset = if after { idx.saturating_add(1) } else { idx };
     let cur = read_range(vm, this)?;
-    let reg_doc = parent.doc_id;
-    let reg_slot = parent.slot;
     if is_start {
         let collapse_end = match &cur.end_container {
             None => true,
@@ -415,9 +403,6 @@ fn set_boundary_relative(
                 r.start_offset = offset;
             }
         })?;
-    }
-    if let Some(range_h) = this.as_handle() {
-        crate::js::ecmar_rt::register_detached_helper_if_detached(vm, reg_doc, reg_slot, range_h);
     }
     Ok(js_undef())
 }
@@ -459,8 +444,6 @@ pub(crate) fn range_select_node_spec(
 ) -> EcmaResult<JsValue> {
     let node = require_node_handle(vm, arg(args, 0), "Range.selectNode")?;
     let (parent, idx) = parent_and_index(vm, &node, "Range.selectNode")?;
-    let reg_doc = parent.doc_id;
-    let reg_slot = parent.slot;
     update_range(vm, this, |r| {
         r.doc_id = parent.doc_id;
         r.start_container = Some(parent.clone());
@@ -468,9 +451,6 @@ pub(crate) fn range_select_node_spec(
         r.end_container = Some(parent);
         r.end_offset = idx.saturating_add(1);
     })?;
-    if let Some(range_h) = this.as_handle() {
-        crate::js::ecmar_rt::register_detached_helper_if_detached(vm, reg_doc, reg_slot, range_h);
-    }
     Ok(js_undef())
 }
 
@@ -494,8 +474,6 @@ pub(crate) fn range_select_node_contents_spec(
             "Range.selectNodeContents: DocumentType node is not allowed",
         )
     })?;
-    let reg_doc = node.doc_id;
-    let reg_slot = node.slot;
     update_range(vm, this, |r| {
         r.doc_id = node.doc_id;
         r.start_container = Some(node.clone());
@@ -503,9 +481,6 @@ pub(crate) fn range_select_node_contents_spec(
         r.end_container = Some(node);
         r.end_offset = len;
     })?;
-    if let Some(range_h) = this.as_handle() {
-        crate::js::ecmar_rt::register_detached_helper_if_detached(vm, reg_doc, reg_slot, range_h);
-    }
     Ok(js_undef())
 }
 

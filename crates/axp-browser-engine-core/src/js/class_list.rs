@@ -22,6 +22,7 @@ use crate::js::observer::record_attribute_mutation;
 pub(super) struct TokenListHandle {
     pub(super) element: ElementHandle,
     pub(super) attr: &'static str,
+    pub(super) owner_wrapper: Option<Handle>,
 }
 
 impl HostData for TokenListHandle {
@@ -31,6 +32,12 @@ impl HostData for TokenListHandle {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(h) = self.owner_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
     }
 }
 
@@ -221,6 +228,7 @@ fn require_token_list_handle(vm: &Vm, this: JsValue) -> EcmaResult<TokenListHand
     Ok(TokenListHandle {
         element: handle,
         attr: "class",
+        owner_wrapper: this.as_handle(),
     })
 }
 
@@ -242,7 +250,7 @@ pub(crate) fn element_get_token_list(
         return Ok(JsValue::from_handle(cached));
     }
     let proto = ensure_dom_token_list_proto(vm)?;
-    let obj = alloc_dom_token_list_proxy(vm, proto, handle, attr)?;
+    let obj = alloc_dom_token_list_proxy(vm, proto, handle, attr, this.as_handle())?;
     let root = ensure_token_list_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<TokenListCache>(root)
         && (cache.entries.len() < MAX_ELEMENT_WRAPPERS || cache.entries.contains_key(&key))
@@ -267,7 +275,7 @@ pub(crate) fn element_get_class_list(
         return Ok(JsValue::from_handle(cached));
     }
     let proto = ensure_dom_token_list_proto(vm)?;
-    let obj = alloc_dom_token_list_proxy(vm, proto, handle, "class")?;
+    let obj = alloc_dom_token_list_proxy(vm, proto, handle, "class", this.as_handle())?;
     let root = ensure_class_list_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root)
         && (cache.len() < MAX_ELEMENT_WRAPPERS || cache.get(&key).is_some())

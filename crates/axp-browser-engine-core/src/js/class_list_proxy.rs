@@ -465,13 +465,15 @@ pub(super) fn alloc_dom_token_list_proxy(
     proto: Handle,
     element: ElementHandle,
     attr: &'static str,
+    owner_wrapper: Option<Handle>,
 ) -> EcmaResult<Handle> {
     let target = install_host_data_object(
         vm,
         Some(proto),
         TokenListHandle {
-            element: element.clone(),
+            element,
             attr,
+            owner_wrapper,
         },
     )?;
     let handler = ensure_dom_token_list_handler(vm)?;
@@ -484,11 +486,5 @@ pub(super) fn alloc_dom_token_list_proxy(
             callable: false,
             private_bag: None,
         }))?;
-    crate::js::ecmar_rt::register_detached_helper_if_detached(
-        vm,
-        element.doc_id,
-        element.slot,
-        proxy,
-    );
     Ok(proxy)
 }

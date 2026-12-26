@@ -170,13 +170,7 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
     } else {
         cache_detached_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
-        crate::js::ecmar_rt::register_detached_tree_member(
-            vm,
-            cache_key.0,
-            cache_key.1,
-            wrapped,
-            true,
-        );
+        crate::js::ecmar_rt::register_detached_tree_member(vm, cache_key.0, cache_key.1, wrapped);
     }
     Ok(wrapped)
 }
@@ -480,10 +474,14 @@ pub(super) fn element_set_inner_text(
         crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
     }
     let doc_id = handle.doc_id;
+    let mut detached_for_gc: Vec<u32> = Vec::new();
+    let mut parent_connected = false;
     with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        parent_connected = crate::js::dom_bridge::is_node_connected(dom, handle.slot);
         if text.contains('\n') || text.contains('\r') {
             let detached = dom.clear_children(handle.slot);
             reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            detached_for_gc = detached;
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             let mut parts = normalized.split('\n').peekable();
             while let Some(part) = parts.next() {
@@ -502,11 +500,21 @@ pub(super) fn element_set_inner_text(
                 }
             }
             *mutated = true;
-        } else if let Some((detached, _)) = set_text_content_detached(dom, handle, text) {
+        } else if let Some((detached, _)) = set_text_content_detached(dom, handle.clone(), text) {
             reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            detached_for_gc = detached;
             *mutated = true;
         }
     })?;
+    if !detached_for_gc.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(
+            vm,
+            doc_id,
+            handle.slot,
+            parent_connected,
+            &detached_for_gc,
+        );
+    }
     Ok(JsValue::undefined())
 }
 
@@ -526,14 +534,27 @@ pub(super) fn element_set_text(
         crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
     }
     let doc_id = handle.doc_id;
+    let mut detached_for_gc: Vec<u32> = Vec::new();
+    let mut parent_connected = false;
     let char_data_old_len = with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        parent_connected = crate::js::dom_bridge::is_node_connected(dom, handle.slot);
         if let Some((detached, old_len)) = set_text_content_detached(dom, handle.clone(), text) {
             reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            detached_for_gc = detached;
             *mutated = true;
             return old_len;
         }
         None
     })?;
+    if !detached_for_gc.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(
+            vm,
+            doc_id,
+            handle.slot,
+            parent_connected,
+            &detached_for_gc,
+        );
+    }
     if let Some(old_len) = char_data_old_len {
         crate::js::focus_forms::notify_ranges_replace_data(
             vm,
@@ -686,13 +707,16 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
                 generation: p.generation,
                 doc_id: handle.doc_id,
             });
+        let parent_connected = parent_handle
+            .as_ref()
+            .is_some_and(|p| crate::js::dom_bridge::is_node_connected(dom, p.slot));
         if parent_handle.is_some() {
             dom.detach(handle.slot);
             *mutated = true;
         }
-        Ok((handle, parent_handle, has_frames))
+        Ok((handle, parent_handle, parent_connected, has_frames))
     })?;
-    let (handle, parent_handle, has_child_frames) =
+    let (handle, parent_handle, parent_connected, has_child_frames) =
         outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?;
     if let Some(parent) = parent_handle {
         if has_child_frames {
@@ -702,6 +726,13 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
                 &[handle.slot],
             );
         }
+        crate::js::ecmar_rt::detach_subtree_tree_group(
+            vm,
+            handle.doc_id,
+            parent.slot,
+            parent_connected,
+            handle.slot,
+        );
         if has_active_child_list_observer(vm) {
             record_child_list_mutation(vm, parent, Vec::new(), vec![handle]);
         }

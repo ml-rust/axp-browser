@@ -55,29 +55,40 @@ pub(crate) fn el_replace_child(
     let old_val = arg(args, 1);
     let old_c = read_handle_from_value(vm, old_val)
         .ok_or_else(|| type_error("replaceChild requires oldChild node"))?;
-    let (parent_doc_id, removed_iframes) = with_live_handle_mut(vm, this, |st, parent| {
-        if st
-            .dom
-            .get_checked(old_c.slot, old_c.generation)
-            .is_none_or(|n| n.parent != parent.slot)
-        {
-            return (parent.doc_id, None);
-        }
-        let iframes = if !st.child_frames.is_empty() && new_c.slot != old_c.slot {
-            collect_removed_iframes(&st.dom, &[old_c.slot])
-        } else {
-            Vec::new()
-        };
-        st.dom.insert_before(parent.slot, new_c.slot, old_c.slot);
-        st.dom.detach(old_c.slot);
-        st.dom_mutated = true;
-        (parent.doc_id, Some(iframes))
-    })?;
+    let (parent_doc_id, parent_slot, parent_connected, removed_iframes) =
+        with_live_handle_mut(vm, this, |st, parent| {
+            if st
+                .dom
+                .get_checked(old_c.slot, old_c.generation)
+                .is_none_or(|n| n.parent != parent.slot)
+            {
+                return (parent.doc_id, parent.slot, false, None);
+            }
+            let parent_connected = crate::js::dom_bridge::is_node_connected(&st.dom, parent.slot);
+            let iframes = if !st.child_frames.is_empty() && new_c.slot != old_c.slot {
+                collect_removed_iframes(&st.dom, &[old_c.slot])
+            } else {
+                Vec::new()
+            };
+            st.dom.insert_before(parent.slot, new_c.slot, old_c.slot);
+            st.dom.detach(old_c.slot);
+            st.dom_mutated = true;
+            (parent.doc_id, parent.slot, parent_connected, Some(iframes))
+        })?;
     let Some(removed_iframes) = removed_iframes else {
         return Err(dom_exception("NotFoundError", "oldChild not found"));
     };
     if !removed_iframes.is_empty() {
         cleanup_removed_iframes(vm, parent_doc_id, &removed_iframes);
+    }
+    if new_c.slot != old_c.slot {
+        crate::js::ecmar_rt::detach_subtree_tree_group(
+            vm,
+            parent_doc_id,
+            parent_slot,
+            parent_connected,
+            old_c.slot,
+        );
     }
     Ok(old_val)
 }
@@ -492,16 +503,17 @@ pub(crate) fn el_replace_children(
             .get_checked(parent.slot, parent.generation)
             .map(|n| n.children.clone())
             .unwrap_or_default();
+        let parent_connected = crate::js::dom_bridge::is_node_connected(&st.dom, parent.slot);
+        let kept_slots: Vec<u32> = new_items
+            .iter()
+            .filter_map(|(h, _)| h.as_ref().map(|el| el.slot))
+            .collect();
+        let dropped: Vec<u32> = existing
+            .iter()
+            .copied()
+            .filter(|s| !kept_slots.contains(s))
+            .collect();
         let iframes = if !st.child_frames.is_empty() {
-            let kept_slots: Vec<u32> = new_items
-                .iter()
-                .filter_map(|(h, _)| h.as_ref().map(|el| el.slot))
-                .collect();
-            let dropped: Vec<u32> = existing
-                .iter()
-                .copied()
-                .filter(|s| !kept_slots.contains(s))
-                .collect();
             collect_removed_iframes(&st.dom, &dropped)
         } else {
             Vec::new()
@@ -518,9 +530,9 @@ pub(crate) fn el_replace_children(
             }
         }
         st.dom_mutated = true;
-        (parent.doc_id, Some(iframes))
+        (parent.doc_id, Some((parent_connected, dropped, iframes)))
     })?;
-    let Some(removed_iframes) = removed_iframes else {
+    let Some((parent_connected, dropped, removed_iframes)) = removed_iframes else {
         return Err(dom_exception(
             "HierarchyRequestError",
             "invalid child node in replaceChildren",
@@ -528,6 +540,15 @@ pub(crate) fn el_replace_children(
     };
     if !removed_iframes.is_empty() {
         cleanup_removed_iframes(vm, parent_doc_id, &removed_iframes);
+    }
+    if !dropped.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(
+            vm,
+            parent_doc_id,
+            parent_handle.slot,
+            parent_connected,
+            &dropped,
+        );
     }
     Ok(js_undef())
 }

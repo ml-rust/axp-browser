@@ -407,7 +407,11 @@ pub(crate) struct RangeInner {
     pub(crate) doc_id: Option<u32>,
 }
 
-struct RangeState(Rc<RefCell<RangeInner>>);
+struct RangeState {
+    inner: Rc<RefCell<RangeInner>>,
+    start_wrapper: RefCell<Option<Handle>>,
+    end_wrapper: RefCell<Option<Handle>>,
+}
 
 impl HostData for RangeState {
     fn as_any(&self) -> &dyn Any {
@@ -417,6 +421,24 @@ impl HostData for RangeState {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(h) = self.start_wrapper.try_borrow()
+            && let Some(handle) = *h
+        {
+            visitor(JsValue::from_handle(handle));
+        }
+        if let Ok(h) = self.end_wrapper.try_borrow()
+            && let Some(handle) = *h
+        {
+            visitor(JsValue::from_handle(handle));
+        }
+    }
+}
+
+fn cached_wrapper_for_opt(vm: &Vm, opt: &Option<ElementHandle>) -> Option<Handle> {
+    let h = opt.as_ref()?;
+    crate::js::ecmar_rt::get_cached_wrapper(vm, (h.doc_id, h.slot, h.generation))
 }
 
 fn node_max_offset(dom: &SlabDom, slot: u32) -> usize {
@@ -561,15 +583,25 @@ fn ensure_range_proto(vm: &mut Vm) -> EcmaResult<Handle> {
 /// Allocate a JS `Range` object backed by `inner`.
 pub(crate) fn make_range_object(vm: &mut Vm, inner: RangeInner) -> EcmaResult<Handle> {
     let proto = ensure_range_proto(vm)?;
+    let start_wrapper = cached_wrapper_for_opt(vm, &inner.start_container);
+    let end_wrapper = cached_wrapper_for_opt(vm, &inner.end_container);
     let rc = Rc::new(RefCell::new(inner));
     register_live_range(vm, &rc);
-    install_host_data_object(vm, Some(proto), RangeState(rc))
+    install_host_data_object(
+        vm,
+        Some(proto),
+        RangeState {
+            inner: rc,
+            start_wrapper: RefCell::new(start_wrapper),
+            end_wrapper: RefCell::new(end_wrapper),
+        },
+    )
 }
 
 pub(crate) fn read_range(vm: &Vm, this: JsValue) -> EcmaResult<RangeInner> {
     let state =
         get_this_data::<RangeState>(vm, this).ok_or_else(|| type_error("invalid Range handle"))?;
-    Ok(state.0.borrow().clone())
+    Ok(state.inner.borrow().clone())
 }
 
 pub(crate) fn update_range(
@@ -579,7 +611,15 @@ pub(crate) fn update_range(
 ) -> EcmaResult<()> {
     let state =
         get_this_data::<RangeState>(vm, this).ok_or_else(|| type_error("invalid Range handle"))?;
-    f(&mut state.0.borrow_mut());
+    let (start_opt, end_opt) = {
+        let mut inner = state.inner.borrow_mut();
+        f(&mut inner);
+        (inner.start_container.clone(), inner.end_container.clone())
+    };
+    let start_wrapper = cached_wrapper_for_opt(vm, &start_opt);
+    let end_wrapper = cached_wrapper_for_opt(vm, &end_opt);
+    *state.start_wrapper.borrow_mut() = start_wrapper;
+    *state.end_wrapper.borrow_mut() = end_wrapper;
     Ok(())
 }
 

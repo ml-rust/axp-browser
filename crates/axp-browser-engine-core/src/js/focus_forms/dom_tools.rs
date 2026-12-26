@@ -45,7 +45,9 @@ const FILTER_SKIP: u8 = 3;
 
 struct TreeWalkerState {
     root: Option<ElementHandle>,
+    root_wrapper: Option<Handle>,
     current: RefCell<Option<ElementHandle>>,
+    current_wrapper: RefCell<Option<Handle>>,
     what_to_show: u32,
     filter: JsValue,
 }
@@ -61,6 +63,12 @@ impl HostData for TreeWalkerState {
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         visitor(self.filter);
+        if let Some(h) = self.root_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
+        if let Some(h) = *self.current_wrapper.borrow() {
+            visitor(JsValue::from_handle(h));
+        }
     }
 }
 
@@ -142,7 +150,10 @@ fn read_walker_meta(
 fn set_walker_current(vm: &Vm, this: JsValue, next: ElementHandle) -> EcmaResult<()> {
     let st = get_this_data::<TreeWalkerState>(vm, this)
         .ok_or_else(|| type_error("invalid TreeWalker handle"))?;
+    let wrapper =
+        crate::js::ecmar_rt::get_cached_wrapper(vm, (next.doc_id, next.slot, next.generation));
     *st.current.borrow_mut() = Some(next);
+    *st.current_wrapper.borrow_mut() = wrapper;
     Ok(())
 }
 
@@ -499,20 +510,23 @@ pub(crate) fn document_create_tree_walker(
     let proto = get_vm_data::<TreeWalkerProto>(vm)
         .map(|p| p.0)
         .or_else(|| vm.object_proto());
-    let walker_root_target = root_handle.clone();
+    let root_wrapper = root_val.as_handle().or_else(|| {
+        root_handle.as_ref().and_then(|h| {
+            crate::js::ecmar_rt::get_cached_wrapper(vm, (h.doc_id, h.slot, h.generation))
+        })
+    });
     let obj = install_host_data_object(
         vm,
         proto,
         TreeWalkerState {
             root: root_handle.clone(),
+            root_wrapper,
             current: RefCell::new(root_handle),
+            current_wrapper: RefCell::new(root_wrapper),
             what_to_show,
             filter,
         },
     )?;
-    if let Some(h) = walker_root_target {
-        crate::js::ecmar_rt::register_detached_helper_if_detached(vm, h.doc_id, h.slot, obj);
-    }
     define_readonly_prop(vm, obj, "root", root_val)?;
     define_readonly_prop(vm, obj, "whatToShow", js_num(f64::from(what_to_show)))?;
     define_readonly_prop(vm, obj, "filter", filter)?;

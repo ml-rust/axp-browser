@@ -543,49 +543,61 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         handle.generation,
     )
     .unwrap_or((handle.slot, handle.generation));
-    let removed_iframes = with_doc_dom(vm, handle.doc_id, |state| {
-        if state.dom.get_checked(target_slot, target_gen).is_none() {
-            return Vec::new();
-        }
-        let existing_children = state.dom.clear_children(target_slot);
-        let iframes = if !state.child_frames.is_empty() && !existing_children.is_empty() {
-            crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children)
-        } else {
-            Vec::new()
-        };
-        if !existing_children.is_empty() {
-            reclaim_unwrapped_subtrees(vm, &mut state.dom, handle.doc_id, &existing_children);
-        }
-        if is_plain_text {
-            let txt_slot = state
-                .dom
-                .alloc_slot(NodeKind::Text(html.into_owned()), Vec::new());
-            state.dom.append_child(target_slot, txt_slot);
-        } else if !is_empty {
-            let mut tag_buf = [0u8; 32];
-            let mut tag_owned = String::new();
-            let context_tag = {
-                let raw = state
-                    .dom
-                    .get(handle.slot)
-                    .and_then(NodeSlot::tag)
-                    .unwrap_or("div");
-                if let Some(dst) = tag_buf.get_mut(..raw.len()) {
-                    dst.copy_from_slice(raw.as_bytes());
-                    std::str::from_utf8(dst).unwrap_or("div")
-                } else {
-                    tag_owned.push_str(raw);
-                    tag_owned.as_str()
-                }
+    let (removed_iframes, parent_connected, existing_children) =
+        with_doc_dom(vm, handle.doc_id, |state| {
+            if state.dom.get_checked(target_slot, target_gen).is_none() {
+                return (Vec::new(), false, Vec::new());
+            }
+            let parent_connected =
+                crate::js::dom_bridge::is_node_connected(&state.dom, target_slot);
+            let existing_children = state.dom.clear_children(target_slot);
+            let iframes = if !state.child_frames.is_empty() && !existing_children.is_empty() {
+                crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children)
+            } else {
+                Vec::new()
             };
-            state
-                .dom
-                .parse_html_fragment_into(target_slot, context_tag, html.as_ref());
-        }
-        state.dom_mutated = true;
-        iframes
-    })?;
+            if !existing_children.is_empty() {
+                reclaim_unwrapped_subtrees(vm, &mut state.dom, handle.doc_id, &existing_children);
+            }
+            if is_plain_text {
+                let txt_slot = state
+                    .dom
+                    .alloc_slot(NodeKind::Text(html.into_owned()), Vec::new());
+                state.dom.append_child(target_slot, txt_slot);
+            } else if !is_empty {
+                let mut tag_buf = [0u8; 32];
+                let mut tag_owned = String::new();
+                let context_tag = {
+                    let raw = state
+                        .dom
+                        .get(handle.slot)
+                        .and_then(NodeSlot::tag)
+                        .unwrap_or("div");
+                    if let Some(dst) = tag_buf.get_mut(..raw.len()) {
+                        dst.copy_from_slice(raw.as_bytes());
+                        std::str::from_utf8(dst).unwrap_or("div")
+                    } else {
+                        tag_owned.push_str(raw);
+                        tag_owned.as_str()
+                    }
+                };
+                state
+                    .dom
+                    .parse_html_fragment_into(target_slot, context_tag, html.as_ref());
+            }
+            state.dom_mutated = true;
+            (iframes, parent_connected, existing_children)
+        })?;
     crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
+    if !existing_children.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(
+            vm,
+            handle.doc_id,
+            target_slot,
+            parent_connected,
+            &existing_children,
+        );
+    }
     if !is_empty && !is_plain_text {
         upgrade_custom_elements_in_subtree(
             vm,

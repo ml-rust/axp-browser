@@ -97,6 +97,7 @@ pub(crate) mod replay_env;
 mod runtime;
 mod select_proxy;
 mod shadow;
+mod shadow_serialize;
 mod stop_timer;
 mod streams;
 #[cfg(test)]

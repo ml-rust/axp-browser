@@ -639,7 +639,8 @@ fn insert_relative_to(
         return Ok(js_undef());
     };
     let nodes = collect_arg_nodes(vm, handle.doc_id, args)?;
-    with_doc_dom(vm, handle.doc_id, |state| {
+    let parent_connected = with_doc_dom(vm, handle.doc_id, |state| {
+        let connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent);
         let mut insert_at = if after { pos + 1 } else { pos };
         for child_slot in nodes {
             if child_slot == handle.slot {
@@ -668,7 +669,17 @@ fn insert_relative_to(
             state.dom.detach(handle.slot);
         }
         state.dom_mutated = true;
+        connected
     })?;
+    if remove_self {
+        crate::js::ecmar_rt::detach_subtree_tree_group(
+            vm,
+            handle.doc_id,
+            parent,
+            parent_connected,
+            handle.slot,
+        );
+    }
     Ok(js_undef())
 }
 
@@ -731,16 +742,28 @@ pub(crate) fn node_prepend(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
 
 fn char_data_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if state
+    let detached = with_doc_dom(vm, handle.doc_id, |state| {
+        let parent = state
             .dom
             .get_checked(handle.slot, handle.generation)
-            .is_some_and(|n| n.parent != NO_NODE)
-        {
-            state.dom.detach(handle.slot);
-            state.dom_mutated = true;
+            .map_or(NO_NODE, |n| n.parent);
+        if parent == NO_NODE {
+            return None;
         }
+        let parent_connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent);
+        state.dom.detach(handle.slot);
+        state.dom_mutated = true;
+        Some((parent, parent_connected))
     })?;
+    if let Some((parent, parent_connected)) = detached {
+        crate::js::ecmar_rt::detach_subtree_tree_group(
+            vm,
+            handle.doc_id,
+            parent,
+            parent_connected,
+            handle.slot,
+        );
+    }
     Ok(js_undef())
 }
 

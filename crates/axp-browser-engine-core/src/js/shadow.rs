@@ -137,7 +137,7 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
             cache_key.2,
             obj,
         )?;
-        crate::js::ecmar_rt::register_detached_tree_member(vm, cache_key.0, cache_key.1, obj, true);
+        crate::js::ecmar_rt::register_detached_tree_member(vm, cache_key.0, cache_key.1, obj);
     }
     Ok(obj)
 }
@@ -393,16 +393,35 @@ fn shadow_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let text = arg_str(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&text, max_bytes, "textContent")?;
-    let removed_iframes = with_doc_dom(vm, handle.doc_id, |state| {
-        let iframes = clear_children(&mut state.dom, handle.slot);
-        let text_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
-        state.dom.append_child(handle.slot, text_slot);
-        state.dom_mutated = true;
-        iframes
-    })?;
+    let (removed_iframes, parent_connected, existing_children) =
+        with_doc_dom(vm, handle.doc_id, |state| {
+            let parent_connected =
+                crate::js::dom_bridge::is_node_connected(&state.dom, handle.slot);
+            let existing = state
+                .dom
+                .get(handle.slot)
+                .map(|n| n.children.clone())
+                .unwrap_or_default();
+            let iframes = clear_children(&mut state.dom, handle.slot);
+            let text_slot = state.dom.alloc_slot(NodeKind::Text(text), Vec::new());
+            state.dom.append_child(handle.slot, text_slot);
+            state.dom_mutated = true;
+            (iframes, parent_connected, existing)
+        })?;
     crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
+    if !existing_children.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(
+            vm,
+            handle.doc_id,
+            handle.slot,
+            parent_connected,
+            &existing_children,
+        );
+    }
     Ok(js_undef())
 }
+
+use super::shadow_serialize::serialize_children_html;
 
 fn shadow_get_inner_html(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_shadow_handle(vm, this)?;
@@ -432,6 +451,12 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         if total_nodes > remaining {
             return Err(());
         }
+        let parent_connected = crate::js::dom_bridge::is_node_connected(&state.dom, handle.slot);
+        let existing = state
+            .dom
+            .get(handle.slot)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
         let iframes = clear_children(&mut state.dom, handle.slot);
         let mut budget = remaining;
         for src_child in body_children {
@@ -448,14 +473,23 @@ fn shadow_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
             }
         }
         state.dom_mutated = true;
-        Ok(iframes)
+        Ok((iframes, parent_connected, existing))
     })?;
-    let Ok(removed_iframes) = outcome else {
+    let Ok((removed_iframes, parent_connected, existing_children)) = outcome else {
         return Err(range_error(
             "innerHTML exceeded max_created_elements budget",
         ));
     };
     crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
+    if !existing_children.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(
+            vm,
+            handle.doc_id,
+            handle.slot,
+            parent_connected,
+            &existing_children,
+        );
+    }
     upgrade_custom_elements_in_subtree(vm, handle)?;
     Ok(js_undef())
 }
@@ -659,142 +693,4 @@ fn sanitize_attrs(attrs: &[(String, String)]) -> Vec<(String, String)> {
         .filter(|(name, _)| !is_inline_event_attr(name))
         .cloned()
         .collect()
-}
-
-enum SerializeStep<'a> {
-    Node(u32, usize),
-    CloseTag(&'a str),
-}
-
-fn serialize_children_html(dom: &SlabDom, parent: u32, max_bytes: usize) -> String {
-    let mut out = String::new();
-    let Some(root) = dom.get(parent) else {
-        return out;
-    };
-    let mut stack: Vec<SerializeStep<'_>> = root
-        .children
-        .iter()
-        .rev()
-        .map(|&child| SerializeStep::Node(child, 1))
-        .collect();
-    let mut visited = 0usize;
-
-    while let Some(step) = stack.pop() {
-        if out.len() >= max_bytes {
-            break;
-        }
-        match step {
-            SerializeStep::CloseTag(tag) => {
-                out.push_str("</");
-                out.push_str(tag);
-                out.push('>');
-            }
-            SerializeStep::Node(idx, depth) => {
-                if visited >= MAX_TRAVERSAL_NODES || depth > MAX_SHADOW_FRAGMENT_DEPTH {
-                    continue;
-                }
-                let Some(node) = dom.get(idx) else {
-                    continue;
-                };
-                visited = visited.saturating_add(1);
-                serialize_node(node, depth, &mut out, &mut stack);
-            }
-        }
-    }
-    out
-}
-
-fn serialize_node<'a>(
-    node: &'a NodeSlot,
-    depth: usize,
-    out: &mut String,
-    stack: &mut Vec<SerializeStep<'a>>,
-) {
-    match &node.kind {
-        NodeKind::Text(text) => push_escaped_text(out, text),
-        NodeKind::CDataSection(text) => {
-            out.push_str("<![CDATA[");
-            out.push_str(text);
-            out.push_str("]]>");
-        }
-        NodeKind::Comment(comment) => {
-            out.push_str("<!--");
-            out.push_str(comment);
-            out.push_str("-->");
-        }
-        NodeKind::ProcessingInstruction { target, data } => {
-            out.push_str("<?");
-            out.push_str(target);
-            out.push(' ');
-            out.push_str(data);
-            out.push_str("?>");
-        }
-        NodeKind::Element { tag } => {
-            write_open_tag(out, tag, &node.attrs);
-            if !is_void_html_element(tag) {
-                stack.push(SerializeStep::CloseTag(tag.as_str()));
-                let next_depth = depth.saturating_add(1);
-                for &child in node.children.iter().rev() {
-                    stack.push(SerializeStep::Node(child, next_depth));
-                }
-            }
-        }
-        NodeKind::Document | NodeKind::ShadowRoot(_) => {}
-    }
-}
-
-fn write_open_tag(out: &mut String, tag: &str, attrs: &[(String, String)]) {
-    out.push('<');
-    out.push_str(tag);
-    for (name, val) in attrs {
-        out.push(' ');
-        out.push_str(name);
-        out.push_str("=\"");
-        push_escaped_attr(out, val);
-        out.push('"');
-    }
-    out.push('>');
-}
-
-fn push_escaped_text(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn push_escaped_attr(out: &mut String, value: &str) {
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn is_void_html_element(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
 }
