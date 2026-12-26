@@ -7,8 +7,11 @@ use skrifa::raw::tables::gdef::{Gdef, GlyphClassDef};
 use skrifa::raw::tables::layout::{FeatureList, LookupFlag, ScriptList};
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
-use crate::opentype_gpos::apply_gpos;
-use crate::opentype_gsub::apply_gsub;
+use crate::opentype_cache::{
+    FontIdentity, get_cached_width, insert_cached_width, prepared_script_tables,
+};
+use crate::opentype_gpos::apply_gpos_prepared;
+use crate::opentype_gsub::apply_gsub_prepared;
 use crate::shaping_metrics::VariableAxisConfig;
 use crate::text_shaping::{ScriptKind, TextDirection, is_combining_mark};
 
@@ -61,6 +64,14 @@ pub(crate) struct ActiveLookup {
     pub(crate) feature_mask: u32,
 }
 
+/// Shape result including per-glyph GPOS modification metadata for line-break caching.
+#[derive(Debug, Clone)]
+pub(crate) struct DetailedShapedRun {
+    pub(crate) glyphs: Vec<PositionedGlyph>,
+    pub(crate) gpos_adjusted: Vec<bool>,
+    pub(crate) hit_pair_or_context_gpos: bool,
+}
+
 /// Shape a contiguous text run using the font's OpenType `GDEF`, `GSUB`, and `GPOS` tables.
 #[must_use]
 pub fn shape_run_opentype(
@@ -71,13 +82,37 @@ pub fn shape_run_opentype(
     font_px: f32,
     axes: VariableAxisConfig,
 ) -> Vec<PositionedGlyph> {
+    shape_run_opentype_detailed(font, text, script, dir, font_px, axes).glyphs
+}
+
+/// Shape a contiguous run and track which glyphs were adjusted by `GPOS`.
+#[must_use]
+pub(crate) fn shape_run_opentype_detailed(
+    font: &FontRef<'_>,
+    text: &str,
+    script: ScriptKind,
+    dir: TextDirection,
+    font_px: f32,
+    axes: VariableAxisConfig,
+) -> DetailedShapedRun {
     if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
-        return Vec::new();
+        return DetailedShapedRun {
+            glyphs: Vec::new(),
+            gpos_adjusted: Vec::new(),
+            hit_pair_or_context_gpos: false,
+        };
     }
 
+    let font_id = FontIdentity::for_font(font);
+    let prepared = prepared_script_tables(font, font_id, script);
     let charmap = font.charmap();
-    let mut slots = Vec::with_capacity(text.chars().count().min(MAX_GLYPH_BUFFER));
-    let mut chars_for_joining = Vec::with_capacity(slots.capacity());
+    let mut slots = Vec::with_capacity(text.len().min(MAX_GLYPH_BUFFER));
+    let mut chars_for_joining = if script == ScriptKind::Arabic {
+        Vec::with_capacity(text.len().min(MAX_GLYPH_BUFFER))
+    } else {
+        Vec::new()
+    };
+
     for (byte_idx, ch) in text.char_indices() {
         if slots.len() >= MAX_GLYPH_BUFFER {
             break;
@@ -89,20 +124,28 @@ pub fn shape_run_opentype(
         } else {
             ch
         };
-        let gid = charmap.map(mapped_ch).unwrap_or_default();
+        let gid = if mapped_ch.is_ascii() {
+            GlyphId::new(u32::from(prepared.meta.ascii_gids[mapped_ch as usize]))
+        } else {
+            charmap.map(mapped_ch).unwrap_or_default()
+        };
         slots.push(GlyphSlot {
             glyph_id: gid,
             cluster: u32::try_from(byte_idx).unwrap_or(u32::MAX),
             feature_mask: FEAT_GLOBAL,
         });
-        chars_for_joining.push(mapped_ch);
+        if script == ScriptKind::Arabic {
+            chars_for_joining.push(mapped_ch);
+        }
     }
 
     if script == ScriptKind::Arabic {
         assign_arabic_joining_masks(&chars_for_joining, &mut slots);
     }
 
-    apply_gsub(font, &mut slots, script);
+    if !prepared.gsub_lookups.is_empty() {
+        apply_gsub_prepared(font, &mut slots, &prepared.gsub_lookups);
+    }
 
     let location = axes.skrifa_location(font);
     let loc_ref = LocationRef::from(&location);
@@ -127,13 +170,106 @@ pub fn shape_run_opentype(
         })
         .collect();
 
-    apply_gpos(font, &mut glyphs, script, font_px);
+    let mut gpos_adjusted = vec![false; glyphs.len()];
+    let hit_pair_or_context_gpos = if !prepared.gpos_lookups.is_empty() {
+        let orig_adv: Vec<f32> = glyphs.iter().map(|g| g.x_advance).collect();
+        let hit = apply_gpos_prepared(
+            font,
+            &mut glyphs,
+            &prepared.gpos_lookups,
+            prepared.meta.units_per_em,
+            font_px,
+        );
+        for (i, g) in glyphs.iter().enumerate() {
+            if (g.x_advance - orig_adv[i]).abs() > 0.0 || g.x_offset != 0.0 || g.y_offset != 0.0 {
+                gpos_adjusted[i] = true;
+            }
+        }
+        hit
+    } else {
+        false
+    };
 
     if dir == TextDirection::Rtl {
         glyphs.reverse();
+        gpos_adjusted.reverse();
     }
 
-    glyphs
+    DetailedShapedRun {
+        glyphs,
+        gpos_adjusted,
+        hit_pair_or_context_gpos,
+    }
+}
+
+/// Measure total horizontal advance of a shaped OpenType run using cached lookups and widths.
+#[must_use]
+pub(crate) fn measure_run_width_opentype_cached(
+    font: &FontRef<'_>,
+    text: &str,
+    script: ScriptKind,
+    dir: TextDirection,
+    font_px: f32,
+    axes: VariableAxisConfig,
+) -> f32 {
+    if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
+        return 0.0;
+    }
+    let font_id = FontIdentity::for_font(font);
+    if let Some(cached) = get_cached_width(font_id, axes, font_px, script, dir, text) {
+        return cached;
+    }
+    let prepared = prepared_script_tables(font, font_id, script);
+    let width = if prepared.gsub_lookups.is_empty() && prepared.gpos_lookups.is_empty() {
+        sum_hmtx_advances(font, &prepared.meta.ascii_gids, text, font_px, axes)
+    } else {
+        shape_run_opentype_detailed(font, text, script, dir, font_px, axes)
+            .glyphs
+            .iter()
+            .map(|g| g.x_advance)
+            .sum()
+    };
+    insert_cached_width(font_id, axes, font_px, script, dir, text, width);
+    width
+}
+
+fn sum_hmtx_advances(
+    font: &FontRef<'_>,
+    ascii_gids: &[u16; 128],
+    text: &str,
+    font_px: f32,
+    axes: VariableAxisConfig,
+) -> f32 {
+    let charmap = font.charmap();
+    let location = axes.skrifa_location(font);
+    let loc_ref = LocationRef::from(&location);
+    let metrics = font.glyph_metrics(Size::new(font_px), loc_ref);
+    let fallback_adv = font_px * 0.5;
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count >= MAX_GLYPH_BUFFER {
+            break;
+        }
+        let mapped_ch = if ch == '\t' {
+            ' '
+        } else if matches!(ch, '\x00'..='\x1F' | '\x7F' | '\u{200B}' | '\u{FEFF}') {
+            continue;
+        } else {
+            ch
+        };
+        let gid = if mapped_ch.is_ascii() {
+            GlyphId::new(u32::from(ascii_gids[mapped_ch as usize]))
+        } else {
+            charmap.map(mapped_ch).unwrap_or_default()
+        };
+        sum += metrics
+            .advance_width(gid)
+            .filter(|w| w.is_finite() && *w >= 0.0)
+            .unwrap_or(fallback_adv);
+        count += 1;
+    }
+    sum
 }
 
 /// Return the ordered list of OpenType feature tags enabled for `script`.
@@ -444,3 +580,7 @@ fn assign_arabic_joining_masks(chars: &[char], slots: &mut [GlyphSlot]) {
 #[cfg(test)]
 #[path = "opentype_shaper_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "opentype_cache_tests.rs"]
+mod cache_tests;

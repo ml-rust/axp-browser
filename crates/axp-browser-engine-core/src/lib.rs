@@ -20,6 +20,7 @@ mod js;
 mod layout;
 mod line_break;
 mod multipart;
+mod opentype_cache;
 mod opentype_gpos;
 mod opentype_gsub;
 mod opentype_shaper;

@@ -9,6 +9,7 @@ use skrifa::raw::tables::gsub::{
 use skrifa::raw::tables::layout::{LookupFlag, SequenceLookupRecord};
 use skrifa::{FontRef, GlyphId, GlyphId16};
 
+use crate::opentype_cache::{CoverageFilter, PreparedLookup};
 use crate::opentype_shaper::{
     FEAT_GLOBAL, GlyphSlot, MAX_GLYPH_BUFFER, MAX_LOOKUP_STEPS, collect_active_lookups,
     lookup_should_skip, next_active_glyph, prev_active_glyph,
@@ -18,7 +19,60 @@ use crate::text_shaping::ScriptKind;
 /// Maximum recursive context-lookup depth to prevent cyclic lookup DoS.
 const MAX_CONTEXT_DEPTH: usize = 8;
 
+/// Apply pre-resolved `GSUB` lookups to `slots`, skipping lookups whose coverage misses the run.
+pub(crate) fn apply_gsub_prepared(
+    font: &FontRef<'_>,
+    slots: &mut Vec<GlyphSlot>,
+    lookups: &[PreparedLookup],
+) {
+    if lookups.is_empty() || slots.is_empty() {
+        return;
+    }
+    let any_match = lookups.iter().any(|entry| {
+        entry
+            .coverage
+            .matches_any_slot_with_mask(slots, entry.feature_mask)
+    });
+    if !any_match {
+        return;
+    }
+    let Ok(gsub) = font.gsub() else {
+        return;
+    };
+    let Ok(lookup_list) = gsub.lookup_list() else {
+        return;
+    };
+    let gdef = font.gdef().ok();
+    let mut steps = 0usize;
+
+    for entry in lookups {
+        if steps >= MAX_LOOKUP_STEPS {
+            break;
+        }
+        if !entry
+            .coverage
+            .matches_any_slot_with_mask(slots, entry.feature_mask)
+        {
+            continue;
+        }
+        let Ok(lookup) = lookup_list.lookups().get(usize::from(entry.lookup_index)) else {
+            continue;
+        };
+        apply_lookup_over_run(
+            gdef.as_ref(),
+            &lookup_list,
+            &lookup,
+            entry.feature_mask,
+            Some(&entry.coverage),
+            slots,
+            &mut steps,
+            0,
+        );
+    }
+}
+
 /// Apply all enabled `GSUB` lookups for `script` to `slots` in place.
+#[allow(dead_code)]
 pub(crate) fn apply_gsub(font: &FontRef<'_>, slots: &mut Vec<GlyphSlot>, script: ScriptKind) {
     let Ok(gsub) = font.gsub() else {
         return;
@@ -44,6 +98,7 @@ pub(crate) fn apply_gsub(font: &FontRef<'_>, slots: &mut Vec<GlyphSlot>, script:
             &lookup_list,
             &lookup,
             entry.feature_mask,
+            None,
             slots,
             &mut steps,
             0,
@@ -51,11 +106,13 @@ pub(crate) fn apply_gsub(font: &FontRef<'_>, slots: &mut Vec<GlyphSlot>, script:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_lookup_over_run(
     gdef: Option<&Gdef<'_>>,
     lookup_list: &SubstitutionLookupList<'_>,
     lookup: &SubstitutionLookup<'_>,
     feature_mask: u32,
+    coverage: Option<&CoverageFilter>,
     slots: &mut Vec<GlyphSlot>,
     steps: &mut usize,
     depth: usize,
@@ -70,6 +127,7 @@ fn apply_lookup_over_run(
         *steps += 1;
         let slot = slots[i];
         if !feature_matches(feature_mask, slot.feature_mask)
+            || coverage.is_some_and(|cov| !cov.matches_gid(slot.glyph_id.to_u32() as u16))
             || lookup_should_skip(gdef, flag, mark_set, slot.glyph_id)
         {
             i += 1;

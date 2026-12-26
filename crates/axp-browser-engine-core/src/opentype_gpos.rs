@@ -9,13 +9,73 @@ use skrifa::raw::tables::gpos::{
 use skrifa::raw::tables::layout::LookupFlag;
 use skrifa::{FontRef, GlyphId16};
 
+use crate::opentype_cache::{CoverageFilter, PreparedLookup};
 use crate::opentype_shaper::{
     MAX_LOOKUP_STEPS, PositionedGlyph, collect_active_lookups, lookup_should_skip,
     next_active_glyph, prev_active_glyph, upem_scale,
 };
 use crate::text_shaping::ScriptKind;
 
+/// Apply pre-resolved `GPOS` lookups to `glyphs`, skipping lookups whose coverage misses the run.
+///
+/// Returns `true` if any active pair/contextual GPOS lookup matched a glyph in the run.
+pub(crate) fn apply_gpos_prepared(
+    font: &FontRef<'_>,
+    glyphs: &mut [PositionedGlyph],
+    lookups: &[PreparedLookup],
+    units_per_em: u16,
+    font_px: f32,
+) -> bool {
+    if lookups.is_empty() || glyphs.is_empty() || units_per_em == 0 {
+        return false;
+    }
+    let scale = font_px / f32::from(units_per_em);
+    if !scale.is_finite() {
+        return false;
+    }
+    let any_match = lookups
+        .iter()
+        .any(|entry| entry.coverage.matches_any_glyph(glyphs));
+    if !any_match {
+        return false;
+    }
+    let Ok(gpos) = font.gpos() else {
+        return false;
+    };
+    let Ok(lookup_list) = gpos.lookup_list() else {
+        return false;
+    };
+    let gdef = font.gdef().ok();
+    let mut steps = 0usize;
+    let mut hit_pair_or_context = false;
+
+    for entry in lookups {
+        if steps >= MAX_LOOKUP_STEPS {
+            break;
+        }
+        if !entry.coverage.matches_any_glyph(glyphs) {
+            continue;
+        }
+        if entry.is_pair_or_context {
+            hit_pair_or_context = true;
+        }
+        let Ok(lookup) = lookup_list.lookups().get(usize::from(entry.lookup_index)) else {
+            continue;
+        };
+        apply_lookup(
+            gdef.as_ref(),
+            &lookup,
+            Some(&entry.coverage),
+            glyphs,
+            scale,
+            &mut steps,
+        );
+    }
+    hit_pair_or_context
+}
+
 /// Apply all enabled `GPOS` lookups for `script` to `glyphs` in place.
+#[allow(dead_code)]
 pub(crate) fn apply_gpos(
     font: &FontRef<'_>,
     glyphs: &mut [PositionedGlyph],
@@ -44,13 +104,14 @@ pub(crate) fn apply_gpos(
         let Ok(lookup) = lookup_list.lookups().get(usize::from(entry.lookup_index)) else {
             continue;
         };
-        apply_lookup(gdef.as_ref(), &lookup, glyphs, scale, &mut steps);
+        apply_lookup(gdef.as_ref(), &lookup, None, glyphs, scale, &mut steps);
     }
 }
 
 fn apply_lookup(
     gdef: Option<&Gdef<'_>>,
     lookup: &PositionLookup<'_>,
+    coverage: Option<&CoverageFilter>,
     glyphs: &mut [PositionedGlyph],
     scale: f32,
     steps: &mut usize,
@@ -63,7 +124,10 @@ fn apply_lookup(
     let mut i = 0usize;
     while i < glyphs.len() && *steps < MAX_LOOKUP_STEPS {
         *steps += 1;
-        if lookup_should_skip(gdef, flag, mark_set, glyphs[i].glyph_id) {
+        let gid = glyphs[i].glyph_id;
+        if coverage.is_some_and(|cov| !cov.matches_gid(gid.to_u32() as u16))
+            || lookup_should_skip(gdef, flag, mark_set, gid)
+        {
             i += 1;
             continue;
         }

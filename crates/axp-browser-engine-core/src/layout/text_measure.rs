@@ -5,9 +5,10 @@ use skrifa::{FontRef, MetadataProvider};
 
 use skrifa::raw::TableProvider;
 
+use super::text_wrap_shaped::ShapedParagraph;
 use crate::css::WhiteSpace;
 use crate::line_break::{WhiteSpaceMode, wrap_with_uax14};
-use crate::opentype_shaper::shape_run_opentype;
+use crate::opentype_shaper::measure_run_width_opentype_cached;
 use crate::shaping_metrics::{VariableAxisConfig, default_metrics_for, measure_shaped_width};
 use crate::text_shaping::{
     ScriptKind, ShapedRun, TextDirection, detect_base_direction, needs_shaping, shape_paragraph,
@@ -272,10 +273,14 @@ fn shaped_run_width(
         }
     }
     if f.gsub().is_ok() || f.gpos().is_ok() {
-        return shape_run_opentype(f, &run.text, run.script, run.direction, font_px, axes)
-            .iter()
-            .map(|g| g.x_advance)
-            .sum();
+        return measure_run_width_opentype_cached(
+            f,
+            &run.text,
+            run.script,
+            run.direction,
+            font_px,
+            axes,
+        );
     }
     run.text
         .chars()
@@ -397,34 +402,21 @@ fn wrap_text_lines_with_widths<'a>(
     lines
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start_line_with_word<'a>(
-    font: Option<&FontRef<'_>>,
-    para: &'a str,
+    shaped: &ShapedParagraph<'_>,
     start: usize,
-    word_start: usize,
-    word_end: usize,
+    word_range: (usize, usize),
     word_w: Option<f32>,
-    font_px: f32,
     effective_max: f64,
-    axes: VariableAxisConfig,
+    para: &'a str,
     out: &mut Vec<(&'a str, f32)>,
 ) -> (usize, usize, f32) {
-    let w =
-        word_w.unwrap_or_else(|| measure_line_width(font, &para[start..word_end], font_px, axes));
+    let (word_start, word_end) = word_range;
+    let w = word_w.unwrap_or_else(|| shaped.span_width(start, word_end));
     if f64::from(w) <= effective_max {
         (start, word_end, w)
     } else {
-        split_long_word(
-            font,
-            para,
-            word_start,
-            word_end,
-            font_px,
-            effective_max,
-            axes,
-            out,
-        )
+        split_long_word(shaped, para, word_start, word_end, effective_max, out)
     }
 }
 
@@ -441,13 +433,13 @@ fn wrap_paragraph<'a>(
         return;
     }
     let effective_max = max_width + WRAP_SUBPIXEL_EPSILON;
-    let full_w = measure_line_width(font, trimmed_full, font_px, axes);
+    let mut shaped = ShapedParagraph::new(font, trimmed_full, font_px, axes);
+    let full_w = shaped.full_width();
     if f64::from(full_w) <= effective_max {
         out.push((trimmed_full, full_w));
         return;
     }
 
-    let single_space_w = measure_line_width(font, " ", font_px, axes);
     let mut line_start = 0usize;
     let mut line_end = 0usize;
     let mut line_w = 0.0f32;
@@ -470,15 +462,12 @@ fn wrap_paragraph<'a>(
         if line_end == line_start {
             let start = if line_start == 0 { 0 } else { word_start };
             (line_start, line_end, line_w) = start_line_with_word(
-                font,
-                trimmed_full,
+                &shaped,
                 start,
-                word_start,
-                word_end,
+                (word_start, word_end),
                 None,
-                font_px,
                 effective_max,
-                axes,
+                trimmed_full,
                 out,
             );
             continue;
@@ -486,11 +475,11 @@ fn wrap_paragraph<'a>(
 
         let gap = &trimmed_full[line_end..word_start];
         let gap_w = if gap == " " {
-            single_space_w
+            shaped.single_space_width()
         } else {
-            measure_line_width(font, gap, font_px, axes)
+            shaped.span_width(line_end, word_start)
         };
-        let word_w = measure_line_width(font, &trimmed_full[word_start..word_end], font_px, axes);
+        let word_w = shaped.span_width(word_start, word_end);
         let est_w = line_w + gap_w + word_w;
         if f64::from(est_w) <= effective_max {
             line_end = word_end;
@@ -498,48 +487,39 @@ fn wrap_paragraph<'a>(
             continue;
         }
 
-        // Verify exact shaped width once at a potential break in case kerning/ligatures fit.
-        let exact_cand_w =
-            measure_line_width(font, &trimmed_full[line_start..word_end], font_px, axes);
+        // Check exact shaped width once at a potential break in case kerning/ligatures fit.
+        let exact_cand_w = shaped.span_width(line_start, word_end);
         if f64::from(exact_cand_w) <= effective_max {
             line_end = word_end;
             line_w = exact_cand_w;
             continue;
         }
 
-        let exact_line_w =
-            measure_line_width(font, &trimmed_full[line_start..line_end], font_px, axes);
+        let exact_line_w = shaped.span_width(line_start, line_end);
         out.push((&trimmed_full[line_start..line_end], exact_line_w));
         (line_start, line_end, line_w) = start_line_with_word(
-            font,
-            trimmed_full,
+            &shaped,
             word_start,
-            word_start,
-            word_end,
+            (word_start, word_end),
             Some(word_w),
-            font_px,
             effective_max,
-            axes,
+            trimmed_full,
             out,
         );
     }
 
     if line_end > line_start {
-        let exact_line_w =
-            measure_line_width(font, &trimmed_full[line_start..line_end], font_px, axes);
+        let exact_line_w = shaped.span_width(line_start, line_end);
         out.push((&trimmed_full[line_start..line_end], exact_line_w));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn split_long_word<'a>(
-    font: Option<&FontRef<'_>>,
+    shaped: &ShapedParagraph<'_>,
     para: &'a str,
     word_start: usize,
     word_end: usize,
-    font_px: f32,
     effective_max: f64,
-    axes: VariableAxisConfig,
     out: &mut Vec<(&'a str, f32)>,
 ) -> (usize, usize, f32) {
     let mut bounds: Vec<usize> = Vec::with_capacity(word_end.saturating_sub(word_start) + 1);
@@ -555,7 +535,7 @@ fn split_long_word<'a>(
     let mut lo_idx = 0usize;
     while lo_idx < char_count {
         let seg_start = bounds[lo_idx];
-        let rem_w = measure_line_width(font, &para[seg_start..word_end], font_px, axes);
+        let rem_w = shaped.span_width(seg_start, word_end);
         if f64::from(rem_w) <= effective_max || lo_idx + 1 >= char_count {
             return (seg_start, word_end, rem_w);
         }
@@ -563,10 +543,10 @@ fn split_long_word<'a>(
         let mut low = lo_idx + 1;
         let mut high = char_count;
         let mut best_idx = low;
-        let mut best_w = measure_line_width(font, &para[seg_start..bounds[low]], font_px, axes);
+        let mut best_w = shaped.span_width(seg_start, bounds[low]);
         while low <= high {
             let mid = low + (high - low) / 2;
-            let w = measure_line_width(font, &para[seg_start..bounds[mid]], font_px, axes);
+            let w = shaped.span_width(seg_start, bounds[mid]);
             if f64::from(w) <= effective_max {
                 best_idx = mid;
                 best_w = w;

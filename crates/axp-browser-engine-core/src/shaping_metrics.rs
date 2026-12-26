@@ -12,7 +12,7 @@ use skrifa::raw::tables::kern::SubtableKind;
 use skrifa::{FontRef, MetadataProvider, Tag};
 
 use crate::fonts::resolve_bundled_orlo_font;
-use crate::opentype_shaper::shape_run_opentype;
+use crate::opentype_shaper::measure_run_width_opentype_cached;
 use crate::text_shaping::{ScriptKind, TextDirection, estimate_char_advance};
 
 const CHAR_FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
@@ -408,17 +408,14 @@ pub fn measure_shaped_width(
         && font_px.is_finite()
         && font_px > 0.0
     {
-        return shape_run_opentype(
+        return measure_run_width_opentype_cached(
             f,
             text,
             ScriptKind::Latin,
             TextDirection::Ltr,
             font_px,
             axes,
-        )
-        .iter()
-        .map(|g| g.x_advance)
-        .sum();
+        );
     }
     shape_clusters(text, font, font_px, axes)
         .iter()

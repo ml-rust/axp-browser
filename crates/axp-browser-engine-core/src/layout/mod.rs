@@ -8,6 +8,7 @@ mod taffy_bridge;
 mod taffy_style;
 mod taffy_tracks;
 mod text_measure;
+mod text_wrap_shaped;
 mod tree;
 
 pub use geometry::{ClientMetrics, OffsetMetrics, ScrollMetrics};
