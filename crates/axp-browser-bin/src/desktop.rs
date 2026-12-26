@@ -606,6 +606,12 @@ async fn forward_download_event<A: EngineAdapter + 'static>(
             } else {
                 match state.build_state_snapshot(&uri).await {
                     Some(payload_json) => {
+                        let payload_json = if uri == "state://browser/tabs" {
+                            crate::desktop_settings::enrich_tabs_snapshot_json(state, &payload_json)
+                                .await
+                        } else {
+                            payload_json
+                        };
                         axp_browser_proto::state_snapshot_bounded(uri, revision, payload_json)
                     }
                     None => axp_browser_proto::HostEvent::StateChanged { uri, revision },

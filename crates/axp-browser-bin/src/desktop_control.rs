@@ -9,14 +9,16 @@ use axp_browser_host::{
 use axp_browser_ipc::WireInputEvent;
 use axp_browser_present::{DamageRect, SidebandFrameMeta, ViewerInputEvent};
 use axp_browser_proto::{
-    DevToolsPerfMetrics, DevToolsSnapshot, HostEvent, ShellControlCommand, state_snapshot_bounded,
+    DevToolsPerfMetrics, DevToolsSnapshot, HostEvent, LastTabCloseBehavior, ShellControlCommand,
+    state_snapshot_bounded,
 };
 
 use crate::desktop::{DESKTOP_WINDOW_ID, active_tab_frame};
 use crate::desktop_downloads::{self, DesktopDownloads};
 use crate::desktop_permissions;
 use crate::desktop_settings::{
-    DesktopControlState, NormalizedSetting, normalize_setting_for_host, resolve_default_tab_url,
+    DesktopControlState, HOME_URL, NormalizedSetting, apply_bookmark_setting, apply_tab_mute,
+    normalize_setting_for_host, resolve_default_tab_url, resolve_tab_title,
 };
 use crate::desktop_transport::DesktopSidebandSession;
 
@@ -278,26 +280,7 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
             ctx.state
                 .prompt_coordinator()
                 .cancel_tab(tab_id, Some(&ctx.downloads.event_tx));
-            let closed = match ctx
-                .state
-                .commands()
-                .close_tab(&ActorContext::Human, tab_id, opts)
-                .await
-            {
-                Ok(closed) => closed,
-                Err(err) => {
-                    eprintln!("axp-browser desktop: close_tab({tab_id}) failed: {err}");
-                    return None;
-                }
-            };
-            let next = closed.next_active_tab_id?;
-            match ctx.state.get_tab(next).await {
-                Ok(t) => Some((t.root_frame_id, t.url)),
-                Err(err) => {
-                    eprintln!("axp-browser desktop: get_tab({next}) after close failed: {err}");
-                    None
-                }
-            }
+            close_tab_with_policy(ctx.state, ctx.control_state, ctx.profile_id, tab_id, opts).await
         }
         ShellControlCommand::ActivateTab { tab_id } => match ctx
             .state
@@ -312,12 +295,57 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
             }
         },
         ShellControlCommand::SwitchWorkspace {
-            profile_id,
             workspace_id,
             tab_id,
-        } => handle_switch_workspace(profile_id, workspace_id, tab_id, ctx, opts).await,
+            ..
+        } => {
+            apply_switch_workspace(
+                ctx.state,
+                Some(&ctx.downloads.event_tx),
+                &workspace_id,
+                tab_id,
+                opts,
+            )
+            .await
+        }
         _ => None,
     }
+}
+
+async fn close_tab_with_policy<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    control_state: &DesktopControlState,
+    profile_id: &str,
+    tab_id: u64,
+    opts: &ExecOptions,
+) -> Option<(u64, String)> {
+    let closed = state
+        .commands()
+        .close_tab(&ActorContext::Human, tab_id, opts)
+        .await
+        .ok()?;
+    if let Some(next) = closed.next_active_tab_id {
+        return state
+            .get_tab(next)
+            .await
+            .ok()
+            .map(|t| (t.root_frame_id, t.url));
+    }
+    if control_state.settings.last_tab_close_behavior == LastTabCloseBehavior::ShowHomePage {
+        return state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some(profile_id),
+                HOME_URL,
+                opts,
+            )
+            .await
+            .ok()
+            .map(|t| (t.frame_id, t.url));
+    }
+    None
 }
 
 fn fallback_workspaces_snapshot_json(workspace_id: &str) -> String {
@@ -378,23 +406,6 @@ async fn apply_switch_workspace<A: EngineAdapter + 'static>(
     }
 }
 
-async fn handle_switch_workspace<A: EngineAdapter + 'static>(
-    _profile_id: String,
-    workspace_id: String,
-    tab_id: Option<u64>,
-    ctx: &mut DesktopControlCtx<'_, A>,
-    opts: &ExecOptions,
-) -> Option<(u64, String)> {
-    apply_switch_workspace(
-        ctx.state,
-        Some(&ctx.downloads.event_tx),
-        &workspace_id,
-        tab_id,
-        opts,
-    )
-    .await
-}
-
 async fn apply_settings_update<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     control_state: &mut DesktopControlState,
@@ -437,6 +448,8 @@ async fn apply_settings_update<A: EngineAdapter + 'static>(
                 state.notify_state_changed("state://browser/settings", rev);
             }
         }
+        NormalizedSetting::TabMute(val) => apply_tab_mute(state, DESKTOP_WINDOW_ID, val).await,
+        NormalizedSetting::Bookmark { add, value } => apply_bookmark_setting(state, add, &value),
     }
 }
 
@@ -751,9 +764,7 @@ pub(crate) async fn send_captured_frame<A: EngineAdapter + 'static>(
         if snap.url.is_empty() {
             snap.url = url.to_owned();
         }
-        if snap.title.is_empty() {
-            snap.title = url.to_owned();
-        }
+        snap.title = resolve_tab_title(&snap.title, url);
         snap.perf.paint_us = paint_us;
         snap.perf.frame_bytes = capture.rgba.len() as u64;
         snap.push_axp_summary(format!(
@@ -1292,5 +1303,273 @@ mod tests {
             saw_snapshot,
             "expected HostEvent::StateSnapshot for state://browser/workspaces"
         );
+    }
+
+    #[tokio::test]
+    async fn extra_desktop_settings_apply_persist_and_broadcast_snapshot() {
+        let (state, tx, mut rx) = test_state();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "axp-desktop-extra-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let mut control_state = DesktopControlState {
+            settings_dir: Some(temp_dir.clone()),
+            ..DesktopControlState::default()
+        };
+
+        let updates = [
+            ("last_tab_close_behavior", "close_window"),
+            ("bookmarks_bar", "true"),
+            ("sidebar_mode", "compact"),
+            ("open_on_startup", "continue_session"),
+            ("confirm_before_closing", "false"),
+            ("toolbar_density", "comfortable"),
+            ("show_tab_previews", "false"),
+            ("restore_pinned_tabs", "false"),
+        ];
+        for (key, value) in updates {
+            apply_control_command(
+                &state,
+                &mut control_state,
+                Some(&tx),
+                ShellControlCommand::SettingsUpdate {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                },
+            )
+            .await;
+        }
+
+        assert_eq!(
+            control_state.settings.last_tab_close_behavior,
+            LastTabCloseBehavior::CloseWindow
+        );
+        assert!(control_state.extra.bookmarks_bar);
+        assert_eq!(control_state.extra.sidebar_mode, "compact");
+        assert_eq!(control_state.extra.open_on_startup, "continue_session");
+        assert!(!control_state.extra.confirm_before_closing);
+        assert_eq!(control_state.extra.toolbar_density, "comfortable");
+        assert!(!control_state.extra.show_tab_previews);
+        assert!(!control_state.extra.restore_pinned_tabs);
+
+        // Toggle bookmarks_bar and sidebar_mode.
+        for (key, value) in [
+            ("bookmarks_bar", "toggle"),
+            ("sidebar_mode", "auto_hide"),
+            ("sidebar_mode", "collapsed"),
+            ("sidebar_mode", "expanded"),
+            ("last_tab_close_behavior", "show_home_page"),
+        ] {
+            apply_control_command(
+                &state,
+                &mut control_state,
+                Some(&tx),
+                ShellControlCommand::SettingsUpdate {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                },
+            )
+            .await;
+        }
+        assert!(!control_state.extra.bookmarks_bar);
+        assert_eq!(control_state.extra.sidebar_mode, "expanded");
+        assert_eq!(
+            control_state.settings.last_tab_close_behavior,
+            LastTabCloseBehavior::ShowHomePage
+        );
+
+        let reloaded = DesktopControlState::from_host_state(&state, Some(&temp_dir));
+        assert_eq!(
+            reloaded.settings.last_tab_close_behavior,
+            LastTabCloseBehavior::ShowHomePage
+        );
+        assert_eq!(reloaded.extra.open_on_startup, "continue_session");
+        assert_eq!(reloaded.extra.toolbar_density, "comfortable");
+        assert!(!reloaded.extra.show_tab_previews);
+
+        let mut last_snapshot = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let HostEvent::StateSnapshot {
+                uri, payload_json, ..
+            } = ev
+                && uri == "state://browser/settings"
+            {
+                last_snapshot = Some(payload_json);
+            }
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&last_snapshot.expect("settings snapshot")).expect("valid json");
+        assert_eq!(parsed["last_tab_close_behavior"], "show_home_page");
+        assert_eq!(parsed["bookmarks_bar"], false);
+        assert_eq!(parsed["sidebar_mode"], "expanded");
+        assert_eq!(parsed["open_on_startup"], "continue_session");
+        assert_eq!(parsed["toolbar_density"], "comfortable");
+        assert_eq!(parsed["settings"]["sidebar_mode"], "expanded");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn tab_mute_and_bookmark_settings_update_host_authoritatively() {
+        let (state, tx, _rx) = test_state();
+        let mut control_state = DesktopControlState::default();
+        let tab = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some("default"),
+                "https://www.google.com/",
+                &ExecOptions::default(),
+            )
+            .await
+            .expect("create tab");
+        assert!(!state.get_tab(tab.tab_id).await.expect("get tab").muted);
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "tab.mute".to_owned(),
+                value: "toggle".to_owned(),
+            },
+        )
+        .await;
+        assert!(state.get_tab(tab.tab_id).await.expect("get tab").muted);
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "tab.mute".to_owned(),
+                value: "false".to_owned(),
+            },
+        )
+        .await;
+        assert!(!state.get_tab(tab.tab_id).await.expect("get tab").muted);
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "bookmark.add".to_owned(),
+                value: r#"{"url":"https://www.google.com/","title":"Google","folder":"search"}"#
+                    .to_owned(),
+            },
+        )
+        .await;
+        let saved = state
+            .commands()
+            .list_bookmarks(None)
+            .expect("list bookmarks");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].url, "https://www.google.com/");
+        assert_eq!(saved[0].title, "Google");
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "bookmark.remove".to_owned(),
+                value: "https://www.google.com/".to_owned(),
+            },
+        )
+        .await;
+        let after = state
+            .commands()
+            .list_bookmarks(None)
+            .expect("list bookmarks");
+        assert!(after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_last_tab_respects_last_tab_close_behavior() {
+        let (state, _tx, _rx) = test_state();
+        let mut control_state = DesktopControlState::default();
+        let opts = ExecOptions::default();
+
+        let t1 = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some("default"),
+                "https://www.google.com/",
+                &opts,
+            )
+            .await
+            .expect("create t1");
+
+        // Default ShowHomePage: closing the last tab opens browsr://home.
+        let replacement =
+            close_tab_with_policy(&state, &control_state, "default", t1.tab_id, &opts).await;
+        assert!(replacement.is_some());
+        let (_, new_url) = replacement.expect("replacement home tab");
+        assert_eq!(new_url, HOME_URL);
+        let tabs = state.commands().list_tabs(None).await;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].url, HOME_URL);
+
+        // CloseWindow: closing the last tab leaves 0 tabs.
+        control_state.settings.last_tab_close_behavior = LastTabCloseBehavior::CloseWindow;
+        let after_close =
+            close_tab_with_policy(&state, &control_state, "default", tabs[0].tab_id, &opts).await;
+        assert!(after_close.is_none());
+        assert!(state.commands().list_tabs(None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tab_title_fallback_and_enriched_snapshot_never_show_about_blank() {
+        assert_eq!(
+            resolve_tab_title("Google", "https://www.google.com/"),
+            "Google"
+        );
+        assert_eq!(
+            resolve_tab_title("", "https://www.google.com/"),
+            "google.com"
+        );
+        assert_eq!(
+            resolve_tab_title("about:blank", "https://www.google.com/"),
+            "google.com"
+        );
+        assert_eq!(resolve_tab_title("", "browsr://home"), "New Tab");
+        assert_eq!(
+            resolve_tab_title("about:blank", "browsr://settings"),
+            "Settings"
+        );
+        assert_eq!(resolve_tab_title("", "about:blank"), "New Tab");
+
+        let (state, _tx, _rx) = test_state();
+        let tab = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some("default"),
+                "https://www.google.com/",
+                &ExecOptions::default(),
+            )
+            .await
+            .expect("create tab");
+        let raw = state
+            .build_state_snapshot("state://browser/tabs")
+            .await
+            .expect("raw tabs snapshot");
+        let enriched = crate::desktop_settings::enrich_tabs_snapshot_json(&state, &raw).await;
+        let parsed: serde_json::Value = serde_json::from_str(&enriched).expect("valid json");
+        let tabs = parsed["tabs"].as_array().expect("tabs array");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0]["tab_id"], tab.tab_id);
+        let title = tabs[0]["title"].as_str().expect("title string");
+        assert!(!title.is_empty());
+        assert_ne!(title, "about:blank");
     }
 }

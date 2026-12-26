@@ -1,53 +1,58 @@
 //! Authoritative desktop settings normalization, per-tab zoom, and split-pane state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use axp_browser_host::{BrowserServerState, EngineAdapter};
+use axp_browser_host::{ActorContext, BrowserServerState, EngineAdapter, ExecOptions};
 use axp_browser_proto::{
-    AutoplayPolicy, BrowserSettings, FilterListKind, LayoutPreference, SearchEngine,
-    ShellControlCommand, ShieldMode, ThemePreference, WELCOME_URL,
+    AutoplayPolicy, BrowserSettings, FilterListKind, LastTabCloseBehavior, LayoutPreference,
+    SearchEngine, ShellControlCommand, ShieldMode, ThemePreference, WELCOME_URL,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+const EXTRA_SETTINGS_FILE_NAME: &str = "desktop_settings.json";
 
 /// Default home page URL opened once onboarding has been completed.
 pub(crate) const HOME_URL: &str = "browsr://home";
 
 /// Return `true` if `command` is whitelisted for the privileged desktop shell control channel.
 pub(crate) fn is_allowed_desktop_control_command(command: &ShellControlCommand) -> bool {
+    use ShellControlCommand as C;
     matches!(
         command,
-        ShellControlCommand::TakeOver { .. }
-            | ShellControlCommand::ResumeAgent { .. }
-            | ShellControlCommand::SwitchWorkspace { .. }
-            | ShellControlCommand::Navigate { .. }
-            | ShellControlCommand::Back { .. }
-            | ShellControlCommand::Forward { .. }
-            | ShellControlCommand::Reload { .. }
-            | ShellControlCommand::CreateTab { .. }
-            | ShellControlCommand::CloseTab { .. }
-            | ShellControlCommand::ActivateTab { .. }
-            | ShellControlCommand::ApprovePermission { .. }
-            | ShellControlCommand::SetSitePermission { .. }
-            | ShellControlCommand::RevokePermission { .. }
-            | ShellControlCommand::ClearPermissions
-            | ShellControlCommand::PauseDownload { .. }
-            | ShellControlCommand::ResumeDownload { .. }
-            | ShellControlCommand::CancelDownload { .. }
-            | ShellControlCommand::RetryDownload { .. }
-            | ShellControlCommand::ClearDownloads
-            | ShellControlCommand::OpenDownloadFolder { .. }
-            | ShellControlCommand::DeleteCrashReport { .. }
-            | ShellControlCommand::ClearCrashReports
-            | ShellControlCommand::ApplyUpdateOnRestart
-            | ShellControlCommand::SetDevToolsOpen { .. }
-            | ShellControlCommand::AgentControl { .. }
-            | ShellControlCommand::SettingsUpdate { .. }
-            | ShellControlCommand::SyncConfigure { .. }
-            | ShellControlCommand::SyncTrigger
-            | ShellControlCommand::ExtensionSetEnabled { .. }
-            | ShellControlCommand::SetZoom { .. }
-            | ShellControlCommand::ToggleSplitPane { .. }
+        C::TakeOver { .. }
+            | C::ResumeAgent { .. }
+            | C::SwitchWorkspace { .. }
+            | C::Navigate { .. }
+            | C::Back { .. }
+            | C::Forward { .. }
+            | C::Reload { .. }
+            | C::CreateTab { .. }
+            | C::CloseTab { .. }
+            | C::ActivateTab { .. }
+            | C::ApprovePermission { .. }
+            | C::SetSitePermission { .. }
+            | C::RevokePermission { .. }
+            | C::ClearPermissions
+            | C::PauseDownload { .. }
+            | C::ResumeDownload { .. }
+            | C::CancelDownload { .. }
+            | C::RetryDownload { .. }
+            | C::ClearDownloads
+            | C::OpenDownloadFolder { .. }
+            | C::DeleteCrashReport { .. }
+            | C::ClearCrashReports
+            | C::ApplyUpdateOnRestart
+            | C::SetDevToolsOpen { .. }
+            | C::AgentControl { .. }
+            | C::SettingsUpdate { .. }
+            | C::SyncConfigure { .. }
+            | C::SyncTrigger
+            | C::ExtensionSetEnabled { .. }
+            | C::SetZoom { .. }
+            | C::ToggleSplitPane { .. }
     )
 }
 
@@ -77,56 +82,65 @@ pub(crate) const MAX_TAB_ZOOM_MILLI: u32 = 5000;
 /// Maximum absolute zoom delta per `SetZoom` control request.
 pub(crate) const MAX_ZOOM_DELTA_MILLI: i32 = 4000;
 
-/// Desktop-only setting mutation applied to authoritative [`BrowserSettings`].
+/// Extended desktop-shell settings persisted alongside [`BrowserSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DesktopExtraSettings {
+    pub(crate) bookmarks_bar: bool,
+    pub(crate) sidebar_mode: String,
+    pub(crate) open_on_startup: String,
+    pub(crate) confirm_before_closing: bool,
+    pub(crate) toolbar_density: String,
+    pub(crate) show_tab_previews: bool,
+    pub(crate) restore_pinned_tabs: bool,
+}
+
+impl Default for DesktopExtraSettings {
+    fn default() -> Self {
+        Self {
+            bookmarks_bar: false,
+            sidebar_mode: "expanded".to_owned(),
+            open_on_startup: "new_tab".to_owned(),
+            confirm_before_closing: true,
+            toolbar_density: "standard".to_owned(),
+            show_tab_previews: true,
+            restore_pinned_tabs: true,
+        }
+    }
+}
+
+/// Desktop-only setting mutation applied to authoritative desktop settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DesktopSettingMutation {
-    /// Set `BrowserSettings::theme` (including [`ThemePreference::System`]).
     Theme(ThemePreference),
-    /// Set `BrowserSettings::search_engine`.
     SearchEngine(SearchEngine),
-    /// Set `BrowserSettings::layout`.
     Layout(LayoutPreference),
-    /// Set `BrowserSettings::accent_rgb`.
     AccentRgb([u8; 3]),
-    /// Set `BrowserSettings::content_blocking.shield_mode`.
     ShieldMode(ShieldMode),
-    /// Enable or disable a built-in [`FilterListKind`].
-    FilterList {
-        /// Target built-in filter list.
-        kind: FilterListKind,
-        /// Whether the list should be enabled.
-        enabled: bool,
-    },
-    /// Set `BrowserSettings::autoplay_policy`.
+    FilterList { kind: FilterListKind, enabled: bool },
     AutoplayPolicy(AutoplayPolicy),
-    /// Set `BrowserSettings::crash_report_endpoint`.
     CrashReportEndpoint(Option<String>),
+    LastTabCloseBehavior(LastTabCloseBehavior),
+    ExtraBool(&'static str, Option<bool>),
+    ExtraStr(&'static str, Option<&'static str>),
 }
 
 /// Normalized setting update parsed from `ShellControlCommand::SettingsUpdate`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NormalizedSetting {
-    /// Setting handled by `BrowserCommandService::set_setting` and mirrored to `BrowserSettings`.
-    HostCommand {
-        /// Canonical host setting key.
-        key: &'static str,
-        /// Validated JSON value for `BrowserCommandService::set_setting`.
-        value: Value,
-    },
-    /// Setting owned directly by authoritative desktop [`BrowserSettings`].
+    HostCommand { key: &'static str, value: Value },
     Desktop(DesktopSettingMutation),
+    TabMute(Option<bool>),
+    Bookmark { add: bool, value: String },
 }
 
 /// Authoritative per-session desktop host state for settings, zoom, and split panes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DesktopControlState {
-    /// Authoritative [`BrowserSettings`] synchronized with the host and persisted to disk.
     pub(crate) settings: BrowserSettings,
-    /// Optional directory where `settings.json` is atomically persisted.
+    pub(crate) extra: DesktopExtraSettings,
     pub(crate) settings_dir: Option<PathBuf>,
-    /// Authoritative per-tab zoom level in milli-scale units (`250..=5000`).
     pub(crate) tab_zoom_milli: BTreeMap<u64, u32>,
-    /// Browser window IDs with split-pane mode currently enabled.
     pub(crate) split_pane_windows: BTreeSet<u64>,
 }
 
@@ -141,11 +155,16 @@ impl DesktopControlState {
             .as_deref()
             .and_then(|dir| axp_browser_proto::load_settings(dir).ok())
             .unwrap_or_default();
+        let extra = settings_dir
+            .as_deref()
+            .map(load_extra_settings)
+            .unwrap_or_default();
         if let Ok(snap) = state.commands().get_settings() {
             merge_host_settings(&mut settings, &snap.settings);
         }
         Self {
             settings,
+            extra,
             settings_dir,
             tab_zoom_milli: BTreeMap::new(),
             split_pane_windows: BTreeSet::new(),
@@ -158,16 +177,14 @@ impl DesktopControlState {
             return Err("SetZoom requires non-zero tab_id".to_owned());
         }
         if delta_milli == 0 || delta_milli.abs() > MAX_ZOOM_DELTA_MILLI {
-            return Err(format!(
-                "SetZoom delta_milli {delta_milli} out of bounds (1..={MAX_ZOOM_DELTA_MILLI})"
-            ));
+            return Err(format!("SetZoom delta_milli {delta_milli} out of bounds"));
         }
-        let current = self
+        let cur = self
             .tab_zoom_milli
             .get(&tab_id)
             .copied()
             .unwrap_or(DEFAULT_TAB_ZOOM_MILLI);
-        let next = current
+        let next = cur
             .saturating_add_signed(delta_milli)
             .clamp(MIN_TAB_ZOOM_MILLI, MAX_TAB_ZOOM_MILLI);
         self.tab_zoom_milli.insert(tab_id, next);
@@ -179,86 +196,91 @@ impl DesktopControlState {
         if window_id == 0 {
             return Err("ToggleSplitPane requires non-zero window_id".to_owned());
         }
-        let enabled = if self.split_pane_windows.contains(&window_id) {
-            self.split_pane_windows.remove(&window_id);
+        Ok(if self.split_pane_windows.remove(&window_id) {
             false
         } else {
             self.split_pane_windows.insert(window_id);
             true
-        };
-        Ok(enabled)
+        })
     }
 
     /// Apply a [`DesktopSettingMutation`] to [`Self::settings`] and persist if configured.
     pub(crate) fn apply_desktop_mutation(&mut self, mutation: &DesktopSettingMutation) {
+        use DesktopSettingMutation as M;
         match mutation {
-            DesktopSettingMutation::Theme(theme) => self.settings.theme = *theme,
-            DesktopSettingMutation::SearchEngine(engine) => self.settings.search_engine = *engine,
-            DesktopSettingMutation::Layout(layout) => self.settings.layout = *layout,
-            DesktopSettingMutation::AccentRgb(rgb) => self.settings.accent_rgb = *rgb,
-            DesktopSettingMutation::ShieldMode(mode) => {
-                self.settings.content_blocking.shield_mode = *mode;
-            }
-            DesktopSettingMutation::FilterList { kind, enabled } => {
+            M::Theme(t) => self.settings.theme = *t,
+            M::SearchEngine(e) => self.settings.search_engine = *e,
+            M::Layout(l) => self.settings.layout = *l,
+            M::AccentRgb(rgb) => self.settings.accent_rgb = *rgb,
+            M::ShieldMode(m) => self.settings.content_blocking.shield_mode = *m,
+            M::FilterList { kind, enabled } => {
                 let lists = &mut self.settings.content_blocking.enabled_lists;
-                if *enabled {
-                    if !lists.contains(kind) {
-                        lists.push(*kind);
-                    }
-                } else {
+                if *enabled && !lists.contains(kind) {
+                    lists.push(*kind);
+                } else if !*enabled {
                     lists.retain(|entry| entry != kind);
                 }
             }
-            DesktopSettingMutation::AutoplayPolicy(policy) => {
-                self.settings.autoplay_policy = *policy;
+            M::AutoplayPolicy(p) => self.settings.autoplay_policy = *p,
+            M::CrashReportEndpoint(ep) => self.settings.crash_report_endpoint = ep.clone(),
+            M::LastTabCloseBehavior(b) => self.settings.last_tab_close_behavior = *b,
+            M::ExtraBool(key, val) => {
+                let target = match *key {
+                    "bookmarks_bar" => &mut self.extra.bookmarks_bar,
+                    "confirm_before_closing" => &mut self.extra.confirm_before_closing,
+                    "show_tab_previews" => &mut self.extra.show_tab_previews,
+                    "restore_pinned_tabs" => &mut self.extra.restore_pinned_tabs,
+                    _ => {
+                        self.persist_settings();
+                        return;
+                    }
+                };
+                *target = val.unwrap_or(!*target);
             }
-            DesktopSettingMutation::CrashReportEndpoint(endpoint) => {
-                self.settings.crash_report_endpoint = endpoint.clone();
-            }
+            M::ExtraStr(key, val) => match *key {
+                "sidebar_mode" => {
+                    let next = val.unwrap_or_else(|| next_sidebar_mode(&self.extra.sidebar_mode));
+                    self.extra.sidebar_mode = next.to_owned();
+                }
+                "open_on_startup" => {
+                    if let Some(v) = val {
+                        self.extra.open_on_startup = (*v).to_owned();
+                    }
+                }
+                "toolbar_density" => {
+                    if let Some(v) = val {
+                        self.extra.toolbar_density = (*v).to_owned();
+                    }
+                }
+                _ => {}
+            },
         }
         self.persist_settings();
     }
 
     /// Mirror a host-accepted setting key/value into [`Self::settings`] and persist if configured.
     pub(crate) fn sync_host_setting(&mut self, key: &str, value: &Value) {
-        match key {
-            "theme_dark" => {
-                if let Some(dark) = value.as_bool() {
-                    self.settings.theme = if dark {
+        if let Some(v) = value.as_bool() {
+            match key {
+                "theme_dark" => {
+                    self.settings.theme = if v {
                         ThemePreference::Dark
                     } else {
                         ThemePreference::Light
                     };
                 }
+                "search_suggestions" => self.settings.search_suggestions = v,
+                "show_home_button" => self.settings.show_home_button = v,
+                "check_for_updates" => self.settings.check_for_updates = v,
+                "ask_download_location" => self.settings.ask_download_location = v,
+                "onboarding_completed" => self.settings.onboarding_completed = v,
+                _ => {}
             }
+        }
+        match key {
             "default_zoom" => {
-                if let Some(zoom) = value.as_u64().and_then(|v| u16::try_from(v).ok()) {
-                    self.settings.default_zoom_percent = zoom;
-                }
-            }
-            "search_suggestions" => {
-                if let Some(v) = value.as_bool() {
-                    self.settings.search_suggestions = v;
-                }
-            }
-            "show_home_button" => {
-                if let Some(v) = value.as_bool() {
-                    self.settings.show_home_button = v;
-                }
-            }
-            "check_for_updates" => {
-                if let Some(v) = value.as_bool() {
-                    self.settings.check_for_updates = v;
-                }
-            }
-            "ask_download_location" => {
-                if let Some(v) = value.as_bool() {
-                    self.settings.ask_download_location = v;
-                }
-            }
-            "onboarding_completed" => {
-                if let Some(v) = value.as_bool() {
-                    self.settings.onboarding_completed = v;
+                if let Some(z) = value.as_u64().and_then(|v| u16::try_from(v).ok()) {
+                    self.settings.default_zoom_percent = z;
                 }
             }
             "max_concurrent_downloads" => {
@@ -271,9 +293,7 @@ impl DesktopControlState {
                     self.settings.home_url = v.to_owned();
                 }
             }
-            "download_dir" => {
-                self.settings.download_dir = value.as_str().map(ToOwned::to_owned);
-            }
+            "download_dir" => self.settings.download_dir = value.as_str().map(ToOwned::to_owned),
             _ => {}
         }
         self.persist_settings();
@@ -288,12 +308,23 @@ impl DesktopControlState {
             .commands()
             .get_settings()
             .map_or((true, false), |s| (s.javascript_enabled, s.do_not_track));
-        let payload = json!({
-            "settings": self.settings,
+        let mut settings_obj = serde_json::to_value(&self.settings).unwrap_or_else(|_| json!({}));
+        let extra_obj = serde_json::to_value(&self.extra).unwrap_or_else(|_| json!({}));
+        let mut payload = json!({
+            "settings": {},
             "theme_dark": self.settings.theme == ThemePreference::Dark,
             "javascript_enabled": javascript_enabled,
             "do_not_track": do_not_track,
+            "last_tab_close_behavior": self.settings.last_tab_close_behavior,
         });
+        if let Some(src) = extra_obj.as_object() {
+            for target in [&mut settings_obj, &mut payload] {
+                if let Some(dst) = target.as_object_mut() {
+                    dst.extend(src.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+            }
+        }
+        payload["settings"] = settings_obj;
         serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
     }
 
@@ -318,21 +349,23 @@ impl DesktopControlState {
     }
 
     fn persist_settings(&self) {
-        if let Some(ref dir) = self.settings_dir
-            && let Err(err) = axp_browser_proto::save_settings(dir, &self.settings)
-        {
+        let Some(ref dir) = self.settings_dir else {
+            return;
+        };
+        if let Err(err) = axp_browser_proto::save_settings(dir, &self.settings) {
             eprintln!("axp-browser desktop: persist settings failed: {err}");
+        }
+        if let Err(err) = save_extra_settings(dir, &self.extra) {
+            eprintln!("axp-browser desktop: persist desktop settings failed: {err}");
         }
     }
 }
 
 fn resolve_settings_dir(profile_dir: &Path) -> PathBuf {
-    let is_profile_subdir = profile_dir
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-        == Some("profiles");
-    if is_profile_subdir && let Some(root) = profile_dir.parent().and_then(Path::parent) {
+    let parent = profile_dir.parent();
+    if parent.and_then(Path::file_name).and_then(|n| n.to_str()) == Some("profiles")
+        && let Some(root) = parent.and_then(Path::parent)
+    {
         return root.to_path_buf();
     }
     profile_dir.to_path_buf()
@@ -360,47 +393,30 @@ pub(crate) fn normalize_setting_for_host(
     key: &str,
     value: &str,
 ) -> Result<NormalizedSetting, String> {
-    if let Some(list_name) = key.strip_prefix("filter_list.") {
-        let kind = parse_filter_list_kind(list_name)?;
-        let enabled = parse_bool_value(key, value)?;
-        return Ok(NormalizedSetting::Desktop(
-            DesktopSettingMutation::FilterList { kind, enabled },
-        ));
+    use DesktopSettingMutation as M;
+    use NormalizedSetting as N;
+    if let Some(name) = key.strip_prefix("filter_list.") {
+        let kind = match name.trim().to_ascii_lowercase().as_str() {
+            "easylist" | "easy_list" => FilterListKind::EasyList,
+            "easyprivacy" | "easy_privacy" => FilterListKind::EasyPrivacy,
+            "easylistcookie" | "easy_list_cookie" => FilterListKind::EasyListCookie,
+            "fanboyannoyance" | "fanboy_annoyance" => FilterListKind::FanboyAnnoyance,
+            _ => return Err(format!("unsupported filter list `{name}`")),
+        };
+        return Ok(N::Desktop(M::FilterList {
+            kind,
+            enabled: parse_bool_value(key, value)?,
+        }));
     }
+    let lower = value.trim().to_ascii_lowercase();
     match key {
-        "theme" => parse_theme_setting(value),
+        "theme" => match lower.as_str() {
+            "dark" | "true" => host_bool("theme_dark", "true"),
+            "light" | "false" => host_bool("theme_dark", "false"),
+            "system" => Ok(N::Desktop(M::Theme(ThemePreference::System))),
+            _ => Err(format!("unsupported theme value `{value}`")),
+        },
         "theme_dark" => host_bool("theme_dark", value),
-        "default_zoom_percent" | "default_zoom" => {
-            let zoom: u64 = value
-                .parse()
-                .map_err(|err| format!("invalid zoom value `{value}`: {err}"))?;
-            Ok(NormalizedSetting::HostCommand {
-                key: "default_zoom",
-                value: Value::from(zoom),
-            })
-        }
-        "search_engine" => Ok(NormalizedSetting::Desktop(
-            DesktopSettingMutation::SearchEngine(parse_search_engine(value)?),
-        )),
-        "layout" => Ok(NormalizedSetting::Desktop(DesktopSettingMutation::Layout(
-            parse_layout_preference(value)?,
-        ))),
-        "accent_rgb" => Ok(NormalizedSetting::Desktop(
-            DesktopSettingMutation::AccentRgb(parse_accent_rgb(value)?),
-        )),
-        "shield_mode" => Ok(NormalizedSetting::Desktop(
-            DesktopSettingMutation::ShieldMode(parse_shield_mode(value)?),
-        )),
-        "autoplay_policy" => Ok(NormalizedSetting::Desktop(
-            DesktopSettingMutation::AutoplayPolicy(parse_autoplay_policy(value)?),
-        )),
-        "crash_report_endpoint" => {
-            let trimmed = value.trim();
-            let opt = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            Ok(NormalizedSetting::Desktop(
-                DesktopSettingMutation::CrashReportEndpoint(opt),
-            ))
-        }
         "search_suggestions" => host_bool("search_suggestions", value),
         "show_home_button" => host_bool("show_home_button", value),
         "check_for_updates" => host_bool("check_for_updates", value),
@@ -408,28 +424,109 @@ pub(crate) fn normalize_setting_for_host(
         "javascript_enabled" => host_bool("javascript_enabled", value),
         "do_not_track" => host_bool("do_not_track", value),
         "onboarding_completed" => host_bool("onboarding_completed", value),
-        "max_concurrent_downloads" => {
-            let max: u64 = value
-                .parse()
-                .map_err(|err| format!("invalid max_concurrent_downloads `{value}`: {err}"))?;
-            Ok(NormalizedSetting::HostCommand {
-                key: "max_concurrent_downloads",
-                value: Value::from(max),
-            })
-        }
-        "home_url" => Ok(NormalizedSetting::HostCommand {
+        "default_zoom_percent" | "default_zoom" => host_u64("default_zoom", value),
+        "max_concurrent_downloads" => host_u64("max_concurrent_downloads", value),
+        "home_url" => Ok(N::HostCommand {
             key: "home_url",
             value: Value::String(value.to_owned()),
         }),
-        "download_dir" => {
-            let v = if value.is_empty() {
+        "download_dir" => Ok(N::HostCommand {
+            key: "download_dir",
+            value: if value.is_empty() {
                 Value::Null
             } else {
                 Value::String(value.to_owned())
-            };
-            Ok(NormalizedSetting::HostCommand {
-                key: "download_dir",
-                value: v,
+            },
+        }),
+        "search_engine" => Ok(N::Desktop(M::SearchEngine(parse_search_engine(
+            &lower, value,
+        )?))),
+        "layout" => Ok(N::Desktop(M::Layout(match lower.as_str() {
+            "tabsontop" | "tabs_on_top" => LayoutPreference::TabsOnTop,
+            "tabsonside" | "tabs_on_side" => LayoutPreference::TabsOnSide,
+            "unifiedsidebar" | "unified_sidebar" => LayoutPreference::UnifiedSidebar,
+            _ => return Err(format!("unsupported layout value `{value}`")),
+        }))),
+        "accent_rgb" => Ok(N::Desktop(M::AccentRgb(parse_accent_rgb(value)?))),
+        "shield_mode" => Ok(N::Desktop(M::ShieldMode(match lower.as_str() {
+            "standard" => ShieldMode::Standard,
+            "strict" => ShieldMode::Strict,
+            "off" => ShieldMode::Off,
+            _ => return Err(format!("unsupported shield_mode value `{value}`")),
+        }))),
+        "autoplay_policy" => Ok(N::Desktop(M::AutoplayPolicy(match lower.as_str() {
+            "blockaudible" | "block_audible" => AutoplayPolicy::BlockAudible,
+            "blockall" | "block_all" => AutoplayPolicy::BlockAll,
+            "allowall" | "allow_all" => AutoplayPolicy::AllowAll,
+            _ => return Err(format!("unsupported autoplay_policy value `{value}`")),
+        }))),
+        "crash_report_endpoint" => {
+            let trimmed = value.trim();
+            Ok(N::Desktop(M::CrashReportEndpoint(
+                (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+            )))
+        }
+        _ => normalize_extra_setting(key, value, &lower),
+    }
+}
+
+fn normalize_extra_setting(
+    key: &str,
+    value: &str,
+    lower: &str,
+) -> Result<NormalizedSetting, String> {
+    use DesktopSettingMutation as M;
+    use NormalizedSetting as N;
+    match key {
+        "last_tab_close_behavior" => Ok(N::Desktop(M::LastTabCloseBehavior(match lower {
+            "show_home_page" | "showhomepage" | "show home page" => {
+                LastTabCloseBehavior::ShowHomePage
+            }
+            "close_window" | "closewindow" | "close window" => LastTabCloseBehavior::CloseWindow,
+            _ => return Err(format!("unsupported last_tab_close_behavior `{value}`")),
+        }))),
+        "bookmarks_bar" => extra_bool("bookmarks_bar", value),
+        "confirm_before_closing" => extra_bool("confirm_before_closing", value),
+        "show_tab_previews" => extra_bool("show_tab_previews", value),
+        "restore_pinned_tabs" => extra_bool("restore_pinned_tabs", value),
+        "sidebar_mode" => Ok(N::Desktop(M::ExtraStr(
+            "sidebar_mode",
+            match lower {
+                "expanded" | "vertical_expanded" | "verticalexpanded" => Some("expanded"),
+                "compact" | "vertical_compact" | "verticalcompact" => Some("compact"),
+                "collapsed" | "top_tab_strip" | "toptabstrip" => Some("collapsed"),
+                "auto_hide" | "autohide" => Some("auto_hide"),
+                "toggle" => None,
+                _ => return Err(format!("unsupported sidebar_mode value `{value}`")),
+            },
+        ))),
+        "open_on_startup" => Ok(N::Desktop(M::ExtraStr(
+            "open_on_startup",
+            Some(match lower {
+                "new_tab" | "newtab" | "new tab" => "new_tab",
+                "continue_session" | "continuesession" | "continue session" => "continue_session",
+                "home_page" | "homepage" | "home page" => "home_page",
+                _ => return Err(format!("unsupported open_on_startup value `{value}`")),
+            }),
+        ))),
+        "toolbar_density" => Ok(N::Desktop(M::ExtraStr(
+            "toolbar_density",
+            Some(match lower {
+                "standard" => "standard",
+                "compact" => "compact",
+                "comfortable" => "comfortable",
+                _ => return Err(format!("unsupported toolbar_density value `{value}`")),
+            }),
+        ))),
+        "tab.mute" => Ok(N::TabMute(parse_bool_or_toggle(key, value)?)),
+        "bookmark.add" | "bookmark.remove" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{key} requires a non-empty value"));
+            }
+            Ok(N::Bookmark {
+                add: key == "bookmark.add",
+                value: trimmed.to_owned(),
             })
         }
         _ => Err(format!("unsupported setting key `{key}`")),
@@ -450,25 +547,24 @@ fn host_bool(key: &'static str, value: &str) -> Result<NormalizedSetting, String
     })
 }
 
-fn parse_theme_setting(value: &str) -> Result<NormalizedSetting, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "dark" | "true" => Ok(NormalizedSetting::HostCommand {
-            key: "theme_dark",
-            value: Value::Bool(true),
-        }),
-        "light" | "false" => Ok(NormalizedSetting::HostCommand {
-            key: "theme_dark",
-            value: Value::Bool(false),
-        }),
-        "system" => Ok(NormalizedSetting::Desktop(DesktopSettingMutation::Theme(
-            ThemePreference::System,
-        ))),
-        _ => Err(format!("unsupported theme value `{value}`")),
-    }
+fn host_u64(key: &'static str, value: &str) -> Result<NormalizedSetting, String> {
+    let n: u64 = value
+        .parse()
+        .map_err(|err| format!("invalid `{key}` value `{value}`: {err}"))?;
+    Ok(NormalizedSetting::HostCommand {
+        key,
+        value: Value::from(n),
+    })
 }
 
-fn parse_search_engine(value: &str) -> Result<SearchEngine, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
+fn extra_bool(key: &'static str, value: &str) -> Result<NormalizedSetting, String> {
+    Ok(NormalizedSetting::Desktop(
+        DesktopSettingMutation::ExtraBool(key, parse_bool_or_toggle(key, value)?),
+    ))
+}
+
+fn parse_search_engine(lower: &str, raw: &str) -> Result<SearchEngine, String> {
+    match lower {
         "none" => Ok(SearchEngine::None),
         "duckduckgo" => Ok(SearchEngine::DuckDuckGo),
         "kagi" => Ok(SearchEngine::Kagi),
@@ -478,71 +574,220 @@ fn parse_search_engine(value: &str) -> Result<SearchEngine, String> {
         "google" => Ok(SearchEngine::Google),
         "bing" => Ok(SearchEngine::Bing),
         "ecosia" => Ok(SearchEngine::Ecosia),
-        _ => Err(format!("unsupported search_engine value `{value}`")),
-    }
-}
-
-fn parse_layout_preference(value: &str) -> Result<LayoutPreference, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "tabsontop" | "tabs_on_top" => Ok(LayoutPreference::TabsOnTop),
-        "tabsonside" | "tabs_on_side" => Ok(LayoutPreference::TabsOnSide),
-        "unifiedsidebar" | "unified_sidebar" => Ok(LayoutPreference::UnifiedSidebar),
-        _ => Err(format!("unsupported layout value `{value}`")),
+        _ => Err(format!("unsupported search_engine value `{raw}`")),
     }
 }
 
 fn parse_accent_rgb(value: &str) -> Result<[u8; 3], String> {
     let trimmed = value.trim();
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    let err = || format!("invalid accent_rgb `{value}`");
     if hex.len() == 6 && hex.is_ascii() {
-        let r = u8::from_str_radix(&hex[0..2], 16)
-            .map_err(|err| format!("invalid accent_rgb `{value}`: {err}"))?;
-        let g = u8::from_str_radix(&hex[2..4], 16)
-            .map_err(|err| format!("invalid accent_rgb `{value}`: {err}"))?;
-        let b = u8::from_str_radix(&hex[4..6], 16)
-            .map_err(|err| format!("invalid accent_rgb `{value}`: {err}"))?;
-        return Ok([r, g, b]);
+        return Ok([
+            u8::from_str_radix(&hex[0..2], 16).map_err(|_| err())?,
+            u8::from_str_radix(&hex[2..4], 16).map_err(|_| err())?,
+            u8::from_str_radix(&hex[4..6], 16).map_err(|_| err())?,
+        ]);
     }
-    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-    if parts.len() == 3 {
-        let r = parts[0]
-            .parse::<u8>()
-            .map_err(|err| format!("invalid accent_rgb `{value}`: {err}"))?;
-        let g = parts[1]
-            .parse::<u8>()
-            .map_err(|err| format!("invalid accent_rgb `{value}`: {err}"))?;
-        let b = parts[2]
-            .parse::<u8>()
-            .map_err(|err| format!("invalid accent_rgb `{value}`: {err}"))?;
-        return Ok([r, g, b]);
+    let p: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if p.len() == 3 {
+        return Ok([
+            p[0].parse().map_err(|_| err())?,
+            p[1].parse().map_err(|_| err())?,
+            p[2].parse().map_err(|_| err())?,
+        ]);
     }
-    Err(format!("invalid accent_rgb `{value}`"))
+    Err(err())
 }
 
-fn parse_shield_mode(value: &str) -> Result<ShieldMode, String> {
+fn parse_bool_or_toggle(key: &str, value: &str) -> Result<Option<bool>, String> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "standard" => Ok(ShieldMode::Standard),
-        "strict" => Ok(ShieldMode::Strict),
-        "off" => Ok(ShieldMode::Off),
-        _ => Err(format!("unsupported shield_mode value `{value}`")),
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        "toggle" => Ok(None),
+        _ => Err(format!("invalid boolean/toggle `{value}` for `{key}`")),
     }
 }
 
-fn parse_filter_list_kind(value: &str) -> Result<FilterListKind, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "easylist" | "easy_list" => Ok(FilterListKind::EasyList),
-        "easyprivacy" | "easy_privacy" => Ok(FilterListKind::EasyPrivacy),
-        "easylistcookie" | "easy_list_cookie" => Ok(FilterListKind::EasyListCookie),
-        "fanboyannoyance" | "fanboy_annoyance" => Ok(FilterListKind::FanboyAnnoyance),
-        _ => Err(format!("unsupported filter list `{value}`")),
+fn next_sidebar_mode(current: &str) -> &'static str {
+    match current {
+        "expanded" => "compact",
+        "compact" => "auto_hide",
+        "auto_hide" => "collapsed",
+        _ => "expanded",
     }
 }
 
-fn parse_autoplay_policy(value: &str) -> Result<AutoplayPolicy, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "blockaudible" | "block_audible" => Ok(AutoplayPolicy::BlockAudible),
-        "blockall" | "block_all" => Ok(AutoplayPolicy::BlockAll),
-        "allowall" | "allow_all" => Ok(AutoplayPolicy::AllowAll),
-        _ => Err(format!("unsupported autoplay_policy value `{value}`")),
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn load_extra_settings(dir: &Path) -> DesktopExtraSettings {
+    let path = dir.join(EXTRA_SETTINGS_FILE_NAME);
+    if is_symlink_path(dir) || is_symlink_path(&path) {
+        return DesktopExtraSettings::default();
     }
+    fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_extra_settings(dir: &Path, extra: &DesktopExtraSettings) -> Result<(), String> {
+    let path = dir.join(EXTRA_SETTINGS_FILE_NAME);
+    if is_symlink_path(dir) || is_symlink_path(&path) {
+        return Err("refusing to write extra settings through symlink".to_owned());
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(extra).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".desktop_settings.{}.tmp", std::process::id()));
+    fs::write(&tmp, &bytes)
+        .and_then(|()| fs::rename(&tmp, &path))
+        .map_err(|err| {
+            let _ = fs::remove_file(&tmp);
+            err.to_string()
+        })
+}
+
+/// Apply an authoritative `tab.mute` update to the active desktop tab.
+pub(crate) async fn apply_tab_mute<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    window_id: u64,
+    value: Option<bool>,
+) {
+    let Some(tab_id) = state.active_tab_id(window_id) else {
+        return;
+    };
+    let next = match value {
+        Some(b) => b,
+        None => !state.get_tab(tab_id).await.is_ok_and(|t| t.muted),
+    };
+    let _ = state
+        .commands()
+        .set_tab_muted(&ActorContext::Human, tab_id, next, &ExecOptions::default())
+        .await;
+}
+
+/// Apply an authoritative bookmark addition or removal to `BrowserStore`.
+pub(crate) fn apply_bookmark_setting<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    add: bool,
+    raw: &str,
+) {
+    let (cmds, opts) = (state.commands(), ExecOptions::default());
+    let obj = serde_json::from_str::<Value>(raw).ok();
+    let field = |k: &str| {
+        obj.as_ref()
+            .and_then(|v| v.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if add {
+        let url = field("url").unwrap_or(raw);
+        let folder = field("folder").or_else(|| field("folder_id"));
+        if let Err(err) =
+            cmds.add_bookmark(&ActorContext::Human, url, field("title"), folder, &opts)
+        {
+            eprintln!("axp-browser desktop: add_bookmark({url}) failed: {err}");
+        }
+        return;
+    }
+    let key = field("id").or_else(|| field("url")).unwrap_or(raw);
+    if cmds
+        .remove_bookmark(&ActorContext::Human, key, &opts)
+        .is_ok_and(|r| r.removed)
+    {
+        return;
+    }
+    if let Ok(list) = cmds.list_bookmarks(None) {
+        for bm in list.into_iter().filter(|b| b.url == key) {
+            let _ = cmds.remove_bookmark(&ActorContext::Human, &bm.id, &opts);
+        }
+    }
+}
+
+/// Derive a clean human-readable tab title from the renderer `<title>` and committed URL.
+pub(crate) fn resolve_tab_title(doc_title: &str, url: &str) -> String {
+    let t = doc_title.trim();
+    if !t.is_empty() && !t.eq_ignore_ascii_case("about:blank") {
+        return t.to_owned();
+    }
+    let u = url.trim();
+    if u.is_empty() || u.eq_ignore_ascii_case("about:blank") {
+        return "New Tab".to_owned();
+    }
+    if let Some(route) = u.strip_prefix("browsr://") {
+        let base = route.split(['/', '?', '#']).next().unwrap_or("").trim();
+        let mut ch = base.chars();
+        return match ch.next() {
+            Some(c) if !base.eq_ignore_ascii_case("home") => {
+                format!("{}{}", c.to_uppercase(), ch.as_str())
+            }
+            _ => "New Tab".to_owned(),
+        };
+    }
+    if let Some(rest) = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+    {
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h).trim();
+        let clean = host
+            .strip_prefix("www.")
+            .or_else(|| host.strip_prefix("WWW."))
+            .unwrap_or(host);
+        if !clean.is_empty() {
+            return clean.to_owned();
+        }
+    }
+    u.strip_prefix("file://")
+        .and_then(|p| p.rsplit('/').find(|s| !s.is_empty()))
+        .unwrap_or(u)
+        .to_owned()
+}
+
+/// Enrich a `state://browser/tabs` JSON snapshot with live titles and `pinned`/`muted` flags.
+pub(crate) async fn enrich_tabs_snapshot_json<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    raw_json: &str,
+) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(raw_json) else {
+        return raw_json.to_owned();
+    };
+    let Some(tabs) = root.get_mut("tabs").and_then(Value::as_array_mut) else {
+        return raw_json.to_owned();
+    };
+    for item in tabs.iter_mut() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(tab_id) = obj.get("tab_id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if let Ok(tab) = state.get_tab(tab_id).await {
+            if let Ok(snap) = state.adapter().query_devtools(tab.root_frame_id).await
+                && !snap.title.trim().is_empty()
+            {
+                title = snap.title;
+            }
+            obj.insert("pinned".to_owned(), Value::Bool(tab.pinned));
+            obj.insert("muted".to_owned(), Value::Bool(tab.muted));
+        }
+        obj.insert(
+            "title".to_owned(),
+            Value::String(resolve_tab_title(&title, &url)),
+        );
+    }
+    serde_json::to_string(&root).unwrap_or_else(|_| raw_json.to_owned())
 }
