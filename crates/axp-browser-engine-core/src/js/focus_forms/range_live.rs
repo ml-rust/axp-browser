@@ -227,12 +227,15 @@ fn adjust_point_on_split_text(
     if h.doc_id != info.doc_id {
         return;
     }
-    if h.slot == info.old_slot && *offset > info.split_offset {
-        *container = Some(info.new_handle.clone());
-        *offset -= info.split_offset;
-    } else if info.parent_slot != NO_NODE && h.slot == info.parent_slot && *offset == info.idx_after
-    {
-        *offset = offset.saturating_add(1);
+    if info.parent_slot != NO_NODE {
+        if h.slot == info.old_slot && *offset > info.split_offset {
+            *container = Some(info.new_handle.clone());
+            *offset -= info.split_offset;
+        } else if h.slot == info.parent_slot && *offset == info.idx_after {
+            *offset = offset.saturating_add(1);
+        }
+    } else if h.slot == info.old_slot && *offset > info.split_offset {
+        *offset = info.split_offset;
     }
 }
 

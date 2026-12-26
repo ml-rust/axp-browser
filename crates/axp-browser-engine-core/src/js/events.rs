@@ -995,13 +995,69 @@ mod tests {
                 check('touchend', document.body, true, true),
                 check('wheel', d, 'omitted', false),
                 check('wheel', d, true, true),
+                document.constructor.name === 'HTMLDocument',
+                document instanceof HTMLDocument,
             ];
             document.getElementById('res').textContent = ok.join(',');
         "#,
         );
         assert_eq!(
             text_by_id(&dom, "res"),
-            "true,true,true,true,true,true,true,true,true,true"
+            "true,true,true,true,true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn split_text_range_updates_attached_and_detached() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><p id="p">abcdef</p><div id="res"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const results = [];
+
+            // Detached text node: DOM §4.10 step 9 clamps offsets on oldNode instead of moving to newNode.
+            const det = document.createTextNode('Tuvwxyzab');
+            const dr = document.createRange();
+            dr.setStart(det, 1);
+            dr.setEnd(det, 3);
+            const detTail = det.splitText(1);
+            results.push(det.data === 'T' && detTail.data === 'uvwxyzab');
+            results.push(dr.startContainer === det && dr.startOffset === 1);
+            results.push(dr.endContainer === det && dr.endOffset === 1);
+
+            const det2 = document.createTextNode('Tuvwxyzab');
+            const dr2 = document.createRange();
+            dr2.setStart(det2, 1);
+            dr2.setEnd(det2, 3);
+            const detTail2 = det2.splitText(2);
+            results.push(det2.data === 'Tu' && detTail2.data === 'vwxyzab');
+            results.push(dr2.startContainer === det2 && dr2.startOffset === 1);
+            results.push(dr2.endContainer === det2 && dr2.endOffset === 2);
+
+            // Attached text node: DOM §4.10 step 7 moves endpoints > offset to newNode.
+            const p = document.getElementById('p');
+            const att = p.firstChild;
+            const ar = document.createRange();
+            ar.setStart(att, 1);
+            ar.setEnd(att, 3);
+            const pr = document.createRange();
+            pr.setStart(p, 1);
+            pr.setEnd(p, 1);
+            const attTail = att.splitText(2);
+            results.push(att.data === 'ab' && attTail.data === 'cdef');
+            results.push(ar.startContainer === att && ar.startOffset === 1);
+            results.push(ar.endContainer === attTail && ar.endOffset === 1);
+            results.push(pr.startContainer === p && pr.startOffset === 2);
+            results.push(pr.endContainer === p && pr.endOffset === 2);
+
+            document.getElementById('res').textContent = results.join(',');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "res"),
+            "true,true,true,true,true,true,true,true,true,true,true"
         );
     }
 }
