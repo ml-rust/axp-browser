@@ -514,6 +514,7 @@ pub(crate) fn drain_unhandled_rejections(vm: &mut Vm, doc_id: Option<u32>) {
     if reasons.is_empty() {
         return;
     }
+    let _ = with_bridge(vm, |s| s.record_unhandled_rejections(doc_id, &reasons));
     let _ = with_child_frame_globals(vm, doc_id, |vm| {
         for reason_str in reasons {
             let ev = alloc_object(vm)?;

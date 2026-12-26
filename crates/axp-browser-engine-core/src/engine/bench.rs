@@ -433,6 +433,84 @@ impl CoreRenderer {
         Ok(RendererToHost::QuerySelectorTextResult { found, text })
     }
 
+    /// Return diagnostic snapshots for the top frame and all child frames hosted in `frame_id`.
+    pub fn query_frame_diagnostics(
+        &self,
+        frame_id: u64,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let Some(frame) = self.frames.get(&frame_id) else {
+            return Ok(RendererToHost::FrameDiagnosticsResult { frames: Vec::new() });
+        };
+        let mut frames = Vec::with_capacity(1 + frame.child_frames.len());
+        let top_ready =
+            if !frame.pending_script_urls.is_empty() || !frame.pending_iframes.is_empty() {
+                "loading"
+            } else if frame.lifecycle_dispatched {
+                "complete"
+            } else {
+                "interactive"
+            };
+        let mut open_requests: Vec<String> = frame
+            .pending_fetch_urls
+            .iter()
+            .map(|(method, url, _, _)| format!("{method} {url}"))
+            .collect();
+        for url in &frame.pending_script_urls {
+            open_requests.push(format!("SCRIPT {url}"));
+        }
+        open_requests.sort();
+        let top_console_errors = frame
+            .console_errors
+            .iter()
+            .filter(|(doc_id, _)| doc_id.is_none())
+            .map(|(_, msg)| msg.clone())
+            .collect();
+        let top_rejections = frame
+            .unhandled_rejections
+            .iter()
+            .filter(|(doc_id, _)| doc_id.is_none())
+            .map(|(_, msg)| msg.clone())
+            .collect();
+        frames.push(axp_browser_ipc::WireFrameDiagnostics {
+            url: frame.url.clone(),
+            ready_state: top_ready.to_owned(),
+            first_script_error: frame.first_script_error.clone(),
+            last_script_error: frame.last_script_error.clone(),
+            unhandled_rejections: top_rejections,
+            console_errors: top_console_errors,
+            open_requests,
+        });
+        let mut child_ids: Vec<u32> = frame.child_frames.keys().copied().collect();
+        child_ids.sort_unstable();
+        for doc_id in child_ids {
+            let Some(child) = frame.child_frames.get(&doc_id) else {
+                continue;
+            };
+            let child_console_errors = frame
+                .console_errors
+                .iter()
+                .filter(|(id, _)| *id == Some(doc_id))
+                .map(|(_, msg)| msg.clone())
+                .collect();
+            let child_rejections = frame
+                .unhandled_rejections
+                .iter()
+                .filter(|(id, _)| *id == Some(doc_id))
+                .map(|(_, msg)| msg.clone())
+                .collect();
+            frames.push(axp_browser_ipc::WireFrameDiagnostics {
+                url: child.url.clone(),
+                ready_state: if child.loaded { "complete" } else { "loading" }.to_owned(),
+                first_script_error: None,
+                last_script_error: None,
+                unhandled_rejections: child_rejections,
+                console_errors: child_console_errors,
+                open_requests: Vec::new(),
+            });
+        }
+        Ok(RendererToHost::FrameDiagnosticsResult { frames })
+    }
+
     /// Execute all pending scripts in spec order once every external script and static
     /// module import has finished fetching, then dispatch `DOMContentLoaded` and `load`.
     pub(super) fn try_finalize_pending_scripts(
@@ -545,7 +623,11 @@ fn run_top_agent_tick(
     };
     restore_turn_state(frame, local_storage, returned);
     if let Some(error) = err {
-        frame.last_script_error = Some(error.to_string());
+        let msg = error.to_string();
+        if frame.first_script_error.is_none() {
+            frame.first_script_error = Some(msg.clone());
+        }
+        frame.last_script_error = Some(msg);
     }
     apply_turn_side_effects(frame, &tick.outcome);
     (

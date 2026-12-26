@@ -310,6 +310,9 @@ fn dispatch_bench_or_stream(command: HostToRenderer) -> Result<RendererToHost, H
             found: false,
             text: None,
         }),
+        HostToRenderer::QueryFrameDiagnostics { .. } => {
+            Ok(RendererToHost::FrameDiagnosticsResult { frames: Vec::new() })
+        }
         _ => Err(HostError::UnexpectedReply("SubresourceStream")),
     }
 }

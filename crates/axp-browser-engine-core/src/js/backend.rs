@@ -165,6 +165,10 @@ pub struct JsRunOutcome {
     pub dom_mutated: bool,
     /// Messages emitted via `console.log(...)`.
     pub console_logs: Vec<String>,
+    /// `console.error(...)` entries tagged with owning `doc_id` (`None` = top frame).
+    pub(crate) console_errors: Vec<(Option<u32>, String)>,
+    /// Unhandled promise rejection reasons tagged with owning `doc_id` (`None` = top frame).
+    pub(crate) unhandled_rejections: Vec<(Option<u32>, String)>,
     /// Target scroll position recorded via `window.scrollTo(x, y)`.
     pub scroll_to: Option<(f32, f32)>,
     /// Most recent same-document URL update via `history.pushState`, `replaceState`, `back`/`forward`, or hash change.

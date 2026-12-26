@@ -69,6 +69,8 @@ pub(crate) struct DomBridgeState {
     pub(crate) limits: JsLimits,
     pub(crate) dom_mutated: bool,
     pub(crate) console_logs: Vec<String>,
+    pub(crate) console_errors: Vec<(Option<u32>, String)>,
+    pub(crate) unhandled_rejections: Vec<(Option<u32>, String)>,
     pub(crate) scroll_to: Option<(f32, f32)>,
     pub(crate) base_url: Option<String>,
     pub(crate) last_url: Option<String>,
@@ -134,6 +136,8 @@ impl DomBridgeState {
             limits,
             dom_mutated: false,
             console_logs: Vec::new(),
+            console_errors: Vec::new(),
+            unhandled_rejections: Vec::new(),
             scroll_to: None,
             base_url,
             last_url: None,
@@ -165,6 +169,14 @@ impl DomBridgeState {
             origin: Instant::now(),
             virtual_elapsed_ms: None,
             time_origin_ms,
+        }
+    }
+
+    pub(crate) fn record_unhandled_rejections(&mut self, doc_id: Option<u32>, reasons: &[String]) {
+        for reason in reasons {
+            if self.unhandled_rejections.len() < self.limits.max_console_logs {
+                self.unhandled_rejections.push((doc_id, reason.clone()));
+            }
         }
     }
 

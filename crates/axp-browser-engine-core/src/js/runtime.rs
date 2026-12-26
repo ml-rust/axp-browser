@@ -408,6 +408,8 @@ fn extract_script_outcome(
                 scripts_executed,
                 dom_mutated: guard.dom_mutated,
                 console_logs: std::mem::take(&mut guard.console_logs),
+                console_errors: std::mem::take(&mut guard.console_errors),
+                unhandled_rejections: std::mem::take(&mut guard.unhandled_rejections),
                 scroll_to: guard.scroll_to,
                 last_url: guard.last_url.take(),
                 pending_navigation_url,

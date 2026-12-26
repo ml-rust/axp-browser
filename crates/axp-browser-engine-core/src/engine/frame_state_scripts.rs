@@ -318,6 +318,16 @@ pub(super) fn apply_turn_side_effects(frame: &mut FrameState, outcome: &JsRunOut
         &outcome.console_logs,
         MAX_CONSOLE_LOGS,
     );
+    extend_capped(
+        &mut frame.console_errors,
+        &outcome.console_errors,
+        MAX_CONSOLE_LOGS,
+    );
+    extend_capped(
+        &mut frame.unhandled_rejections,
+        &outcome.unhandled_rejections,
+        MAX_CONSOLE_LOGS,
+    );
     if let Some((x, y)) = outcome.scroll_to {
         (frame.viewport.scroll_x, frame.viewport.scroll_y) = (x.max(0.0), y.max(0.0));
     }

@@ -175,6 +175,9 @@ fn record_console_entry(vm: &mut Vm, level: &str, args: &[JsValue]) -> EcmaResul
         eprintln!("[AXP_CONSOLE] {line}");
     }
     with_bridge(vm, |state| {
+        if level == "error" && state.console_errors.len() < state.limits.max_console_logs {
+            state.console_errors.push((state.active_doc, line.clone()));
+        }
         if state.console_logs.len() < state.limits.max_console_logs {
             state.console_logs.push(line);
         }

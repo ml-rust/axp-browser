@@ -110,6 +110,8 @@ impl FrameJsRealm {
         guard.fetch_cache = fetch_cache.clone();
         guard.dom_mutated = false;
         guard.console_logs.clear();
+        guard.console_errors.clear();
+        guard.unhandled_rejections.clear();
         guard.scroll_to = None;
         guard.last_url = None;
         guard.history_entries.clear();
@@ -242,6 +244,8 @@ impl FrameJsRealm {
             scripts_executed,
             dom_mutated: guard.dom_mutated,
             console_logs: std::mem::take(&mut guard.console_logs),
+            console_errors: std::mem::take(&mut guard.console_errors),
+            unhandled_rejections: std::mem::take(&mut guard.unhandled_rejections),
             scroll_to: guard.scroll_to.take(),
             last_url,
             pending_navigation_url,
