@@ -276,6 +276,7 @@ fn build_child_nodes_proxy(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Han
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
+        private_bag: None,
     }))
 }
 

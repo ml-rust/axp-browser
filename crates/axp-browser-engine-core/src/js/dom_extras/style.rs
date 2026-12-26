@@ -114,6 +114,7 @@ pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> E
         handler: JsValue::from_handle(shared.handler),
         revoked: false,
         callable: false,
+        private_bag: None,
     }))?;
     let root = ensure_style_proxy_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root)

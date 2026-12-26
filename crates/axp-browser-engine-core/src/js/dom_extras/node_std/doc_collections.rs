@@ -278,6 +278,7 @@ pub(super) fn live_doc_collection(
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
+        private_bag: None,
     }))?;
     if let Some(cache) = vm.host_data_mut::<LiveDocCollections>(root) {
         cache.entries.insert((doc_id, kind), proxy);
