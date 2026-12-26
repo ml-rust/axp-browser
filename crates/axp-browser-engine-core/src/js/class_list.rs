@@ -10,9 +10,9 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, StatelessMethodFn, WrapperCacheKey, alloc_array,
     alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_accessor,
-    define_stateless_method, dom_exception, get_this_data, get_vm_data, install_host_data_object,
-    js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root, range_error, set_prop,
-    set_vm_data, throw_dom_exception, type_error,
+    define_stateless_method, dom_exception, get_this_data, get_vm_data, js_bool, js_null, js_num,
+    js_str, js_undef, pin_internal_gc_root, range_error, set_prop, set_vm_data,
+    throw_dom_exception, type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -20,9 +20,9 @@ use crate::js::observer::record_attribute_mutation;
 
 /// Backing reference stored as [`HostData`] on `DOMTokenList` objects.
 #[derive(Clone, Debug)]
-struct TokenListHandle {
-    element: ElementHandle,
-    attr: &'static str,
+pub(super) struct TokenListHandle {
+    pub(super) element: ElementHandle,
+    pub(super) attr: &'static str,
 }
 
 impl HostData for TokenListHandle {
@@ -123,11 +123,20 @@ fn define_stateless_symbol_iterator(
     set_prop(vm, obj, "Symbol(Symbol.iterator)", fn_val)
 }
 
+use super::class_list_proxy::alloc_dom_token_list_proxy;
+
 fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(proto) = get_vm_data::<DomTokenListProto>(vm) {
         return Ok(proto.0);
     }
-    let proto = alloc_object_with_proto(vm, vm.object_proto())?;
+    let proto = match vm
+        .get_global("DOMTokenList")
+        .and_then(|ctor| vm.get_property(ctor, "prototype").ok())
+        .and_then(|v| v.as_handle())
+    {
+        Some(h) => h,
+        None => alloc_object_with_proto(vm, vm.object_proto())?,
+    };
     pin_internal_gc_root(vm, proto);
     set_vm_data(vm, DomTokenListProto(proto));
     let methods: &[(&str, StatelessMethodFn)] = &[
@@ -137,14 +146,31 @@ fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         ("replace", class_list_replace),
         ("contains", class_list_contains),
         ("item", class_list_item),
-        ("entries", class_list_entries),
-        ("keys", class_list_keys),
-        ("values", class_list_values),
-        ("forEach", class_list_for_each),
     ];
     for &(name, method) in methods {
         define_stateless_method(vm, proto, name, method)?;
     }
+    let for_each_val = match crate::js::live_collections::collection_array_for_each(vm) {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(class_list_for_each)?,
+    };
+    let keys_val = match crate::js::live_collections::collection_array_keys(vm) {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(class_list_keys)?,
+    };
+    let values_val = match crate::js::live_collections::collection_array_values(vm) {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(class_list_values)?,
+    };
+    let entries_val = match crate::js::live_collections::collection_array_entries(vm) {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(class_list_entries)?,
+    };
+    let iter_attrs = ecmar::PropertyAttributes::new(true, true, true);
+    vm.define_property(proto, "forEach", for_each_val, iter_attrs)?;
+    vm.define_property(proto, "keys", keys_val, iter_attrs)?;
+    vm.define_property(proto, "values", values_val, iter_attrs)?;
+    vm.define_property(proto, "entries", entries_val, iter_attrs)?;
     define_stateless_accessor(
         vm,
         proto,
@@ -153,7 +179,25 @@ fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         Some(token_list_set_value),
     )?;
     define_stateless_accessor(vm, proto, "length", Some(token_list_get_length), None)?;
-    define_stateless_symbol_iterator(vm, proto, class_list_values)?;
+    if let Some(sym_iter_key) = crate::js::live_collections::collection_sym_iterator_key(vm) {
+        vm.define_property(
+            proto,
+            &sym_iter_key,
+            values_val,
+            ecmar::PropertyAttributes::new(true, false, true),
+        )?;
+    } else {
+        define_stateless_symbol_iterator(vm, proto, class_list_values)?;
+    }
+    if let Some(sym_tag_key) = crate::js::live_collections::collection_sym_to_string_tag_key(vm) {
+        let tag = js_str(vm, "DOMTokenList")?;
+        vm.define_property(
+            proto,
+            &sym_tag_key,
+            tag,
+            ecmar::PropertyAttributes::new(false, false, true),
+        )?;
+    }
     Ok(proto)
 }
 
@@ -193,14 +237,7 @@ pub(crate) fn element_get_token_list(
         return Ok(JsValue::from_handle(cached));
     }
     let proto = ensure_dom_token_list_proto(vm)?;
-    let obj = install_host_data_object(
-        vm,
-        Some(proto),
-        TokenListHandle {
-            element: handle,
-            attr,
-        },
-    )?;
+    let obj = alloc_dom_token_list_proxy(vm, proto, handle, attr)?;
     let root = ensure_token_list_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<TokenListCache>(root)
         && (cache.entries.len() < MAX_ELEMENT_WRAPPERS || cache.entries.contains_key(&key))
@@ -225,14 +262,7 @@ pub(crate) fn element_get_class_list(
         return Ok(JsValue::from_handle(cached));
     }
     let proto = ensure_dom_token_list_proto(vm)?;
-    let obj = install_host_data_object(
-        vm,
-        Some(proto),
-        TokenListHandle {
-            element: handle,
-            attr: "class",
-        },
-    )?;
+    let obj = alloc_dom_token_list_proxy(vm, proto, handle, "class")?;
     let root = ensure_class_list_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root)
         && (cache.len() < MAX_ELEMENT_WRAPPERS || cache.get(&key).is_some())
@@ -621,7 +651,7 @@ fn class_list_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     Ok(js_bool(contains))
 }
 
-fn class_list_snapshot(vm: &Vm, this: JsValue) -> EcmaResult<Vec<String>> {
+pub(super) fn class_list_snapshot(vm: &Vm, this: JsValue) -> EcmaResult<Vec<String>> {
     let tl = require_token_list_handle(vm, this)?;
     let handle = tl.element;
     let attr = tl.attr;

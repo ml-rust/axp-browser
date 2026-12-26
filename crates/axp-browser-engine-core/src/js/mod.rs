@@ -9,6 +9,7 @@ mod autoplay;
 mod backend;
 mod blob;
 mod class_list;
+mod class_list_proxy;
 mod cross_origin;
 mod crypto;
 mod css_api;
