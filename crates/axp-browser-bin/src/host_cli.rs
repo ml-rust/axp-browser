@@ -33,6 +33,49 @@ impl EphemeralHost {
         proxy: Option<&str>,
         browser_headers: bool,
     ) -> Result<Self, String> {
+        Self::spawn_with_capture_policy(
+            build_id,
+            allow_loopback,
+            allow_degraded_sandbox,
+            proxy,
+            browser_headers,
+            true,
+            true,
+        )
+        .await
+    }
+
+    /// Spawn a local `CoreRenderer` configured for direct human CLI screenshots
+    /// (`axp-browser screenshot`), keeping webpage sensitive-rect masking active while
+    /// rendering unredacted omnibox chrome without an agent takeover banner.
+    pub(crate) async fn spawn_for_screenshot(
+        build_id: &'static str,
+        allow_loopback: bool,
+        allow_degraded_sandbox: bool,
+        proxy: Option<&str>,
+        browser_headers: bool,
+    ) -> Result<Self, String> {
+        Self::spawn_with_capture_policy(
+            build_id,
+            allow_loopback,
+            allow_degraded_sandbox,
+            proxy,
+            browser_headers,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn spawn_with_capture_policy(
+        build_id: &'static str,
+        allow_loopback: bool,
+        allow_degraded_sandbox: bool,
+        proxy: Option<&str>,
+        browser_headers: bool,
+        redact_chrome_sensitive_rects: bool,
+        show_agent_takeover_banner: bool,
+    ) -> Result<Self, String> {
         let (host_tx, renderer_tx) = FramedTransport::pair().map_err(|err| err.to_string())?;
         let mut renderer = CoreRenderer::new();
         let mut renderer_task = tokio::spawn(async move {
@@ -74,8 +117,17 @@ impl EphemeralHost {
             }
         };
 
+        #[cfg(feature = "desktop")]
+        let chrome_frame_renderer =
+            Some(crate::shell_chrome_renderer::shell_chrome_frame_renderer());
+        #[cfg(not(feature = "desktop"))]
+        let chrome_frame_renderer = None;
+
         let options = BrowserServerOptions {
             enforce_agent_grants: false,
+            chrome_frame_renderer,
+            redact_chrome_sensitive_rects,
+            show_agent_takeover_banner,
             ..BrowserServerOptions::default()
         };
         let state = match BrowserServerState::with_options(Arc::new(adapter), options) {

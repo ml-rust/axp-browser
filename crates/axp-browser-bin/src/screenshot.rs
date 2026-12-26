@@ -186,7 +186,7 @@ pub async fn screenshot_async_with_options(
         ScreenshotFormat::Png => "png",
         ScreenshotFormat::Ppm => "ppm",
     };
-    let host = EphemeralHost::spawn(
+    let host = EphemeralHost::spawn_for_screenshot(
         SCREENSHOT_BUILD_ID,
         allow_loopback,
         allow_degraded_sandbox,

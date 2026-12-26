@@ -32,6 +32,8 @@ mod profile_storage;
 mod renderer_child;
 mod screenshot;
 mod serve;
+#[cfg(feature = "desktop")]
+mod shell_chrome_renderer;
 pub mod single_instance;
 #[cfg(feature = "sync")]
 mod sync_cli;

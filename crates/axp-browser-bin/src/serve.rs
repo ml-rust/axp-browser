@@ -179,6 +179,11 @@ fn open_profile_storage(
     mcp_bootstrap_token: Option<String>,
 ) -> Result<(Option<ProfileStorageLayout>, BrowserServerOptions), String> {
     validate_profile_id(profile).map_err(|err| err.to_string())?;
+    #[cfg(feature = "desktop")]
+    let chrome_frame_renderer = Some(crate::shell_chrome_renderer::shell_chrome_frame_renderer());
+    #[cfg(not(feature = "desktop"))]
+    let chrome_frame_renderer = None;
+
     let Some(dir) = data_dir else {
         return Ok((
             None,
@@ -187,6 +192,7 @@ fn open_profile_storage(
                 enforce_agent_grants,
                 mcp_edge,
                 mcp_bootstrap_token,
+                chrome_frame_renderer,
                 ..BrowserServerOptions::production()
             },
         ));
@@ -227,6 +233,7 @@ fn open_profile_storage(
         enforce_agent_grants,
         mcp_edge,
         mcp_bootstrap_token,
+        chrome_frame_renderer,
         ..BrowserServerOptions::production()
     };
     Ok((Some(layout), options))
