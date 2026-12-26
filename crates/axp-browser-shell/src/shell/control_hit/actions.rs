@@ -3,7 +3,9 @@
 use crate::model::ShellState;
 use crate::shell::layout::{PixelRect, ShellLayout};
 
-use super::rects::{ModalDialogHit, ShellControlHit, hit_test_modal_dialog, hit_test_popover};
+use super::rects::{
+    ModalDialogHit, ShellControlHit, hit_test_modal_dialog, hit_test_popover_for_state,
+};
 
 /// Typed action dispatched from a popover menu row or modal dialog confirmation.
 ///
@@ -12,6 +14,8 @@ use super::rects::{ModalDialogHit, ShellControlHit, hit_test_modal_dialog, hit_t
 pub enum PopoverAction {
     /// Open a new tab via authoritative host command.
     NewTab,
+    /// Open a new OS browser window.
+    NewWindow,
     /// Open or focus the Home / Tab Overview surface.
     OpenHome,
     /// Navigate back in active tab history.
@@ -84,6 +88,7 @@ impl PopoverAction {
         use axp_browser_proto::SearchEngine;
         match target {
             "new" => Some(Self::NewTab),
+            "new-window" => Some(Self::NewWindow),
             "home" | "overview" => Some(Self::OpenHome),
             "back" => Some(Self::Back),
             "forward" => Some(Self::Forward),
@@ -98,17 +103,6 @@ impl PopoverAction {
             "elements" => Some(Self::OpenDevTools(DevToolsTab::Dom)),
             "network" | "timing" => Some(Self::OpenDevTools(DevToolsTab::Network)),
             "sources" => Some(Self::OpenDevTools(DevToolsTab::Sources)),
-            "profile0" => Some(Self::SwitchProfile(0)),
-            "profile1" => Some(Self::SwitchProfile(1)),
-            "profile2" => Some(Self::SwitchProfile(2)),
-            "space0" => Some(Self::SwitchSpace(0)),
-            "space1" => Some(Self::SwitchSpace(1)),
-            "space2" => Some(Self::SwitchSpace(2)),
-            "space3" => Some(Self::SwitchSpace(3)),
-            "move0" => Some(Self::MoveTabToSpace(0)),
-            "move1" => Some(Self::MoveTabToSpace(1)),
-            "move2" => Some(Self::MoveTabToSpace(2)),
-            "move3" => Some(Self::MoveTabToSpace(3)),
             "use0" => Some(Self::SelectSearchEngine(SearchEngine::DuckDuckGo)),
             "use1" => Some(Self::SelectSearchEngine(SearchEngine::Google)),
             "use2" => Some(Self::SelectSearchEngine(SearchEngine::Brave)),
@@ -130,6 +124,24 @@ impl PopoverAction {
     }
 
     fn parse_route_or_utility(target: &str) -> Option<Self> {
+        if let Some(idx) = target
+            .strip_prefix("profile")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            return Some(Self::SwitchProfile(idx));
+        }
+        if let Some(idx) = target
+            .strip_prefix("space")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            return Some(Self::SwitchSpace(idx));
+        }
+        if let Some(idx) = target
+            .strip_prefix("move")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            return Some(Self::MoveTabToSpace(idx));
+        }
         const ROUTES: &[(&str, &str)] = &[
             ("general", "general"),
             ("permissions", "permissions"),
@@ -190,6 +202,33 @@ pub(crate) enum ChromeControlOutcome {
     None,
     Redraw,
     Command(axp_browser_proto::ShellControlCommand),
+    NewWindow,
+    PrivateWindow,
+    ToggleFullscreen,
+    SavePage,
+}
+
+pub(super) fn bookmark_add_cmd(
+    url: &str,
+    title: &str,
+    folder: Option<&str>,
+) -> axp_browser_proto::ShellControlCommand {
+    let payload = serde_json::json!({
+        "url": url,
+        "title": title,
+        "folder": folder.unwrap_or("Bookmarks bar"),
+    });
+    axp_browser_proto::ShellControlCommand::SettingsUpdate {
+        key: "bookmark.add".to_owned(),
+        value: payload.to_string(),
+    }
+}
+
+fn bookmark_remove_cmd(url: &str) -> axp_browser_proto::ShellControlCommand {
+    axp_browser_proto::ShellControlCommand::SettingsUpdate {
+        key: "bookmark.remove".to_owned(),
+        value: url.to_owned(),
+    }
 }
 
 fn open_pop(state: &mut ShellState, id: &'static str) -> ChromeControlOutcome {
@@ -234,20 +273,23 @@ pub(crate) fn apply_chrome_control_click(
             ChromeControlOutcome::Command(Cmd::Reload { tab_id })
         }),
         ShellControlHit::SiteIdentity => open_pop(state, "identity"),
-        ShellControlHit::BookmarkStar | ShellControlHit::SidebarBookmarks => {
-            open_pop(state, "bookmark-menu")
-        }
+        ShellControlHit::BookmarkStar => handle_bookmark_star_click(state),
+        ShellControlHit::SidebarBookmarks => open_pop(state, "bookmark-menu"),
         ShellControlHit::SplitPaneToggle => toggle_split_pane_outcome(state),
         ShellControlHit::Extensions => open_pop(state, "extensions-pop"),
         ShellControlHit::AppMenu => open_pop(state, "menu"),
         ShellControlHit::SidebarToggle => {
-            state.sidebar_mode = match state.sidebar_mode {
+            let next_value = match state.sidebar_mode {
                 axp_browser_ui::SidebarMode::VerticalExpanded => {
-                    axp_browser_ui::SidebarMode::VerticalCompact
+                    state.sidebar_mode = axp_browser_ui::SidebarMode::VerticalCompact;
+                    "compact"
                 }
-                _ => axp_browser_ui::SidebarMode::VerticalExpanded,
+                _ => {
+                    state.sidebar_mode = axp_browser_ui::SidebarMode::VerticalExpanded;
+                    "expanded"
+                }
             };
-            ChromeControlOutcome::Redraw
+            settings_cmd("sidebar_mode", next_value)
         }
         ShellControlHit::SpaceSwitcher => open_pop(state, "space"),
         ShellControlHit::SidebarOverview => {
@@ -262,6 +304,35 @@ pub(crate) fn apply_chrome_control_click(
     }
 }
 
+fn handle_bookmark_star_click(state: &mut ShellState) -> ChromeControlOutcome {
+    if let Some(tab) = state.active_tab().cloned()
+        && !tab.url.is_empty()
+    {
+        if !state.bookmarks.iter().any(|b| b.url == tab.url) {
+            let title = if tab.title.is_empty() {
+                tab.url.clone()
+            } else {
+                tab.title
+            };
+            state.pending_control_commands.push(bookmark_add_cmd(
+                &tab.url,
+                &title,
+                Some("Bookmarks bar"),
+            ));
+            state.bookmarks.push(crate::bookmarks::BookmarkEntry {
+                title,
+                url: tab.url,
+                folder: Some("Bookmarks bar".to_owned()),
+            });
+        }
+        if let Some(spec) = crate::dialogs::dialog_spec_for_state("bookmark", state) {
+            state.modal_dialog.open_from_spec(spec);
+        }
+        return ChromeControlOutcome::Redraw;
+    }
+    open_pop(state, "bookmark-menu")
+}
+
 /// Dispatch a left-click against the currently open popover menu stack.
 pub(crate) fn apply_popover_left_click(
     state: &mut ShellState,
@@ -272,22 +343,66 @@ pub(crate) fn apply_popover_left_click(
     let Some(active_id) = state.popovers.active_id() else {
         return ChromeControlOutcome::None;
     };
-    let Some(hit) = hit_test_popover(active_id, layout, x, y) else {
+    let Some(hit) = hit_test_popover_for_state(active_id, state, layout, x, y) else {
         state.popovers.dismiss_all();
         return ChromeControlOutcome::Redraw;
     };
-    if hit.is_submenu || crate::popovers::menu_spec(hit.target).is_some() {
-        state.popovers.open_submenu(hit.target);
+    if let Some(static_id) = crate::popovers::menu_spec(&hit.target).map(|s| s.id)
+        && (hit.is_submenu || crate::popovers::menu_spec(static_id).is_some())
+    {
+        state.popovers.open_submenu(static_id);
         return ChromeControlOutcome::Redraw;
     }
     state.popovers.dismiss_all();
-    if crate::dialog_specs::dialog_spec(hit.target).is_some() {
-        let _ = state.modal_dialog.open(hit.target);
+    if let Some(outcome) = dispatch_dynamic_popover_target(state, &hit.target) {
+        return outcome;
+    }
+    if let Some(spec) = crate::dialogs::dialog_spec_for_state(&hit.target, state) {
+        state.modal_dialog.open_from_spec(spec);
         return ChromeControlOutcome::Redraw;
     }
-    PopoverAction::parse(hit.target).map_or(ChromeControlOutcome::Redraw, |action| {
+    PopoverAction::parse(&hit.target).map_or(ChromeControlOutcome::Redraw, |action| {
         dispatch_popover_action(state, action)
     })
+}
+
+pub(crate) fn dispatch_dynamic_popover_target(
+    state: &mut ShellState,
+    target: &str,
+) -> Option<ChromeControlOutcome> {
+    use axp_browser_proto::ShellControlCommand as Cmd;
+    if let Some(url) = target.strip_prefix("open-url:") {
+        if let Some(tab_id) = state.active_workspace().and_then(|w| w.active_tab_id) {
+            return Some(ChromeControlOutcome::Command(Cmd::Navigate {
+                tab_id,
+                url: url.to_owned(),
+            }));
+        }
+        return Some(ChromeControlOutcome::Command(Cmd::CreateTab {
+            url: Some(url.to_owned()),
+        }));
+    }
+    if target == "add-bookmark" {
+        return Some(handle_bookmark_star_click(state));
+    }
+    if target == "remove-bookmark" {
+        if let Some(url) = state.active_tab().map(|t| t.url.clone()) {
+            state.bookmarks.retain(|b| b.url != url);
+            return Some(ChromeControlOutcome::Command(bookmark_remove_cmd(&url)));
+        }
+        return Some(ChromeControlOutcome::Redraw);
+    }
+    if let Some(idx) = target
+        .strip_prefix("ext-toggle:")
+        .and_then(|s| s.parse::<usize>().ok())
+        && let Some(ext) = state.extensions.get(idx)
+    {
+        return Some(ChromeControlOutcome::Command(Cmd::ExtensionSetEnabled {
+            id: ext.id.clone(),
+            enabled: !ext.enabled,
+        }));
+    }
+    None
 }
 
 /// Exhaustively execute a typed [`PopoverAction`] with zero wildcard fallback.
@@ -298,7 +413,16 @@ pub(crate) fn dispatch_popover_action(
     use axp_browser_proto::ShellControlCommand as Cmd;
     let tab_id = state.active_workspace().and_then(|w| w.active_tab_id);
     match action {
-        PopoverAction::NewTab => ChromeControlOutcome::Command(Cmd::CreateTab { url: None }),
+        PopoverAction::NewTab => {
+            state.internal_page_scroll_y = 0;
+            state.omnibox.text.clear();
+            state.omnibox.input.set_text(String::new());
+            state.omnibox.focused = true;
+            ChromeControlOutcome::Command(Cmd::CreateTab {
+                url: Some("browsr://home".to_owned()),
+            })
+        }
+        PopoverAction::NewWindow => ChromeControlOutcome::NewWindow,
         PopoverAction::OpenHome => {
             state.open_home();
             ChromeControlOutcome::Redraw
@@ -329,6 +453,8 @@ pub(crate) fn dispatch_popover_action(
         }
         PopoverAction::OpenFindBar => {
             state.find_bar.open = true;
+            state.omnibox.focused = false;
+            state.home_search.focused = false;
             ChromeControlOutcome::Redraw
         }
         PopoverAction::OpenDevTools(dt_tab) => {
@@ -337,7 +463,21 @@ pub(crate) fn dispatch_popover_action(
             ChromeControlOutcome::Command(Cmd::SetDevToolsOpen { open: true })
         }
         PopoverAction::SwitchProfile(idx) => {
-            let _ = state.switch_profile_index(idx);
+            if state.switch_profile_index(idx)
+                && let Some(profile) = state.active_profile()
+            {
+                let workspace_id = profile.active_workspace_id.clone();
+                let tab_id = profile
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == workspace_id)
+                    .and_then(|w| w.active_tab_id);
+                return ChromeControlOutcome::Command(Cmd::SwitchWorkspace {
+                    profile_id: profile.meta.id.clone(),
+                    workspace_id,
+                    tab_id,
+                });
+            }
             ChromeControlOutcome::Redraw
         }
         other => dispatch_popover_secondary(state, other),
@@ -350,7 +490,7 @@ fn dispatch_popover_secondary(
 ) -> ChromeControlOutcome {
     use axp_browser_proto::ShellControlCommand as Cmd;
     match action {
-        PopoverAction::SwitchSpace(idx) | PopoverAction::MoveTabToSpace(idx) => {
+        PopoverAction::SwitchSpace(idx) => {
             let target_ws = state
                 .active_profile()
                 .and_then(|p| p.workspaces.get(idx))
@@ -363,6 +503,7 @@ fn dispatch_popover_secondary(
                 })
             })
         }
+        PopoverAction::MoveTabToSpace(idx) => move_active_tab_to_space(state, idx),
         PopoverAction::SelectSearchEngine(engine) => {
             settings_cmd("search_engine", &format!("{engine:?}"))
         }
@@ -374,25 +515,9 @@ fn dispatch_popover_secondary(
             }
             ChromeControlOutcome::Redraw
         }
-        PopoverAction::ZoomIn => state
-            .active_workspace()
-            .and_then(|w| w.active_tab_id)
-            .map_or(ChromeControlOutcome::Redraw, |tab_id| {
-                ChromeControlOutcome::Command(Cmd::SetZoom {
-                    tab_id,
-                    delta_milli: 100,
-                })
-            }),
-        PopoverAction::ZoomOut => state
-            .active_workspace()
-            .and_then(|w| w.active_tab_id)
-            .map_or(ChromeControlOutcome::Redraw, |tab_id| {
-                ChromeControlOutcome::Command(Cmd::SetZoom {
-                    tab_id,
-                    delta_milli: -100,
-                })
-            }),
-        PopoverAction::ZoomReset => settings_cmd("default_zoom_percent", "100"),
+        PopoverAction::ZoomIn | PopoverAction::ZoomOut | PopoverAction::ZoomReset => {
+            dispatch_popover_zoom(state, action)
+        }
         PopoverAction::CopyCurrentUrl => {
             if let Some(tab) = state.active_tab() {
                 state.last_copied_url = Some(crate::text_input::strip_url_credentials(&tab.url));
@@ -400,32 +525,18 @@ fn dispatch_popover_secondary(
             ChromeControlOutcome::Redraw
         }
         PopoverAction::PermissionAllow | PopoverAction::PermissionDeny => {
-            let allow = matches!(action, PopoverAction::PermissionAllow);
-            state
-                .active_workspace()
-                .and_then(|w| w.active_tab_id)
-                .and_then(|tid| state.permissions.active_for_tab(tid))
-                .cloned()
-                .map_or(ChromeControlOutcome::Redraw, |prompt| {
-                    ChromeControlOutcome::Command(Cmd::ApprovePermission {
-                        request_id: prompt.request_id,
-                        kind: prompt.kind,
-                        allow,
-                        persist: false,
-                    })
-                })
+            dispatch_popover_permission(state, matches!(action, PopoverAction::PermissionAllow))
         }
         PopoverAction::Dismiss => ChromeControlOutcome::Redraw,
         PopoverAction::AgentPause => agent_cmd("pause"),
         PopoverAction::AgentTakeover => agent_cmd("takeover"),
         PopoverAction::AgentDisconnect => agent_cmd("disconnect"),
         PopoverAction::ToggleBookmarksBar => settings_cmd("bookmarks_bar", "toggle"),
-        PopoverAction::ToggleFullscreen => settings_cmd("window.fullscreen", "toggle"),
-        PopoverAction::OpenPrivateTab => ChromeControlOutcome::Command(Cmd::CreateTab {
-            url: Some("about:blank".to_owned()),
-        }),
+        PopoverAction::ToggleFullscreen => ChromeControlOutcome::ToggleFullscreen,
+        PopoverAction::OpenPrivateTab => ChromeControlOutcome::PrivateWindow,
         PopoverAction::TriggerUtility(kind) => settings_cmd(&format!("utility.{kind}"), "trigger"),
         PopoverAction::NewTab
+        | PopoverAction::NewWindow
         | PopoverAction::OpenHome
         | PopoverAction::Back
         | PopoverAction::Forward
@@ -442,7 +553,99 @@ fn dispatch_popover_secondary(
     }
 }
 
-/// Dispatch a left-click against the active modal dialog's Cancel/Confirm buttons.
+fn dispatch_popover_zoom(state: &mut ShellState, action: PopoverAction) -> ChromeControlOutcome {
+    use axp_browser_proto::ShellControlCommand as Cmd;
+    let Some(tab_id) = state.active_workspace().and_then(|w| w.active_tab_id) else {
+        return if action == PopoverAction::ZoomReset {
+            settings_cmd("default_zoom_percent", "100")
+        } else {
+            ChromeControlOutcome::Redraw
+        };
+    };
+    let delta_milli = match action {
+        PopoverAction::ZoomIn => 100,
+        PopoverAction::ZoomOut => -100,
+        PopoverAction::ZoomReset => {
+            let current = state.tab_zoom_milli.get(&tab_id).copied().unwrap_or(1000);
+            state.tab_zoom_milli.insert(tab_id, 1000);
+            1000i32.saturating_sub(current)
+        }
+        _ => return ChromeControlOutcome::Redraw,
+    };
+    ChromeControlOutcome::Command(Cmd::SetZoom {
+        tab_id,
+        delta_milli,
+    })
+}
+
+fn dispatch_popover_permission(state: &ShellState, allow: bool) -> ChromeControlOutcome {
+    use axp_browser_proto::ShellControlCommand as Cmd;
+    state
+        .active_workspace()
+        .and_then(|w| w.active_tab_id)
+        .and_then(|tid| state.permissions.active_for_tab(tid))
+        .cloned()
+        .map_or(ChromeControlOutcome::Redraw, |prompt| {
+            ChromeControlOutcome::Command(Cmd::ApprovePermission {
+                request_id: prompt.request_id,
+                kind: prompt.kind,
+                allow,
+                persist: false,
+            })
+        })
+}
+
+fn move_active_tab_to_space(state: &mut ShellState, target_idx: usize) -> ChromeControlOutcome {
+    use axp_browser_proto::ShellControlCommand as Cmd;
+    let profile_id = state.active_profile_id.clone();
+    let Some(profile) = state.active_profile_mut() else {
+        return ChromeControlOutcome::Redraw;
+    };
+    let Some(src_idx) = profile
+        .workspaces
+        .iter()
+        .position(|w| w.id == profile.active_workspace_id)
+    else {
+        return ChromeControlOutcome::Redraw;
+    };
+    if target_idx >= profile.workspaces.len() || target_idx == src_idx {
+        return ChromeControlOutcome::Redraw;
+    }
+    let Some(active_tab_id) = profile.workspaces[src_idx].active_tab_id else {
+        return ChromeControlOutcome::Redraw;
+    };
+    let Some(tab_pos) = profile.workspaces[src_idx]
+        .tabs
+        .iter()
+        .position(|t| t.tab_id == active_tab_id)
+    else {
+        return ChromeControlOutcome::Redraw;
+    };
+    let tab = profile.workspaces[src_idx].tabs.remove(tab_pos);
+    profile.workspaces[src_idx].split_layout = profile.workspaces[src_idx]
+        .split_layout
+        .take()
+        .and_then(|tree| tree.remove_tab(active_tab_id));
+    profile.workspaces[src_idx].active_tab_id = profile.workspaces[src_idx]
+        .tabs
+        .get(tab_pos.saturating_sub(1))
+        .or_else(|| profile.workspaces[src_idx].tabs.first())
+        .map(|t| t.tab_id);
+
+    let moved_id = tab.tab_id;
+    let target_ws_id = profile.workspaces[target_idx].id.clone();
+    profile.workspaces[target_idx].tabs.push(tab);
+    profile.workspaces[target_idx].active_tab_id = Some(moved_id);
+    profile.active_workspace_id = target_ws_id.clone();
+
+    ChromeControlOutcome::Command(Cmd::SwitchWorkspace {
+        profile_id,
+        workspace_id: target_ws_id,
+        tab_id: Some(moved_id),
+    })
+}
+
+/// Dispatch a left-click against the active modal dialog's fields and Cancel/Confirm buttons.
 pub(crate) fn apply_modal_dialog_left_click(
     state: &mut ShellState,
     viewport: PixelRect,
@@ -453,23 +656,27 @@ pub(crate) fn apply_modal_dialog_left_click(
         return ChromeControlOutcome::None;
     };
     match hit {
-        ModalDialogHit::Cancel => {
-            let _ = state.modal_dialog.handle_escape();
+        ModalDialogHit::Field(idx) => {
+            let mut dlg = std::mem::take(&mut state.modal_dialog);
+            dlg.set_focused_index(idx);
+            let _ = dlg.toggle_or_cycle_field(idx, Some(state));
+            state.modal_dialog = dlg;
             ChromeControlOutcome::Redraw
         }
-        ModalDialogHit::Primary => {
-            let target_route = state
-                .modal_dialog
-                .active_id()
-                .and_then(crate::dialog_specs::dialog_spec)
-                .map(|s| s.target_route);
-            state.modal_dialog.close();
-            target_route
-                .and_then(PopoverAction::parse)
-                .map_or(ChromeControlOutcome::Redraw, |action| {
-                    dispatch_popover_action(state, action)
-                })
+        ModalDialogHit::Cancel => {
+            let is_bookmark = state.modal_dialog.active_id() == Some("bookmark");
+            let mut removed_url = None;
+            if is_bookmark && let Some(url) = state.active_tab().map(|t| t.url.clone()) {
+                state.bookmarks.retain(|b| b.url != url);
+                removed_url = Some(url);
+            }
+            let _ = state.modal_dialog.handle_escape();
+            if let Some(url) = removed_url {
+                return ChromeControlOutcome::Command(bookmark_remove_cmd(&url));
+            }
+            ChromeControlOutcome::Redraw
         }
+        ModalDialogHit::Primary => super::modal_confirm::apply_modal_dialog_confirm(state),
         ModalDialogHit::Outside => ChromeControlOutcome::None,
     }
 }
@@ -516,5 +723,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bookmark_star_saves_active_page_and_opens_edit_bookmark_dialog() {
+        let mut state = ShellState::new("default", Some("https://example.org/guide"));
+        state.apply_host_tab_sync(
+            &[(
+                7,
+                "Example Guide".to_owned(),
+                "https://example.org/guide".to_owned(),
+            )],
+            Some(7),
+        );
+        let outcome = apply_chrome_control_click(&mut state, ShellControlHit::BookmarkStar);
+        assert_eq!(outcome, ChromeControlOutcome::Redraw);
+        assert_eq!(state.bookmarks.len(), 1);
+        assert_eq!(state.bookmarks[0].url, "https://example.org/guide");
+        assert_eq!(state.modal_dialog.active_id(), Some("bookmark"));
+        assert_eq!(state.modal_dialog.field_value(0), Some("Example Guide"));
+    }
+
+    #[test]
+    fn sidebar_toggle_emits_settings_update() {
+        let mut state = ShellState::new("default", Some("https://example.org"));
+        state.sidebar_mode = axp_browser_ui::SidebarMode::VerticalExpanded;
+        let outcome = apply_chrome_control_click(&mut state, ShellControlHit::SidebarToggle);
+        assert_eq!(
+            outcome,
+            ChromeControlOutcome::Command(axp_browser_proto::ShellControlCommand::SettingsUpdate {
+                key: "sidebar_mode".to_owned(),
+                value: "compact".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn move_tab_to_space_moves_tab_between_workspaces() {
+        let mut state = ShellState::new("default", Some("https://example.org"));
+        state.apply_host_tab_sync(
+            &[(11, "Tab 11".to_owned(), "https://example.org".to_owned())],
+            Some(11),
+        );
+        if let Some(profile) = state.active_profile_mut() {
+            profile.workspaces.push(crate::model::Workspace {
+                id: "work".to_owned(),
+                name: "Work".to_owned(),
+                tabs: Vec::new(),
+                active_tab_id: None,
+                split_layout: None,
+            });
+        }
+        let outcome = dispatch_popover_action(&mut state, PopoverAction::MoveTabToSpace(1));
+        assert_eq!(
+            outcome,
+            ChromeControlOutcome::Command(
+                axp_browser_proto::ShellControlCommand::SwitchWorkspace {
+                    profile_id: "default".to_owned(),
+                    workspace_id: "work".to_owned(),
+                    tab_id: Some(11),
+                }
+            )
+        );
+        let profile = state.active_profile().expect("profile");
+        assert!(profile.workspaces[0].tabs.is_empty());
+        assert_eq!(profile.workspaces[1].tabs.len(), 1);
+        assert_eq!(profile.workspaces[1].tabs[0].tab_id, 11);
     }
 }

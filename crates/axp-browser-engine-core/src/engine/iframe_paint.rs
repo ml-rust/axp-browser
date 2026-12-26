@@ -14,7 +14,7 @@ use crate::project::{
     collect_sensitive_wire_rects, find_wire_refs_with_layout,
     project_snapshot_with_layout_and_focus,
 };
-use crate::raster::{PaintContext, render_rgba_with_font_resolver};
+use crate::raster::{PaintContext, render_rgba_with_text_font_resolver};
 
 use super::frame_state::FrameState;
 use super::frame_tree::EngineFrameTree;
@@ -206,10 +206,10 @@ pub(super) fn capture_frame_with_iframes<'f, F>(
     resolve_font: F,
 ) -> Result<axp_browser_ipc::RendererToHost, crate::error::CoreEngineError>
 where
-    F: Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>,
+    F: Fn(Option<&str>, u16, bool, Option<&str>) -> Option<&'f [u8]>,
 {
     let capture_layout = &frame.layout;
-    let mut raster = render_rgba_with_font_resolver(
+    let mut raster = render_rgba_with_text_font_resolver(
         &frame.dom,
         capture_layout,
         &frame.styles,
@@ -254,7 +254,7 @@ pub(super) fn composite_child_iframes<'f, F>(
     paint_ctx: &PaintContext<'_>,
     resolve_font: &F,
 ) where
-    F: Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>,
+    F: Fn(Option<&str>, u16, bool, Option<&str>) -> Option<&'f [u8]>,
 {
     composite_child_iframes_inner(
         frame,
@@ -285,7 +285,7 @@ fn composite_child_iframes_inner<'f, F>(
     resolve_font: &F,
     depth: usize,
 ) where
-    F: Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>,
+    F: Fn(Option<&str>, u16, bool, Option<&str>) -> Option<&'f [u8]>,
 {
     if depth >= MAX_IFRAME_PAINT_DEPTH || parent_w == 0 || parent_h == 0 {
         return;
@@ -330,7 +330,7 @@ fn composite_child_iframes_inner<'f, F>(
         };
         let child_styles = compute_styles(child_dom);
         let child_layout = compute_layout(child_dom, &child_styles, child_vp);
-        let Ok(mut child_raster) = render_rgba_with_font_resolver(
+        let Ok(mut child_raster) = render_rgba_with_text_font_resolver(
             child_dom,
             &child_layout,
             &child_styles,

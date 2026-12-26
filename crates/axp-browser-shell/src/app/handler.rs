@@ -76,6 +76,7 @@ pub struct ShellApp {
     pub(super) modifiers: ModifiersState,
     transform: ViewportTransform,
     pub(super) latest_web_frame: Option<(u32, u32, DamageRect, Vec<u8>)>,
+    pub(super) web_pane_valid: bool,
     web_pane_generation: u64,
     last_uploaded_generation: Option<u64>,
     last_layout: Option<ShellLayout>,
@@ -161,6 +162,7 @@ impl ShellApp {
             modifiers: ModifiersState::empty(),
             transform,
             latest_web_frame: None,
+            web_pane_valid: false,
             web_pane_generation: 0,
             last_uploaded_generation: None,
             last_layout: None,
@@ -342,11 +344,24 @@ impl ShellApp {
     }
 
     pub(super) fn send_control_command(&mut self, command: ShellControlCommand) {
-        if let ShellControlCommand::CloseTab { tab_id } = &command {
-            self.canceled_targets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .cancel_tab(*tab_id);
+        match &command {
+            ShellControlCommand::CloseTab { tab_id } => {
+                self.canceled_targets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cancel_tab(*tab_id);
+                if self.state.active_tab().is_some_and(|t| t.tab_id == *tab_id) {
+                    self.latest_web_frame = None;
+                    self.web_pane_valid = false;
+                }
+            }
+            ShellControlCommand::ActivateTab { tab_id }
+                if self.state.active_tab().is_none_or(|t| t.tab_id != *tab_id) =>
+            {
+                self.latest_web_frame = None;
+                self.web_pane_valid = false;
+            }
+            _ => {}
         }
         let kind = command.kind_name();
         if self.control_sender.is_none() {
@@ -451,6 +466,10 @@ impl ShellApp {
             last_ime_allowed: false,
             last_ime_area: None,
             last_titlebar_click: None,
+            last_omnibox_click: None,
+            omnibox_dragging: false,
+            last_home_search_click: None,
+            home_search_dragging: false,
             pinch_delta_accum: 0.0,
             cached_scene: SceneDrawList::new(phys.width.max(1), phys.height.max(1)),
             window,
@@ -460,6 +479,7 @@ impl ShellApp {
             &mut ctx,
             self.system_dark,
             self.latest_web_frame.as_ref(),
+            &mut self.web_pane_valid,
             self.sideband.as_ref(),
             &mut self.last_a11y_tree,
             &mut self.render_pass_count,
@@ -511,7 +531,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellUserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ShellUserEvent) {
         if let ShellUserEvent::FileDialogResult { request_id, path } = event {
             self.handle_file_dialog_result(request_id, path);
             return;
@@ -522,6 +542,7 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             event,
             &mut self.latest_web_frame,
             &mut self.web_pane_generation,
+            &mut self.web_pane_valid,
             &mut self.state,
             has_layout,
             &mut chrome_dirty,
@@ -529,8 +550,15 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
             &mut self.pending_commands,
             &mut self.host_revision,
         );
+        self.flush_inputs_to_sideband();
         match outcome {
             UserEventOutcome::None => {}
+            UserEventOutcome::CloseWindow => {
+                self.windows.clear();
+                self.sideband = None;
+                self.control_sender = None;
+                event_loop.exit();
+            }
             UserEventOutcome::Redraw { a11y_dirty } => {
                 let mut flags = DirtyFlags::CONTENT;
                 if chrome_dirty {
@@ -629,7 +657,9 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                     ctx.schedule_redraw();
                 }
             }
-        } else if self.state.omnibox.focused && self.windows.values().any(|c| c.focused) {
+        } else if (self.state.omnibox.focused || self.state.home_search.focused)
+            && self.windows.values().any(|c| c.focused)
+        {
             let now = Instant::now();
             let deadline = match self.next_caret_blink {
                 Some(dl) if now >= dl => {
@@ -702,7 +732,11 @@ impl ShellApp {
                     .active_tab()
                     .map(|tab| (tab.title.clone(), tab.url.clone()))
                     .unwrap_or_else(|| ("Saved Page".to_owned(), "about:blank".to_owned()));
-                let html = build_fallback_page_html(&title, &url);
+                let html = crate::file_dialog::build_saved_page_html(
+                    &title,
+                    &url,
+                    &self.state.devtools.snapshot,
+                );
                 let err_sink = Arc::clone(&self.settings_errors);
                 let wake = Arc::clone(&self.wake_proxy);
                 let _ = std::thread::Builder::new()

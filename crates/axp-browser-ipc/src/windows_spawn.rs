@@ -39,7 +39,7 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::ipc_stream::IpcStream;
+use crate::ipc_stream::{IpcStream, connect_accepted_server};
 
 /// Win32 creation flag preventing a console window from flashing when spawning child processes.
 pub const CREATE_NO_WINDOW: u32 = WIN32_CREATE_NO_WINDOW;
@@ -280,6 +280,7 @@ pub fn create_inheritable_named_pipe_pair() -> io::Result<(IpcStream, OwnedHandl
 
     // SAFETY: `raw_client` is a newly opened valid handle uniquely owned here.
     let client_handle = unsafe { OwnedHandle::from_raw_handle(raw_client as RawHandle) };
+    connect_accepted_server(&server)?;
     Ok((IpcStream::from_named_pipe_server(server), client_handle))
 }
 

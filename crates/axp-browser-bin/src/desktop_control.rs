@@ -6,17 +6,18 @@ use axp_browser_host::{
     ActorContext, BrowserServerState, EngineAdapter, ExecOptions, HistoryNavKind, LiveTabScheduler,
     SocketPairAdapter,
 };
-use axp_browser_ipc::WireInputEvent;
-use axp_browser_present::{DamageRect, SidebandFrameMeta, ViewerInputEvent};
 use axp_browser_proto::{
-    DevToolsPerfMetrics, DevToolsSnapshot, HostEvent, ShellControlCommand, WELCOME_URL,
-    state_snapshot_bounded,
+    HostEvent, LastTabCloseBehavior, ShellControlCommand, state_snapshot_bounded,
 };
 
 use crate::desktop::{DESKTOP_WINDOW_ID, active_tab_frame};
 use crate::desktop_downloads::{self, DesktopDownloads};
+pub(crate) use crate::desktop_frame::{handle_viewer_input, push_frame_for, send_captured_frame};
 use crate::desktop_permissions;
-use crate::desktop_settings::{DesktopControlState, NormalizedSetting, normalize_setting_for_host};
+use crate::desktop_settings::{
+    DesktopControlState, HOME_URL, NormalizedSetting, apply_bookmark_setting, apply_tab_mute,
+    normalize_setting_for_host, resolve_default_tab_url,
+};
 use crate::desktop_transport::DesktopSidebandSession;
 
 /// Borrowed context for handling a single [`ShellControlCommand`] in the desktop host loop.
@@ -31,101 +32,6 @@ pub(crate) struct DesktopControlCtx<'a, A: EngineAdapter + 'static = SocketPairA
     pub(crate) devtools_open: &'a mut bool,
     pub(crate) size: (u32, u32),
     pub(crate) frame_seq: &'a mut u64,
-}
-
-fn viewer_to_wire_input(event: ViewerInputEvent) -> Option<WireInputEvent> {
-    match event {
-        ViewerInputEvent::AckFrame { .. } => None,
-        ViewerInputEvent::PointerMove { x, y } => Some(WireInputEvent::PointerMove { x, y }),
-        ViewerInputEvent::PointerDown { x, y, button } => {
-            Some(WireInputEvent::PointerDown { x, y, button })
-        }
-        ViewerInputEvent::PointerUp { x, y, button } => {
-            Some(WireInputEvent::PointerUp { x, y, button })
-        }
-        ViewerInputEvent::Wheel { dx, dy } => Some(WireInputEvent::Wheel { dx, dy }),
-        ViewerInputEvent::KeyDown { key } => Some(WireInputEvent::KeyDown { key }),
-        ViewerInputEvent::TextInput { text } => Some(WireInputEvent::TextInput { text }),
-    }
-}
-
-async fn push_frame_for<A: EngineAdapter + 'static>(
-    server: &mut DesktopSidebandSession,
-    state: &BrowserServerState<A>,
-    frame_id: u64,
-    url: &str,
-    size: (u32, u32),
-    frame_seq: &mut u64,
-    include_devtools: bool,
-) -> Result<(), String> {
-    *frame_seq = frame_seq.saturating_add(1);
-    send_captured_frame(
-        server,
-        state.adapter(),
-        frame_id,
-        url,
-        size.0,
-        size.1,
-        *frame_seq,
-        include_devtools,
-    )
-    .await
-}
-
-/// Forward a viewer input event to the active tab without blocking on network navigation.
-///
-/// Returns `Ok(Some((tab_id, url, replace)))` when the input triggered a link/script navigation
-/// that the caller should spawn asynchronously via [`LiveTabScheduler::spawn_user_navigation`].
-pub(crate) async fn handle_viewer_input<A: EngineAdapter + 'static>(
-    server: &mut DesktopSidebandSession,
-    state: &BrowserServerState<A>,
-    event: ViewerInputEvent,
-    size: (u32, u32),
-    frame_seq: &mut u64,
-    include_devtools: bool,
-) -> Result<Option<(u64, String, bool)>, String> {
-    if matches!(
-        event,
-        ViewerInputEvent::AckFrame { .. } | ViewerInputEvent::PointerMove { .. }
-    ) {
-        return Ok(None);
-    }
-    let Some(wire_event) = viewer_to_wire_input(event) else {
-        return Ok(None);
-    };
-    let Some((tab_id, frame_id, url)) = active_tab_frame(state).await else {
-        return Ok(None);
-    };
-    let outcome = match state
-        .commands()
-        .send_input_no_nav(&ActorContext::Human, tab_id, wire_event)
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            eprintln!("axp-browser desktop: send_input_no_nav failed: {err}");
-            return Ok(None);
-        }
-    };
-    if let Some(target_url) = outcome.navigate_url {
-        return Ok(Some((tab_id, target_url, outcome.navigate_replace)));
-    }
-    if outcome.applied {
-        let (fid, next_url) = active_tab_frame(state)
-            .await
-            .map_or((frame_id, url), |(_, f, u)| (f, u));
-        push_frame_for(
-            server,
-            state,
-            fid,
-            &next_url,
-            size,
-            frame_seq,
-            include_devtools,
-        )
-        .await?;
-    }
-    Ok(None)
 }
 
 /// Dispatch a privileged desktop control command to downloads, crashes, permissions, or tabs.
@@ -244,8 +150,44 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
     opts: &ExecOptions,
 ) -> Option<(u64, String)> {
     match command {
+        ShellControlCommand::OpenExternalUrl { url, .. } => {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let resolved =
+                crate::desktop_view_source::resolve_create_tab_url(ctx.state, trimmed).await;
+            match ctx
+                .state
+                .commands()
+                .create_tab(
+                    &ActorContext::Human,
+                    DESKTOP_WINDOW_ID,
+                    Some(ctx.profile_id),
+                    &resolved,
+                    opts,
+                )
+                .await
+            {
+                Ok(t) => Some((t.frame_id, t.url)),
+                Err(err) => {
+                    eprintln!("axp-browser desktop: open_external_url({trimmed}) failed: {err}");
+                    None
+                }
+            }
+        }
         ShellControlCommand::CreateTab { url } => {
-            let target = url.as_deref().unwrap_or(WELCOME_URL);
+            let fallback_url;
+            let raw_target = match url.as_deref() {
+                Some(u) if !u.trim().is_empty() => u,
+                _ => {
+                    fallback_url = resolve_default_tab_url(&ctx.control_state.settings);
+                    fallback_url.as_str()
+                }
+            };
+            let resolved =
+                crate::desktop_view_source::resolve_create_tab_url(ctx.state, raw_target).await;
+            let target = resolved.as_str();
             match ctx
                 .state
                 .commands()
@@ -270,26 +212,7 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
             ctx.state
                 .prompt_coordinator()
                 .cancel_tab(tab_id, Some(&ctx.downloads.event_tx));
-            let closed = match ctx
-                .state
-                .commands()
-                .close_tab(&ActorContext::Human, tab_id, opts)
-                .await
-            {
-                Ok(closed) => closed,
-                Err(err) => {
-                    eprintln!("axp-browser desktop: close_tab({tab_id}) failed: {err}");
-                    return None;
-                }
-            };
-            let next = closed.next_active_tab_id?;
-            match ctx.state.get_tab(next).await {
-                Ok(t) => Some((t.root_frame_id, t.url)),
-                Err(err) => {
-                    eprintln!("axp-browser desktop: get_tab({next}) after close failed: {err}");
-                    None
-                }
-            }
+            close_tab_with_policy(ctx.state, ctx.control_state, ctx.profile_id, tab_id, opts).await
         }
         ShellControlCommand::ActivateTab { tab_id } => match ctx
             .state
@@ -303,7 +226,110 @@ async fn handle_tab_lifecycle_control<A: EngineAdapter + 'static>(
                 None
             }
         },
+        ShellControlCommand::SwitchWorkspace {
+            workspace_id,
+            tab_id,
+            ..
+        } => {
+            apply_switch_workspace(
+                ctx.state,
+                Some(&ctx.downloads.event_tx),
+                &workspace_id,
+                tab_id,
+                opts,
+            )
+            .await
+        }
         _ => None,
+    }
+}
+
+async fn close_tab_with_policy<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    control_state: &DesktopControlState,
+    profile_id: &str,
+    tab_id: u64,
+    opts: &ExecOptions,
+) -> Option<(u64, String)> {
+    let closed = state
+        .commands()
+        .close_tab(&ActorContext::Human, tab_id, opts)
+        .await
+        .ok()?;
+    if let Some(next) = closed.next_active_tab_id {
+        return state
+            .get_tab(next)
+            .await
+            .ok()
+            .map(|t| (t.root_frame_id, t.url));
+    }
+    if control_state.settings.last_tab_close_behavior == LastTabCloseBehavior::ShowHomePage {
+        return state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some(profile_id),
+                HOME_URL,
+                opts,
+            )
+            .await
+            .ok()
+            .map(|t| (t.frame_id, t.url));
+    }
+    None
+}
+
+fn fallback_workspaces_snapshot_json(workspace_id: &str) -> String {
+    let payload = serde_json::json!({
+        "workspaces": [{
+            "id": workspace_id,
+            "name": workspace_id,
+            "active": true,
+        }],
+        "total_count": 1,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+}
+
+async fn apply_switch_workspace<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    event_tx: Option<&tokio::sync::mpsc::Sender<HostEvent>>,
+    workspace_id: &str,
+    tab_id: Option<u64>,
+    opts: &ExecOptions,
+) -> Option<(u64, String)> {
+    let switched = state
+        .commands()
+        .switch_workspace(&ActorContext::Human, workspace_id, opts);
+    let rev = state.next_rev();
+    let payload = match switched {
+        Ok(_) => state
+            .build_state_snapshot("state://browser/workspaces")
+            .await
+            .unwrap_or_else(|| fallback_workspaces_snapshot_json(workspace_id)),
+        Err(err) => {
+            eprintln!(
+                "axp-browser desktop: switch_workspace({workspace_id}) store miss ({err}); broadcasting snapshot"
+            );
+            fallback_workspaces_snapshot_json(workspace_id)
+        }
+    };
+    emit_state_snapshot(state, event_tx, "state://browser/workspaces", rev, payload);
+
+    let focus_tab = tab_id?;
+    match state
+        .commands()
+        .activate_tab(&ActorContext::Human, DESKTOP_WINDOW_ID, focus_tab, opts)
+        .await
+    {
+        Ok(t) => Some((t.frame_id, t.url)),
+        Err(err) => {
+            eprintln!(
+                "axp-browser desktop: activate_tab({focus_tab}) during SwitchWorkspace failed: {err}"
+            );
+            None
+        }
     }
 }
 
@@ -341,14 +367,33 @@ async fn apply_settings_update<A: EngineAdapter + 'static>(
             control_state.apply_desktop_mutation(&mutation);
             let rev = state.next_rev();
             let payload = control_state.settings_snapshot_json(state);
-            let snapshot =
-                state_snapshot_bounded("state://browser/settings".to_owned(), rev, payload);
-            if let Some(tx) = event_tx {
-                let _ = tx.try_send(snapshot);
-            } else {
-                state.notify_state_changed("state://browser/settings", rev);
-            }
+            emit_state_snapshot(state, event_tx, "state://browser/settings", rev, payload);
         }
+        NormalizedSetting::TabMute(val) => apply_tab_mute(state, DESKTOP_WINDOW_ID, val).await,
+        NormalizedSetting::Bookmark { add, value } => {
+            apply_bookmark_setting(state, add, &value);
+            let rev = state.next_rev();
+            let payload = state
+                .build_state_snapshot("state://browser/bookmarks")
+                .await
+                .unwrap_or_else(|| r#"{"bookmarks":[],"total_count":0}"#.to_owned());
+            emit_state_snapshot(state, event_tx, "state://browser/bookmarks", rev, payload);
+        }
+    }
+}
+
+fn emit_state_snapshot<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    event_tx: Option<&tokio::sync::mpsc::Sender<HostEvent>>,
+    uri: &str,
+    rev: u64,
+    payload: String,
+) {
+    let snapshot = state_snapshot_bounded(uri.to_owned(), rev, payload);
+    if let Some(tx) = event_tx {
+        let _ = tx.try_send(snapshot);
+    } else {
+        state.notify_state_changed(uri, rev);
     }
 }
 
@@ -361,12 +406,7 @@ fn emit_ui_snapshot<A: EngineAdapter + 'static>(
 ) {
     let rev = state.next_rev();
     let payload = control_state.ui_snapshot_json(tab_id, window_id);
-    let snapshot = state_snapshot_bounded("state://browser/ui".to_owned(), rev, payload);
-    if let Some(tx) = event_tx {
-        let _ = tx.try_send(snapshot);
-    } else {
-        state.notify_state_changed("state://browser/ui", rev);
-    }
+    emit_state_snapshot(state, event_tx, "state://browser/ui", rev, payload);
 }
 
 async fn apply_agent_action<A: EngineAdapter + 'static>(
@@ -543,34 +583,50 @@ async fn apply_control_command<A: EngineAdapter + 'static>(
             apply_sync_trigger(state);
         }
         ShellControlCommand::ExtensionSetEnabled { id, enabled } => {
-            let Some(store) = state.durable_store() else {
-                eprintln!(
-                    "axp-browser desktop: ExtensionSetEnabled({id}={enabled}): no durable store configured"
-                );
-                return;
-            };
-            match store.get_extension(&id) {
-                Ok(Some(mut record)) => {
-                    record.enabled = enabled;
-                    if let Err(err) = store.put_extension(&record) {
-                        eprintln!("axp-browser desktop: put_extension({id}) failed: {err}");
-                    }
-                }
-                Ok(None) => {
-                    eprintln!(
-                        "axp-browser desktop: ExtensionSetEnabled: extension `{id}` not found"
-                    );
-                }
-                Err(err) => {
-                    eprintln!("axp-browser desktop: get_extension({id}) failed: {err}");
-                }
-            }
+            apply_extension_set_enabled(state, event_tx, &id, enabled);
         }
         other => {
             eprintln!(
                 "axp-browser desktop: unhandled control command {}",
                 other.kind_name()
             );
+        }
+    }
+}
+
+fn apply_extension_set_enabled<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    event_tx: Option<&tokio::sync::mpsc::Sender<HostEvent>>,
+    id: &str,
+    enabled: bool,
+) {
+    let Some(store) = state.durable_store() else {
+        eprintln!(
+            "axp-browser desktop: ExtensionSetEnabled({id}={enabled}): no durable store configured"
+        );
+        return;
+    };
+    match store.get_extension(id) {
+        Ok(Some(mut record)) => {
+            record.enabled = enabled;
+            if let Err(err) = store.put_extension(&record) {
+                eprintln!("axp-browser desktop: put_extension({id}) failed: {err}");
+                return;
+            }
+            let rev = state.next_rev();
+            let extensions = store.list_extensions().unwrap_or_default();
+            let payload = serde_json::to_string(&serde_json::json!({
+                "revision": rev,
+                "extensions": extensions,
+            }))
+            .unwrap_or_else(|_| "{}".to_owned());
+            emit_state_snapshot(state, event_tx, "state://browser/extensions", rev, payload);
+        }
+        Ok(None) => {
+            eprintln!("axp-browser desktop: ExtensionSetEnabled: extension `{id}` not found");
+        }
+        Err(err) => {
+            eprintln!("axp-browser desktop: get_extension({id}) failed: {err}");
         }
     }
 }
@@ -588,9 +644,11 @@ async fn handle_tab_control<A: EngineAdapter + 'static>(
             handle_navigation_control(command, &mut ctx);
             None
         }
-        ShellControlCommand::CreateTab { .. }
+        ShellControlCommand::OpenExternalUrl { .. }
+        | ShellControlCommand::CreateTab { .. }
         | ShellControlCommand::CloseTab { .. }
-        | ShellControlCommand::ActivateTab { .. } => {
+        | ShellControlCommand::ActivateTab { .. }
+        | ShellControlCommand::SwitchWorkspace { .. } => {
             handle_tab_lifecycle_control(command, &mut ctx, &opts).await
         }
         ShellControlCommand::ApplyUpdateOnRestart => {
@@ -623,78 +681,10 @@ async fn handle_tab_control<A: EngineAdapter + 'static>(
     Ok(())
 }
 
-/// Capture an RGBA frame (and DevTools snapshot only when `include_devtools` is true)
-/// and send it to the viewer. Logs and ignores adapter capture failures so a single
-/// failed frame never ends the desktop session.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_captured_frame<A: EngineAdapter + 'static>(
-    server: &mut DesktopSidebandSession,
-    adapter: &A,
-    frame_id: u64,
-    url: &str,
-    width: u32,
-    height: u32,
-    frame_seq: u64,
-    include_devtools: bool,
-) -> Result<(), String> {
-    let start = std::time::Instant::now();
-    let capture = match adapter.capture(frame_id, width, height).await {
-        Ok(capture) => capture,
-        Err(err) => {
-            eprintln!("axp-browser desktop: frame capture({frame_id}) failed: {err}");
-            return Ok(());
-        }
-    };
-    let paint_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
-    let devtools = if include_devtools {
-        let mut snap = match adapter.query_devtools(frame_id).await {
-            Ok(snap) => snap,
-            Err(err) => {
-                eprintln!("axp-browser desktop: query_devtools({frame_id}) failed: {err}");
-                DevToolsSnapshot {
-                    url: url.to_owned(),
-                    title: url.to_owned(),
-                    perf: DevToolsPerfMetrics::default(),
-                    ..DevToolsSnapshot::default()
-                }
-            }
-        };
-        if snap.url.is_empty() {
-            snap.url = url.to_owned();
-        }
-        if snap.title.is_empty() {
-            snap.title = url.to_owned();
-        }
-        snap.perf.paint_us = paint_us;
-        snap.perf.frame_bytes = capture.rgba.len() as u64;
-        snap.push_axp_summary(format!(
-            "frame={frame_id} seq={frame_seq} {}x{}",
-            capture.width, capture.height
-        ));
-        Some(snap.capped())
-    } else {
-        None
-    };
-    let meta = SidebandFrameMeta {
-        frame_id: frame_seq,
-        viewport_revision: frame_seq,
-        width: capture.width,
-        height: capture.height,
-        damage: DamageRect {
-            x: 0,
-            y: 0,
-            width: capture.width,
-            height: capture.height,
-        },
-        byte_len: capture.rgba.len() as u64,
-        devtools,
-    };
-    server.send_frame(&meta, &capture.rgba).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_settings::resolve_tab_title;
     use axp_browser_host::{BrowserServerOptions, InProcessTestAdapter};
     use axp_browser_proto::{
         AutoplayPolicy, ControlOwner, FilterListKind, HostEvent, LayoutPreference, SearchEngine,
@@ -891,6 +881,19 @@ mod tests {
         .await;
         assert_eq!(control_state.tab_zoom_milli.get(&7), Some(&250));
 
+        // Reset check: delta_milli == 1000 resets zoom cleanly back to 1000 (100%).
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SetZoom {
+                tab_id: 7,
+                delta_milli: 1000,
+            },
+        )
+        .await;
+        assert_eq!(control_state.tab_zoom_milli.get(&7), Some(&1000));
+
         apply_control_command(
             &state,
             &mut control_state,
@@ -922,15 +925,59 @@ mod tests {
                 snapshots.push(payload_json);
             }
         }
-        assert_eq!(snapshots.len(), 4);
+        assert_eq!(snapshots.len(), 5);
         let first: serde_json::Value = serde_json::from_str(&snapshots[0]).expect("valid json");
         assert_eq!(first["tab_id"], 7);
         assert_eq!(first["zoom_milli"], 1250);
-        let third: serde_json::Value = serde_json::from_str(&snapshots[2]).expect("valid json");
-        assert_eq!(third["window_id"], 1);
-        assert_eq!(third["split_pane_enabled"], true);
+        let reset: serde_json::Value = serde_json::from_str(&snapshots[2]).expect("valid json");
+        assert_eq!(reset["tab_id"], 7);
+        assert_eq!(reset["zoom_milli"], 1000);
         let fourth: serde_json::Value = serde_json::from_str(&snapshots[3]).expect("valid json");
-        assert_eq!(fourth["split_pane_enabled"], false);
+        assert_eq!(fourth["window_id"], 1);
+        assert_eq!(fourth["split_pane_enabled"], true);
+        let fifth: serde_json::Value = serde_json::from_str(&snapshots[4]).expect("valid json");
+        assert_eq!(fifth["split_pane_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn bookmark_settings_update_broadcasts_bookmarks_snapshot() {
+        let (state, tx, mut rx) = test_state();
+        let mut control_state = DesktopControlState::default();
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "bookmark.add".to_owned(),
+                value: r#"{"url":"https://example.test/bm","title":"BM"}"#.to_owned(),
+            },
+        )
+        .await;
+
+        let mut found = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let HostEvent::StateSnapshot {
+                uri,
+                revision,
+                payload_json,
+            } = ev
+                && uri == "state://browser/bookmarks"
+                && revision > 0
+            {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&payload_json).expect("valid json");
+                assert!(parsed["bookmarks"].is_array());
+                found = true;
+            }
+        }
+        assert!(found, "expected state://browser/bookmarks snapshot");
+        assert!(crate::desktop_settings::is_allowed_desktop_control_command(
+            &ShellControlCommand::OpenExternalUrl {
+                url: "https://example.test".to_owned(),
+                activation_token: None,
+            }
+        ));
     }
 
     #[tokio::test]
@@ -1113,5 +1160,363 @@ mod tests {
         assert!(!disabled.configured);
 
         let _ = std::fs::remove_dir_all(&sync_dir);
+    }
+
+    #[test]
+    fn default_tab_url_respects_onboarding_and_home_url() {
+        let mut settings = axp_browser_proto::BrowserSettings::default();
+        assert!(!settings.onboarding_completed);
+        assert_eq!(
+            resolve_default_tab_url(&settings),
+            axp_browser_proto::WELCOME_URL
+        );
+
+        settings.onboarding_completed = true;
+        assert_eq!(
+            resolve_default_tab_url(&settings),
+            crate::desktop_settings::HOME_URL
+        );
+
+        settings.home_url = "   ".to_owned();
+        assert_eq!(
+            resolve_default_tab_url(&settings),
+            crate::desktop_settings::HOME_URL
+        );
+
+        settings.home_url = "https://example.org/start".to_owned();
+        assert_eq!(
+            resolve_default_tab_url(&settings),
+            "https://example.org/start"
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_workspace_is_whitelisted_and_broadcasts_state_snapshot() {
+        let cmd = ShellControlCommand::SwitchWorkspace {
+            profile_id: "default".to_owned(),
+            workspace_id: "work".to_owned(),
+            tab_id: None,
+        };
+        assert!(crate::desktop_settings::is_allowed_desktop_control_command(
+            &cmd
+        ));
+
+        let (state, tx, mut rx) = test_state();
+        let tab = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some("default"),
+                "https://example.com",
+                &ExecOptions::default(),
+            )
+            .await
+            .expect("create tab");
+
+        let focused = apply_switch_workspace(
+            &state,
+            Some(&tx),
+            "work",
+            Some(tab.tab_id),
+            &ExecOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            focused,
+            Some((tab.frame_id, "https://example.com".to_owned()))
+        );
+
+        let mut saw_snapshot = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let HostEvent::StateSnapshot {
+                uri, payload_json, ..
+            } = ev
+                && uri == "state://browser/workspaces"
+            {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&payload_json).expect("valid workspaces json");
+                let has_work = parsed["workspaces"].as_array().is_some_and(|arr| {
+                    arr.iter().any(|w| w["id"] == "work" && w["active"] == true)
+                });
+                assert!(
+                    has_work,
+                    "expected active workspace 'work' in {payload_json}"
+                );
+                saw_snapshot = true;
+            }
+        }
+        assert!(
+            saw_snapshot,
+            "expected HostEvent::StateSnapshot for state://browser/workspaces"
+        );
+    }
+
+    #[tokio::test]
+    async fn extra_desktop_settings_apply_persist_and_broadcast_snapshot() {
+        let (state, tx, mut rx) = test_state();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "axp-desktop-extra-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let mut control_state = DesktopControlState {
+            settings_dir: Some(temp_dir.clone()),
+            ..DesktopControlState::default()
+        };
+
+        let updates = [
+            ("last_tab_close_behavior", "close_window"),
+            ("bookmarks_bar", "true"),
+            ("sidebar_mode", "compact"),
+            ("open_on_startup", "continue_session"),
+            ("confirm_before_closing", "false"),
+            ("toolbar_density", "comfortable"),
+            ("show_tab_previews", "false"),
+            ("restore_pinned_tabs", "false"),
+        ];
+        for (key, value) in updates {
+            apply_control_command(
+                &state,
+                &mut control_state,
+                Some(&tx),
+                ShellControlCommand::SettingsUpdate {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                },
+            )
+            .await;
+        }
+
+        assert_eq!(
+            control_state.settings.last_tab_close_behavior,
+            LastTabCloseBehavior::CloseWindow
+        );
+        assert!(control_state.extra.bookmarks_bar);
+        assert_eq!(control_state.extra.sidebar_mode, "compact");
+        assert_eq!(control_state.extra.open_on_startup, "continue_session");
+        assert!(!control_state.extra.confirm_before_closing);
+        assert_eq!(control_state.extra.toolbar_density, "comfortable");
+        assert!(!control_state.extra.show_tab_previews);
+        assert!(!control_state.extra.restore_pinned_tabs);
+
+        // Toggle bookmarks_bar and sidebar_mode.
+        for (key, value) in [
+            ("bookmarks_bar", "toggle"),
+            ("sidebar_mode", "auto_hide"),
+            ("sidebar_mode", "collapsed"),
+            ("sidebar_mode", "expanded"),
+            ("last_tab_close_behavior", "show_home_page"),
+        ] {
+            apply_control_command(
+                &state,
+                &mut control_state,
+                Some(&tx),
+                ShellControlCommand::SettingsUpdate {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                },
+            )
+            .await;
+        }
+        assert!(!control_state.extra.bookmarks_bar);
+        assert_eq!(control_state.extra.sidebar_mode, "expanded");
+        assert_eq!(
+            control_state.settings.last_tab_close_behavior,
+            LastTabCloseBehavior::ShowHomePage
+        );
+
+        let reloaded = DesktopControlState::from_host_state(&state, Some(&temp_dir));
+        assert_eq!(
+            reloaded.settings.last_tab_close_behavior,
+            LastTabCloseBehavior::ShowHomePage
+        );
+        assert_eq!(reloaded.extra.open_on_startup, "continue_session");
+        assert_eq!(reloaded.extra.toolbar_density, "comfortable");
+        assert!(!reloaded.extra.show_tab_previews);
+
+        let mut last_snapshot = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let HostEvent::StateSnapshot {
+                uri, payload_json, ..
+            } = ev
+                && uri == "state://browser/settings"
+            {
+                last_snapshot = Some(payload_json);
+            }
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&last_snapshot.expect("settings snapshot")).expect("valid json");
+        assert_eq!(parsed["last_tab_close_behavior"], "show_home_page");
+        assert_eq!(parsed["bookmarks_bar"], false);
+        assert_eq!(parsed["sidebar_mode"], "expanded");
+        assert_eq!(parsed["open_on_startup"], "continue_session");
+        assert_eq!(parsed["toolbar_density"], "comfortable");
+        assert_eq!(parsed["settings"]["sidebar_mode"], "expanded");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn tab_mute_and_bookmark_settings_update_host_authoritatively() {
+        let (state, tx, _rx) = test_state();
+        let mut control_state = DesktopControlState::default();
+        let tab = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some("default"),
+                "https://www.google.com/",
+                &ExecOptions::default(),
+            )
+            .await
+            .expect("create tab");
+        assert!(!state.get_tab(tab.tab_id).await.expect("get tab").muted);
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "tab.mute".to_owned(),
+                value: "toggle".to_owned(),
+            },
+        )
+        .await;
+        assert!(state.get_tab(tab.tab_id).await.expect("get tab").muted);
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "tab.mute".to_owned(),
+                value: "false".to_owned(),
+            },
+        )
+        .await;
+        assert!(!state.get_tab(tab.tab_id).await.expect("get tab").muted);
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "bookmark.add".to_owned(),
+                value: r#"{"url":"https://www.google.com/","title":"Google","folder":"search"}"#
+                    .to_owned(),
+            },
+        )
+        .await;
+        let saved = state
+            .commands()
+            .list_bookmarks(None)
+            .expect("list bookmarks");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].url, "https://www.google.com/");
+        assert_eq!(saved[0].title, "Google");
+
+        apply_control_command(
+            &state,
+            &mut control_state,
+            Some(&tx),
+            ShellControlCommand::SettingsUpdate {
+                key: "bookmark.remove".to_owned(),
+                value: "https://www.google.com/".to_owned(),
+            },
+        )
+        .await;
+        let after = state
+            .commands()
+            .list_bookmarks(None)
+            .expect("list bookmarks");
+        assert!(after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_last_tab_respects_last_tab_close_behavior() {
+        let (state, _tx, _rx) = test_state();
+        let mut control_state = DesktopControlState::default();
+        let opts = ExecOptions::default();
+
+        let t1 = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some("default"),
+                "https://www.google.com/",
+                &opts,
+            )
+            .await
+            .expect("create t1");
+
+        // Default ShowHomePage: closing the last tab opens browsr://home.
+        let replacement =
+            close_tab_with_policy(&state, &control_state, "default", t1.tab_id, &opts).await;
+        assert!(replacement.is_some());
+        let (_, new_url) = replacement.expect("replacement home tab");
+        assert_eq!(new_url, HOME_URL);
+        let tabs = state.commands().list_tabs(None).await;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].url, HOME_URL);
+
+        // CloseWindow: closing the last tab leaves 0 tabs.
+        control_state.settings.last_tab_close_behavior = LastTabCloseBehavior::CloseWindow;
+        let after_close =
+            close_tab_with_policy(&state, &control_state, "default", tabs[0].tab_id, &opts).await;
+        assert!(after_close.is_none());
+        assert!(state.commands().list_tabs(None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tab_title_fallback_and_enriched_snapshot_never_show_about_blank() {
+        assert_eq!(
+            resolve_tab_title("Google", "https://www.google.com/"),
+            "Google"
+        );
+        assert_eq!(
+            resolve_tab_title("", "https://www.google.com/"),
+            "google.com"
+        );
+        assert_eq!(
+            resolve_tab_title("about:blank", "https://www.google.com/"),
+            "google.com"
+        );
+        assert_eq!(resolve_tab_title("", "browsr://home"), "New Tab");
+        assert_eq!(
+            resolve_tab_title("about:blank", "browsr://settings"),
+            "Settings"
+        );
+        assert_eq!(resolve_tab_title("", "about:blank"), "New Tab");
+
+        let (state, _tx, _rx) = test_state();
+        let tab = state
+            .commands()
+            .create_tab(
+                &ActorContext::Human,
+                DESKTOP_WINDOW_ID,
+                Some("default"),
+                "https://www.google.com/",
+                &ExecOptions::default(),
+            )
+            .await
+            .expect("create tab");
+        let raw = state
+            .build_state_snapshot("state://browser/tabs")
+            .await
+            .expect("raw tabs snapshot");
+        let enriched = crate::desktop_settings::enrich_tabs_snapshot_json(&state, &raw).await;
+        let parsed: serde_json::Value = serde_json::from_str(&enriched).expect("valid json");
+        let tabs = parsed["tabs"].as_array().expect("tabs array");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0]["tab_id"], tab.tab_id);
+        let title = tabs[0]["title"].as_str().expect("title string");
+        assert!(!title.is_empty());
+        assert_ne!(title, "about:blank");
     }
 }

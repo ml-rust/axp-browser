@@ -15,16 +15,21 @@ use super::at_rules_ext::{
 use super::color::parse_color;
 use super::flex_grid::{apply_flex_grid_declaration, split_top_level_whitespace};
 use super::nesting::{resolve_nested_selector, split_style_block};
+pub(super) use super::parser_edges::parse_px;
+use super::parser_edges::{
+    apply_border_shorthand, clamp_non_negative_edges, parse_box_edges, parse_margin_edges,
+    parse_margin_side,
+};
 use super::property_registry::PropertyRegistry;
 use super::selector::parse_selector_list;
 use super::style_map::FxHashMap;
 use super::types::{
-    BoxEdges, ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length,
-    MarginAuto, Position, StyleRule, TextTransform, Visibility, WhiteSpace,
+    ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length, Position,
+    StyleRule, TextTransform, Visibility, WhiteSpace,
 };
 use super::values::{
     parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length,
-    parse_transform, parse_viewport_length,
+    parse_transform, parse_viewport_length, split_top_level_commas,
 };
 use super::values_ext::{SafeAreaInsets, resolve_env_references, resolve_image_set};
 
@@ -410,6 +415,9 @@ pub(super) fn apply_declaration_normalized(
         "overflow" | "overflow-x" | "overflow-y" => {
             style.overflow_hidden = v.contains("hidden") || v.contains("clip");
         }
+        "text-overflow" => {
+            style.text_overflow_ellipsis = v == "ellipsis";
+        }
         "width" => style.width = clamp_non_negative_length(parse_length(v)),
         "height" => style.height = clamp_non_negative_length(parse_length(v)),
         "top" => style.top = parse_length(v),
@@ -442,8 +450,10 @@ pub(super) fn apply_declaration_normalized(
         | "box-shadow"
         | "border" => apply_decoration_declaration(style, property, v),
         "color" => {
-            style.color = parse_color(v);
-            flags.color_set = true;
+            if let Some(color) = parse_color(v) {
+                style.color = Some(color);
+                flags.color_set = true;
+            }
         }
         "font-size" => {
             let px = parse_px(v);
@@ -528,17 +538,7 @@ pub(super) fn resolve_background_image_set(value: &str, device_pixel_ratio: f32)
 
 fn apply_decoration_declaration(style: &mut ComputedStyle, property: &str, v: &str) {
     match property {
-        "background" => {
-            if let Some(grad) = parse_linear_gradient(v, parse_color) {
-                style.background_gradient = Some(grad);
-                style.background = None;
-            } else {
-                style.background = parse_color(v);
-                if style.background.is_some() {
-                    style.background_gradient = None;
-                }
-            }
-        }
+        "background" => apply_background_shorthand(style, v),
         "background-image" => {
             if v == "none" {
                 style.background_gradient = None;
@@ -546,8 +546,20 @@ fn apply_decoration_declaration(style: &mut ComputedStyle, property: &str, v: &s
                 style.background_gradient = Some(grad);
             }
         }
-        "background-color" => style.background = parse_color(v),
-        "border-color" => style.border_color = parse_color(v),
+        "background-color" => {
+            if v == "currentcolor" {
+                style.background = style.color;
+            } else if let Some(color) = parse_color(v) {
+                style.background = Some(color);
+            }
+        }
+        "border-color" => {
+            if v == "currentcolor" {
+                style.border_color = style.color;
+            } else if let Some(color) = parse_color(v) {
+                style.border_color = Some(color);
+            }
+        }
         "border-width" => style.border_width = parse_px(v).max(0.0),
         "border-radius" => {
             let radii = parse_border_radii(v, parse_px);
@@ -569,6 +581,55 @@ fn apply_decoration_declaration(style: &mut ComputedStyle, property: &str, v: &s
         "border" => apply_border_shorthand(style, v),
         _ => {}
     }
+}
+
+fn apply_background_shorthand(style: &mut ComputedStyle, v: &str) {
+    if v == "none" {
+        style.background = None;
+        style.background_gradient = None;
+        return;
+    }
+    if v == "currentcolor" {
+        style.background = style.color;
+        style.background_gradient = None;
+        return;
+    }
+    if let Some(grad) = parse_linear_gradient(v, parse_color) {
+        style.background_gradient = Some(grad);
+        style.background = None;
+        return;
+    }
+    if let Some(color) = parse_color(v) {
+        style.background = Some(color);
+        style.background_gradient = None;
+        return;
+    }
+    let mut found_color = None;
+    let mut found_grad = None;
+    let mut found_image = false;
+    for layer in split_top_level_commas(v) {
+        for token in split_top_level_whitespace(layer) {
+            if found_grad.is_none()
+                && let Some(grad) = parse_linear_gradient(token, parse_color)
+            {
+                found_grad = Some(grad);
+            } else if token == "currentcolor" {
+                found_color = style.color;
+            } else if let Some(color) = parse_color(token) {
+                found_color = Some(color);
+            } else if is_background_image_fn(token) {
+                found_image = true;
+            }
+        }
+    }
+    if found_grad.is_some() || found_color.is_some() || found_image {
+        style.background_gradient = found_grad;
+        style.background = found_color;
+    }
+}
+
+fn is_background_image_fn(token: &str) -> bool {
+    (token.starts_with("url(") || token.starts_with("image-set(")) && token.ends_with(')')
 }
 
 fn parse_display(value: &str, fallback: Display) -> Display {
@@ -696,100 +757,34 @@ pub(super) fn clamp_non_negative_length(len: Length) -> Length {
     }
 }
 
-fn clamp_non_negative_edges(edges: BoxEdges) -> BoxEdges {
-    BoxEdges {
-        top: edges.top.max(0.0),
-        right: edges.right.max(0.0),
-        bottom: edges.bottom.max(0.0),
-        left: edges.left.max(0.0),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(super) fn parse_px(value: &str) -> f32 {
-    match parse_length(value) {
-        Length::Px(px) => px,
-        _ => 0.0,
+    #[test]
+    fn background_url_shorthand_resets_prior_background_color() {
+        let mut style = ComputedStyle::default();
+        let mut flags = InheritedFlags::default();
+        apply_declaration(&mut style, &mut flags, "background-color", "crimson");
+        assert!(style.background.is_some());
+        apply_declaration(
+            &mut style,
+            &mut flags,
+            "background",
+            "url('/hero.png') no-repeat",
+        );
+        assert_eq!(style.background, None);
+        assert_eq!(style.background_gradient, None);
     }
-}
 
-fn parse_margin_side(value: &str) -> (f32, bool) {
-    if value.trim() == "auto" {
-        (0.0, true)
-    } else {
-        (parse_px(value), false)
-    }
-}
-
-fn parse_margin_edges(value: &str) -> (BoxEdges, MarginAuto) {
-    let parts: Vec<(f32, bool)> = value
-        .split_ascii_whitespace()
-        .map(parse_margin_side)
-        .collect();
-    let (t, r, b, l) = match parts.as_slice() {
-        [a] => (*a, *a, *a, *a),
-        [v, h] => (*v, *h, *v, *h),
-        [t, h, b] => (*t, *h, *b, *h),
-        [t, r, b, l, ..] => (*t, *r, *b, *l),
-        [] => ((0.0, false), (0.0, false), (0.0, false), (0.0, false)),
-    };
-    (
-        BoxEdges {
-            top: t.0,
-            right: r.0,
-            bottom: b.0,
-            left: l.0,
-        },
-        MarginAuto {
-            top: t.1,
-            right: r.1,
-            bottom: b.1,
-            left: l.1,
-        },
-    )
-}
-
-fn parse_box_edges(value: &str) -> BoxEdges {
-    let parts: Vec<f32> = value.split_ascii_whitespace().map(parse_px).collect();
-    match parts.as_slice() {
-        [a] => BoxEdges {
-            top: *a,
-            right: *a,
-            bottom: *a,
-            left: *a,
-        },
-        [v, h] => BoxEdges {
-            top: *v,
-            right: *h,
-            bottom: *v,
-            left: *h,
-        },
-        [t, h, b] => BoxEdges {
-            top: *t,
-            right: *h,
-            bottom: *b,
-            left: *h,
-        },
-        [t, r, b, l, ..] => BoxEdges {
-            top: *t,
-            right: *r,
-            bottom: *b,
-            left: *l,
-        },
-        [] => BoxEdges::default(),
-    }
-}
-
-fn apply_border_shorthand(style: &mut ComputedStyle, value: &str) {
-    if value == "none" {
-        style.border_width = 0.0;
-        style.border_color = None;
-        return;
-    }
-    for token in split_top_level_whitespace(value) {
-        if let Some(color) = parse_color(token) {
-            style.border_color = Some(color);
-        } else if token.ends_with("px") || token.chars().all(|c| c.is_ascii_digit() || c == '.') {
-            style.border_width = parse_px(token).max(0.0);
-        }
+    #[test]
+    fn currentcolor_resolves_for_background_and_border() {
+        let mut style = ComputedStyle::default();
+        let mut flags = InheritedFlags::default();
+        apply_declaration(&mut style, &mut flags, "color", "steelblue");
+        apply_declaration(&mut style, &mut flags, "background-color", "currentcolor");
+        apply_declaration(&mut style, &mut flags, "border", "1px solid currentcolor");
+        assert_eq!(style.background, style.color);
+        assert_eq!(style.border_color, style.color);
     }
 }

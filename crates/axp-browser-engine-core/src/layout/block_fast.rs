@@ -2,14 +2,24 @@
 
 use crate::css::{ComputedStyle, Display, Length, Position, StyleMap, Visibility};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::images::DecodedImageCache;
+use crate::shaping_metrics::VariableAxisConfig;
 
-use super::taffy_bridge::{
-    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, ExtractCtx, MAX_LAYOUT_DEPTH, build_child_ctx,
-    cached_default_font, finite_or, intrinsic_media_size, is_form_control, is_open_dialog_slot,
-    is_sensitive_slot, resolve_length_px, resolve_stacking, resolve_viewport_origin,
-    sanitize_font_size, should_skip_slot,
+use super::inline_flow::{
+    can_host_inline_flow, commit_inline_group_boxes, inline_phrasing_run_end, layout_inline_group,
+    should_group_inline_run,
 };
-use super::text_measure::measure_text_block;
+use super::intrinsic::intrinsic_media_size;
+use super::taffy_bridge::{
+    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx,
+    LayoutFontResolver, MAX_LAYOUT_DEPTH, build_child_ctx, finite_or, resolve_length_px,
+    resolve_stacking, resolve_viewport_origin, should_skip_slot,
+};
+use super::taffy_style::{
+    FontRefCache, cached_bundled_font, is_collapsed_select, is_form_control, is_open_dialog_slot,
+    is_sensitive_slot,
+};
+use super::text_measure::measure_text_block_with_axes;
 use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 /// Return `true` when any styled node in `styles` uses Flexbox or Grid layout.
@@ -23,9 +33,13 @@ pub(super) fn uses_flex_or_grid(styles: &StyleMap) -> bool {
     })
 }
 
-struct FastLayouter<'a> {
+struct FastLayouter<'a, 'f> {
     dom: &'a SlabDom,
     styles: &'a StyleMap,
+    images: Option<&'a DecodedImageCache>,
+    base_url: Option<&'a str>,
+    resolve_font: Option<LayoutFontResolver<'a, 'f>>,
+    font_cache: FontRefCache<'f>,
     default_style: &'a ComputedStyle,
     viewport: Viewport,
     visiting: Vec<bool>,
@@ -35,15 +49,22 @@ struct FastLayouter<'a> {
 }
 
 /// Compute a paint-ordered `LayoutTree` for documents with no Flexbox or Grid containers.
-pub(super) fn compute_block_fast_layout(
+pub(super) fn compute_block_fast_layout<'f>(
     dom: &SlabDom,
     styles: &StyleMap,
     safe_viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+    resolve_font: Option<LayoutFontResolver<'_, 'f>>,
 ) -> LayoutTree {
     let default_style = ComputedStyle::default();
     let mut layouter = FastLayouter {
         dom,
         styles,
+        images,
+        base_url,
+        resolve_font,
+        font_cache: FontRefCache::new(),
         default_style: &default_style,
         viewport: safe_viewport,
         visiting: vec![false; dom.len().saturating_add(1)],
@@ -64,6 +85,7 @@ pub(super) fn compute_block_fast_layout(
         sensitive: false,
         in_flex_or_grid: false,
         parent_slot: None,
+        parent_box_idx: None,
         offset_parent_slot: None,
         depth: 0,
     };
@@ -80,7 +102,7 @@ pub(super) fn compute_block_fast_layout(
     LayoutTree::new(safe_viewport, layouter.boxes, dom.len())
 }
 
-impl<'a> FastLayouter<'a> {
+impl<'a> FastLayouter<'a, '_> {
     fn style_for(&self, slot_idx: u32) -> &'a ComputedStyle {
         self.styles.get(&slot_idx).unwrap_or(self.default_style)
     }
@@ -146,9 +168,17 @@ impl<'a> FastLayouter<'a> {
         let x = finite_or(raw_x, 0.0);
         let y = finite_or(raw_y, 0.0);
 
-        let width = forced_width
-            .unwrap_or_else(|| resolve_fast_width(slot, style, ctx.container_w, self.viewport));
-        let explicit_h = resolve_fast_height(slot, style, width, ctx.container_h, self.viewport);
+        let width = forced_width.unwrap_or_else(|| {
+            resolve_fast_width(
+                slot,
+                style,
+                ctx.container_w,
+                self.viewport,
+                self.images,
+                self.base_url,
+            )
+        });
+        let explicit_h = self.resolve_fast_height(slot, style, ctx.container_h, width);
         let min_h = if is_open_dialog && style.position == Position::Static {
             self.viewport.height
         } else {
@@ -195,7 +225,7 @@ impl<'a> FastLayouter<'a> {
         let pad_t = finite_or(style.padding.top, 0.0).max(0.0);
         let pad_b = finite_or(style.padding.bottom, 0.0).max(0.0);
         let child_container_h = explicit_h.unwrap_or(ctx.container_h);
-        let child_ctx = build_child_ctx(
+        let mut child_ctx = build_child_ctx(
             style,
             ctx,
             slot.slot_index,
@@ -208,8 +238,11 @@ impl<'a> FastLayouter<'a> {
             inert_or_disabled,
             is_sensitive,
         );
+        child_ctx.parent_box_idx = Some(box_idx);
 
-        let content_h = if style.display == Display::TableRow {
+        let content_h = if is_collapsed_select(slot) {
+            0.0
+        } else if style.display == Display::TableRow {
             self.layout_table_row_children(slot, style, child_ctx, bw, pad_t)
         } else {
             self.layout_block_children(slot, style, child_ctx, bw, pad_t)
@@ -237,8 +270,48 @@ impl<'a> FastLayouter<'a> {
         let start_y = parent_pad_t + parent_bw;
         let mut cursor_y = start_y;
 
-        for &child_idx in &slot.children {
-            cursor_y = self.place_block_child(child_idx, child_ctx, start_x, cursor_y);
+        if can_host_inline_flow(self.dom, self.styles, slot.slot_index) {
+            let mut i = 0usize;
+            while i < slot.children.len() {
+                let j = inline_phrasing_run_end(
+                    self.dom,
+                    self.styles,
+                    self.images,
+                    self.base_url,
+                    &slot.children,
+                    i,
+                    child_ctx.depth,
+                );
+                if j > i && should_group_inline_run(self.dom, self.styles, &slot.children[i..j]) {
+                    let max_w = (child_ctx.container_w > 0.0).then_some(child_ctx.container_w);
+                    let group = layout_inline_group(
+                        self.dom,
+                        self.styles,
+                        self.resolve_font,
+                        &mut self.font_cache,
+                        &slot.children[i..j],
+                        max_w,
+                    );
+                    cursor_y += commit_inline_group_boxes(
+                        self.dom,
+                        self.styles,
+                        group,
+                        child_ctx,
+                        start_x,
+                        cursor_y,
+                        &mut self.boxes,
+                        &mut self.next_paint_order,
+                    );
+                    i = j;
+                    continue;
+                }
+                cursor_y = self.place_block_child(slot.children[i], child_ctx, start_x, cursor_y);
+                i += 1;
+            }
+        } else {
+            for &child_idx in &slot.children {
+                cursor_y = self.place_block_child(child_idx, child_ctx, start_x, cursor_y);
+            }
         }
         if let Some(sr_slot) = slot.shadow_root
             && let Some(sr) = self.dom.get(sr_slot)
@@ -380,6 +453,8 @@ fn resolve_fast_width(
     style: &ComputedStyle,
     container_w: f32,
     viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
 ) -> f32 {
     if let Some(vp_px) = style
         .width
@@ -395,7 +470,7 @@ fn resolve_fast_width(
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
                 viewport.width.max(1.0)
-            } else if let Some((w, _)) = intrinsic_media_size(slot) {
+            } else if let Some((w, _)) = intrinsic_media_size(slot, images, base_url) {
                 w
             } else if style.display == Display::Inline && is_form_control(slot) {
                 DEFAULT_CONTROL_WIDTH
@@ -407,35 +482,65 @@ fn resolve_fast_width(
     }
 }
 
-fn resolve_fast_height(
-    slot: &NodeSlot,
-    style: &ComputedStyle,
-    container_w: f32,
-    container_h: f32,
-    viewport: Viewport,
-) -> Option<f32> {
-    if let Some(vp_px) = style
-        .height
-        .resolve_viewport_px(viewport.width, viewport.height)
-    {
-        return Some(finite_or(vp_px, 0.0).max(0.0));
-    }
-    match style.height {
-        Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
-        Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
-        Length::Calc { px, pct } => Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0)),
-        Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => None,
-        Length::Auto => match &slot.kind {
-            NodeKind::Text(t) | NodeKind::CDataSection(t) if !t.trim().is_empty() => {
-                let font_px = sanitize_font_size(style.font_size);
-                let max_w = (container_w > 0.0 && container_w.is_finite()).then_some(container_w);
-                Some(measure_text_block(cached_default_font(), t, font_px, max_w).1)
+impl FastLayouter<'_, '_> {
+    fn resolve_fast_height(
+        &mut self,
+        slot: &NodeSlot,
+        style: &ComputedStyle,
+        container_h: f32,
+        avail_w: f32,
+    ) -> Option<f32> {
+        if let Some(vp_px) = style
+            .height
+            .resolve_viewport_px(self.viewport.width, self.viewport.height)
+        {
+            return Some(finite_or(vp_px, 0.0).max(0.0));
+        }
+        match style.height {
+            Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
+            Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
+            Length::Calc { px, pct } => {
+                Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0))
             }
-            NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
-                intrinsic_media_size(slot).map(|(_, h)| h)
-            }
-            NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
-            _ => None,
-        },
+            Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => None,
+            Length::Auto => match &slot.kind {
+                NodeKind::Text(t) | NodeKind::CDataSection(t) if !t.trim().is_empty() => {
+                    let font_px = finite_or(style.font_size, 16.0).max(0.0);
+                    let max_w = (avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
+                    let axes = VariableAxisConfig::from_css(style.font_weight, style.font_stretch)
+                        .with_italic(style.font_italic)
+                        .with_optical_size(font_px);
+                    let custom_font = self
+                        .resolve_font
+                        .and_then(|resolver| resolver(style, t))
+                        .and_then(|bytes| self.font_cache.get_or_parse(bytes));
+                    let font_ref = custom_font.as_ref().or_else(|| cached_bundled_font(style));
+                    let (_, measured_h) = measure_text_block_with_axes(
+                        font_ref,
+                        t,
+                        font_px,
+                        max_w,
+                        axes,
+                        style.white_space,
+                    );
+                    Some(finite_or(measured_h, 0.0).max(0.0))
+                }
+                NodeKind::Element { .. }
+                    if intrinsic_media_size(slot, self.images, self.base_url).is_some() =>
+                {
+                    intrinsic_media_size(slot, self.images, self.base_url).map(|(_, h)| h)
+                }
+                NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
+                _ if slot.children.is_empty()
+                    && slot.shadow_root.is_none()
+                    && (style.border_width > 0.0
+                        || style.background.is_some()
+                        || style.background_gradient.is_some()) =>
+                {
+                    Some(DEFAULT_TEXT_HEIGHT)
+                }
+                _ => None,
+            },
+        }
     }
 }

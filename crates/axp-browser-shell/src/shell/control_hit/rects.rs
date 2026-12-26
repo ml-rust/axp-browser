@@ -87,6 +87,41 @@ fn centered_btn_rect(cx: u32, cy: u32, size: u32) -> PixelRect {
     }
 }
 
+/// Compute the inner omnibox pill rect (excluding Back/Forward/Reload and right toolbar buttons).
+#[must_use]
+pub fn omnibox_pill_rect(layout: &ShellLayout) -> PixelRect {
+    let bar = layout.omnibox;
+    if bar.width == 0 || bar.height == 0 {
+        return PixelRect::default();
+    }
+    let pad_x = 12u32.min(bar.width / 4);
+    let pad_y = 10u32.min(bar.height / 4);
+    let nav_offset = if bar.width >= 420 {
+        TOOLBAR_NAV_GROUP_W
+    } else {
+        0
+    };
+    let show_top_profile = layout.sidebar.is_none() && layout.profile_button.is_non_empty();
+    let right_anchor = if show_top_profile {
+        layout.profile_button.x.saturating_sub(8)
+    } else {
+        bar.x.saturating_add(bar.width).saturating_sub(pad_x)
+    };
+    let right_reserved = if bar.width >= 320 {
+        TOOLBAR_RIGHT_GROUP_W
+    } else {
+        0
+    };
+    let box_x = bar.x.saturating_add(pad_x).saturating_add(nav_offset);
+    let right_limit = right_anchor.saturating_sub(right_reserved).max(box_x);
+    PixelRect {
+        x: box_x,
+        y: bar.y.saturating_add(pad_y),
+        width: right_limit.saturating_sub(box_x),
+        height: bar.height.saturating_sub(pad_y.saturating_mul(2)),
+    }
+}
+
 /// Compute hit rectangles matching the icon buttons painted by `toolbar.rs` and `sidebar.rs`.
 #[must_use]
 pub fn toolbar_control_rects(layout: &ShellLayout) -> ToolbarControlRects {
@@ -285,17 +320,6 @@ pub fn hit_test_shell_control(layout: &ShellLayout, x: f32, y: f32) -> Option<Sh
         .find_map(|(rect, hit)| rect.filter(|rect| rect.contains(x, y)).map(|_| hit))
 }
 
-/// Actionable row matched inside an open popover menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PopoverHit {
-    /// Row index inside [`crate::popovers::MenuSpec::rows`].
-    pub row_index: usize,
-    /// Action, dialog, or submenu target identifier.
-    pub target: &'static str,
-    /// True when the row is declared as a nested submenu.
-    pub is_submenu: bool,
-}
-
 /// Resolve the anchor rectangle, vertical flip flag, and right-alignment flag for a popover ID.
 #[must_use]
 pub fn popover_anchor_for_id(active_id: &str, layout: &ShellLayout) -> (PixelRect, bool, bool) {
@@ -342,23 +366,43 @@ pub fn popover_anchor_for_id(active_id: &str, layout: &ShellLayout) -> (PixelRec
                 .unwrap_or(right_toolbar_btn);
             (anchor, false, false)
         }
-        "extensions-pop" => {
-            let anchor = if non_empty(layout.layout_toggle_button) {
-                layout.layout_toggle_button
+        "bookmark-menu" => {
+            let controls = toolbar_control_rects(layout);
+            if let Some(sb_bm) = controls.sidebar_bookmarks.filter(|&r| non_empty(r)) {
+                (sb_bm, true, false)
+            } else if let Some(star) = controls.bookmark_star.filter(|&r| non_empty(r)) {
+                (star, false, true)
             } else {
-                right_toolbar_btn
-            };
+                (right_toolbar_btn, false, true)
+            }
+        }
+        "downloads-pop" => {
+            let controls = toolbar_control_rects(layout);
+            if let Some(sb_dl) = controls.sidebar_downloads.filter(|&r| non_empty(r)) {
+                (sb_dl, true, false)
+            } else {
+                (right_toolbar_btn, false, true)
+            }
+        }
+        "extensions-pop" => {
+            let anchor = toolbar_control_rects(layout)
+                .extensions
+                .filter(|&r| non_empty(r))
+                .unwrap_or(right_toolbar_btn);
             (anchor, false, true)
         }
         "identity" | "permission" | "autofill" | "search-options" | "tooltip" => {
-            let anchor = layout
-                .home_button
+            let anchor = toolbar_control_rects(layout)
+                .site_identity
                 .filter(|&r| non_empty(r))
-                .unwrap_or_else(|| PixelRect {
-                    x: layout.omnibox.x.saturating_add(12),
-                    y: layout.omnibox.y.saturating_add(8),
-                    width: 28,
-                    height: layout.omnibox.height.saturating_sub(16).max(20),
+                .unwrap_or_else(|| {
+                    let pill = omnibox_pill_rect(layout);
+                    PixelRect {
+                        x: pill.x,
+                        y: pill.y,
+                        width: 28.min(pill.width),
+                        height: pill.height.max(20),
+                    }
                 });
             (anchor, false, false)
         }
@@ -366,10 +410,25 @@ pub fn popover_anchor_for_id(active_id: &str, layout: &ShellLayout) -> (PixelRec
     }
 }
 
-/// Compute the rendered logical rectangle for `active_id` when it names a known popover menu.
+/// Actionable row matched inside a live state-bound popover menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicPopoverHit {
+    /// Row index inside [`crate::popovers::DynamicMenuSpec::rows`].
+    pub row_index: usize,
+    /// Action, dialog, URL, or submenu target identifier.
+    pub target: String,
+    /// True when the row is declared as a nested submenu.
+    pub is_submenu: bool,
+}
+
+/// Compute the rendered logical rectangle for `active_id` using live [`ShellState`].
 #[must_use]
-pub fn active_popover_rect(active_id: &str, layout: &ShellLayout) -> Option<PixelRect> {
-    let spec = crate::popovers::menu_spec(active_id)?;
+pub fn active_popover_rect_for_state(
+    active_id: &str,
+    state: &ShellState,
+    layout: &ShellLayout,
+) -> Option<PixelRect> {
+    let spec = crate::popovers::menu_spec_for_state(active_id, state)?;
     let (anchor_rect, open_upward, align_right) = popover_anchor_for_id(active_id, layout);
     let anchor = crate::popovers::PopoverAnchor {
         x: anchor_rect.x,
@@ -377,7 +436,7 @@ pub fn active_popover_rect(active_id: &str, layout: &ShellLayout) -> Option<Pixe
         w: anchor_rect.width,
         h: anchor_rect.height,
     };
-    let (pop_w, pop_h) = crate::popovers::measure_menu(&spec);
+    let (pop_w, pop_h) = crate::popovers::measure_dynamic_menu(&spec);
     Some(crate::popovers::position_popover_aligned(
         anchor,
         pop_w,
@@ -389,16 +448,17 @@ pub fn active_popover_rect(active_id: &str, layout: &ShellLayout) -> Option<Pixe
     ))
 }
 
-/// Hit-test a logical coordinate `(x, y)` against the rows of an open popover menu.
+/// Hit-test a logical coordinate `(x, y)` against the rows of a live state-bound popover menu.
 #[must_use]
-pub fn hit_test_popover(
+pub fn hit_test_popover_for_state(
     active_id: &str,
+    state: &ShellState,
     layout: &ShellLayout,
     x: f32,
     y: f32,
-) -> Option<PopoverHit> {
-    let spec = crate::popovers::menu_spec(active_id)?;
-    let rect = active_popover_rect(active_id, layout)?;
+) -> Option<DynamicPopoverHit> {
+    let spec = crate::popovers::menu_spec_for_state(active_id, state)?;
+    let rect = active_popover_rect_for_state(active_id, state, layout)?;
     if !rect.contains(x, y) {
         return None;
     }
@@ -414,8 +474,8 @@ pub fn hit_test_popover(
         .saturating_add(POPOVER_PAD_PX)
         .saturating_add(header_h);
     for (row_index, row) in spec.rows.iter().enumerate() {
-        match *row {
-            crate::popovers::MenuRowKind::Action {
+        match row {
+            crate::popovers::DynamicMenuRowKind::Action {
                 target, submenu, ..
             } => {
                 let row_rect = PixelRect {
@@ -425,15 +485,15 @@ pub fn hit_test_popover(
                     height: POPOVER_ROW_H_PX,
                 };
                 if row_rect.contains(x, y) {
-                    return Some(PopoverHit {
+                    return Some(DynamicPopoverHit {
                         row_index,
-                        target,
-                        is_submenu: submenu,
+                        target: target.clone(),
+                        is_submenu: *submenu,
                     });
                 }
                 cursor_y = cursor_y.saturating_add(POPOVER_ROW_H_PX);
             }
-            crate::popovers::MenuRowKind::Separator => {
+            crate::popovers::DynamicMenuRowKind::Separator => {
                 cursor_y = cursor_y.saturating_add(POPOVER_SEP_H_PX);
             }
         }
@@ -444,6 +504,8 @@ pub fn hit_test_popover(
 /// Hit target inside an open modal dialog surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalDialogHit {
+    /// Interactive form field at 0-based field index.
+    Field(usize),
     /// Cancel / dismiss button.
     Cancel,
     /// Primary confirmation button.
@@ -452,7 +514,7 @@ pub enum ModalDialogHit {
     Outside,
 }
 
-/// Hit-test a logical coordinate `(x, y)` against the active modal dialog's buttons.
+/// Hit-test a logical coordinate `(x, y)` against the active modal dialog's fields and buttons.
 #[must_use]
 pub fn hit_test_modal_dialog(
     state: &ShellState,
@@ -461,14 +523,23 @@ pub fn hit_test_modal_dialog(
     y: f32,
 ) -> Option<ModalDialogHit> {
     let id = state.modal_dialog.active_id()?;
-    let spec = crate::dialog_specs::dialog_spec(id)?;
-    let safety = state.modal_dialog.effective_safety(&spec);
-    let dlg = crate::dialogs::compute_dialog_layout(viewport, &spec, safety);
+    let base = crate::dialog_specs::dialog_spec(id)?;
+    let spec = crate::dialogs::dialog_spec_for_state(id, state)?;
+    let safety = state.modal_dialog.effective_safety(&base);
+    let dlg = crate::dialogs::compute_dynamic_dialog_layout(viewport, &spec, safety);
     if dlg.primary_btn.contains(x, y) {
-        Some(ModalDialogHit::Primary)
-    } else if dlg.cancel_btn.contains(x, y) {
-        Some(ModalDialogHit::Cancel)
-    } else {
-        Some(ModalDialogHit::Outside)
+        return Some(ModalDialogHit::Primary);
     }
+    if dlg.cancel_btn.contains(x, y) {
+        return Some(ModalDialogHit::Cancel);
+    }
+    for (idx, field_rect) in crate::dialogs::compute_dialog_field_rects(&dlg, &spec.fields)
+        .into_iter()
+        .enumerate()
+    {
+        if field_rect.contains(x, y) {
+            return Some(ModalDialogHit::Field(idx));
+        }
+    }
+    Some(ModalDialogHit::Outside)
 }

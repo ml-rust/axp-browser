@@ -15,7 +15,7 @@ use super::manager_ui::{
     draw_rail_brand_header, emit_text, emit_text_centered, paint_filter_bar,
 };
 use super::settings_specs::{
-    SETTINGS_ROUTES, SettingControl, parse_accent, parse_engine, parse_layout, parse_theme,
+    SETTINGS_ROUTES, SettingControl, hit_for_select, hit_for_toggle, setting_wire_key_value,
     settings_section_spec,
 };
 use super::sync_settings::build_sync_panel;
@@ -116,6 +116,7 @@ fn populate_nav(
     nav: PixelRect,
     horizontal: bool,
     active_id: &str,
+    nav_scroll_y: f32,
     palette: &ShellPalette,
     accent: [u8; 4],
 ) {
@@ -142,7 +143,7 @@ fn populate_nav(
         populate_nav_horizontal(painter, scene, styled, nav, active_id, palette, accent);
         return;
     }
-    let mut cy = draw_rail_brand_header(
+    let nav_list_top = draw_rail_brand_header(
         painter.as_deref_mut(),
         scene,
         styled,
@@ -152,8 +153,21 @@ fn populate_nav(
         accent,
     );
     let max_y = nav.y.saturating_add(nav.height);
+    let avail_h = max_y.saturating_sub(nav_list_top);
+    let total_h = (SETTINGS_ROUTES.len() as u32).saturating_mul(NAV_ITEM_H);
+    let max_scroll = total_h.saturating_sub(avail_h);
+    let scroll_px = if nav_scroll_y.is_finite() && nav_scroll_y > 0.0 {
+        (nav_scroll_y.round() as u32).min(max_scroll)
+    } else {
+        0
+    };
     let item_w = nav.width.saturating_sub(NAV_PAD_X.saturating_mul(2));
-    for &(id, title) in SETTINGS_ROUTES {
+    for (idx, &(id, title)) in SETTINGS_ROUTES.iter().enumerate() {
+        let item_top = (idx as u32).saturating_mul(NAV_ITEM_H);
+        if item_top < scroll_px {
+            continue;
+        }
+        let cy = nav_list_top.saturating_add(item_top.saturating_sub(scroll_px));
         if cy.saturating_add(NAV_ITEM_H) > max_y {
             break;
         }
@@ -202,7 +216,6 @@ fn populate_nav(
                 title: title.to_owned(),
             },
         );
-        cy = cy.saturating_add(NAV_ITEM_H);
     }
 }
 
@@ -257,25 +270,6 @@ fn populate_nav_horizontal(
     }
 }
 
-fn hit_for_select(key: &str, option: &str) -> Option<InternalHitTarget> {
-    match key {
-        "Theme" => parse_theme(option).map(InternalHitTarget::SelectTheme),
-        "Tab layout" => parse_layout(option).map(InternalHitTarget::SelectLayout),
-        "Accent" => parse_accent(option).map(InternalHitTarget::SelectAccent),
-        "Default engine" => parse_engine(option).map(InternalHitTarget::SelectSearchEngine),
-        _ => None,
-    }
-}
-
-fn hit_for_toggle(key: &str) -> Option<InternalHitTarget> {
-    match key {
-        "Block ads" => Some(InternalHitTarget::ToggleShield),
-        "Online suggestions" => Some(InternalHitTarget::ToggleSearchSuggestions),
-        "Ask where to save" => Some(InternalHitTarget::ToggleAskDownloadLocation),
-        _ => None,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn populate_toggle_control(
     painter: Option<&mut VectorPainter>,
@@ -324,9 +318,7 @@ fn populate_toggle_control(
         };
         p.fill_circle(knob_cx, knob_cy, 7.5, knob_color);
     }
-    if let Some(target) = hit_for_toggle(key) {
-        scene.hit(sw, target);
-    }
+    scene.hit(sw, hit_for_toggle(key, checked));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,9 +395,7 @@ fn populate_select_control(
             UiFont::Regular
         };
         emit_text_centered(scene, styled, seg, 13.0, font, color, option);
-        if let Some(target) = hit_for_select(key, option) {
-            scene.hit(seg, target);
-        }
+        scene.hit(seg, hit_for_select(key, option));
         cx = cx.saturating_add(sw);
     }
     if let Some(p) = painter
@@ -460,10 +450,13 @@ fn populate_row(
             );
         }
         SettingControl::Range {
-            label, value_pct, ..
+            key,
+            label,
+            value_pct,
         } => {
             populate_range_control(
-                painter, scene, styled, row, label, *value_pct, text_y, right_edge, palette, accent,
+                painter, scene, styled, row, key, label, *value_pct, text_y, right_edge, palette,
+                accent,
             );
         }
         SettingControl::DrillDown {
@@ -495,13 +488,17 @@ fn populate_row(
                     palette.text_muted,
                 );
             }
-            scene.hit(
-                row,
+            let target = if *target_route == "network" || *target_route == "dev-settings" {
+                InternalHitTarget::OpenDevTools
+            } else if crate::dialog_specs::dialog_spec(target_route).is_some() {
+                InternalHitTarget::OpenDialog((*target_route).to_owned())
+            } else {
                 InternalHitTarget::NavigateUrl {
                     url: format!("browsr://{target_route}"),
                     title: (*label).to_owned(),
-                },
-            );
+                }
+            };
+            scene.hit(row, target);
         }
     }
 }
@@ -512,6 +509,7 @@ fn populate_range_control(
     scene: &mut PageScene,
     styled: &mut Vec<StyledLabel>,
     row: PixelRect,
+    key: &str,
     label: &str,
     value_pct: u8,
     text_y: u32,
@@ -546,6 +544,25 @@ fn populate_range_control(
             p.stroke_circle(thumb_cx, thumb_cy, 6.5, 1.5, accent);
         }
     }
+    let stops = [0u8, 25, 50, 75, 100];
+    let seg_w = (bar_w / stops.len() as u32).max(1);
+    let hit_y = row.y.saturating_add(ROW_H.saturating_sub(24) / 2);
+    for (idx, stop) in stops.iter().enumerate() {
+        let seg_x = track_x.saturating_add((idx as u32).saturating_mul(seg_w));
+        let (wire_k, _) = setting_wire_key_value(key, "");
+        scene.hit(
+            PixelRect {
+                x: seg_x,
+                y: hit_y,
+                width: seg_w,
+                height: 24,
+            },
+            InternalHitTarget::UpdateSetting {
+                key: wire_k,
+                value: stop.to_string(),
+            },
+        );
+    }
     let label_w = track_x.saturating_sub(row.x.saturating_add(ROW_PAD_X + 12));
     emit_text(
         scene,
@@ -571,26 +588,6 @@ fn populate_range_control(
         palette.text_muted,
         pct_str,
     );
-}
-
-/// Build the unified responsive [`PageScene`] for any of the 19 settings routes.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub(super) fn build_settings_route_scene(
-    route_id: &str,
-    state: &ShellState,
-    filter: &str,
-    scroll_y: u32,
-    rect: PixelRect,
-    palette: &ShellPalette,
-    painter: Option<&mut VectorPainter>,
-    accent: [u8; 4],
-) -> PageScene {
-    build_settings_route_styled(
-        route_id, state, filter, scroll_y, rect, palette, painter, accent,
-    )
-    .0
 }
 
 /// Build the unified responsive [`PageScene`] and styled Orlo text ops for a settings route.
@@ -622,6 +619,7 @@ pub(super) fn build_settings_route_styled(
         nav_rect,
         horizontal_nav,
         spec.id,
+        state.internal_nav_scroll_y,
         palette,
         accent,
     );
@@ -642,6 +640,8 @@ pub(super) fn build_settings_route_styled(
             col_x,
             content_top,
             col_w,
+            content_bottom.saturating_sub(content_top),
+            scroll_y,
             palette,
             accent,
         );
@@ -662,7 +662,9 @@ pub(super) fn build_settings_route_styled(
         col_box,
         spec.title,
         trimmed,
+        state.internal_page_filter_focused,
         palette,
+        accent,
     );
 
     let needle = trimmed.to_ascii_lowercase();
@@ -671,20 +673,20 @@ pub(super) fn build_settings_route_styled(
         .iter()
         .filter(|i| control_matches_filter(i, &needle))
         .collect();
-    let mut skipped = 0u32;
+    let avail_h = content_bottom.saturating_sub(16).saturating_sub(card_top);
+    let total_h = (visible.len() as u32).saturating_mul(ROW_H);
+    let clamped_scroll = scroll_y.min(total_h.saturating_sub(avail_h));
     let mut drawn_rows: Vec<(u32, &SettingControl)> = Vec::new();
-    let mut cursor_y = card_top;
-    for item in visible {
-        if skipped.saturating_add(ROW_H) <= scroll_y {
-            skipped = skipped.saturating_add(ROW_H);
+    for (idx, item) in visible.into_iter().enumerate() {
+        let item_top = (idx as u32).saturating_mul(ROW_H);
+        if item_top < clamped_scroll {
             continue;
         }
-        let draw_y = cursor_y.saturating_sub(scroll_y.saturating_sub(skipped));
+        let draw_y = card_top.saturating_add(item_top.saturating_sub(clamped_scroll));
         if draw_y.saturating_add(ROW_H) > content_bottom.saturating_sub(16) {
             break;
         }
         drawn_rows.push((draw_y, item));
-        cursor_y = cursor_y.saturating_add(ROW_H);
     }
 
     if !drawn_rows.is_empty() {
@@ -701,6 +703,7 @@ pub(super) fn build_settings_route_styled(
     (scene, styled)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_settings_header_and_filter(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
@@ -708,7 +711,9 @@ fn paint_settings_header_and_filter(
     col_box: PixelRect,
     title: &str,
     trimmed_filter: &str,
+    filter_focused: bool,
     palette: &ShellPalette,
+    accent: [u8; 4],
 ) -> u32 {
     emit_text(
         scene,
@@ -731,7 +736,9 @@ fn paint_settings_header_and_filter(
         col_box.width,
         trimmed_filter,
         "Filter these settings",
+        filter_focused,
         palette,
+        accent,
     )
 }
 
@@ -793,6 +800,23 @@ mod tests {
     use crate::internal_pages::settings_specs::apply_settings_change;
     use crate::internal_pages::widgets::theme_palette;
     use crate::model::ThemeMode;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_settings_route_scene(
+        route_id: &str,
+        state: &ShellState,
+        filter: &str,
+        scroll_y: u32,
+        rect: PixelRect,
+        palette: &ShellPalette,
+        painter: Option<&mut VectorPainter>,
+        accent: [u8; 4],
+    ) -> PageScene {
+        build_settings_route_styled(
+            route_id, state, filter, scroll_y, rect, palette, painter, accent,
+        )
+        .0
+    }
 
     fn test_state() -> ShellState {
         ShellState::new("personal", Some("browsr://settings"))
@@ -892,5 +916,147 @@ mod tests {
         assert!(filtered.labels.iter().any(|l| l.text == "Block ads"));
         assert!(!filtered.labels.iter().any(|l| l.text == "HTTPS only"));
         assert!(filtered.labels.len() < full.labels.len());
+    }
+
+    #[test]
+    fn all_settings_controls_register_real_hits_and_valid_drilldowns() {
+        let state = test_state();
+        let palette = theme_palette(ThemeMode::Light);
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 1600,
+        };
+        let accent = [0x4e, 0xf7, 0xcf, 0xff];
+
+        for &(route_id, _) in SETTINGS_ROUTES {
+            if route_id == "sync" {
+                continue;
+            }
+            let spec = settings_section_spec(route_id, &state).expect("spec");
+            let scene =
+                build_settings_route_scene(route_id, &state, "", 0, rect, &palette, None, accent);
+            // Every non-nav hit must either be a valid internal URL, a valid dialog, or a setting/devtools action.
+            for hit in &scene.hits {
+                match &hit.target {
+                    InternalHitTarget::NavigateUrl { url, .. } => {
+                        assert!(
+                            crate::internal_pages::is_internal_url(url),
+                            "broken drilldown URL `{url}` on settings route `{route_id}`"
+                        );
+                    }
+                    InternalHitTarget::OpenDialog(id) => {
+                        assert!(
+                            crate::dialog_specs::dialog_spec(id).is_some(),
+                            "unknown dialog `{id}` on settings route `{route_id}`"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                scene.hits.len() > SETTINGS_ROUTES.len() + spec.items.len() - 1,
+                "route `{route_id}` missing hit targets for controls"
+            );
+        }
+
+        // Verify "When closing the last tab" in tabs-settings registers real UpdateSetting hits.
+        let tabs_scene = build_settings_route_scene(
+            "tabs-settings",
+            &state,
+            "",
+            0,
+            rect,
+            &palette,
+            None,
+            accent,
+        );
+        assert!(tabs_scene.hits.iter().any(|h| matches!(
+            &h.target,
+            InternalHitTarget::UpdateSetting { key, value }
+                if key == "last_tab_close_behavior" && value == "close_window"
+        )));
+    }
+
+    #[test]
+    fn settings_nav_scroll_exposes_bottom_categories_and_reflects_extra_settings() {
+        let mut state = test_state();
+        state.extra_settings.open_on_startup = "home_page".to_owned();
+        state.extra_settings.confirm_before_closing = false;
+        state.extra_settings.toolbar_density = "comfortable".to_owned();
+        state.extra_settings.bookmarks_bar = true;
+        state.extra_settings.show_tab_previews = false;
+        state.extra_settings.restore_pinned_tabs = false;
+
+        let general = settings_section_spec("general", &state).expect("general");
+        assert!(general.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Select {
+                label: "Open on startup",
+                selected: 2,
+                ..
+            }
+        )));
+        assert!(general.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Toggle {
+                label: "Confirm before closing",
+                checked: false,
+                ..
+            }
+        )));
+        let appearance = settings_section_spec("appearance", &state).expect("appearance");
+        assert!(appearance.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Select {
+                label: "Toolbar density",
+                selected: 2,
+                ..
+            }
+        )));
+        assert!(appearance.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Toggle {
+                label: "Show bookmarks bar",
+                checked: true,
+                ..
+            }
+        )));
+        let tabs = settings_section_spec("tabs-settings", &state).expect("tabs");
+        assert!(tabs.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Toggle {
+                label: "Show tab previews",
+                checked: false,
+                ..
+            }
+        )));
+        assert!(tabs.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Toggle {
+                label: "Restore pinned tabs",
+                checked: false,
+                ..
+            }
+        )));
+
+        // On a 720p viewport, scrolling the sidebar exposes bottom categories (`transfer`).
+        state.internal_nav_scroll_y = 240.0;
+        let palette = theme_palette(ThemeMode::Light);
+        let accent = [0x4e, 0xf7, 0xcf, 0xff];
+        let short_rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let scrolled = build_settings_route_scene(
+            "general", &state, "", 0, short_rect, &palette, None, accent,
+        );
+        assert!(scrolled.hits.iter().any(|h| matches!(
+            &h.target,
+            InternalHitTarget::NavigateUrl { url, .. } if url == "browsr://transfer"
+        )));
     }
 }

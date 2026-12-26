@@ -60,7 +60,10 @@ pub(crate) fn adopt_node_into_doc(
     evict_element_wrappers(vm, child.doc_id, &removed_old);
     if let Some(obj) = child_val.as_handle() {
         let target = crate::js::element::unwrap_proxy_target(vm, obj);
-        vm.set_host_data(target, Box::new(adopted.clone()))?;
+        vm.set_host_data(
+            target,
+            Box::new(crate::js::element::ElementWrapperData::new(adopted.clone())),
+        )?;
         cache_element_wrapper(vm, adopted.doc_id, adopted.slot, adopted.generation, obj)?;
     }
     Ok(adopted)

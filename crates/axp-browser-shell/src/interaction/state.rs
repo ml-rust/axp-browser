@@ -378,9 +378,10 @@ impl UiInteractionState {
         };
         match &entry.target {
             FrameHitTarget::ResizeEdge(dir) => resize_direction_cursor(*dir),
-            FrameHitTarget::TitlebarDrag | FrameHitTarget::ModalDialog(ModalDialogHit::Outside) => {
-                CursorIcon::Default
-            }
+            FrameHitTarget::TitlebarDrag
+            | FrameHitTarget::PopoverBackdrop
+            | FrameHitTarget::PaletteBackdrop
+            | FrameHitTarget::ModalDialog(ModalDialogHit::Outside) => CursorIcon::Default,
             FrameHitTarget::ShellControl(_)
             | FrameHitTarget::ContextMenuRow(_)
             | FrameHitTarget::PopoverRow { .. } => {
@@ -391,10 +392,18 @@ impl UiInteractionState {
                 }
             }
             FrameHitTarget::TabClose(_)
+            | FrameHitTarget::FindPrev
+            | FrameHitTarget::FindNext
+            | FrameHitTarget::FindClose
+            | FrameHitTarget::DevToolsClose
+            | FrameHitTarget::DevToolsDockToggle
+            | FrameHitTarget::PaletteRow(_)
             | FrameHitTarget::ModalDialog(ModalDialogHit::Primary | ModalDialogHit::Cancel) => {
                 CursorIcon::Pointer
             }
-            FrameHitTarget::FindInput => CursorIcon::Text,
+            FrameHitTarget::FindInput | FrameHitTarget::ModalDialog(ModalDialogHit::Field(_)) => {
+                CursorIcon::Text
+            }
             FrameHitTarget::InternalPage(hit) => match hit.kind {
                 InternalHitKind::TextInput => CursorIcon::Text,
                 _ if entry.enabled => CursorIcon::Pointer,

@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axp_browser_net::{IpFilterPolicy, NetworkClient, NetworkClientConfig};
+use axp_browser_net::{
+    IpFilterPolicy, NetworkClient, NetworkClientConfig, TransferBroker, TransferLimits,
+};
 use axp_browser_proto::HostEvent;
 use axp_browser_sandbox::SandboxReport;
 use axp_browser_store::BrowserStore;
@@ -12,6 +14,48 @@ use crate::downloads::{DownloadManager, DownloadManagerConfig, DownloadStore};
 use crate::error::HostError;
 use crate::profile_registry::ProfileRegistry;
 use crate::receipts::ReceiptLedger;
+
+pub(super) struct StorageBundle {
+    pub(super) transfer_broker: TransferBroker,
+    pub(super) upload_root: PathBuf,
+    pub(super) download_dir: PathBuf,
+    pub(super) crashes_dir: PathBuf,
+    pub(super) artifact_store: axp_core::ArtifactStore,
+}
+
+pub(super) fn init_storage_bundle(
+    transfer_root: Option<PathBuf>,
+    state_dir: Option<&Path>,
+    artifact_dir: Option<PathBuf>,
+    create_dir: fn(&Path) -> Result<(), HostError>,
+    default_root: fn() -> Result<PathBuf, HostError>,
+) -> Result<StorageBundle, HostError> {
+    let transfer_dir = match transfer_root {
+        Some(root) => {
+            create_dir(&root)?;
+            root
+        }
+        None => default_root()?,
+    };
+    let upload_root = transfer_dir.join("uploads");
+    create_dir(&upload_root)?;
+    let download_dir = transfer_dir.join("downloads");
+    let crashes_dir = state_dir.unwrap_or(transfer_dir.as_path()).join("crashes");
+    let transfer_broker = TransferBroker::new(transfer_dir, TransferLimits::default())
+        .map_err(|err| HostError::Storage(err.to_string()))?;
+    let artifact_store = match artifact_dir {
+        Some(dir) => axp_core::ArtifactStore::on_disk(dir, axp_core::DEFAULT_ARTIFACT_MAX_BYTES)
+            .map_err(|err| HostError::Storage(err.to_string()))?,
+        None => axp_core::ArtifactStore::new(),
+    };
+    Ok(StorageBundle {
+        transfer_broker,
+        upload_root,
+        download_dir,
+        crashes_dir,
+        artifact_store,
+    })
+}
 
 pub(super) fn init_download_manager(
     download_dir: PathBuf,
@@ -81,6 +125,35 @@ pub trait CapturePermitGate: Send + Sync {
     fn try_acquire_permit(&self) -> Result<CapturePermitToken, crate::HostError>;
 }
 
+/// Input snapshot passed to [`ChromeFrameRenderer::render_chrome_frame`].
+#[derive(Debug)]
+pub struct ChromeFrameRenderRequest<'a> {
+    /// Target output width in physical pixels.
+    pub width: u32,
+    /// Target output height in physical pixels.
+    pub height: u32,
+    /// HiDPI scale factor applied when painting chrome (`1.0` for standard density).
+    pub scale: f32,
+    /// Whether the active webpage or internal page content area should be painted
+    /// (`true` for `--target window`, `false` for `--target chrome`).
+    pub include_web_pane: bool,
+    /// Window-independent chrome layout description populated from live host state.
+    pub layout_input: &'a axp_browser_ui::LayoutInput,
+    /// Optional active webpage RGBA8 buffer (`(width, height, rgba)`) to blit into the
+    /// real content pane rectangle (`None` for `--target chrome` or internal `browsr://*` pages).
+    pub web_pane: Option<(u32, u32, &'a [u8])>,
+}
+
+/// Host-side chrome frame renderer allowing `axp-browser-bin` (when built with `desktop`)
+/// to supply the real `axp-browser-shell` vector chrome painter without coupling
+/// `axp-browser-host` directly to `axp-browser-shell`.
+pub trait ChromeFrameRenderer: Send + Sync {
+    /// Render the full browser chrome (and optional active webpage pane) into a row-major
+    /// RGBA8 buffer of length `req.width * req.height * 4`.
+    fn render_chrome_frame(&self, req: &ChromeFrameRenderRequest<'_>)
+    -> Result<Vec<u8>, HostError>;
+}
+
 /// Optional host wiring overrides for [`crate::BrowserServerState::with_options`].
 pub struct BrowserServerOptions {
     /// Optional durable action receipt ledger. Defaults to an in-memory ledger.
@@ -109,6 +182,17 @@ pub struct BrowserServerOptions {
     pub allow_loopback_downloads: bool,
     /// Optional capture permit gate bounding concurrent `browser.capture` operations.
     pub capture_permit_gate: Option<Arc<dyn CapturePermitGate>>,
+    /// Optional real chrome frame renderer (e.g. `axp-browser-shell` vector painter).
+    pub chrome_frame_renderer: Option<Arc<dyn ChromeFrameRenderer>>,
+    /// Redact chrome sensitive rectangles (such as the omnibox) during `browser.capture`.
+    ///
+    /// Defaults to `true` (fail-closed for agent sessions). Only direct human-invoked CLI
+    /// screenshots set this to `false` while still redacting webpage sensitive rects.
+    pub redact_chrome_sensitive_rects: bool,
+    /// Render the agent takeover banner when a tab is owned by an agent.
+    ///
+    /// Defaults to `true`. Direct human-invoked CLI screenshots set this to `false`.
+    pub show_agent_takeover_banner: bool,
     /// Optional outbound [`HostEvent`] channel receiving download lifecycle updates.
     pub download_event_tx: Option<tokio::sync::mpsc::Sender<HostEvent>>,
 }
@@ -137,6 +221,9 @@ impl BrowserServerOptions {
             mcp_bootstrap_token: None,
             allow_loopback_downloads: false,
             capture_permit_gate: None,
+            chrome_frame_renderer: None,
+            redact_chrome_sensitive_rects: true,
+            show_agent_takeover_banner: true,
             download_event_tx: None,
         }
     }
@@ -174,6 +261,18 @@ impl std::fmt::Debug for BrowserServerOptions {
             .field(
                 "has_capture_permit_gate",
                 &self.capture_permit_gate.is_some(),
+            )
+            .field(
+                "has_chrome_frame_renderer",
+                &self.chrome_frame_renderer.is_some(),
+            )
+            .field(
+                "redact_chrome_sensitive_rects",
+                &self.redact_chrome_sensitive_rects,
+            )
+            .field(
+                "show_agent_takeover_banner",
+                &self.show_agent_takeover_banner,
             )
             .field("has_download_event_tx", &self.download_event_tx.is_some())
             .finish()

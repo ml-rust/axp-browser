@@ -149,6 +149,14 @@ pub struct WindowCtx {
     pub last_ime_area: Option<(i32, i32, u32, u32)>,
     /// Timestamp of the last titlebar left-click for double-click maximize detection.
     pub last_titlebar_click: Option<Instant>,
+    /// Last omnibox left-click `(timestamp, (cx, cy), click_count)` for double/triple click.
+    pub last_omnibox_click: Option<(Instant, (f32, f32), u8)>,
+    /// Whether the user is actively dragging a text selection inside the omnibox.
+    pub omnibox_dragging: bool,
+    /// Last `browsr://home` search box click `(timestamp, (cx, cy), click_count)` for double/triple click.
+    pub last_home_search_click: Option<(Instant, (f32, f32), u8)>,
+    /// Whether the user is actively dragging a text selection inside the `browsr://home` search box.
+    pub home_search_dragging: bool,
     /// Accumulated pinch gesture scale delta while a pinch is active.
     pub pinch_delta_accum: f64,
     /// Retained GPU [`SceneDrawList`] reused across web-pane-only frames.
@@ -396,6 +404,7 @@ pub(super) fn sync_ime_state(
     window: &Window,
 ) {
     let want = state.omnibox.focused
+        || state.home_search.focused
         || state.command_palette.open
         || state.profile_switcher.open
         || state.find_bar.open
@@ -418,6 +427,8 @@ pub(super) fn sync_ime_state(
         |l| {
             if state.omnibox.focused && l.omnibox.width > 0 {
                 l.omnibox
+            } else if state.home_search.focused {
+                crate::internal_pages::home_search_pill_rect(l.content).unwrap_or(l.content)
             } else {
                 l.content
             }
@@ -483,6 +494,9 @@ pub(super) fn apply_ime_commit(state: &mut ShellState, text: String) -> ImeCommi
         q.push_str(&text);
         state.set_find_query(q);
         ImeCommitOutcome::Redraw
+    } else if state.home_search.focused {
+        state.home_search.input.insert_text(&text);
+        ImeCommitOutcome::Redraw
     } else if state.omnibox.focused {
         if state.omnibox.input.text() != state.omnibox.text {
             state.omnibox.input.set_text(state.omnibox.text.clone());
@@ -502,6 +516,13 @@ pub(super) fn apply_ime_preedit(
     preedit: Option<String>,
 ) -> bool {
     *ime_preedit_active = preedit.as_deref().is_some_and(|s| !s.is_empty());
+    if state.home_search.focused {
+        match preedit {
+            Some(text) => state.home_search.input.set_preedit(Some(text)),
+            None => state.home_search.input.clear_preedit(),
+        }
+        return true;
+    }
     if state.omnibox.focused {
         match preedit {
             Some(text) => state.omnibox.input.set_preedit(Some(text)),
@@ -535,11 +556,11 @@ pub(super) fn dispatch_content_pane_button(
     button: winit::event::MouseButton,
     local_x: f32,
     local_y: f32,
-) -> (bool, Option<axp_browser_proto::ShellControlCommand>) {
+) -> (bool, Vec<axp_browser_proto::ShellControlCommand>) {
     let on_internal = state
         .active_tab()
         .is_some_and(|t| crate::internal_pages::is_internal_url(&t.url));
-    let (mut redraw, mut command) = (false, None);
+    let (mut redraw, mut commands) = (false, Vec::new());
     if button_state == winit::event::ElementState::Pressed
         && button == winit::event::MouseButton::Left
     {
@@ -562,7 +583,7 @@ pub(super) fn dispatch_content_pane_button(
             host_revision,
         );
         redraw = outcome.redraw;
-        command = outcome.command;
+        commands = outcome.commands;
     }
     if !on_internal {
         let (x, y) = (
@@ -580,5 +601,5 @@ pub(super) fn dispatch_content_pane_button(
         };
         pending_inputs.push(ev);
     }
-    (redraw, command)
+    (redraw, commands)
 }

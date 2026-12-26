@@ -20,7 +20,7 @@ use crate::js::{
     ChildFrameDoc, FarblingSeed, ImportMap, JsLimits, JsPendingFetch, JsRealmActor, JsRunOutcome,
     ModuleFetchResponse, RafMode, TurnState, collect_script_items, has_body_onload_attr,
 };
-use crate::layout::{LayoutTree, Viewport, compute_layout};
+use crate::layout::{LayoutTree, Viewport, compute_layout, compute_layout_with_fonts};
 
 pub(super) type FetchCacheMap = crate::js::FetchCacheMap;
 
@@ -47,6 +47,7 @@ pub(super) struct FrameState {
     pub(super) layout: LayoutTree,
     pub(super) styles_dirty: bool,
     pub(super) layout_dirty: bool,
+    pub(super) layout_partial: bool,
     pub(super) viewport: Viewport,
     pub(super) ime_events: Vec<ImeTraceEvent>,
     pub(super) ime_seq: u64,
@@ -161,8 +162,10 @@ impl FrameState {
             self.recompute_styles();
         }
         if self.layout_dirty {
-            self.layout = compute_layout(&self.dom, &self.styles, self.viewport);
+            self.layout =
+                compute_layout_with_fonts(&self.dom, &self.styles, self.viewport, &self.font_faces);
             self.layout_dirty = false;
+            self.layout_partial = true;
         }
     }
 }

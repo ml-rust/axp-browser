@@ -2,9 +2,7 @@
 
 use axp_browser_ipc::RendererToHost;
 
-use crate::css::{MediaEnv, compute_styles_with_cosmetic};
 use crate::error::CoreEngineError;
-use crate::layout::compute_layout;
 
 use super::renderer::CoreRenderer;
 
@@ -33,16 +31,11 @@ impl CoreRenderer {
 
         let rule_count = u32::try_from(sanitized.len()).unwrap_or(u32::MAX);
         frame.cosmetic_selectors = sanitized;
-        frame.styles = compute_styles_with_cosmetic(
-            &frame.dom,
-            &MediaEnv::default(),
-            &frame.cosmetic_selectors,
-        );
-        frame.layout = compute_layout(&frame.dom, &frame.styles, frame.viewport);
-        frame.styles_dirty = false;
-        frame.layout_dirty = false;
+        frame.styles_dirty = true;
+        frame.layout_dirty = true;
         frame.mutation_seq = frame.mutation_seq.saturating_add(1);
         frame.cursor = frame.cursor.saturating_add(1);
+        self.refresh_frame_layout_with_resources(frame_id)?;
 
         Ok(RendererToHost::CosmeticRulesAck {
             frame_id,

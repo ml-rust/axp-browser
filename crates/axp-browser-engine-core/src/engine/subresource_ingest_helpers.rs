@@ -210,13 +210,25 @@ fn extract_font_face_blocks(css: &str) -> Vec<&str> {
     blocks
 }
 
-/// Extract `@font-face` rules from `css`, register them on `frame.font_faces`, decode inline
-/// `data:` URLs immediately, and queue deduplicated `WireSubresourceKind::Font` hints.
-pub(super) fn register_font_faces_from_css(frame: &mut FrameState, css: &str) {
+/// Extract `@font-face` rules from `css`, resolve relative `url(...)` sources against `base_url`,
+/// register them on `frame.font_faces`, decode inline `data:` URLs immediately, and queue
+/// deduplicated `WireSubresourceKind::Font` hints.
+pub(super) fn register_font_faces_from_css(frame: &mut FrameState, css: &str, base_url: &str) {
     for block in extract_font_face_blocks(css) {
         let Some(mut rule) = crate::font_face::parse_font_face_rule(block) else {
             continue;
         };
+        for src in &mut rule.sources {
+            if let crate::font_face::FontFaceSrc::Url { url, .. } = src {
+                let trimmed = url.trim();
+                let is_data = trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+                if !trimmed.is_empty() && !is_data {
+                    *url = resolve_url_against_base(base_url, trimmed);
+                }
+            }
+        }
         if frame.font_faces.contains_rule(&rule) {
             continue;
         }
@@ -246,14 +258,13 @@ pub(super) fn register_font_faces_from_css(frame: &mut FrameState, css: &str) {
         }
         rule.load_state = crate::font_face::FontFaceLoadState::Loading;
         frame.font_faces.register(rule);
-        let resolved = resolve_url_against_base(&frame.url, &raw_url);
-        let dedup_key = format!("font:{resolved}");
+        let dedup_key = format!("font:{raw_url}");
         if frame.seen_subresource_urls.insert(dedup_key) {
             frame
                 .pending_tick_subresources
                 .push(axp_browser_ipc::WireSubresourceHint::get(
                     axp_browser_ipc::WireSubresourceKind::Font,
-                    resolved,
+                    raw_url,
                 ));
         }
     }

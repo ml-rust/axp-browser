@@ -494,3 +494,81 @@ fn draw_profile_footer(
         &label,
     );
 }
+
+pub(crate) fn paint_active_popover(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    ctx: &OverlayPaintCtx<'_>,
+) {
+    let layout = ctx.layout;
+    if ctx.state.popovers.is_open()
+        && let Some(active_id) = ctx.state.popovers.active_id()
+        && let Some(spec) = crate::popovers::menu_spec_for_state(active_id, ctx.state)
+    {
+        let (anchor_rect, open_upward, align_right) =
+            crate::shell::control_hit::popover_anchor_for_id(active_id, layout);
+        let anchor = crate::popovers::PopoverAnchor {
+            x: anchor_rect.x,
+            y: anchor_rect.y,
+            w: anchor_rect.width,
+            h: anchor_rect.height,
+        };
+        let (pop_w, pop_h) = crate::popovers::measure_dynamic_menu(&spec);
+        let rect = crate::popovers::position_popover_aligned(
+            anchor,
+            pop_w,
+            pop_h,
+            layout.window_w,
+            layout.window_h,
+            open_upward,
+            align_right,
+        );
+        crate::popovers::paint_dynamic_popover_menu(
+            buf,
+            phys_w,
+            phys_h,
+            rect,
+            ctx.scale,
+            &spec,
+            ctx.state.popovers.selected_idx(),
+            ctx.palette,
+        );
+    }
+}
+
+pub(crate) fn paint_modal_and_toast(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    ctx: &OverlayPaintCtx<'_>,
+) {
+    let viewport = PixelRect {
+        x: 0,
+        y: 0,
+        width: ctx.layout.window_w,
+        height: ctx.layout.window_h,
+    };
+    if ctx.state.modal_dialog.is_open() {
+        crate::dialog_paint::paint_modal_dialog_for_state(
+            buf,
+            phys_w,
+            phys_h,
+            viewport,
+            ctx.scale,
+            ctx.state,
+            ctx.palette,
+        );
+    }
+    if let Some(toast) = ctx.state.toasts.active() {
+        crate::exceptions::paint_toast(
+            buf,
+            phys_w,
+            phys_h,
+            viewport,
+            ctx.scale,
+            toast,
+            ctx.palette,
+        );
+    }
+}

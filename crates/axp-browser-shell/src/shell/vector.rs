@@ -5,7 +5,7 @@ use vello_cpu::kurbo::{Affine, BezPath, Cap, Circle, Join, Rect, RoundedRect, Sh
 use vello_cpu::peniko::{Fill, Gradient, ImageAlphaType};
 use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 
-use crate::gpu::sdf::{RecordedIcon, SdfRecorder, SdfRectInstance};
+use crate::gpu::sdf::SdfRecorder;
 use crate::shell::icons::UiIcon;
 use crate::shell::layout::PixelRect;
 
@@ -135,11 +135,20 @@ impl VectorPainter {
         }
     }
 
-    /// Consume an SDF recorder painter and return its recorded `(rects, icons)`.
+    /// Consume this painter and return its GPU [`SdfRecorder`], when in SDF recorder mode.
     #[must_use]
-    pub(crate) fn into_sdf_parts(self) -> (Vec<SdfRectInstance>, Vec<RecordedIcon>) {
+    pub(crate) fn into_sdf_recorder(self) -> Option<SdfRecorder> {
         self.sdf
-            .map_or_else(|| (Vec::new(), Vec::new()), SdfRecorder::into_parts)
+    }
+
+    /// Record the multi-color Browsr brand logo directly into the GPU SDF recorder when active.
+    pub(crate) fn record_brand_logo(&mut self, cx: f64, cy: f64, size: f64) -> bool {
+        if let Some(rec) = self.sdf.as_mut() {
+            rec.record_brand_logo(cx, cy, size);
+            self.has_ops = true;
+            return true;
+        }
+        false
     }
 
     /// Record a monochrome Lucide icon directly into the GPU SDF recorder when active.

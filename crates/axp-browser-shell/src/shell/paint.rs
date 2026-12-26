@@ -13,7 +13,9 @@ use crate::shell::font_vector::{
 use crate::shell::icons::{UiIcon, draw_icon};
 use crate::shell::layout::{PixelRect, ShellLayout, compute_shell_layout};
 use crate::shell::overlays::{OverlayPaintCtx, draw_overlays};
-use crate::shell::overlays_extra::draw_profile_switcher_popover;
+use crate::shell::overlays_extra::{
+    draw_profile_switcher_popover, paint_active_popover, paint_modal_and_toast,
+};
 use crate::shell::sidebar::{draw_sidebar_chrome_labels, paint_sidebar_chrome_vector};
 use crate::shell::tabs::{draw_tab_labels, paint_chrome_containers, paint_tabs_vector};
 use crate::shell::toolbar::{draw_omnibox_labels, paint_omnibox_vector, paint_split_handle_vector};
@@ -156,6 +158,27 @@ pub fn render_browser_frame_scaled(
     )
 }
 
+/// Render browser chrome only (omitting both webpage and internal `browsr://*` page bodies)
+/// into a physical `(phys_width, phys_height)` RGBA8 buffer at `scale_factor`.
+pub fn render_browser_chrome_only_scaled(
+    state: &ShellState,
+    interaction: &UiInteractionState,
+    phys_width: u32,
+    phys_height: u32,
+    scale_factor: f32,
+) -> Result<(ShellLayout, Vec<u8>), ShellError> {
+    render_browser_frame_inner(
+        state,
+        interaction,
+        phys_width,
+        phys_height,
+        scale_factor,
+        false,
+        None,
+        None,
+    )
+}
+
 /// Render browser chrome and optional web pane while populating `hit_map` with internal-page hits.
 pub(crate) fn render_browser_frame_with_hit_map(
     state: &ShellState,
@@ -163,6 +186,29 @@ pub(crate) fn render_browser_frame_with_hit_map(
     phys_width: u32,
     phys_height: u32,
     scale_factor: f32,
+    web_pane: Option<(u32, u32, &[u8])>,
+    hit_map: Option<&mut FrameHitMap>,
+) -> Result<(ShellLayout, Vec<u8>), ShellError> {
+    render_browser_frame_inner(
+        state,
+        interaction,
+        phys_width,
+        phys_height,
+        scale_factor,
+        true,
+        web_pane,
+        hit_map,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_browser_frame_inner(
+    state: &ShellState,
+    interaction: &UiInteractionState,
+    phys_width: u32,
+    phys_height: u32,
+    scale_factor: f32,
+    include_content: bool,
     web_pane: Option<(u32, u32, &[u8])>,
     hit_map: Option<&mut FrameHitMap>,
 ) -> Result<(ShellLayout, Vec<u8>), ShellError> {
@@ -204,6 +250,7 @@ pub(crate) fn render_browser_frame_with_hit_map(
         phys_width,
         phys_height,
         &overlay_ctx,
+        include_content,
         web_pane,
         hit_map,
     );
@@ -290,11 +337,13 @@ fn paint_chrome_vector_pass(
     omnibox_inner
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_content_and_overlays(
     buf: &mut [u8],
     phys_w: u32,
     phys_h: u32,
     ctx: &OverlayPaintCtx<'_>,
+    include_content: bool,
     web_pane: Option<(u32, u32, &[u8])>,
     hit_map: Option<&mut FrameHitMap>,
 ) {
@@ -304,28 +353,39 @@ fn paint_content_and_overlays(
     let content_phys = scale_rect(layout.content, s);
     let is_split = layout.panes.len() > 1;
     if is_split {
-        paint_split_content_panes(buf, phys_w, phys_h, ctx, content_phys, web_pane, hit_map);
+        paint_split_content_panes(
+            buf,
+            phys_w,
+            phys_h,
+            ctx,
+            content_phys,
+            include_content,
+            web_pane,
+            hit_map,
+        );
     } else {
         fill_rect(buf, phys_w, phys_h, content_phys, palette.content_bg);
-        if ctx
-            .state
-            .active_tab()
-            .is_some_and(|t| is_internal_url(&t.url))
-        {
-            render_internal_page_with_interaction(
-                buf,
-                phys_w,
-                phys_h,
-                ctx.state,
-                layout.content,
-                palette,
-                ctx.accent,
-                s,
-                Some(ctx.interaction),
-                hit_map,
-            );
-        } else if let Some((pw, ph, rgba)) = web_pane {
-            blit_web_pane(buf, phys_w, phys_h, content_phys, pw, ph, rgba);
+        if include_content {
+            if ctx
+                .state
+                .active_tab()
+                .is_some_and(|t| is_internal_url(&t.url))
+            {
+                render_internal_page_with_interaction(
+                    buf,
+                    phys_w,
+                    phys_h,
+                    ctx.state,
+                    layout.content,
+                    palette,
+                    ctx.accent,
+                    s,
+                    Some(ctx.interaction),
+                    hit_map,
+                );
+            } else if let Some((pw, ph, rgba)) = web_pane {
+                blit_web_pane(buf, phys_w, phys_h, content_phys, pw, ph, rgba);
+            }
         }
     }
 
@@ -373,12 +433,14 @@ fn paint_content_and_overlays(
     paint_modal_and_toast(buf, phys_w, phys_h, ctx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_split_content_panes(
     buf: &mut [u8],
     phys_w: u32,
     phys_h: u32,
     ctx: &OverlayPaintCtx<'_>,
     content_phys: PixelRect,
+    include_content: bool,
     web_pane: Option<(u32, u32, &[u8])>,
     mut hit_map: Option<&mut FrameHitMap>,
 ) {
@@ -386,11 +448,15 @@ fn paint_split_content_panes(
     let palette = ctx.palette;
     let s = ctx.scale;
     fill_rect(buf, phys_w, phys_h, content_phys, palette.bg);
-    let active_is_internal = ctx
-        .state
-        .active_tab()
-        .is_some_and(|t| is_internal_url(&t.url));
-    if !active_is_internal && let Some((pw, ph, rgba)) = web_pane {
+    let active_is_internal = include_content
+        && ctx
+            .state
+            .active_tab()
+            .is_some_and(|t| is_internal_url(&t.url));
+    if include_content
+        && !active_is_internal
+        && let Some((pw, ph, rgba)) = web_pane
+    {
         blit_web_pane(buf, phys_w, phys_h, content_phys, pw, ph, rgba);
     }
     for (_, pane_rect) in &layout.panes {
@@ -409,7 +475,7 @@ fn paint_split_content_panes(
                 Some(ctx.interaction),
                 hit_map.as_deref_mut(),
             );
-        } else if web_pane.is_none() {
+        } else if !include_content || web_pane.is_none() {
             fill_rect(buf, phys_w, phys_h, pane_phys, palette.content_bg);
         }
     }
@@ -430,114 +496,6 @@ fn paint_split_content_panes(
     let mut frame_vec = VectorPainter::new(phys_w, phys_h);
     paint_split_handle_vector(&mut frame_vec, &layout.panes, palette, s);
     frame_vec.render_into_rgba(buf, phys_w, phys_h);
-}
-
-fn popover_anchor_for_menu(active_id: &str, layout: &ShellLayout) -> (PixelRect, bool, bool) {
-    let non_empty = |r: PixelRect| r.width > 0 && r.height > 0;
-    let right_toolbar_btn = if non_empty(layout.omnibox) {
-        PixelRect {
-            x: layout.window_w.saturating_sub(42),
-            y: layout.omnibox.y.saturating_add(8),
-            width: 30,
-            height: layout.omnibox.height.saturating_sub(16).max(20),
-        }
-    } else if non_empty(layout.settings_button) {
-        layout.settings_button
-    } else {
-        layout.content
-    };
-    let sidebar_header = layout.sidebar.map(|sb| PixelRect {
-        x: sb.x.saturating_add(8),
-        y: sb.y.saturating_add(8),
-        width: sb.width.saturating_sub(16).max(1),
-        height: 32,
-    });
-    match active_id {
-        "profile" | "profilekey" | "routing" => {
-            let anchor = if non_empty(layout.profile_button) {
-                layout.profile_button
-            } else {
-                right_toolbar_btn
-            };
-            (anchor, layout.sidebar.is_some(), false)
-        }
-        "space" => {
-            let anchor = layout
-                .sidebar
-                .and_then(|sb| axp_browser_ui::sidebar_space_switcher_rect(sb, layout.window_w))
-                .or(sidebar_header)
-                .or_else(|| non_empty(layout.new_tab_button).then_some(layout.new_tab_button))
-                .unwrap_or(right_toolbar_btn);
-            (anchor, false, false)
-        }
-        "move" | "folder-menu" | "tab-menu" | "tab-hover" => {
-            let anchor = sidebar_header
-                .or_else(|| non_empty(layout.new_tab_button).then_some(layout.new_tab_button))
-                .unwrap_or(right_toolbar_btn);
-            (anchor, false, false)
-        }
-        "extensions-pop" => {
-            let anchor = if non_empty(layout.layout_toggle_button) {
-                layout.layout_toggle_button
-            } else {
-                right_toolbar_btn
-            };
-            (anchor, false, true)
-        }
-        "identity" | "permission" | "autofill" | "search-options" | "tooltip" => {
-            let anchor = layout
-                .home_button
-                .filter(|&r| non_empty(r))
-                .unwrap_or_else(|| PixelRect {
-                    x: layout.omnibox.x.saturating_add(12),
-                    y: layout.omnibox.y.saturating_add(8),
-                    width: 28,
-                    height: layout.omnibox.height.saturating_sub(16).max(20),
-                });
-            (anchor, false, false)
-        }
-        "menu" | "window-menu" | "submenu" | "page-menu" | "history-pop" | "downloads-pop"
-        | "bookmark-menu" | "zoom" | "share" | "translate" | "agent-pop" => {
-            (right_toolbar_btn, false, true)
-        }
-        _ => (right_toolbar_btn, false, true),
-    }
-}
-
-fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayPaintCtx<'_>) {
-    let layout = ctx.layout;
-    if ctx.state.popovers.is_open()
-        && let Some(active_id) = ctx.state.popovers.active_id()
-        && let Some(spec) = crate::popovers::menu_spec(active_id)
-    {
-        let (anchor_rect, open_upward, align_right) = popover_anchor_for_menu(active_id, layout);
-        let anchor = crate::popovers::PopoverAnchor {
-            x: anchor_rect.x,
-            y: anchor_rect.y,
-            w: anchor_rect.width,
-            h: anchor_rect.height,
-        };
-        let (pop_w, pop_h) = crate::popovers::measure_menu(&spec);
-        let rect = crate::popovers::position_popover_aligned(
-            anchor,
-            pop_w,
-            pop_h,
-            layout.window_w,
-            layout.window_h,
-            open_upward,
-            align_right,
-        );
-        crate::popovers::paint_popover_menu(
-            buf,
-            phys_w,
-            phys_h,
-            rect,
-            ctx.scale,
-            &spec,
-            ctx.state.popovers.selected_idx(),
-            ctx.palette,
-        );
-    }
 }
 
 pub(crate) fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
@@ -716,37 +674,6 @@ fn draw_takeover_banner_labels(
     }
 }
 
-fn paint_modal_and_toast(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayPaintCtx<'_>) {
-    let viewport = PixelRect {
-        x: 0,
-        y: 0,
-        width: ctx.layout.window_w,
-        height: ctx.layout.window_h,
-    };
-    if ctx.state.modal_dialog.is_open() {
-        crate::dialogs::paint_modal_dialog(
-            buf,
-            phys_w,
-            phys_h,
-            viewport,
-            ctx.scale,
-            &ctx.state.modal_dialog,
-            ctx.palette,
-        );
-    }
-    if let Some(toast) = ctx.state.toasts.active() {
-        crate::exceptions::paint_toast(
-            buf,
-            phys_w,
-            phys_h,
-            viewport,
-            ctx.scale,
-            toast,
-            ctx.palette,
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +715,30 @@ mod tests {
             assert_eq!(layout.window_h, 400);
             assert_eq!(rgba.len(), 640 * 400 * 4);
         }
+    }
+
+    #[test]
+    fn chrome_only_skips_internal_browsr_page_body() {
+        let mut state = ShellState::new("default", Some("browsr://home"));
+        state.apply_host_tab_sync(
+            &[(1, "Home".to_owned(), "browsr://home".to_owned())],
+            Some(1),
+        );
+        let interaction = UiInteractionState::settled_for(&state);
+        let (layout, full_rgba) =
+            render_browser_frame_scaled(&state, &interaction, 960, 600, 1.0, None)
+                .expect("full frame");
+        let (_layout_chrome, chrome_rgba) =
+            render_browser_chrome_only_scaled(&state, &interaction, 960, 600, 1.0)
+                .expect("chrome-only frame");
+        assert_ne!(
+            full_rgba, chrome_rgba,
+            "chrome-only capture must omit internal browsr:// page body"
+        );
+        let palette = resolve_palette(state.theme_mode);
+        let cx = layout.content.x + layout.content.width / 2;
+        let cy = layout.content.y + layout.content.height / 2;
+        let off = ((cy as usize) * 960 + (cx as usize)) * 4;
+        assert_eq!(&chrome_rgba[off..off + 4], &palette.content_bg);
     }
 }

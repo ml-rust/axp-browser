@@ -5,11 +5,4 @@ expose = [
   "browser.ui.shortcut_invoke",
   "browser.ui.menu_list",
   "browser.ui.menu_invoke",
-  "browser.media.audio_capture_start",
-  "browser.media.audio_capture_stop",
-  "browser.media.stream_start",
-  "browser.media.stream_stop",
 ]
-
-[restricted]
-"browser.social.submit" = "Submitting social posts or messages requires explicit human approval."

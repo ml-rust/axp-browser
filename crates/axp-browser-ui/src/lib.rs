@@ -4,10 +4,12 @@
 mod accessibility;
 mod commands;
 mod controls;
+mod controls_chrome;
 mod error;
 mod input;
 mod layout;
 mod layout_sidebar;
+mod layout_toolbar;
 mod layout_types;
 mod reconcile;
 mod routes;
@@ -32,6 +34,7 @@ pub use layout::{
     split_handle_rect, toolbar_overflow_button_rect,
 };
 pub use layout_sidebar::{sidebar_foot_rect, sidebar_space_switcher_rect};
+pub use layout_toolbar::{ChromeToolbarRects, chrome_toolbar_rects, tab_close_button_rect};
 pub use layout_types::{
     ChromeHitTarget, ChromeLayout, DevToolsTab, LayoutInput, PixelRect, ProfileRowInput,
     SidebarMode, TabLayoutItem,

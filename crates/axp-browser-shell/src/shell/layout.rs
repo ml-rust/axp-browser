@@ -99,6 +99,8 @@ pub fn compute_shell_layout(state: &ShellState, width: u32, height: u32) -> Shel
                     };
                     layout.devtools_dock = Some(dock_rect);
                     layout.devtools_tab_rects = devtools_tabs_for_dock(dock_rect);
+                } else if let Some(dock_rect) = layout.devtools_dock {
+                    layout.devtools_tab_rects = devtools_tabs_for_dock(dock_rect);
                 }
             }
             crate::devtools_suite::DevToolsDock::Detached => {
@@ -140,7 +142,91 @@ pub fn compute_shell_layout(state: &ShellState, width: u32, height: u32) -> Shel
     {
         layout.panes = layout_split_panes(tree, pane_bounds);
     }
+    if state.sidebar_mode == crate::model::SidebarMode::TopTabStrip
+        && let Some(strip) = layout.top_tab_strip
+    {
+        clamp_top_tab_strip_rects(strip, &mut layout.tab_rects);
+    }
     layout
+}
+
+const MIN_TOP_TAB_W_PX: u32 = 72;
+const TOP_TAB_GAP_PX: u32 = 4;
+const TOP_NEW_TAB_RESERVE_PX: u32 = 36;
+
+fn clamp_top_tab_strip_rects(strip: PixelRect, tab_rects: &mut Vec<(u64, PixelRect)>) {
+    let count = tab_rects.len() as u32;
+    if count == 0 || strip.width <= TOP_NEW_TAB_RESERVE_PX {
+        return;
+    }
+    let max_x = strip
+        .x
+        .saturating_add(strip.width)
+        .saturating_sub(TOP_NEW_TAB_RESERVE_PX);
+    let pad_x = 8u32;
+    let start_x = strip.x.saturating_add(pad_x);
+    let usable_w = max_x.saturating_sub(start_x);
+    if usable_w == 0 {
+        tab_rects.clear();
+        return;
+    }
+    let total_gaps = TOP_TAB_GAP_PX.saturating_mul(count.saturating_sub(1));
+    let raw_w = usable_w.saturating_sub(total_gaps) / count;
+    let pill_w = raw_w.clamp(MIN_TOP_TAB_W_PX.min(usable_w), 220);
+    let mut x = start_x;
+    let mut kept = Vec::with_capacity(tab_rects.len());
+    for &(tab_id, orig) in tab_rects.iter() {
+        if x.saturating_add(pill_w) > max_x {
+            break;
+        }
+        kept.push((
+            tab_id,
+            PixelRect {
+                x,
+                y: orig.y,
+                width: pill_w,
+                height: orig.height,
+            },
+        ));
+        x = x.saturating_add(pill_w).saturating_add(TOP_TAB_GAP_PX);
+    }
+    *tab_rects = kept;
+}
+
+/// Logical-CSS hit rectangles for DevTools header action buttons (close and dock toggle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DevToolsHeaderRects {
+    /// Dock position toggle button (`Bottom -> Right -> Detached`).
+    pub dock_toggle: PixelRect,
+    /// Close DevTools (`×`) button.
+    pub close: PixelRect,
+}
+
+/// Compute hit rectangles for DevTools header action buttons matching `overlays.rs`.
+#[must_use]
+pub fn devtools_header_rects(dock: PixelRect) -> DevToolsHeaderRects {
+    if dock.width < 120 || dock.height == 0 {
+        return DevToolsHeaderRects::default();
+    }
+    let header_h = 34u32.min(dock.height);
+    let btn_size = 24u32.min(header_h);
+    let btn_y = dock
+        .y
+        .saturating_add((header_h.saturating_sub(btn_size)) / 2);
+    let right = dock.x.saturating_add(dock.width);
+    let close = PixelRect {
+        x: right.saturating_sub(20 + btn_size / 2),
+        y: btn_y,
+        width: btn_size,
+        height: btn_size,
+    };
+    let dock_toggle = PixelRect {
+        x: right.saturating_sub(48 + btn_size / 2),
+        y: btn_y,
+        width: btn_size,
+        height: btn_size,
+    };
+    DevToolsHeaderRects { dock_toggle, close }
 }
 
 fn devtools_tabs_for_dock(dock: PixelRect) -> Vec<(axp_browser_ui::DevToolsTab, PixelRect)> {
@@ -215,7 +301,7 @@ pub(crate) use super::control_hit::{
 #[cfg(test)]
 use super::control_hit::{
     POPOVER_HEADER_H_PX, POPOVER_PAD_PX, POPOVER_ROW_H_PX, POPOVER_SEP_H_PX, ShellControlHit,
-    active_popover_rect, toolbar_control_rects,
+    active_popover_rect_for_state, toolbar_control_rects,
 };
 #[cfg(test)]
 mod tests {
@@ -424,18 +510,23 @@ mod tests {
         )
     }
 
-    fn popover_row_center(active_id: &str, layout: &ShellLayout, target: &str) -> (f32, f32) {
-        let spec = crate::popovers::menu_spec(active_id).expect("menu spec");
-        let rect = active_popover_rect(active_id, layout).expect("popover rect");
+    fn popover_row_center(
+        active_id: &str,
+        state: &ShellState,
+        layout: &ShellLayout,
+        target: &str,
+    ) -> (f32, f32) {
+        let spec = crate::popovers::menu_spec_for_state(active_id, state).expect("menu spec");
+        let rect = active_popover_rect_for_state(active_id, state, layout).expect("popover rect");
         let header_h = if spec.title.is_empty() || spec.id == "tooltip" {
             0
         } else {
             POPOVER_HEADER_H_PX
         };
         let mut y = rect.y + POPOVER_PAD_PX + header_h;
-        for row in spec.rows {
-            match *row {
-                crate::popovers::MenuRowKind::Action { target: t, .. } => {
+        for row in &spec.rows {
+            match row {
+                crate::popovers::DynamicMenuRowKind::Action { target: t, .. } => {
                     if t == target {
                         return (
                             rect.x as f32 + rect.width as f32 * 0.5,
@@ -444,7 +535,7 @@ mod tests {
                     }
                     y += POPOVER_ROW_H_PX;
                 }
-                crate::popovers::MenuRowKind::Separator => y += POPOVER_SEP_H_PX,
+                crate::popovers::DynamicMenuRowKind::Separator => y += POPOVER_SEP_H_PX,
             }
         }
         panic!("target {target} not found in menu {active_id}");
@@ -488,7 +579,6 @@ mod tests {
 
         for (rect, expected_id) in [
             (rects.site_identity.expect("identity"), "identity"),
-            (rects.bookmark_star.expect("bookmark"), "bookmark-menu"),
             (rects.extensions.expect("extensions"), "extensions-pop"),
             (rects.app_menu.expect("menu"), "menu"),
             (rects.space_switcher.expect("space"), "space"),
@@ -509,6 +599,22 @@ mod tests {
             );
             assert_eq!(state.popovers.active_id(), Some(expected_id));
         }
+
+        // BookmarkStar saves active page and opens Edit bookmark modal dialog.
+        let (bx, by) = center(rects.bookmark_star.expect("bookmark"));
+        let bhit = hit_test_shell_control(&layout, bx, by).expect("bookmark hit");
+        assert_eq!(bhit, ShellControlHit::BookmarkStar);
+        assert_eq!(
+            apply_chrome_control_click(&mut state, bhit),
+            ChromeControlOutcome::Redraw
+        );
+        assert!(
+            state
+                .bookmarks
+                .iter()
+                .any(|b| b.url == "https://example.com")
+        );
+        assert_eq!(state.modal_dialog.active_id(), Some("bookmark"));
     }
 
     #[test]
@@ -518,11 +624,18 @@ mod tests {
             &[(7, "Example".to_owned(), "https://example.com".to_owned())],
             Some(7),
         );
+        state.extensions.push(axp_browser_proto::ExtensionEntry {
+            id: "reader-ext".to_owned(),
+            name: "Reader".to_owned(),
+            version: "1.0.0".to_owned(),
+            enabled: true,
+            permissions: Vec::new(),
+        });
         let layout = compute_shell_layout(&state, 1280, 800);
 
         // Submenu row opens nested submenu
         state.popovers.open("menu");
-        let (sx, sy) = popover_row_center("menu", &layout, "history-pop");
+        let (sx, sy) = popover_row_center("menu", &state, &layout, "history-pop");
         assert_eq!(
             apply_popover_left_click(&mut state, &layout, sx, sy),
             ChromeControlOutcome::Redraw
@@ -532,24 +645,39 @@ mod tests {
 
         // Action row emits ShellControlCommand::CreateTab
         state.popovers.open("menu");
-        let (nx, ny) = popover_row_center("menu", &layout, "new");
+        let (nx, ny) = popover_row_center("menu", &state, &layout, "new");
         assert_eq!(
             apply_popover_left_click(&mut state, &layout, nx, ny),
             ChromeControlOutcome::Command(axp_browser_proto::ShellControlCommand::CreateTab {
-                url: None,
+                url: Some("browsr://home".to_owned()),
             })
+        );
+        assert!(state.omnibox.focused);
+        assert!(!state.popovers.is_open());
+
+        // Real extension row in extensions-pop emits ExtensionSetEnabled
+        state.popovers.open("extensions-pop");
+        let (ex, ey) = popover_row_center("extensions-pop", &state, &layout, "ext-toggle:0");
+        assert_eq!(
+            apply_popover_left_click(&mut state, &layout, ex, ey),
+            ChromeControlOutcome::Command(
+                axp_browser_proto::ShellControlCommand::ExtensionSetEnabled {
+                    id: "reader-ext".to_owned(),
+                    enabled: false,
+                }
+            )
         );
         assert!(!state.popovers.is_open());
 
         // Dialog row opens modal dialog
-        state.popovers.open("extensions-pop");
-        let (dx, dy) = popover_row_center("extensions-pop", &layout, "extension-detail");
+        state.popovers.open("profile");
+        let (dx, dy) = popover_row_center("profile", &state, &layout, "create-profile");
         assert_eq!(
             apply_popover_left_click(&mut state, &layout, dx, dy),
             ChromeControlOutcome::Redraw
         );
         assert!(!state.popovers.is_open());
-        assert_eq!(state.modal_dialog.active_id(), Some("extension-detail"));
+        assert_eq!(state.modal_dialog.active_id(), Some("create-profile"));
 
         // Outside click dismisses popover
         state.popovers.open("menu");
@@ -590,13 +718,15 @@ mod tests {
         );
         assert!(!state.modal_dialog.is_open());
 
-        // Confirm click closes dialog and executes action
+        // Confirm click closes dialog and creates profile + emits SwitchWorkspace
         assert!(state.modal_dialog.open("create-profile"));
         let (px, py) = center(dlg.primary_btn);
-        assert_eq!(
+        assert!(matches!(
             apply_modal_dialog_left_click(&mut state, viewport, px, py),
-            ChromeControlOutcome::Redraw
-        );
+            ChromeControlOutcome::Command(
+                axp_browser_proto::ShellControlCommand::SwitchWorkspace { .. }
+            )
+        ));
         assert!(!state.modal_dialog.is_open());
     }
 }

@@ -121,105 +121,140 @@ fn default_command_entries() -> Vec<PaletteEntry> {
 /// Execute a single [`PaletteEntry`] against `state` and close the command palette.
 pub fn execute_palette_entry(state: &mut ShellState, entry: &PaletteEntry) -> bool {
     let executed = match entry.kind {
-        "command" => match entry.label.as_str() {
-            "New Tab" => {
-                state.open_tab("New Tab", "about:blank");
-                true
-            }
-            "Close Tab" => {
-                if let Some(tid) = state.active_workspace().and_then(|w| w.active_tab_id) {
-                    state.close_tab(tid);
-                }
-                true
-            }
-            "Toggle Sidebar" => {
-                let _ = state.toggle_sidebar();
-                true
-            }
-            "Split Pane" => {
-                let _ = state.split_active_tab(SplitAxis::Horizontal, "about:blank");
-                true
-            }
-            "Find in Page" => {
-                state.toggle_find_bar();
-                true
-            }
-            "Focus Omnibox" => {
-                state.omnibox.focused = true;
-                true
-            }
-            "Report Broken Site" => {
-                state.open_report_broken_site();
-                true
-            }
-            "Settings" => {
-                state.open_tab("Settings", SETTINGS_URL);
-                true
-            }
-            "Downloads" => {
-                state.open_tab("Downloads", DOWNLOADS_URL);
-                true
-            }
-            "History" => {
-                state.open_tab("History", HISTORY_URL);
-                true
-            }
-            "Bookmarks" => {
-                state.open_tab("Bookmarks", BOOKMARKS_URL);
-                true
-            }
-            "Crashes" => {
-                state.open_tab("Crashes", CRASHES_URL);
-                true
-            }
-            _ => false,
-        },
-        "tab" => {
-            let target = state.profiles.iter().find_map(|profile| {
-                profile.workspaces.iter().find_map(|ws| {
-                    ws.tabs
-                        .iter()
-                        .find(|tab| match entry.tab_id {
-                            Some(tid) => tab.tab_id == tid,
-                            None => tab.title == entry.label && tab.url == entry.detail,
-                        })
-                        .map(|tab| (profile.meta.id.clone(), ws.id.clone(), tab.tab_id))
-                })
-            });
-            match target {
-                Some((profile_id, workspace_id, tab_id)) => state
-                    .switch_to(&profile_id, &workspace_id, Some(tab_id))
-                    .is_ok(),
-                None => false,
-            }
-        }
-        "profile" => {
-            let target = state
-                .profiles
-                .iter()
-                .find(|profile| {
-                    profile.meta.display_name == entry.label && profile.meta.id == entry.detail
-                })
-                .and_then(|profile| {
-                    let ws = profile
-                        .workspaces
-                        .iter()
-                        .find(|w| w.id == profile.active_workspace_id)
-                        .or_else(|| profile.workspaces.first())?;
-                    Some((profile.meta.id.clone(), ws.id.clone(), ws.active_tab_id))
-                });
-            match target {
-                Some((profile_id, workspace_id, tab_id)) => {
-                    state.switch_to(&profile_id, &workspace_id, tab_id).is_ok()
-                }
-                None => false,
-            }
-        }
+        "command" => execute_palette_command(state, entry.label.as_str()),
+        "tab" => execute_palette_tab(state, entry),
+        "profile" => execute_palette_profile(state, entry),
         _ => false,
     };
     state.command_palette.open = false;
     state.command_palette.selected_index = 0;
     executed
+}
+
+fn execute_palette_command(state: &mut ShellState, label: &str) -> bool {
+    use axp_browser_proto::ShellControlCommand as Cmd;
+    match label {
+        "New Tab" => {
+            state.open_new_home_tab();
+            true
+        }
+        "Close Tab" => {
+            if let Some(tid) = state.active_workspace().and_then(|w| w.active_tab_id) {
+                state.close_tab(tid);
+                state
+                    .pending_control_commands
+                    .push(Cmd::CloseTab { tab_id: tid });
+            }
+            true
+        }
+        "Toggle Sidebar" => {
+            let mode = state.toggle_sidebar();
+            let val = match mode {
+                crate::model::SidebarMode::VerticalCompact => "compact",
+                _ => "expanded",
+            };
+            state.pending_control_commands.push(Cmd::SettingsUpdate {
+                key: "sidebar_mode".to_owned(),
+                value: val.to_owned(),
+            });
+            true
+        }
+        "Split Pane" => {
+            let _ = state.split_active_tab(SplitAxis::Horizontal, "about:blank");
+            state
+                .pending_control_commands
+                .push(Cmd::ToggleSplitPane { window_id: 1 });
+            true
+        }
+        "Find in Page" => {
+            state.toggle_find_bar();
+            true
+        }
+        "Focus Omnibox" => {
+            state.omnibox.focused = true;
+            true
+        }
+        "Report Broken Site" => {
+            state.open_report_broken_site();
+            true
+        }
+        "Settings" => {
+            state.open_tab("Settings", SETTINGS_URL);
+            true
+        }
+        "Downloads" => {
+            state.open_tab("Downloads", DOWNLOADS_URL);
+            true
+        }
+        "History" => {
+            state.open_tab("History", HISTORY_URL);
+            true
+        }
+        "Bookmarks" => {
+            state.open_tab("Bookmarks", BOOKMARKS_URL);
+            true
+        }
+        "Crashes" => {
+            state.open_tab("Crashes", CRASHES_URL);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn execute_palette_tab(state: &mut ShellState, entry: &PaletteEntry) -> bool {
+    let target = state.profiles.iter().find_map(|profile| {
+        profile.workspaces.iter().find_map(|ws| {
+            ws.tabs
+                .iter()
+                .find(|tab| match entry.tab_id {
+                    Some(tid) => tab.tab_id == tid,
+                    None => tab.title == entry.label && tab.url == entry.detail,
+                })
+                .map(|tab| (profile.meta.id.clone(), ws.id.clone(), tab.tab_id))
+        })
+    });
+    let Some((profile_id, workspace_id, tab_id)) = target else {
+        return false;
+    };
+    let ok = state
+        .switch_to(&profile_id, &workspace_id, Some(tab_id))
+        .is_ok();
+    if ok {
+        state
+            .pending_control_commands
+            .push(axp_browser_proto::ShellControlCommand::ActivateTab { tab_id });
+    }
+    ok
+}
+
+fn execute_palette_profile(state: &mut ShellState, entry: &PaletteEntry) -> bool {
+    let target = state
+        .profiles
+        .iter()
+        .find(|profile| profile.meta.display_name == entry.label && profile.meta.id == entry.detail)
+        .and_then(|profile| {
+            let ws = profile
+                .workspaces
+                .iter()
+                .find(|w| w.id == profile.active_workspace_id)
+                .or_else(|| profile.workspaces.first())?;
+            Some((profile.meta.id.clone(), ws.id.clone(), ws.active_tab_id))
+        });
+    let Some((profile_id, workspace_id, tab_id)) = target else {
+        return false;
+    };
+    let ok = state.switch_to(&profile_id, &workspace_id, tab_id).is_ok();
+    if ok {
+        state.pending_control_commands.push(
+            axp_browser_proto::ShellControlCommand::SwitchWorkspace {
+                profile_id,
+                workspace_id,
+                tab_id,
+            },
+        );
+    }
+    ok
 }
 
 fn match_rank(needle: &str, label: &str, detail: &str) -> Option<u8> {

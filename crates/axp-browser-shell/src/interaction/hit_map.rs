@@ -6,9 +6,10 @@ use crate::internal_pages::InternalHitTarget;
 use crate::model::{ShellState, SidebarMode};
 use crate::shell::control_hit::{
     ModalDialogHit, POPOVER_HEADER_H_PX, POPOVER_PAD_PX, POPOVER_ROW_H_PX, POPOVER_SEP_H_PX,
-    ShellControlHit, active_popover_rect, toolbar_control_rects,
+    ShellControlHit, active_popover_rect_for_state, toolbar_control_rects,
 };
-use crate::shell::layout::{PixelRect, ShellHitTarget, ShellLayout};
+use crate::shell::find_bar::find_bar_layout;
+use crate::shell::layout::{PixelRect, ShellHitTarget, ShellLayout, devtools_header_rects};
 
 const TAB_CLOSE_BTN_SIZE_PX: u32 = 20;
 const TAB_CLOSE_RIGHT_INSET_PX: u32 = 14;
@@ -56,8 +57,24 @@ pub enum FrameHitTarget {
     Chrome(ShellHitTarget),
     /// Find-in-page text input field.
     FindInput,
+    /// Find-in-page previous match button.
+    FindPrev,
+    /// Find-in-page next match button.
+    FindNext,
+    /// Find-in-page close button.
+    FindClose,
+    /// DevTools header close (`×`) button.
+    DevToolsClose,
+    /// DevTools header dock position toggle button.
+    DevToolsDockToggle,
+    /// Command palette card backdrop.
+    PaletteBackdrop,
+    /// Command palette result row by index.
+    PaletteRow(usize),
     /// Right-click context menu row by index.
     ContextMenuRow(usize),
+    /// Active popover menu backdrop (header, padding, separators).
+    PopoverBackdrop,
     /// Active popover menu row by index.
     PopoverRow {
         /// Row index inside the active menu spec.
@@ -297,13 +314,14 @@ impl FrameHitMap {
             );
         }
         let compact = state.sidebar_mode == SidebarMode::VerticalCompact;
+        let active_tab_id = state.active_workspace().and_then(|ws| ws.active_tab_id);
         for &(tab_id, rect) in &layout.tab_rects {
             self.push(
                 rect,
                 FrameHitTarget::Chrome(ShellHitTarget::Tab(tab_id)),
                 true,
             );
-            if !compact && rect.width >= 76 {
+            if !compact && rect.width >= 76 && active_tab_id == Some(tab_id) {
                 self.push(
                     tab_close_button_rect(rect),
                     FrameHitTarget::TabClose(tab_id),
@@ -312,7 +330,29 @@ impl FrameHitMap {
             }
         }
         self.push_toolbar_controls(layout, state);
+        self.push_devtools_hits(layout);
         self.push_overlay_hits(layout, state);
+    }
+
+    fn push_devtools_hits(&mut self, layout: &ShellLayout) {
+        let Some(dock) = layout.devtools_dock else {
+            return;
+        };
+        self.push(
+            dock,
+            FrameHitTarget::Chrome(ShellHitTarget::DevToolsBody),
+            true,
+        );
+        for &(tab, rect) in &layout.devtools_tab_rects {
+            self.push(
+                rect,
+                FrameHitTarget::Chrome(ShellHitTarget::DevToolsTab(tab)),
+                true,
+            );
+        }
+        let hdr = devtools_header_rects(dock);
+        self.push(hdr.dock_toggle, FrameHitTarget::DevToolsDockToggle, true);
+        self.push(hdr.close, FrameHitTarget::DevToolsClose, true);
     }
 
     fn push_toolbar_controls(&mut self, layout: &ShellLayout, state: &ShellState) {
@@ -341,18 +381,44 @@ impl FrameHitMap {
     }
 
     fn push_overlay_hits(&mut self, layout: &ShellLayout, state: &ShellState) {
-        if state.find_bar.open && layout.content.is_non_empty() {
-            let find_w = 300u32.min(layout.content.width.saturating_sub(16));
-            let find_rect = PixelRect {
-                x: layout
-                    .content
-                    .x
-                    .saturating_add(layout.content.width.saturating_sub(find_w + 12)),
-                y: layout.content.y.saturating_add(8),
-                width: find_w,
-                height: 36,
+        if state.find_bar.open
+            && let Some(fb) = find_bar_layout(layout.content)
+        {
+            self.push(fb.input, FrameHitTarget::FindInput, true);
+            self.push(fb.prev_btn, FrameHitTarget::FindPrev, true);
+            self.push(fb.next_btn, FrameHitTarget::FindNext, true);
+            self.push(fb.close_btn, FrameHitTarget::FindClose, true);
+        }
+        if state.command_palette.open && layout.content.is_non_empty() {
+            let c = layout.content;
+            let w = 520u32.min(c.width.saturating_sub(24).max(1));
+            let h = 280u32.min(c.height.saturating_sub(24).max(1));
+            let card = PixelRect {
+                x: c.x.saturating_add((c.width.saturating_sub(w)) / 2),
+                y: c.y.saturating_add(44.min(c.height.saturating_sub(h))),
+                width: w,
+                height: h,
             };
-            self.push(find_rect, FrameHitTarget::FindInput, true);
+            self.push(card, FrameHitTarget::PaletteBackdrop, true);
+            let entries = state.command_palette.matching_entries(state);
+            let row_h = 30u32;
+            let mut ry = card.y.saturating_add(48);
+            for idx in 0..entries.len().min(7) {
+                if ry.saturating_add(row_h) > card.y.saturating_add(card.height) {
+                    break;
+                }
+                self.push(
+                    PixelRect {
+                        x: card.x.saturating_add(8),
+                        y: ry,
+                        width: card.width.saturating_sub(16),
+                        height: row_h,
+                    },
+                    FrameHitTarget::PaletteRow(idx),
+                    true,
+                );
+                ry = ry.saturating_add(row_h);
+            }
         }
         for (profile_id, rect) in &layout.profile_switcher_rows {
             self.push(
@@ -365,10 +431,18 @@ impl FrameHitMap {
     }
 
     fn push_popover_and_dialog_hits(&mut self, layout: &ShellLayout, state: &ShellState) {
+        if state.context_menu.open {
+            for idx in 0..state.context_menu.items.len() {
+                if let Some(rect) = state.context_menu.item_rect(idx) {
+                    self.push(rect, FrameHitTarget::ContextMenuRow(idx), true);
+                }
+            }
+        }
         if let Some(active_id) = state.popovers.active_id()
-            && let Some(spec) = crate::popovers::menu_spec(active_id)
-            && let Some(rect) = active_popover_rect(active_id, layout)
+            && let Some(spec) = crate::popovers::menu_spec_for_state(active_id, state)
+            && let Some(rect) = active_popover_rect_for_state(active_id, state, layout)
         {
+            self.push(rect, FrameHitTarget::PopoverBackdrop, true);
             let header_h = if spec.title.is_empty() || spec.id == "tooltip" {
                 0
             } else {
@@ -381,8 +455,11 @@ impl FrameHitMap {
                 .saturating_add(POPOVER_PAD_PX)
                 .saturating_add(header_h);
             for (row_index, row) in spec.rows.iter().enumerate() {
-                match *row {
-                    crate::popovers::MenuRowKind::Action { submenu, .. } => {
+                if cy >= rect.y.saturating_add(rect.height) {
+                    break;
+                }
+                match row {
+                    crate::popovers::DynamicMenuRowKind::Action { submenu, .. } => {
                         let rr = PixelRect {
                             x: inner_x,
                             y: cy,
@@ -393,27 +470,25 @@ impl FrameHitMap {
                             rr,
                             FrameHitTarget::PopoverRow {
                                 row_index,
-                                is_submenu: submenu,
+                                is_submenu: *submenu,
                             },
                             true,
                         );
                         cy = cy.saturating_add(POPOVER_ROW_H_PX);
                     }
-                    crate::popovers::MenuRowKind::Separator => {
+                    crate::popovers::DynamicMenuRowKind::Separator => {
                         cy = cy.saturating_add(POPOVER_SEP_H_PX);
                     }
                 }
             }
         }
-        if state.context_menu.open {
-            for idx in 0..state.context_menu.items.len() {
-                if let Some(rect) = state.context_menu.item_rect(idx) {
-                    self.push(rect, FrameHitTarget::ContextMenuRow(idx), true);
-                }
-            }
-        }
+        self.push_modal_dialog_hits(layout, state);
+    }
+
+    fn push_modal_dialog_hits(&mut self, layout: &ShellLayout, state: &ShellState) {
         if let Some(id) = state.modal_dialog.active_id()
-            && let Some(spec) = crate::dialog_specs::dialog_spec(id)
+            && let Some(base) = crate::dialog_specs::dialog_spec(id)
+            && let Some(spec) = crate::dialogs::dialog_spec_for_state(id, state)
         {
             let vp = PixelRect {
                 x: 0,
@@ -421,16 +496,26 @@ impl FrameHitMap {
                 width: layout.window_w,
                 height: layout.window_h,
             };
-            let dlg = crate::dialogs::compute_dialog_layout(
+            let dlg = crate::dialogs::compute_dynamic_dialog_layout(
                 vp,
                 &spec,
-                state.modal_dialog.effective_safety(&spec),
+                state.modal_dialog.effective_safety(&base),
             );
             self.push(
                 vp,
                 FrameHitTarget::ModalDialog(ModalDialogHit::Outside),
                 true,
             );
+            for (idx, field_rect) in crate::dialogs::compute_dialog_field_rects(&dlg, &spec.fields)
+                .into_iter()
+                .enumerate()
+            {
+                self.push(
+                    field_rect,
+                    FrameHitTarget::ModalDialog(ModalDialogHit::Field(idx)),
+                    true,
+                );
+            }
             self.push(
                 dlg.cancel_btn,
                 FrameHitTarget::ModalDialog(ModalDialogHit::Cancel),

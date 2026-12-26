@@ -22,12 +22,25 @@ pub(crate) struct RecordedIcon {
     pub(crate) color: [u8; 4],
 }
 
+/// Multi-color Browsr brand logo recorded during a GPU SDF paint pass for `RgbaIconAtlas` emission.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RecordedBrandLogo {
+    /// Center X in physical pixels.
+    pub(crate) cx: f64,
+    /// Center Y in physical pixels.
+    pub(crate) cy: f64,
+    /// Rendered logo square size in physical pixels.
+    pub(crate) size: f64,
+}
+
 /// GPU SDF primitive recorder embedded in `VectorPainter` when rendering live frames.
 #[derive(Debug, Default)]
 pub(crate) struct SdfRecorder {
     scale: f32,
+    clip_rect: [f32; 4],
     rects: Vec<SdfRectInstance>,
     icons: Vec<RecordedIcon>,
+    logos: Vec<RecordedBrandLogo>,
 }
 
 impl SdfRecorder {
@@ -40,9 +53,23 @@ impl SdfRecorder {
             } else {
                 1.0
             },
+            clip_rect: [0.0; 4],
             rects: Vec::new(),
             icons: Vec::new(),
+            logos: Vec::new(),
         }
+    }
+
+    /// Set a physical-pixel scissor clip rectangle applied to recorded primitives.
+    #[allow(dead_code)]
+    pub(crate) fn set_clip_rect(&mut self, clip_rect: [f32; 4]) {
+        self.clip_rect = clip_rect;
+    }
+
+    /// Return the physical-pixel scissor clip rectangle (`[0.0; 4]` = unclipped).
+    #[must_use]
+    pub(crate) const fn clip_rect(&self) -> [f32; 4] {
+        self.clip_rect
     }
 
     /// Update the uniform coordinate scale applied to subsequent recorded primitives.
@@ -52,10 +79,16 @@ impl SdfRecorder {
         }
     }
 
-    /// Consume this recorder and return its `(sdf_rects, icons)` in physical pixel coordinates.
+    /// Consume this recorder and return its `(sdf_rects, icons, logos)` in physical pixel coordinates.
     #[must_use]
-    pub(crate) fn into_parts(self) -> (Vec<SdfRectInstance>, Vec<RecordedIcon>) {
-        (self.rects, self.icons)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<SdfRectInstance>,
+        Vec<RecordedIcon>,
+        Vec<RecordedBrandLogo>,
+    ) {
+        (self.rects, self.icons, self.logos)
     }
 
     /// Record a filled rounded rectangle with uniform corner radius.
@@ -79,11 +112,10 @@ impl SdfRecorder {
             (h * s) as f32,
         ];
         let r = (radius.max(0.0) * s) as f32;
-        self.rects.push(SdfRectInstance::rounded_rect(
-            rect,
-            r,
-            srgb_rgba_to_linear(rgba),
-        ));
+        self.rects.push(
+            SdfRectInstance::rounded_rect(rect, r, srgb_rgba_to_linear(rgba))
+                .with_clip(self.clip_rect),
+        );
     }
 
     /// Record a filled rounded rectangle with independent corner radii `(tl, tr, br, bl)`.
@@ -112,7 +144,7 @@ impl SdfRecorder {
             ],
             fill_color: srgb_rgba_to_linear(rgba),
             border_color: [0.0; 4],
-            clip_rect: [0.0; 4],
+            clip_rect: self.clip_rect,
             params: [0.0; 4],
         };
         self.rects.push(inst);
@@ -140,7 +172,8 @@ impl SdfRecorder {
             (radius.max(0.0) as f32) * s,
             [0.0; 4],
         )
-        .with_border((stroke_w as f32) * s, srgb_rgba_to_linear(rgba));
+        .with_border((stroke_w as f32) * s, srgb_rgba_to_linear(rgba))
+        .with_clip(self.clip_rect);
         self.rects.push(inst);
     }
 
@@ -167,7 +200,8 @@ impl SdfRecorder {
             (radius.max(0.0) as f32) * s,
             srgb_rgba_to_linear(rgba),
         )
-        .with_shadow((blur as f32) * s, 0.0, (y_offset as f32) * s);
+        .with_shadow((blur as f32) * s, 0.0, (y_offset as f32) * s)
+        .with_clip(self.clip_rect);
         self.rects.push(inst);
     }
 
@@ -195,7 +229,8 @@ impl SdfRecorder {
             (r as f32) * s,
             [0.0; 4],
         )
-        .with_border((stroke_w as f32) * s, srgb_rgba_to_linear(rgba));
+        .with_border((stroke_w as f32) * s, srgb_rgba_to_linear(rgba))
+        .with_clip(self.clip_rect);
         self.rects.push(inst);
     }
 
@@ -220,6 +255,19 @@ impl SdfRecorder {
             size: size * s,
             stroke_w,
             color,
+        });
+    }
+
+    /// Record the multi-color Browsr brand logo for `RgbaIconAtlas` emission.
+    pub(crate) fn record_brand_logo(&mut self, cx: f64, cy: f64, size: f64) {
+        if size <= 0.0 || !size.is_finite() {
+            return;
+        }
+        let s = f64::from(self.scale);
+        self.logos.push(RecordedBrandLogo {
+            cx: cx * s,
+            cy: cy * s,
+            size: size * s,
         });
     }
 }

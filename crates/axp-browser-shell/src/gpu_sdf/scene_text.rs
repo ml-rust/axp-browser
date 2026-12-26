@@ -13,8 +13,12 @@ use crate::shell::icons::UiIcon;
 use crate::shell::vector::VectorPainter;
 
 use super::context::GpuSharedContext;
-use super::draw_list::{DrawLayer, GlyphQuadInstance, SceneDrawList, srgb_rgba_to_linear};
-use super::sdf_recorder::RecordedIcon;
+use super::draw_list::{
+    DrawLayer, GlyphQuadInstance, RgbaIconQuadInstance, SceneDrawList, intersect_clip_rect,
+    srgb_rgba_to_linear,
+};
+use super::icon_atlas::RgbaIconKey;
+use super::sdf_recorder::{RecordedBrandLogo, RecordedIcon};
 use super::text_cache::{
     ChromeGlyphAtlas, GlyphAtlasEntry, GlyphAtlasKey, MAX_SHAPED_RUN_GLYPHS, ShapedRunCacheEntry,
     ShapedRunKey,
@@ -22,6 +26,8 @@ use super::text_cache::{
 
 /// Font namespace ID reserved for monochrome UI icons in [`ChromeGlyphAtlas`].
 const MONOCHROME_ICON_FONT_ID: u32 = 2;
+/// Stable icon ID reserved for the 6-gradient Browsr brand mark in [`super::RgbaIconAtlas`].
+const BROWSR_LOGO_ICON_ID: u64 = 0x4252_4F57_5352_0001;
 /// Logical viewBox edge length for Lucide icons.
 const ICON_VIEWBOX: f64 = 24.0;
 
@@ -69,7 +75,7 @@ fn quantize_q16(val: f32) -> u32 {
     (val.clamp(0.25, 256.0) * 65536.0).round() as u32
 }
 
-/// Flush all SDF rects and recorded monochrome icons from `painter` into `scene`.
+/// Flush all SDF rects, monochrome icons, and brand logos from `painter` into `scene`.
 pub(crate) fn flush_vector_recorder_to_scene(
     painter: VectorPainter,
     scene: &mut SceneDrawList,
@@ -77,13 +83,90 @@ pub(crate) fn flush_vector_recorder_to_scene(
     shared_gpu: &GpuSharedContext,
     scale: f32,
 ) {
-    let (rects, icons) = painter.into_sdf_parts();
-    for rect in rects {
+    flush_vector_recorder_to_scene_clipped(painter, scene, layer, shared_gpu, scale, [0.0; 4]);
+}
+
+/// Flush all SDF rects, monochrome icons, and brand logos from `painter` into `scene`
+/// clipped to physical-pixel `clip_rect` (`[0.0; 4]` = unclipped).
+pub(crate) fn flush_vector_recorder_to_scene_clipped(
+    painter: VectorPainter,
+    scene: &mut SceneDrawList,
+    layer: DrawLayer,
+    shared_gpu: &GpuSharedContext,
+    scale: f32,
+    clip_rect: [f32; 4],
+) {
+    let Some(rec) = painter.into_sdf_recorder() else {
+        return;
+    };
+    let rec_clip = rec.clip_rect();
+    let Some(effective_clip) = intersect_clip_rect(rec_clip, clip_rect) else {
+        return;
+    };
+    let (rects, icons, logos) = rec.into_parts();
+    for mut rect in rects {
+        let Some(merged) = intersect_clip_rect(rect.clip_rect, effective_clip) else {
+            continue;
+        };
+        rect.clip_rect = merged;
         scene.push_sdf_rect(layer, rect);
     }
     for icon in icons {
-        emit_recorded_icon_gpu(scene, layer, shared_gpu, icon, scale);
+        emit_recorded_icon_gpu(scene, layer, shared_gpu, icon, scale, effective_clip);
     }
+    for logo in logos {
+        emit_recorded_brand_logo_gpu(scene, layer, shared_gpu, logo, scale, effective_clip);
+    }
+}
+
+/// Emit the multi-color Browsr brand logo through the shared `Rgba8UnormSrgb` icon atlas.
+fn emit_recorded_brand_logo_gpu(
+    scene: &mut SceneDrawList,
+    layer: DrawLayer,
+    shared_gpu: &GpuSharedContext,
+    logo: RecordedBrandLogo,
+    scale: f32,
+    clip_rect: [f32; 4],
+) {
+    if logo.size <= 0.0 || !logo.size.is_finite() {
+        return;
+    }
+    let tile_dim = (logo.size.ceil() as u32).saturating_add(4).clamp(4, 256);
+    let key = RgbaIconKey {
+        icon_id: BROWSR_LOGO_ICON_ID,
+        size_q16: quantize_q16(logo.size as f32),
+        scale_q16: quantize_q16(scale),
+    };
+    let mut atlas = shared_gpu
+        .rgba_icon_atlas()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = match atlas.get(&key) {
+        Some(hit) => hit,
+        None => {
+            let premul =
+                crate::shell::icons::rasterize_browsr_logo_premul_rgba(tile_dim, logo.size);
+            let Some(inserted) =
+                atlas.insert_premul_rgba(shared_gpu.queue(), key, tile_dim, tile_dim, &premul)
+            else {
+                return;
+            };
+            inserted
+        }
+    };
+    drop(atlas);
+
+    let half = tile_dim as f32 * 0.5;
+    let dst = [
+        (logo.cx as f32 - half).round(),
+        (logo.cy as f32 - half).round(),
+        tile_dim as f32,
+        tile_dim as f32,
+    ];
+    scene.push_rgba_icon(
+        layer,
+        RgbaIconQuadInstance::new(dst, entry.uv_rect, clip_rect, 1.0),
+    );
 }
 
 /// Emit a monochrome Lucide [`UiIcon`] through the shared `R8Unorm` [`ChromeGlyphAtlas`].
@@ -93,6 +176,7 @@ pub(crate) fn emit_recorded_icon_gpu(
     shared_gpu: &GpuSharedContext,
     rec: RecordedIcon,
     scale: f32,
+    clip_rect: [f32; 4],
 ) {
     if rec.size <= 0.0 || rec.stroke_w <= 0.0 || rec.color[3] == 0 {
         return;
@@ -141,7 +225,7 @@ pub(crate) fn emit_recorded_icon_gpu(
         dst,
         entry.uv_rect,
         srgb_rgba_to_linear(rec.color),
-        [0.0; 4],
+        clip_rect,
         true,
     );
     scene.push_glyph_quad(layer, quad);
@@ -204,6 +288,28 @@ pub(crate) fn emit_text_run_gpu(
     text: &str,
     scale: f32,
 ) {
+    emit_text_run_gpu_clipped(
+        scene, layer, shared_gpu, x_px, y_px, max_w_px, font_px, font, color_srgb, text, scale,
+        [0.0; 4],
+    );
+}
+
+/// Emit a shaped text run clipped to physical-pixel `outer_clip` (`[0.0; 4]` = unclipped).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_text_run_gpu_clipped(
+    scene: &mut SceneDrawList,
+    layer: DrawLayer,
+    shared_gpu: &GpuSharedContext,
+    x_px: u32,
+    y_px: u32,
+    max_w_px: u32,
+    font_px: f32,
+    font: UiFont,
+    color_srgb: [u8; 4],
+    text: &str,
+    scale: f32,
+    outer_clip: [f32; 4],
+) {
     if text.is_empty() || max_w_px == 0 || color_srgb[3] == 0 {
         return;
     }
@@ -247,12 +353,15 @@ pub(crate) fn emit_text_run_gpu(
     };
 
     let linear = srgb_rgba_to_linear(color_srgb);
-    let clip_rect = [
+    let run_clip = [
         x_px as f32,
         y_px as f32,
         max_w_px as f32,
         (px * 1.6).ceil().max(16.0),
     ];
+    let Some(clip_rect) = intersect_clip_rect(run_clip, outer_clip) else {
+        return;
+    };
     let mut atlas = shared_gpu
         .glyph_atlas()
         .lock()

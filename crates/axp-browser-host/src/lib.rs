@@ -149,13 +149,14 @@ pub use receipts::{DispatchDecision, HOT_RECEIPT_CAPACITY, OutcomeWrite, Receipt
 pub use security_policy::{ChildProcessSecurityPolicy, PostMessageRequest, StampedPostMessage};
 pub use server::{
     BROWSER_CAPABILITIES, BrowserServerOptions, BrowserServerState, BrowserStateProvider,
-    CapturePermitGate, CapturePermitToken, HostSubsystems, M1_BROWSER_CAPABILITIES,
-    MCP_DEFAULT_BROWSER_CAPABILITIES, NavigationPlan, TabRecord, TabSnapshot,
-    build_browser_app_state, build_browser_app_state_and_state_with_options,
-    build_browser_app_state_with_options, build_browser_provider, build_browser_runtime,
-    build_browser_runtime_with_options, decode_hex_opaque_ref, detect_challenge_interstitial,
-    detect_challenge_interstitial_multi, dispatch_browser_capability, encode_hex,
-    mint_surface_token, ui_sensitive_rects_to_present, validate_profile_id,
+    CapturePermitGate, CapturePermitToken, ChromeFrameRenderRequest, ChromeFrameRenderer,
+    HostSubsystems, M1_BROWSER_CAPABILITIES, MCP_DEFAULT_BROWSER_CAPABILITIES, NavigationPlan,
+    TabRecord, TabSnapshot, build_browser_app_state,
+    build_browser_app_state_and_state_with_options, build_browser_app_state_with_options,
+    build_browser_provider, build_browser_runtime, build_browser_runtime_with_options,
+    decode_hex_opaque_ref, detect_challenge_interstitial, detect_challenge_interstitial_multi,
+    dispatch_browser_capability, encode_hex, mint_surface_token, ui_sensitive_rects_to_present,
+    validate_profile_id,
 };
 #[cfg(target_os = "linux")]
 pub use server::{

@@ -3,6 +3,7 @@
 mod at_rules;
 mod at_rules_ext;
 mod cascade;
+mod cascade_decl;
 mod color;
 mod custom_props;
 mod flex_grid;
@@ -12,6 +13,7 @@ mod intern_match;
 mod keyframes;
 mod nesting;
 mod parser;
+mod parser_edges;
 mod presentation;
 mod property_registry;
 mod rule_index;

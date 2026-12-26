@@ -32,6 +32,9 @@ const FRAME_LEN_BYTES: usize = 4;
 /// Maximum JSON control or metadata payload size on the TCP viewer sideband (256 KiB).
 const MAX_TCP_SIDEBAND_META_BYTES: usize = 256 * 1024;
 
+/// Maximum buffered unread bytes allowed per TCP sideband session.
+const MAX_TCP_SIDEBAND_READ_BUF: usize = MAX_TCP_SIDEBAND_META_BYTES + FRAME_LEN_BYTES;
+
 /// Host-side loopback TCP sideband listener and authenticated viewer session.
 pub struct TcpSidebandServer {
     listener: TcpListener,
@@ -92,10 +95,14 @@ impl TcpSidebandServer {
             ));
         }
 
-        let payload = tokio::time::timeout(timeout, read_len_prefixed(&mut stream))
-            .await
-            .map_err(|_| PresentError::AuthFailed("tcp sideband authentication timed out"))?
-            .map_err(|_| PresentError::AuthFailed("invalid or unexpected hello frame"))?;
+        let mut read_buf = Vec::new();
+        let payload = tokio::time::timeout(
+            timeout,
+            read_len_prefixed_buffered(&mut stream, &mut read_buf),
+        )
+        .await
+        .map_err(|_| PresentError::AuthFailed("tcp sideband authentication timed out"))?
+        .map_err(|_| PresentError::AuthFailed("invalid or unexpected hello frame"))?;
 
         let hello: SidebandHello = serde_json::from_slice(&payload)
             .map_err(|e| PresentError::Io(format!("invalid sideband hello: {e}")))?;
@@ -110,13 +117,14 @@ impl TcpSidebandServer {
         }
 
         let _ = stream.set_nodelay(true);
-        Ok(TcpSidebandSession { stream })
+        Ok(TcpSidebandSession { stream, read_buf })
     }
 }
 
 /// Authenticated host-side TCP sideband session for streaming frames and receiving input.
 pub struct TcpSidebandSession {
     stream: TcpStream,
+    read_buf: Vec<u8>,
 }
 
 impl TcpSidebandSession {
@@ -167,8 +175,10 @@ impl TcpSidebandSession {
     }
 
     /// Receive the next [`ViewerInputEvent`] sent by the viewer.
+    ///
+    /// Cancel-safe for use inside `tokio::select!`: partial reads are retained in `self.read_buf`.
     pub async fn recv_input(&mut self) -> Result<ViewerInputEvent, PresentError> {
-        let payload = read_len_prefixed(&mut self.stream).await?;
+        let payload = read_len_prefixed_buffered(&mut self.stream, &mut self.read_buf).await?;
         serde_json::from_slice(&payload)
             .map_err(|e| PresentError::Io(format!("invalid viewer input event: {e}")))
     }
@@ -338,14 +348,60 @@ async fn write_len_prefixed<W: AsyncWriteExt + Unpin>(
     }
     let len = u32::try_from(payload.len())
         .map_err(|_| PresentError::Io("tcp sideband payload length overflow".to_owned()))?;
+    let mut frame = Vec::with_capacity(FRAME_LEN_BYTES + payload.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(payload);
     stream
-        .write_all(&len.to_le_bytes())
+        .write_all(&frame)
         .await
-        .map_err(|e| PresentError::Io(format!("write tcp sideband len: {e}")))?;
-    stream
-        .write_all(payload)
+        .map_err(|e| PresentError::Io(format!("write tcp sideband frame: {e}")))
+}
+
+async fn read_into_buf<R: AsyncReadExt + Unpin>(
+    stream: &mut R,
+    read_buf: &mut Vec<u8>,
+) -> Result<(), PresentError> {
+    if read_buf.len() >= MAX_TCP_SIDEBAND_READ_BUF {
+        return Err(PresentError::Protocol(format!(
+            "tcp sideband read buffer cap exceeded ({MAX_TCP_SIDEBAND_READ_BUF} bytes)"
+        )));
+    }
+    let remaining = MAX_TCP_SIDEBAND_READ_BUF - read_buf.len();
+    let mut chunk = [0u8; 4096];
+    let to_read = remaining.min(chunk.len());
+    let n = stream
+        .read(&mut chunk[..to_read])
         .await
-        .map_err(|e| PresentError::Io(format!("write tcp sideband payload: {e}")))
+        .map_err(|e| PresentError::Io(format!("read tcp sideband: {e}")))?;
+    if n == 0 {
+        return Err(PresentError::Io("tcp sideband closed".to_owned()));
+    }
+    read_buf.extend_from_slice(&chunk[..n]);
+    Ok(())
+}
+
+async fn read_len_prefixed_buffered<R: AsyncReadExt + Unpin>(
+    stream: &mut R,
+    read_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, PresentError> {
+    while read_buf.len() < FRAME_LEN_BYTES {
+        read_into_buf(stream, read_buf).await?;
+    }
+    let prefix = [read_buf[0], read_buf[1], read_buf[2], read_buf[3]];
+    let payload_len = usize::try_from(u32::from_le_bytes(prefix))
+        .map_err(|_| PresentError::Io("tcp sideband frame length overflow".to_owned()))?;
+    if payload_len == 0 || payload_len > MAX_TCP_SIDEBAND_META_BYTES {
+        return Err(PresentError::Io(format!(
+            "invalid tcp sideband frame length: {payload_len}"
+        )));
+    }
+    let total_len = FRAME_LEN_BYTES + payload_len;
+    while read_buf.len() < total_len {
+        read_into_buf(stream, read_buf).await?;
+    }
+    let payload = read_buf[FRAME_LEN_BYTES..total_len].to_vec();
+    read_buf.drain(..total_len);
+    Ok(payload)
 }
 
 async fn read_len_prefixed<R: AsyncReadExt + Unpin>(
@@ -489,5 +545,78 @@ mod tests {
             .await
             .expect_err("oversized event must fail");
         assert!(matches!(err, PresentError::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn tcp_sideband_recv_input_is_cancel_safe_on_partial_frames() {
+        let server = TcpSidebandServer::bind_loopback().await.expect("bind");
+        let addr = server.local_addr();
+        let token = "cancel-safe-tcp-token";
+        let accept_task = tokio::spawn(async move { server.accept_authenticated(token).await });
+
+        let mut raw_client = TcpStream::connect(addr).await.expect("raw connect");
+        let _ = raw_client.set_nodelay(true);
+        let hello = serde_json::to_vec(&SidebandHello {
+            surface_token: token.to_owned(),
+        })
+        .expect("encode hello");
+        write_len_prefixed(&mut raw_client, &hello)
+            .await
+            .expect("write hello");
+        raw_client.flush().await.expect("flush hello");
+
+        let mut session = accept_task.await.expect("join").expect("accept");
+
+        let ev1 = ViewerInputEvent::PointerDown {
+            x: 42,
+            y: 84,
+            button: 0,
+        };
+        let ev2 = ViewerInputEvent::KeyDown {
+            key: "Enter".to_owned(),
+        };
+        let p1 = serde_json::to_vec(&ev1).expect("encode ev1");
+        let p2 = serde_json::to_vec(&ev2).expect("encode ev2");
+        let mut frame1 = Vec::with_capacity(FRAME_LEN_BYTES + p1.len());
+        frame1.extend_from_slice(&(p1.len() as u32).to_le_bytes());
+        frame1.extend_from_slice(&p1);
+        let mut frame2 = Vec::with_capacity(FRAME_LEN_BYTES + p2.len());
+        frame2.extend_from_slice(&(p2.len() as u32).to_le_bytes());
+        frame2.extend_from_slice(&p2);
+
+        // Send only 2 bytes of the 4-byte length prefix, then cancel recv_input in select!.
+        raw_client
+            .write_all(&frame1[..2])
+            .await
+            .expect("write first 2 bytes");
+        raw_client.flush().await.expect("flush first 2 bytes");
+        let cancelled_at_2 = tokio::select! {
+            _ = session.recv_input() => false,
+            () = tokio::time::sleep(Duration::from_millis(30)) => true,
+        };
+        assert!(cancelled_at_2, "recv_input must wait after 2 bytes");
+
+        // Send remaining 2 bytes of the length prefix (4 bytes total), then cancel recv_input again.
+        raw_client
+            .write_all(&frame1[2..4])
+            .await
+            .expect("write bytes 2..4");
+        raw_client.flush().await.expect("flush bytes 2..4");
+        let cancelled_at_4 = tokio::select! {
+            _ = session.recv_input() => false,
+            () = tokio::time::sleep(Duration::from_millis(30)) => true,
+        };
+        assert!(cancelled_at_4, "recv_input must wait after 4-byte prefix");
+
+        // Send the payload of frame 1 and all of frame 2; both must decode without desync.
+        raw_client
+            .write_all(&frame1[4..])
+            .await
+            .expect("write frame1 payload");
+        raw_client.write_all(&frame2).await.expect("write frame2");
+        raw_client.flush().await.expect("flush remaining frames");
+
+        assert_eq!(session.recv_input().await.expect("recv ev1"), ev1);
+        assert_eq!(session.recv_input().await.expect("recv ev2"), ev2);
     }
 }

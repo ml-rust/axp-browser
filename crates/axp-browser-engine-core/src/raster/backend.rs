@@ -20,8 +20,9 @@ use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
 use crate::layout::{LayoutBox, LayoutTree, Viewport};
 
-use super::scaled::{FontResolver, SceneResources, checked_byte_len, checked_target_dims};
-use super::text_paint::paint_text_with_font;
+use super::control_paint::{paint_form_control_text, paint_svg_box, paint_text_box};
+use super::inline_paint::paint_inline_runs;
+use super::scaled::{SceneResources, checked_byte_len, checked_target_dims};
 
 /// Maximum pixel width or height permitted for a software capture buffer.
 pub const MAX_CAPTURE_DIM: u32 = 4_096;
@@ -46,8 +47,10 @@ pub type VideoFrameMap = HashMap<u32, (u32, u32, Vec<u8>)>;
 pub struct PaintContext<'a> {
     /// Raw TrueType/OpenType font bytes (for example from a `SharedFontSlab`).
     pub font_bytes: Option<&'a [u8]>,
-    /// Optional cache of decoded RGBA8 images keyed by `<img>` `src` attribute.
+    /// Optional cache of decoded RGBA8 images keyed by `<img>` `src` attribute or resolved URL.
     pub images: Option<&'a DecodedImageCache>,
+    /// Optional document base URL used to resolve relative `<img>` `src` attributes.
+    pub base_url: Option<&'a str>,
     /// Optional decoded RGBA8 video frames keyed by DOM slot index.
     pub video_frames: Option<&'a VideoFrameMap>,
     /// Optional `<canvas>` 2D RGBA8 pixel buffers keyed by DOM slot index.
@@ -82,6 +85,31 @@ pub fn render_rgba_with_font_resolver<'f, F>(
 where
     F: Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>,
 {
+    render_rgba_with_text_font_resolver(
+        dom,
+        layout,
+        styles,
+        paint_ctx,
+        |fam, weight, italic, _text| resolve_font(fam, weight, italic),
+        max_width,
+        max_height,
+    )
+}
+
+/// Render `layout` over `dom` using `vello_cpu`, passing the text being painted to `resolve_font`
+/// so `@font-face` `unicode-range` subsets are selected accurately.
+pub(crate) fn render_rgba_with_text_font_resolver<'f, F>(
+    dom: &SlabDom,
+    layout: &LayoutTree,
+    styles: &StyleMap,
+    paint_ctx: &PaintContext<'_>,
+    resolve_font: F,
+    max_width: u32,
+    max_height: u32,
+) -> Result<RasterFrame, CoreEngineError>
+where
+    F: Fn(Option<&str>, u16, bool, Option<&str>) -> Option<&'f [u8]>,
+{
     let (width, height) = checked_target_dims(max_width, max_height)?;
     let font = match paint_ctx.font_bytes {
         Some(bytes) => FontRef::new(bytes).ok(),
@@ -93,6 +121,7 @@ where
         font: font.as_ref(),
         resolve_font: Some(&resolve_font),
         images: paint_ctx.images,
+        base_url: paint_ctx.base_url,
         video_frames: paint_ctx.video_frames,
         canvas_frames: paint_ctx.canvas_frames,
     };
@@ -156,6 +185,7 @@ pub(crate) fn render_boxes_rgba(
         font: None,
         resolve_font: None,
         images: None,
+        base_url: None,
         video_frames: None,
         canvas_frames: None,
     };
@@ -206,7 +236,20 @@ pub(super) fn render_scene(
         } else {
             false
         };
-        paint_single_box(&mut ctx, b, rect, scale_min, scene_resources);
+        let box_origin = (
+            f64::from((b.bounds.x - viewport.scroll_x) * sx),
+            f64::from((b.bounds.y - viewport.scroll_y) * sy),
+        );
+        paint_single_box(
+            &mut ctx,
+            b,
+            box_origin,
+            rect,
+            sx,
+            sy,
+            scale_min,
+            scene_resources,
+        );
         if pushed_clip {
             ctx.pop_clip();
         }
@@ -249,15 +292,15 @@ fn document_canvas_background(dom: &SlabDom, styles: &StyleMap) -> Option<Color>
             continue;
         };
         if tag.eq_ignore_ascii_case("html")
-            && let Some(bg) = styles.get(&slot.slot_index).and_then(|s| s.background)
-            && bg.a > 0
+            && let Some(style) = styles.get(&slot.slot_index)
+            && let Some(bg) = effective_canvas_color(style)
         {
             return Some(bg);
         }
         if tag.eq_ignore_ascii_case("body")
             && body_bg.is_none()
-            && let Some(bg) = styles.get(&slot.slot_index).and_then(|s| s.background)
-            && bg.a > 0
+            && let Some(style) = styles.get(&slot.slot_index)
+            && let Some(bg) = effective_canvas_color(style)
         {
             body_bg = Some(bg);
         }
@@ -265,10 +308,26 @@ fn document_canvas_background(dom: &SlabDom, styles: &StyleMap) -> Option<Color>
     body_bg
 }
 
+fn effective_canvas_color(style: &crate::css::ComputedStyle) -> Option<Color> {
+    if let Some(bg) = style.background
+        && bg.a > 0
+    {
+        return Some(bg);
+    }
+    style
+        .background_gradient
+        .as_ref()
+        .and_then(|g| g.stops.iter().find(|s| s.color.a > 0).map(|s| s.color))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_single_box(
     ctx: &mut RenderContext,
     b: &LayoutBox,
+    box_origin: (f64, f64),
     rect: KRect,
+    sx: f32,
+    sy: f32,
     scale_min: f32,
     resources: &SceneResources<'_, '_, '_>,
 ) {
@@ -297,9 +356,16 @@ fn paint_single_box(
         && let Some(slot) = dom.get(b.slot_index)
         && slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("img"))
         && let Some(src) = slot.attr("src")
-        && let Some(decoded) = images.peek(src)
+        && let Some(decoded) = images.peek_resolved(resources.base_url, src)
     {
         draw_decoded_image(ctx, &decoded, rect, b.opacity);
+    }
+
+    if let Some(dom) = resources.dom
+        && let Some(slot) = dom.get(b.slot_index)
+        && slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("svg"))
+    {
+        paint_svg_box(ctx, dom, b.slot_index, rect, b.opacity);
     }
 
     if let Some(dom) = resources.dom
@@ -339,47 +405,39 @@ fn paint_single_box(
         }
     }
 
-    if b.is_text
-        && let Some(dom) = resources.dom
-        && let Some(slot) = dom.get(b.slot_index)
-        && let NodeKind::Text(ref text) = slot.kind
-        && !text.trim().is_empty()
-    {
-        let text_style = resources.styles.and_then(|s| s.get(&b.slot_index));
-        let explicit_dir = text_style.and_then(|st| st.direction);
-        let weight = text_style.map_or(400, |st| st.font_weight);
-        let italic = text_style.is_some_and(|st| st.font_italic);
-        if let Some(ref elem_font) =
-            resolve_element_font(b.slot_index, resources.styles, resources.resolve_font)
-        {
-            paint_text_with_font(
-                ctx,
-                elem_font,
-                text,
-                b,
-                rect,
-                scale_min,
-                explicit_dir,
-                weight,
-                italic,
-            );
-        } else if let Some(default_font) = resources.font {
-            paint_text_with_font(
-                ctx,
-                default_font,
-                text,
-                b,
-                rect,
-                scale_min,
-                explicit_dir,
-                weight,
-                italic,
-            );
-        }
-    }
+    paint_box_text_and_inline(ctx, b, box_origin, rect, sx, sy, scale_min, resources);
 
     if has_tf {
         ctx.reset_transform();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box_text_and_inline(
+    ctx: &mut RenderContext,
+    b: &LayoutBox,
+    box_origin: (f64, f64),
+    rect: KRect,
+    sx: f32,
+    sy: f32,
+    scale_min: f32,
+    resources: &SceneResources<'_, '_, '_>,
+) {
+    if let Some(dom) = resources.dom
+        && let Some(slot) = dom.get(b.slot_index)
+    {
+        if b.is_text
+            && let NodeKind::Text(ref text) = slot.kind
+            && !text.trim().is_empty()
+        {
+            paint_text_box(ctx, text, b, rect, scale_min, resources);
+        } else if !b.is_text {
+            paint_form_control_text(ctx, slot, b, rect, scale_min, resources);
+        }
+    }
+
+    if !b.inline_runs().is_empty() {
+        paint_inline_runs(ctx, b, box_origin, rect, sx, sy, scale_min, resources);
     }
 }
 
@@ -520,21 +578,6 @@ fn paint_linear_gradient(
     fill_rect_or_rounded(ctx, rect, radii);
 }
 
-fn resolve_element_font<'f>(
-    slot_index: u32,
-    styles: Option<&StyleMap>,
-    resolve_font: Option<FontResolver<'_, 'f>>,
-) -> Option<FontRef<'f>> {
-    let resolver = resolve_font?;
-    let style = styles?.get(&slot_index)?;
-    let bytes = resolver(
-        style.font_family.as_deref(),
-        style.font_weight,
-        style.font_italic,
-    )?;
-    FontRef::new(bytes).ok()
-}
-
 fn fill_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radii: RoundedRectRadii) {
     if radii_is_nonzero(radii) {
         let rrect = RoundedRect::from_rect(rect, radii);
@@ -597,7 +640,7 @@ fn paint_video_box(
     }
 }
 
-fn draw_raw_rgba_frame(
+pub(super) fn draw_raw_rgba_frame(
     ctx: &mut RenderContext,
     width: u32,
     height: u32,
@@ -845,6 +888,7 @@ mod tests {
         let ctx = PaintContext {
             font_bytes: None,
             images: None,
+            base_url: None,
             video_frames: Some(&video_frames),
             canvas_frames: None,
         };
@@ -863,5 +907,42 @@ mod tests {
         assert_eq!(pixel(20, 20), [0x10, 0xCC, 0x33, 0xFF]);
         assert_eq!(pixel(110, 10), VIDEO_POSTER_RGBA);
         assert_ne!(pixel(150, 40), VIDEO_POSTER_RGBA);
+    }
+
+    #[test]
+    fn dark_body_shorthand_and_css_color4_background_propagates_to_canvas() {
+        for css in [
+            "body { background: #141526 url('/bg.svg') no-repeat center top; }",
+            ":root { --page-bg: rgb(20 21 38); } body { background-color: var(--page-bg); }",
+            "html { background: transparent; } body { background: hsl(237 31% 11%); }",
+        ] {
+            let html = format!(
+                "<!doctype html><html><head><style>{css}</style></head><body><p>Go</p></body></html>"
+            );
+            let dom = parse_html_chunked(&html);
+            let styles = compute_styles(&dom);
+            let vp = Viewport {
+                width: 120.0,
+                height: 80.0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+            };
+            let layout = compute_layout(&dom, &styles, vp);
+            let frame = render_rgba_with_resources(
+                &dom,
+                &layout,
+                &styles,
+                &PaintContext::default(),
+                120,
+                80,
+            )
+            .expect("render dark canvas");
+            let idx = ((70 * frame.width + 100) * 4) as usize;
+            assert!(
+                frame.rgba[idx] < 40 && frame.rgba[idx + 1] < 40 && frame.rgba[idx + 2] < 60,
+                "expected dark canvas pixel for `{css}`, got {:?}",
+                &frame.rgba[idx..idx + 4]
+            );
+        }
     }
 }

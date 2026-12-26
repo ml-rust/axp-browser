@@ -6,22 +6,21 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
 use super::at_rules::MediaEnv;
 use super::at_rules_ext::{ContainerSize, element_in_scope, eval_container_query};
+use super::cascade_decl::{apply_cascaded_declaration, apply_cascaded_declaration_normalized};
 use super::custom_props::{CustomPropScope, resolve_var_references};
 use super::intern::ElementAtomCache;
 use super::intern_match::selector_matches_slot_indexed;
 use super::keyframes::{
-    KeyframeMap, animation_elapsed_ms, apply_animation_declaration, apply_forwards_keyframes,
-    collect_keyframes_for_dom,
+    KeyframeMap, animation_elapsed_ms, apply_forwards_keyframes, collect_keyframes_for_dom,
 };
-use super::parser::{apply_declaration, apply_declaration_normalized, parse_declaration_list};
-use super::presentation::{parse_css_direction, parse_font_family_list};
+use super::parser::parse_declaration_list;
 use super::property_registry::{PropertyRegistry, validate_syntax_value};
 use super::rule_index::{RuleScratch, RuleSet, get_or_compile_ruleset};
 use super::style_map::{FxHashMap, StyleInterner, StyleMap};
 use super::types::{
     ComputedStyle, Declaration, Display, InheritedFlags, InteractionState, Length, StyleRule,
 };
-use super::ua_defaults::{parse_font_style, parse_font_weight, ua_default_style};
+use super::ua_defaults::ua_default_style;
 use super::values_ext::content_ends_with_collapsible_ws;
 
 pub(super) struct CascadeContext<'a> {
@@ -283,12 +282,14 @@ pub(super) fn text_child_style(parent_style: &ComputedStyle) -> ComputedStyle {
         display: Display::Inline,
         visibility: parent_style.visibility,
         pointer_events_none: parent_style.pointer_events_none,
+        text_overflow_ellipsis: parent_style.text_overflow_ellipsis,
         webkit_text_security: parent_style.webkit_text_security,
         color: parent_style.color,
         font_size: parent_style.font_size,
         font_family: parent_style.font_family.clone(),
         font_weight: parent_style.font_weight,
         font_italic: parent_style.font_italic,
+        font_stretch: parent_style.font_stretch,
         white_space: parent_style.white_space,
         direction: parent_style.direction,
         text_transform: parent_style.text_transform,
@@ -394,6 +395,7 @@ pub(super) fn resolve_element_style(
     );
     let effective_props = own_props.as_deref().or(parent_map);
 
+    let parent_font_size = parent_style.font_size;
     apply_non_custom_decls(
         &mut style,
         &mut flags,
@@ -403,8 +405,15 @@ pub(super) fn resolve_element_style(
                 .and_then(|rule| rule.declarations.get(*d))
         }),
         effective_props,
+        parent_font_size,
     );
-    apply_non_custom_decls(&mut style, &mut flags, normal_inline, effective_props);
+    apply_non_custom_decls(
+        &mut style,
+        &mut flags,
+        normal_inline,
+        effective_props,
+        parent_font_size,
+    );
     apply_non_custom_decls(
         &mut style,
         &mut flags,
@@ -414,12 +423,22 @@ pub(super) fn resolve_element_style(
                 .and_then(|rule| rule.declarations.get(*d))
         }),
         effective_props,
+        parent_font_size,
     );
-    apply_non_custom_decls(&mut style, &mut flags, important_inline, effective_props);
+    apply_non_custom_decls(
+        &mut style,
+        &mut flags,
+        important_inline,
+        effective_props,
+        parent_font_size,
+    );
 
     apply_inherited_fallbacks(&mut style, flags, parent_style);
     style.after_ends_with_space =
         resolve_after_ends_with_space(cctx.rules, scratch, effective_props);
+    if style.display == Display::Inline && parent_style.text_overflow_ellipsis {
+        style.text_overflow_ellipsis = true;
+    }
     (style, own_props)
 }
 
@@ -567,10 +586,11 @@ fn apply_non_custom_decls<'a>(
     flags: &mut InheritedFlags,
     decls: impl IntoIterator<Item = &'a Declaration>,
     props: Option<&CustomPropScope>,
+    parent_font_size: f32,
 ) {
     for decl in decls {
         if !decl.property.starts_with("--") {
-            apply_with_vars(style, flags, decl, props);
+            apply_with_vars(style, flags, decl, props, parent_font_size);
         }
     }
 }
@@ -691,12 +711,13 @@ fn apply_with_vars(
     flags: &mut InheritedFlags,
     decl: &Declaration,
     props: Option<&CustomPropScope>,
+    parent_font_size: f32,
 ) {
     if decl.has_var {
         let Some(val) = resolve_var_references(&decl.value, props) else {
             return;
         };
-        apply_cascaded_declaration(style, flags, &decl.property, &val);
+        apply_cascaded_declaration(style, flags, &decl.property, &val, parent_font_size);
     } else {
         apply_cascaded_declaration_normalized(
             style,
@@ -704,74 +725,8 @@ fn apply_with_vars(
             &decl.property,
             &decl.value,
             &decl.normalized_value,
+            parent_font_size,
         );
-    }
-}
-
-fn apply_cascaded_declaration_normalized(
-    style: &mut ComputedStyle,
-    flags: &mut InheritedFlags,
-    property: &str,
-    raw_value: &str,
-    normalized_value: &str,
-) {
-    match property {
-        "font-family" => {
-            if let Some(family) = parse_font_family_list(raw_value) {
-                style.font_family = Some(family);
-            }
-        }
-        "font-weight" => {
-            if let Some(weight) = parse_font_weight(normalized_value) {
-                style.font_weight = weight;
-            }
-        }
-        "font-style" => {
-            if let Some(italic) = parse_font_style(normalized_value) {
-                style.font_italic = italic;
-            }
-        }
-        "direction" => {
-            if let Some(dir) = parse_css_direction(normalized_value) {
-                style.direction = Some(dir);
-                flags.direction_set = true;
-            }
-        }
-        p if apply_animation_declaration(style, p, raw_value) => {}
-        _ => apply_declaration_normalized(style, flags, property, normalized_value),
-    }
-}
-
-fn apply_cascaded_declaration(
-    style: &mut ComputedStyle,
-    flags: &mut InheritedFlags,
-    property: &str,
-    value: &str,
-) {
-    match property {
-        "font-family" => {
-            if let Some(family) = parse_font_family_list(value) {
-                style.font_family = Some(family);
-            }
-        }
-        "font-weight" => {
-            if let Some(weight) = parse_font_weight(value) {
-                style.font_weight = weight;
-            }
-        }
-        "font-style" => {
-            if let Some(italic) = parse_font_style(value) {
-                style.font_italic = italic;
-            }
-        }
-        "direction" => {
-            if let Some(dir) = parse_css_direction(value) {
-                style.direction = Some(dir);
-                flags.direction_set = true;
-            }
-        }
-        p if apply_animation_declaration(style, p, value) => {}
-        _ => apply_declaration(style, flags, property, value),
     }
 }
 

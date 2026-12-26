@@ -419,6 +419,7 @@ pub(crate) fn build_desktop_options(
         state_dir: profile_dir.map(|dir| dir.join("axp-state")),
         default_profile_id: profile_id.to_owned(),
         allow_loopback_downloads: allow_loopback,
+        chrome_frame_renderer: Some(crate::shell_chrome_renderer::shell_chrome_frame_renderer()),
         download_event_tx: Some(event_tx.clone()),
         ..axp_browser_host::BrowserServerOptions::default()
     }

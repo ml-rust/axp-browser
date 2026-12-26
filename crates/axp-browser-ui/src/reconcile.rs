@@ -10,7 +10,8 @@ use crate::accessibility::{build_accesskit_tree, node_id_from_opaque};
 use crate::controls::{
     ControlRegistry, build_chrome_control_tree, command_for_hit, opaque_control_id,
 };
-use crate::layout::hit_test_chrome;
+use crate::layout::{hit_test_chrome, toolbar_overflow_button_rect};
+use crate::layout_toolbar::{chrome_toolbar_rects, tab_close_button_rect};
 use crate::layout_types::{ChromeHitTarget, ChromeLayout, LayoutInput, PixelRect};
 
 const ACCESSKIT_ROOT_NODE_ID: NodeId = NodeId(1);
@@ -63,81 +64,170 @@ pub struct InventoryReconciliationReport {
 
 struct InteractiveRegion {
     key: String,
-    target: ChromeHitTarget,
+    expected_cmd: &'static str,
+    hit_target: Option<ChromeHitTarget>,
 }
 
 fn push_if_non_empty(
     out: &mut Vec<InteractiveRegion>,
     rect: PixelRect,
     key: String,
-    target: ChromeHitTarget,
+    expected_cmd: &'static str,
+    hit_target: Option<ChromeHitTarget>,
 ) {
     if rect.is_non_empty() {
-        out.push(InteractiveRegion { key, target });
+        out.push(InteractiveRegion {
+            key,
+            expected_cmd,
+            hit_target,
+        });
     }
 }
 
-fn enumerate_hit_targets(layout: &ChromeLayout) -> Vec<InteractiveRegion> {
+fn push_toolbar_regions(
+    regions: &mut Vec<InteractiveRegion>,
+    layout: &ChromeLayout,
+    input: &LayoutInput,
+) {
+    let rects = chrome_toolbar_rects(layout, input.show_home_button);
+    let menu_rect = rects
+        .app_menu
+        .or_else(|| toolbar_overflow_button_rect(layout, input.show_home_button));
+    let entries: [(
+        &str,
+        &'static str,
+        Option<PixelRect>,
+        Option<ChromeHitTarget>,
+    ); 15] = [
+        ("nav.back", "nav.back", rects.back, None),
+        ("nav.forward", "nav.forward", rects.forward, None),
+        ("nav.reload", "nav.reload", rects.reload, None),
+        (
+            "nav.home",
+            "tabs.navigate_home",
+            rects.home,
+            Some(ChromeHitTarget::Home),
+        ),
+        (
+            "site.identity",
+            "ui.site_identity.toggle",
+            rects.site_identity,
+            None,
+        ),
+        (
+            "bookmark.star",
+            "bookmarks.toggle",
+            rects.bookmark_star,
+            None,
+        ),
+        (
+            "split.toggle",
+            "ui.split_pane.toggle",
+            rects.split_pane,
+            None,
+        ),
+        (
+            "extensions.button",
+            "app.open_internal",
+            rects.extensions,
+            None,
+        ),
+        ("menu.overflow", "ui.menu.toggle", menu_rect, None),
+        (
+            "sidebar.toggle",
+            "ui.sidebar.toggle_mode",
+            rects.sidebar_toggle,
+            Some(ChromeHitTarget::LayoutToggle),
+        ),
+        (
+            "space.switcher",
+            "ui.space_switcher.toggle",
+            rects.space_switcher,
+            None,
+        ),
+        (
+            "dock.overview",
+            "app.open_internal",
+            rects.dock_overview,
+            None,
+        ),
+        (
+            "dock.bookmarks",
+            "app.open_internal",
+            rects.dock_bookmarks,
+            None,
+        ),
+        (
+            "dock.downloads",
+            "app.open_internal",
+            rects.dock_downloads,
+            None,
+        ),
+        (
+            "dock.settings",
+            "app.open_internal",
+            rects.dock_settings,
+            Some(ChromeHitTarget::SettingsButton),
+        ),
+    ];
+    for (key, cmd, rect, hit) in entries {
+        if let Some(rect) = rect {
+            push_if_non_empty(regions, rect, key.to_owned(), cmd, hit);
+        }
+    }
+}
+
+fn enumerate_hit_targets(layout: &ChromeLayout, input: &LayoutInput) -> Vec<InteractiveRegion> {
     let mut regions = Vec::new();
     for (id, rect) in &layout.profile_switcher_rows {
+        let target = ChromeHitTarget::ProfileSwitcherItem(id.clone());
         push_if_non_empty(
             &mut regions,
             *rect,
             format!("profile_row:{id}"),
-            ChromeHitTarget::ProfileSwitcherItem(id.clone()),
+            "profiles.switch",
+            Some(target),
         );
     }
+    push_toolbar_regions(&mut regions, layout, input);
     push_if_non_empty(
         &mut regions,
         layout.new_tab_button,
         "new_tab_button".to_owned(),
-        ChromeHitTarget::NewTabButton,
-    );
-    push_if_non_empty(
-        &mut regions,
-        layout.theme_button,
-        "theme_toggle".to_owned(),
-        ChromeHitTarget::ThemeToggle,
-    );
-    push_if_non_empty(
-        &mut regions,
-        layout.settings_button,
-        "settings_button".to_owned(),
-        ChromeHitTarget::SettingsButton,
-    );
-    if let Some(rect) = layout.home_button {
-        push_if_non_empty(
-            &mut regions,
-            rect,
-            "home_button".to_owned(),
-            ChromeHitTarget::Home,
-        );
-    }
-    push_if_non_empty(
-        &mut regions,
-        layout.layout_toggle_button,
-        "layout_toggle".to_owned(),
-        ChromeHitTarget::LayoutToggle,
+        "tabs.create",
+        Some(ChromeHitTarget::NewTabButton),
     );
     push_if_non_empty(
         &mut regions,
         layout.profile_button,
         "profile_button".to_owned(),
-        ChromeHitTarget::ProfileButton,
+        "ui.profile_switcher.toggle",
+        Some(ChromeHitTarget::ProfileButton),
     );
     for (tab_id, rect) in &layout.tab_rects {
+        if let Some(close_rect) = tab_close_button_rect(*rect) {
+            push_if_non_empty(
+                &mut regions,
+                close_rect,
+                format!("tabs.close.{tab_id}"),
+                "tabs.close",
+                None,
+            );
+        }
         push_if_non_empty(
             &mut regions,
             *rect,
             format!("tab:{tab_id}"),
-            ChromeHitTarget::Tab(*tab_id),
+            "tabs.activate",
+            Some(ChromeHitTarget::Tab(*tab_id)),
         );
     }
     push_if_non_empty(
         &mut regions,
         layout.omnibox,
         "omnibox".to_owned(),
-        ChromeHitTarget::Omnibox,
+        "omnibox.focus",
+        Some(ChromeHitTarget::Omnibox),
     );
     if let Some(rect) = layout.takeover_banner {
         for key in ["takeover_button", "takeover_banner"] {
@@ -145,7 +235,8 @@ fn enumerate_hit_targets(layout: &ChromeLayout) -> Vec<InteractiveRegion> {
                 &mut regions,
                 rect,
                 key.to_owned(),
-                ChromeHitTarget::TakeoverBanner,
+                "control.takeover_human",
+                Some(ChromeHitTarget::TakeoverBanner),
             );
         }
     }
@@ -154,7 +245,8 @@ fn enumerate_hit_targets(layout: &ChromeLayout) -> Vec<InteractiveRegion> {
             &mut regions,
             *rect,
             format!("devtools_tab:{}", tab.label()),
-            ChromeHitTarget::DevToolsTab(*tab),
+            "devtools.select_tab",
+            Some(ChromeHitTarget::DevToolsTab(*tab)),
         );
     }
     if let Some(rect) = layout.devtools_dock {
@@ -162,7 +254,8 @@ fn enumerate_hit_targets(layout: &ChromeLayout) -> Vec<InteractiveRegion> {
             &mut regions,
             rect,
             "devtools_body".to_owned(),
-            ChromeHitTarget::DevToolsBody,
+            "devtools.focus",
+            Some(ChromeHitTarget::DevToolsBody),
         );
     }
     for (tab_id, rect) in &layout.panes {
@@ -170,11 +263,12 @@ fn enumerate_hit_targets(layout: &ChromeLayout) -> Vec<InteractiveRegion> {
             &mut regions,
             *rect,
             format!("content_pane:{tab_id}"),
-            ChromeHitTarget::ContentPane {
+            "pane.focus",
+            Some(ChromeHitTarget::ContentPane {
                 tab_id: *tab_id,
                 local_x: 0.0,
                 local_y: 0.0,
-            },
+            }),
         );
     }
     regions
@@ -191,7 +285,11 @@ fn check_controls_and_hit_tests(
 ) {
     for region in regions {
         let expected_id = opaque_control_id(input.window_id, &region.key);
-        let expected_cmd = command_for_hit(&region.target).map(|c| c.canonical_name());
+        let expected_cmd = region
+            .hit_target
+            .as_ref()
+            .and_then(command_for_hit)
+            .map_or(region.expected_cmd, |c| c.canonical_name());
         match registry.find_by_id(&expected_id) {
             None => {
                 unmapped_controls.push(region.key.clone());
@@ -202,7 +300,7 @@ fn check_controls_and_hit_tests(
                 });
             }
             Some(node) => {
-                if node.command.as_deref() != expected_cmd {
+                if node.command.as_deref() != Some(expected_cmd) {
                     missing_command_controls.push(node.id.clone());
                     discrepancies.push(InventoryDiscrepancy {
                         kind: DiscrepancyKind::MissingCommand,
@@ -212,6 +310,21 @@ fn check_controls_and_hit_tests(
                             node.command
                         ),
                     });
+                }
+                if region.hit_target.is_some() {
+                    let (cx, cy) = node.bounds.center();
+                    let layout_hit = hit_test_chrome(layout, cx, cy);
+                    let layout_cmd = command_for_hit(&layout_hit).map(|c| c.canonical_name());
+                    let reg_cmd = registry.hit_test(cx, cy).and_then(|n| n.command.as_deref());
+                    if layout_cmd != reg_cmd {
+                        discrepancies.push(InventoryDiscrepancy {
+                            kind: DiscrepancyKind::HitTestMismatch,
+                            subject: node.id.clone(),
+                            detail: format!(
+                                "center ({cx}, {cy}): hit_test_chrome={layout_cmd:?} vs registry={reg_cmd:?}"
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -224,20 +337,6 @@ fn check_controls_and_hit_tests(
                 kind: DiscrepancyKind::MissingCommand,
                 subject: node.id.clone(),
                 detail: "control node has no canonical command".to_owned(),
-            });
-        }
-
-        let (cx, cy) = node.bounds.center();
-        let layout_hit = hit_test_chrome(layout, cx, cy);
-        let layout_cmd = command_for_hit(&layout_hit).map(|c| c.canonical_name());
-        let reg_cmd = registry.hit_test(cx, cy).and_then(|n| n.command.as_deref());
-        if layout_cmd != reg_cmd {
-            discrepancies.push(InventoryDiscrepancy {
-                kind: DiscrepancyKind::HitTestMismatch,
-                subject: node.id.clone(),
-                detail: format!(
-                    "center ({cx}, {cy}): hit_test_chrome={layout_cmd:?} vs registry={reg_cmd:?}"
-                ),
             });
         }
     }
@@ -281,7 +380,7 @@ fn reconcile_with_inventories(
     registry: &ControlRegistry,
     a11y_ids: &BTreeSet<u64>,
 ) -> InventoryReconciliationReport {
-    let regions = enumerate_hit_targets(layout);
+    let regions = enumerate_hit_targets(layout, input);
     let mut unmapped_controls = Vec::new();
     let mut orphan_a11y_nodes = Vec::new();
     let mut missing_command_controls = Vec::new();

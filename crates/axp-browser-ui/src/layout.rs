@@ -1,6 +1,10 @@
 //! Pure-Rust window-independent chrome layout and hit-testing.
 
 use crate::layout_sidebar::{SidebarLayout, layout_sidebar_and_tabs};
+use crate::layout_toolbar::{
+    centered_btn_rect, chrome_toolbar_rects, sidebar_dock_slots, sidebar_header_toggle_rect,
+    toolbar_home_button_rect,
+};
 pub use crate::layout_types::{
     ChromeHitTarget, ChromeLayout, DevToolsTab, LayoutInput, PixelRect, SidebarMode,
 };
@@ -23,10 +27,9 @@ const MAX_VISIBLE_PROFILE_ROWS: usize = 8;
 const ACCENT_RAIL_W: u32 = 0;
 const TAKEOVER_BANNER_H: u32 = 40;
 const TOOLBAR_BTN_GAP: u32 = 8;
-const TOOLBAR_BTN_PAD_X: u32 = 10;
+const TOOLBAR_BTN_PAD_X: u32 = 12;
 const TOOLBAR_OVERFLOW_THRESHOLD_PX: u32 = 440;
-const LAYOUT_TOGGLE_W: u32 = 64;
-const ICON_BTN_W: u32 = 30;
+const ICON_BTN_W: u32 = 32;
 const SPLIT_HANDLE_W: u32 = 8;
 const PROFILE_BUTTON_W: u32 = 148;
 const PROFILE_POPOVER_W: u32 = 240;
@@ -106,39 +109,36 @@ pub fn toolbar_overflow_button_rect(
     })
 }
 
-/// Compute the effective omnibox text-field bounds trimmed before any visible
-/// right-side toolbar buttons (and overflow button) inside `layout.omnibox`.
+/// Compute the effective omnibox text-field bounds trimmed between the left navigation
+/// controls (plus site identity) and the right-side toolbar buttons (plus bookmark star).
 #[must_use]
 pub fn omnibox_input_rect(layout: &ChromeLayout, show_home_button: bool) -> PixelRect {
+    let rects = chrome_toolbar_rects(layout, show_home_button);
+    if rects.omnibox_input.is_non_empty() {
+        return rects.omnibox_input;
+    }
+    let mut left = layout.omnibox.x;
     let mut right = layout.omnibox.x.saturating_add(layout.omnibox.width);
+    if let Some(home) = layout.home_button {
+        left = left.max(home.x.saturating_add(home.width));
+    }
     let overflow = toolbar_overflow_button_rect(layout, show_home_button);
-    let buttons = [
+    let right_buttons = [
         overflow,
-        layout.home_button,
-        layout
-            .theme_button
-            .is_non_empty()
-            .then_some(layout.theme_button),
-        layout
-            .settings_button
-            .is_non_empty()
-            .then_some(layout.settings_button),
-        layout
-            .layout_toggle_button
-            .is_non_empty()
+        (layout.sidebar.is_none() && layout.layout_toggle_button.is_non_empty())
             .then_some(layout.layout_toggle_button),
         (layout.sidebar.is_none() && layout.profile_button.is_non_empty())
             .then_some(layout.profile_button),
     ];
-    for btn in buttons.into_iter().flatten() {
-        if btn.x > layout.omnibox.x && btn.x < right {
+    for btn in right_buttons.into_iter().flatten() {
+        if btn.x > left && btn.x < right {
             right = btn.x;
         }
     }
     PixelRect {
-        x: layout.omnibox.x,
+        x: left,
         y: layout.omnibox.y,
-        width: right.saturating_sub(layout.omnibox.x),
+        width: right.saturating_sub(left),
         height: layout.omnibox.height,
     }
 }
@@ -202,10 +202,10 @@ pub fn compute_chrome_layout(input: &LayoutInput, width: u32, height: u32) -> Ch
     };
     let reserve_toolbar_profile = sidebar_profile_button.is_none();
     let (theme_button, settings_button, layout_toggle_button, toolbar_profile_button) =
-        layout_toolbar_buttons(omnibox, reserve_toolbar_profile);
+        layout_toolbar_buttons(omnibox, sidebar, width, reserve_toolbar_profile);
     let profile_button = sidebar_profile_button.unwrap_or(toolbar_profile_button);
     let anchor_above = sidebar_profile_button.is_some();
-    let home_button = layout_home_button(input.show_home_button, omnibox, theme_button);
+    let home_button = toolbar_home_button_rect(input.show_home_button, omnibox);
     let (profile_switcher_popover, profile_switcher_rows) =
         layout_profile_switcher(input, profile_button, anchor_above, width, height);
 
@@ -257,24 +257,6 @@ pub fn compute_chrome_layout(input: &LayoutInput, width: u32, height: u32) -> Ch
         content,
         panes,
     }
-}
-
-fn layout_home_button(
-    show: bool,
-    omnibox: PixelRect,
-    theme_button: PixelRect,
-) -> Option<PixelRect> {
-    if !show || omnibox.width < 440 {
-        return None;
-    }
-    let gap = 6u32;
-    let x = theme_button.x.saturating_sub(gap + ICON_BTN_W);
-    Some(PixelRect {
-        x,
-        y: theme_button.y,
-        width: ICON_BTN_W,
-        height: theme_button.height,
-    })
 }
 
 fn layout_takeover_banner(
@@ -341,17 +323,20 @@ fn layout_devtools_dock(
 
 fn layout_toolbar_buttons(
     omnibox: PixelRect,
+    sidebar: Option<PixelRect>,
+    window_w: u32,
     include_profile_button: bool,
 ) -> (PixelRect, PixelRect, PixelRect, PixelRect) {
     let pad_y = 11u32.min(omnibox.height / 4);
     let btn_h = omnibox.height.saturating_sub(pad_y.saturating_mul(2));
     let btn_y = omnibox.y.saturating_add(pad_y);
+    let cy = omnibox.y.saturating_add(omnibox.height / 2);
     let right_edge = omnibox
         .x
         .saturating_add(omnibox.width)
         .saturating_sub(TOOLBAR_BTN_PAD_X.min(omnibox.width / 4));
 
-    let (profile_button, toggle_right) = if include_profile_button {
+    let (profile_button, right_anchor) = if include_profile_button {
         let max_profile_w = omnibox.width / 3;
         let profile_w = PROFILE_BUTTON_W.min(max_profile_w);
         let profile_x = right_edge.saturating_sub(profile_w);
@@ -368,42 +353,25 @@ fn layout_toolbar_buttons(
         (PixelRect::ZERO, right_edge)
     };
 
-    let toggle_w = LAYOUT_TOGGLE_W.min(toggle_right.saturating_sub(omnibox.x));
-    let toggle_x = toggle_right.saturating_sub(toggle_w).max(omnibox.x);
-    let layout_toggle_button = PixelRect {
-        x: toggle_x,
-        y: btn_y,
-        width: toggle_right.saturating_sub(toggle_x),
-        height: btn_h,
-    };
-
-    let icon_gap = 6u32;
-    let settings_right = toggle_x.saturating_sub(icon_gap);
-    let settings_w = if omnibox.width >= 360 {
-        ICON_BTN_W.min(settings_right.saturating_sub(omnibox.x))
+    // Unpainted legacy toolbar rects are kept empty in the top bar so they never overlap
+    // the right half of `layout.omnibox`. In vertical sidebar modes, `layout_toggle_button`
+    // and `settings_button` align 1:1 with the real sidebar header toggle and dock settings.
+    let theme_button = PixelRect::ZERO;
+    let settings_button = sidebar
+        .and_then(|sb| sidebar_dock_slots(sb, window_w))
+        .map_or(PixelRect::ZERO, |slots| slots[3]);
+    let layout_toggle_button = if let Some(sb) = sidebar {
+        sidebar_header_toggle_rect(sb).unwrap_or(PixelRect::ZERO)
+    } else if omnibox.width >= 320 && right_anchor >= omnibox.x.saturating_add(136) {
+        centered_btn_rect(right_anchor.saturating_sub(120), cy, ICON_BTN_W)
     } else {
-        0
-    };
-    let settings_x = settings_right.saturating_sub(settings_w);
-    let settings_button = PixelRect {
-        x: settings_x,
-        y: btn_y,
-        width: settings_w,
-        height: btn_h,
-    };
-
-    let theme_right = settings_x.saturating_sub(icon_gap);
-    let theme_w = if omnibox.width >= 400 {
-        ICON_BTN_W.min(theme_right.saturating_sub(omnibox.x))
-    } else {
-        0
-    };
-    let theme_x = theme_right.saturating_sub(theme_w);
-    let theme_button = PixelRect {
-        x: theme_x,
-        y: btn_y,
-        width: theme_w,
-        height: btn_h,
+        let toggle_w = ICON_BTN_W.min(right_anchor.saturating_sub(omnibox.x));
+        PixelRect {
+            x: right_anchor.saturating_sub(toggle_w),
+            y: btn_y,
+            width: toggle_w,
+            height: btn_h,
+        }
     };
 
     (
@@ -669,26 +637,37 @@ mod tests {
             ChromeHitTarget::NewTabButton
         );
 
-        let (tx, ty) = layout.theme_button.center();
-        assert_eq!(
-            hit_test_chrome(&layout, tx, ty),
-            ChromeHitTarget::ThemeToggle
-        );
+        assert!(!layout.theme_button.is_non_empty());
 
-        let (sx, sy) = layout.settings_button.center();
+        // Settings button lives in the sidebar footer dock, which is covered while the
+        // upward-anchored profile switcher overlay is open; verify hit-testing when closed.
+        let mut closed_input = input.clone();
+        closed_input.profile_switcher_open = false;
+        let closed_layout = compute_chrome_layout(&closed_input, 1280, 800);
+        let (sx, sy) = closed_layout.settings_button.center();
         assert_eq!(
-            hit_test_chrome(&layout, sx, sy),
+            hit_test_chrome(&closed_layout, sx, sy),
             ChromeHitTarget::SettingsButton
         );
 
         let home = layout.home_button.expect("home button visible");
         let (hx, hy) = home.center();
         assert_eq!(hit_test_chrome(&layout, hx, hy), ChromeHitTarget::Home);
+        assert!(
+            home.x.saturating_add(home.width) < layout.omnibox.x + layout.omnibox.width / 2,
+            "home button should sit in the left nav group, not over the right half of omnibox"
+        );
 
         let (lx, ly) = layout.layout_toggle_button.center();
         assert_eq!(
             hit_test_chrome(&layout, lx, ly),
             ChromeHitTarget::LayoutToggle
+        );
+        let right_half_x = layout.omnibox.x as f32 + layout.omnibox.width as f32 * 0.65;
+        let omnibox_cy = layout.omnibox.y as f32 + layout.omnibox.height as f32 * 0.5;
+        assert_eq!(
+            hit_test_chrome(&layout, right_half_x, omnibox_cy),
+            ChromeHitTarget::Omnibox
         );
 
         let (px, py) = layout.profile_button.center();

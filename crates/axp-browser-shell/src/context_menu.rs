@@ -1,13 +1,14 @@
 //! Right-click context menu state, hit-testing, action dispatch, and vector rendering.
 
 use crate::model::{ShellState, ThemeMode};
-use crate::shell::font_bitmap::{GLYPH_H, draw_text_rgba_scaled};
+use crate::shell::font_vector::{UiFont, draw_text_styled, vertical_center_text_y};
 use crate::shell::layout::PixelRect;
 use crate::shell::vector::{VectorPainter, clamp_scale_factor, scale_u32};
 use crate::tokens::{POPOVER_RADIUS_PX, tokens_for_theme};
 
-const MENU_WIDTH_PX: u32 = 220;
-const MENU_ITEM_H_PX: u32 = 30;
+const MENU_WIDTH_PX: u32 = 224;
+const MENU_ITEM_H_PX: u32 = 32;
+const MENU_SEP_H_PX: u32 = 9;
 const MENU_PAD_Y_PX: u32 = 6;
 const MENU_RADIUS_PX: f64 = 12.0_f64.min(POPOVER_RADIUS_PX as f64);
 
@@ -30,6 +31,20 @@ pub enum ContextMenuAction {
     ViewSource,
     /// Trigger saving the active page to disk.
     SavePage,
+    /// Undo the last edit in the focused omnibox.
+    OmniboxUndo,
+    /// Cut the active omnibox selection to the clipboard.
+    OmniboxCut,
+    /// Copy the active omnibox selection (or full URL) to the clipboard.
+    OmniboxCopy,
+    /// Paste clipboard text into the focused omnibox.
+    OmniboxPaste,
+    /// Paste clipboard text into the omnibox and immediately navigate.
+    OmniboxPasteAndGo,
+    /// Delete the active omnibox selection.
+    OmniboxDelete,
+    /// Select all text in the focused omnibox.
+    OmniboxSelectAll,
 }
 
 impl ContextMenuAction {
@@ -45,6 +60,13 @@ impl ContextMenuAction {
             Self::InspectElement => "Inspect element",
             Self::ViewSource => "View page source",
             Self::SavePage => "Save page as...",
+            Self::OmniboxUndo => "Undo",
+            Self::OmniboxCut => "Cut",
+            Self::OmniboxCopy => "Copy",
+            Self::OmniboxPaste => "Paste",
+            Self::OmniboxPasteAndGo => "Paste and go",
+            Self::OmniboxDelete => "Delete",
+            Self::OmniboxSelectAll => "Select all",
         }
     }
 }
@@ -96,6 +118,25 @@ impl ContextMenuState {
         self.pressed_index = None;
     }
 
+    /// Open the omnibox editing context menu at `(x, y)`.
+    pub fn open_omnibox_at(&mut self, x: f32, y: f32) {
+        self.open = true;
+        self.x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        self.y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        self.link_url = None;
+        self.items = vec![
+            ContextMenuAction::OmniboxUndo,
+            ContextMenuAction::OmniboxCut,
+            ContextMenuAction::OmniboxCopy,
+            ContextMenuAction::OmniboxPaste,
+            ContextMenuAction::OmniboxPasteAndGo,
+            ContextMenuAction::OmniboxDelete,
+            ContextMenuAction::OmniboxSelectAll,
+        ];
+        self.hovered_index = None;
+        self.pressed_index = None;
+    }
+
     /// Close the context menu and clear transient state.
     pub fn close(&mut self) {
         self.open = false;
@@ -131,6 +172,34 @@ impl ContextMenuState {
         }
     }
 
+    /// Return `true` when a horizontal section divider precedes item `index`.
+    #[must_use]
+    pub fn has_divider_before(&self, index: usize) -> bool {
+        if index == 0 {
+            return false;
+        }
+        matches!(
+            self.items.get(index),
+            Some(ContextMenuAction::InspectElement | ContextMenuAction::OpenLinkInNewTab(_))
+        )
+    }
+
+    fn dividers_before(&self, index: usize) -> u32 {
+        (0..index.min(self.items.len()))
+            .filter(|&i| self.has_divider_before(i))
+            .count() as u32
+    }
+
+    /// Return the logical Y coordinate of the 1px divider line before `index`, if any.
+    #[must_use]
+    pub fn divider_y(&self, index: usize) -> Option<u32> {
+        if !self.has_divider_before(index) {
+            return None;
+        }
+        let item = self.item_rect(index)?;
+        Some(item.y.saturating_sub(MENU_SEP_H_PX / 2 + 1))
+    }
+
     /// Return the outer bounding rectangle of the open context menu.
     #[must_use]
     pub fn menu_rect(&self) -> Option<PixelRect> {
@@ -138,9 +207,11 @@ impl ContextMenuState {
             return None;
         }
         let item_count = u32::try_from(self.items.len()).unwrap_or(0);
+        let sep_count = self.dividers_before(self.items.len());
         let height = MENU_PAD_Y_PX
             .saturating_mul(2)
-            .saturating_add(item_count.saturating_mul(MENU_ITEM_H_PX));
+            .saturating_add(item_count.saturating_mul(MENU_ITEM_H_PX))
+            .saturating_add(sep_count.saturating_mul(MENU_SEP_H_PX));
         let raw = PixelRect {
             x: self.x.round() as u32,
             y: self.y.round() as u32,
@@ -165,12 +236,14 @@ impl ContextMenuState {
             return None;
         }
         let row = u32::try_from(index).unwrap_or(0);
+        let sep_before = self.dividers_before(index.saturating_add(1));
         Some(PixelRect {
             x: menu.x.saturating_add(4),
             y: menu
                 .y
                 .saturating_add(MENU_PAD_Y_PX)
-                .saturating_add(row.saturating_mul(MENU_ITEM_H_PX)),
+                .saturating_add(row.saturating_mul(MENU_ITEM_H_PX))
+                .saturating_add(sep_before.saturating_mul(MENU_SEP_H_PX)),
             width: menu.width.saturating_sub(8),
             height: MENU_ITEM_H_PX,
         })
@@ -215,6 +288,9 @@ impl ContextMenuState {
             ContextMenuAction::CopyLink(url) => Some(url),
             ContextMenuAction::InspectElement => {
                 state.devtools.open = true;
+                state
+                    .devtools
+                    .set_active_tab(crate::devtools::DevToolsTab::Dom);
                 None
             }
             ContextMenuAction::ViewSource => {
@@ -234,7 +310,14 @@ impl ContextMenuState {
             ContextMenuAction::Back
             | ContextMenuAction::Forward
             | ContextMenuAction::Reload
-            | ContextMenuAction::SavePage => None,
+            | ContextMenuAction::SavePage
+            | ContextMenuAction::OmniboxUndo
+            | ContextMenuAction::OmniboxCut
+            | ContextMenuAction::OmniboxCopy
+            | ContextMenuAction::OmniboxPaste
+            | ContextMenuAction::OmniboxPasteAndGo
+            | ContextMenuAction::OmniboxDelete
+            | ContextMenuAction::OmniboxSelectAll => None,
         }
     }
 }
@@ -281,16 +364,21 @@ pub fn draw_context_menu_scaled(
     painter.stroke_rounded_rect(rect, MENU_RADIUS_PX, 1.0, tokens.separator);
 
     for (idx, _item) in menu.items.iter().enumerate() {
-        let row = u32::try_from(idx).unwrap_or(0);
-        let row_rect = PixelRect {
-            x: rect.x.saturating_add(4),
-            y: rect
-                .y
-                .saturating_add(MENU_PAD_Y_PX)
-                .saturating_add(row.saturating_mul(MENU_ITEM_H_PX)),
-            width: rect.width.saturating_sub(8),
-            height: MENU_ITEM_H_PX,
+        let Some(row_rect) = menu.item_rect(idx) else {
+            continue;
         };
+        if let Some(div_y) = menu.divider_y(idx) {
+            painter.fill_rounded_rect(
+                PixelRect {
+                    x: rect.x.saturating_add(10),
+                    y: div_y,
+                    width: rect.width.saturating_sub(20),
+                    height: 1,
+                },
+                0.0,
+                tokens.separator,
+            );
+        }
         if menu.pressed_index == Some(idx) {
             painter.fill_rounded_rect(row_rect, 8.0, tokens.tint);
             painter.stroke_rounded_rect(row_rect, 8.0, 1.5, accent);
@@ -302,21 +390,25 @@ pub fn draw_context_menu_scaled(
     painter.render_into_rgba(buf, cw, ch);
 
     for (idx, item) in menu.items.iter().enumerate() {
-        let row = u32::try_from(idx).unwrap_or(0);
-        let ry = rect
-            .y
-            .saturating_add(MENU_PAD_Y_PX)
-            .saturating_add(row.saturating_mul(MENU_ITEM_H_PX));
-        let ty = ry.saturating_add(MENU_ITEM_H_PX.saturating_sub(GLYPH_H) / 2);
-        let max_w = rect.width.saturating_sub(24);
-        draw_text_rgba_scaled(
+        let Some(row_rect) = menu.item_rect(idx) else {
+            continue;
+        };
+        let ty = vertical_center_text_y(
+            scale_u32(row_rect.y, s),
+            scale_u32(row_rect.height, s),
+            13.0 * s,
+            UiFont::Regular,
+        );
+        let max_w = row_rect.width.saturating_sub(20);
+        draw_text_styled(
             buf,
             cw,
             ch,
-            scale_u32(rect.x.saturating_add(12), s),
-            scale_u32(ty, s),
+            scale_u32(row_rect.x.saturating_add(10), s),
+            ty,
             scale_u32(max_w, s),
-            s,
+            13.0 * s,
+            UiFont::Regular,
             tokens.ink,
             item.label(),
         );

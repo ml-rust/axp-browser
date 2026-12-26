@@ -21,7 +21,9 @@ const SEARCH_H: u32 = 46;
 const SEARCH_GAP_Y: u32 = 28;
 const SEARCH_ICON_SIZE: f64 = 16.0;
 const SEARCH_ICON_PAD_X: u32 = 18;
-const PILL_RADIUS: f64 = 999.0;
+const PILL_RADIUS: f64 = 23.0;
+/// Font size in CSS pixels used inside the centered `browsr://home` search box.
+pub(crate) const HOME_SEARCH_FONT_PX: f32 = 14.0;
 const CARDS_GAP_Y: u32 = 32;
 const CARD_DEFAULT_W: u32 = 180;
 const CARD_H: u32 = 68;
@@ -43,6 +45,46 @@ fn url_host(url: &str) -> &str {
     trimmed.split('/').next().unwrap_or(trimmed)
 }
 
+/// Compute the logical CSS bounding rectangle of the centered `browsr://home` search pill.
+#[must_use]
+pub(crate) fn home_search_pill_rect(content_rect: PixelRect) -> Option<PixelRect> {
+    if content_rect.width == 0 || content_rect.height == 0 {
+        return None;
+    }
+    let pill_w = SEARCH_MAX_W.min(content_rect.width.saturating_sub(SEARCH_MARGIN_X));
+    if pill_w == 0 {
+        return None;
+    }
+    let hero_h = HERO_H + SUBTITLE_GAP_Y + SUBTITLE_H + SEARCH_GAP_Y + SEARCH_H;
+    let anchor_y = content_rect
+        .y
+        .saturating_add((content_rect.height as f32 * 0.34).round() as u32);
+    let title_y = anchor_y
+        .saturating_sub(hero_h / 2)
+        .max(content_rect.y.saturating_add(16));
+    let subtitle_y = title_y.saturating_add(HERO_H + SUBTITLE_GAP_Y);
+    let search_y = subtitle_y.saturating_add(SUBTITLE_H + SEARCH_GAP_Y);
+    let pill_x = content_rect
+        .x
+        .saturating_add(content_rect.width.saturating_sub(pill_w) / 2);
+    Some(PixelRect {
+        x: pill_x,
+        y: search_y,
+        width: pill_w,
+        height: SEARCH_H,
+    })
+}
+
+/// Compute the logical CSS X origin of text inside the centered `browsr://home` search pill.
+#[must_use]
+pub(crate) fn home_search_text_origin_x(content_rect: PixelRect) -> Option<f32> {
+    let pill = home_search_pill_rect(content_rect)?;
+    Some(
+        pill.x
+            .saturating_add(SEARCH_ICON_PAD_X + SEARCH_ICON_SIZE as u32 + 10) as f32,
+    )
+}
+
 /// Build the `browsr://home` vector scene and styled text operations inside `content_rect`.
 pub(super) fn build_home_page_styled(
     state: &ShellState,
@@ -50,6 +92,7 @@ pub(super) fn build_home_page_styled(
     palette: &ShellPalette,
     mut painter: Option<&mut VectorPainter>,
     accent: [u8; 4],
+    caret_visible: bool,
 ) -> (PageScene, Vec<StyledLabel>) {
     let mut scene = PageScene::new();
     let mut styled: Vec<StyledLabel> = Vec::new();
@@ -102,12 +145,15 @@ pub(super) fn build_home_page_styled(
         painter.as_deref_mut(),
         &mut scene,
         &mut styled,
+        state,
         content_rect,
         search_y,
         palette,
+        accent,
+        caret_visible,
     );
     paint_quick_access_row(
-        painter,
+        painter.as_deref_mut(),
         &mut scene,
         &mut styled,
         state,
@@ -116,7 +162,64 @@ pub(super) fn build_home_page_styled(
         palette,
         accent,
     );
+    paint_customize_button(painter, &mut scene, &mut styled, content_rect, palette);
     (scene, styled)
+}
+
+fn paint_customize_button(
+    painter: Option<&mut VectorPainter>,
+    scene: &mut PageScene,
+    styled: &mut Vec<StyledLabel>,
+    content_rect: PixelRect,
+    palette: &ShellPalette,
+) {
+    let label = "Customize";
+    let text_w = measure_text_styled(12.5, UiFont::Medium, label);
+    let btn_w = text_w.saturating_add(44);
+    let btn_h = 34u32;
+    if content_rect.width < btn_w.saturating_add(32)
+        || content_rect.height < btn_h.saturating_add(32)
+    {
+        return;
+    }
+    let btn = PixelRect {
+        x: content_rect
+            .x
+            .saturating_add(content_rect.width)
+            .saturating_sub(btn_w.saturating_add(20)),
+        y: content_rect
+            .y
+            .saturating_add(content_rect.height)
+            .saturating_sub(btn_h.saturating_add(20)),
+        width: btn_w,
+        height: btn_h,
+    };
+    let radius = f64::from(btn_h) * 0.5;
+    if let Some(p) = painter {
+        p.fill_rounded_rect(btn, radius, palette.panel);
+        p.stroke_rounded_rect(btn, radius, 1.0, palette.divider);
+        draw_icon(
+            p,
+            UiIcon::Palette,
+            f64::from(btn.x.saturating_add(18)),
+            f64::from(btn.y) + f64::from(btn.height) * 0.5,
+            14.0,
+            1.7,
+            palette.text_muted,
+        );
+    }
+    let text_y = vertical_center_text_y(btn.y, btn.height, 12.5, UiFont::Medium);
+    push_styled(
+        styled,
+        btn.x.saturating_add(32),
+        text_y,
+        text_w.saturating_add(4),
+        12.5,
+        UiFont::Medium,
+        palette.text,
+        label,
+    );
+    scene.hit(btn, InternalHitTarget::OpenDialog("wallpaper".to_owned()));
 }
 
 fn push_centered_label(
@@ -139,13 +242,17 @@ fn push_centered_label(
     push_styled(styled, x, y, max_w, font_px, font, color, text);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_search_pill(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
     styled: &mut Vec<StyledLabel>,
+    state: &ShellState,
     content_rect: PixelRect,
     y: u32,
     palette: &ShellPalette,
+    accent: [u8; 4],
+    caret_visible: bool,
 ) {
     let pill_w = SEARCH_MAX_W.min(content_rect.width.saturating_sub(SEARCH_MARGIN_X));
     if pill_w == 0 {
@@ -160,12 +267,25 @@ fn paint_search_pill(
         width: pill_w,
         height: SEARCH_H,
     };
-    scene.hit(pill_rect, InternalHitTarget::FocusOmnibox);
+    let pill_radius = PILL_RADIUS.min(f64::from(SEARCH_H) * 0.5);
+    scene.hit(pill_rect, InternalHitTarget::FocusHomeSearch);
+
+    let text_x = pill_x.saturating_add(SEARCH_ICON_PAD_X + SEARCH_ICON_SIZE as u32 + 10);
+    let text_max_w = pill_x
+        .saturating_add(pill_w)
+        .saturating_sub(SEARCH_ICON_PAD_X)
+        .saturating_sub(text_x);
+    let text_y = vertical_center_text_y(y, SEARCH_H, HOME_SEARCH_FONT_PX, UiFont::Regular);
+    let display = state.home_search.input.display_text();
 
     if let Some(p) = painter {
-        p.draw_shadow_stack(pill_rect, PILL_RADIUS, 0.8);
-        p.fill_rounded_rect(pill_rect, PILL_RADIUS, palette.panel);
-        p.stroke_rounded_rect(pill_rect, PILL_RADIUS, 1.0, palette.divider);
+        p.draw_shadow_stack(pill_rect, pill_radius, 0.8);
+        p.fill_rounded_rect(pill_rect, pill_radius, palette.panel);
+        if state.home_search.focused {
+            p.stroke_rounded_rect(pill_rect, pill_radius, 2.0, accent);
+        } else {
+            p.stroke_rounded_rect(pill_rect, pill_radius, 1.0, palette.divider);
+        }
         let icon_cx = f64::from(pill_x + SEARCH_ICON_PAD_X) + SEARCH_ICON_SIZE * 0.5;
         let icon_cy = f64::from(y) + f64::from(SEARCH_H) * 0.5;
         draw_icon(
@@ -175,26 +295,90 @@ fn paint_search_pill(
             icon_cy,
             SEARCH_ICON_SIZE,
             ICON_STROKE,
-            palette.text_muted,
+            if state.home_search.focused {
+                accent
+            } else {
+                palette.text_muted
+            },
         );
+        if state.home_search.focused {
+            paint_home_search_selection_and_caret(
+                p,
+                state,
+                &display,
+                y,
+                text_x,
+                text_max_w,
+                accent,
+                caret_visible,
+            );
+        }
     }
 
-    let text_x = pill_x.saturating_add(SEARCH_ICON_PAD_X + SEARCH_ICON_SIZE as u32 + 10);
-    let text_max_w = pill_x
-        .saturating_add(pill_w)
-        .saturating_sub(SEARCH_ICON_PAD_X)
-        .saturating_sub(text_x);
-    let text_y = vertical_center_text_y(y, SEARCH_H, 14.0, UiFont::Regular);
+    let (label_text, label_color) = if display.is_empty() {
+        ("Search or enter address", palette.text_muted)
+    } else {
+        (display.as_str(), palette.text)
+    };
     push_styled(
         styled,
         text_x,
         text_y,
         text_max_w,
-        14.0,
+        HOME_SEARCH_FONT_PX,
         UiFont::Regular,
-        palette.text_muted,
-        "Search or enter address",
+        label_color,
+        label_text,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_home_search_selection_and_caret(
+    painter: &mut VectorPainter,
+    state: &ShellState,
+    display: &str,
+    pill_y: u32,
+    text_x: u32,
+    text_max_w: u32,
+    accent: [u8; 4],
+    caret_visible: bool,
+) {
+    if let Some((start, end)) = state.home_search.input.selection_range()
+        && let (Some(p0), Some(p1)) = (display.get(..start), display.get(..end))
+    {
+        let x0 = measure_text_styled(HOME_SEARCH_FONT_PX, UiFont::Regular, p0).min(text_max_w);
+        let x1 = measure_text_styled(HOME_SEARCH_FONT_PX, UiFont::Regular, p1).min(text_max_w);
+        if x1 > x0 {
+            let sel_h = 20u32;
+            let sel_y = pill_y.saturating_add(SEARCH_H.saturating_sub(sel_h) / 2);
+            painter.fill_rounded_rect(
+                PixelRect {
+                    x: text_x.saturating_add(x0),
+                    y: sel_y,
+                    width: x1.saturating_sub(x0),
+                    height: sel_h,
+                },
+                3.0,
+                [accent[0], accent[1], accent[2], 76],
+            );
+        }
+    }
+    if caret_visible {
+        let caret_byte = state.home_search.input.caret().min(display.len());
+        let prefix = display.get(..caret_byte).unwrap_or(display);
+        let caret_off =
+            measure_text_styled(HOME_SEARCH_FONT_PX, UiFont::Regular, prefix).min(text_max_w);
+        let caret_h = 18.0;
+        let caret_y = f64::from(pill_y) + (f64::from(SEARCH_H) - caret_h) * 0.5;
+        painter.fill_rounded_rect_f64(
+            f64::from(text_x.saturating_add(caret_off)),
+            caret_y,
+            1.5,
+            caret_h,
+            0.5,
+            accent,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

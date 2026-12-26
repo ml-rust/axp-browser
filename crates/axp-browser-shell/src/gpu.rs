@@ -22,7 +22,7 @@ pub use self::sdf::{
     pack_damage_subrect, select_alpha_mode, select_present_mode, select_surface_format,
 };
 use self::sdf::{
-    ContentClipRect, ContentLayerPipeline, LayerGpuBuffers, SceneDrawList,
+    ContentClipRect, ContentLayerPipeline, LayerBatch, LayerGpuBuffers, SceneDrawList,
     repack_subrect_into_scratch, srgb_rgba_to_linear, viewport_uniform_bytes,
 };
 
@@ -70,6 +70,8 @@ pub struct WindowGpuSurface {
     clip_uniform_buffer: Arc<wgpu::Buffer>,
     chrome_buffers: LayerGpuBuffers,
     overlay_buffers: LayerGpuBuffers,
+    chrome_batches: Vec<LayerBatch>,
+    overlay_batches: Vec<LayerBatch>,
     video_plane: GpuVideoPlane,
     damage_scratch: Vec<u8>,
     clear_color: wgpu::Color,
@@ -130,6 +132,8 @@ impl WindowGpuSurface {
                 "axp-shell-overlay-glyphs",
                 "axp-shell-overlay-icons",
             ),
+            chrome_batches: Vec::new(),
+            overlay_batches: Vec::new(),
             video_plane,
             damage_scratch: Vec::new(),
             clear_color: wgpu::Color {
@@ -367,6 +371,11 @@ impl WindowGpuSurface {
             .upload(&self.shared.device, &self.shared.queue, &scene.chrome);
         self.overlay_buffers
             .upload(&self.shared.device, &self.shared.queue, &scene.overlay);
+        self.chrome_batches.clear();
+        self.chrome_batches.extend_from_slice(&scene.chrome_batches);
+        self.overlay_batches.clear();
+        self.overlay_batches
+            .extend_from_slice(&scene.overlay_batches);
 
         let clear = wgpu::Color {
             r: scene.clear_color_linear[0],
@@ -456,44 +465,56 @@ impl WindowGpuSurface {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            self.shared.sdf_pipeline.draw(
-                &mut pass,
-                &self.sdf_viewport_bg,
-                &self.chrome_buffers.sdf_rects,
-            );
-            self.shared.glyph_pipeline.draw(
-                &mut pass,
-                &self.glyph_bg,
-                &self.chrome_buffers.glyph_quads,
-            );
-            self.shared.rgba_icon_pipeline.draw(
-                &mut pass,
-                &self.rgba_icon_bg,
-                &self.chrome_buffers.rgba_icons,
-            );
+            self.draw_layer_batches(&mut pass, &self.chrome_buffers, &self.chrome_batches);
             if draw_content {
                 self.shared
                     .content_pipeline
                     .draw(&mut pass, &self.pane_bind_group);
                 self.video_plane.draw(&mut pass);
             }
-            self.shared.sdf_pipeline.draw(
-                &mut pass,
-                &self.sdf_viewport_bg,
-                &self.overlay_buffers.sdf_rects,
-            );
-            self.shared.glyph_pipeline.draw(
-                &mut pass,
-                &self.glyph_bg,
-                &self.overlay_buffers.glyph_quads,
-            );
-            self.shared.rgba_icon_pipeline.draw(
-                &mut pass,
-                &self.rgba_icon_bg,
-                &self.overlay_buffers.rgba_icons,
-            );
+            self.draw_layer_batches(&mut pass, &self.overlay_buffers, &self.overlay_batches);
         }
         self.shared.queue.submit(Some(encoder.finish()));
+    }
+
+    fn draw_layer_batches<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        buffers: &'a LayerGpuBuffers,
+        batches: &[LayerBatch],
+    ) {
+        if batches.is_empty() {
+            self.shared
+                .sdf_pipeline
+                .draw(pass, &self.sdf_viewport_bg, &buffers.sdf_rects);
+            self.shared
+                .glyph_pipeline
+                .draw(pass, &self.glyph_bg, &buffers.glyph_quads);
+            self.shared
+                .rgba_icon_pipeline
+                .draw(pass, &self.rgba_icon_bg, &buffers.rgba_icons);
+            return;
+        }
+        for batch in batches {
+            self.shared.sdf_pipeline.draw_range(
+                pass,
+                &self.sdf_viewport_bg,
+                &buffers.sdf_rects,
+                batch.sdf_range.clone(),
+            );
+            self.shared.glyph_pipeline.draw_range(
+                pass,
+                &self.glyph_bg,
+                &buffers.glyph_quads,
+                batch.glyph_range.clone(),
+            );
+            self.shared.rgba_icon_pipeline.draw_range(
+                pass,
+                &self.rgba_icon_bg,
+                &buffers.rgba_icons,
+                batch.icon_range.clone(),
+            );
+        }
     }
 
     fn ensure_pane_texture(&mut self, width: u32, height: u32) {

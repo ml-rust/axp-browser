@@ -1,14 +1,19 @@
 //! OS-native keyboard shortcut and overlay key handlers for [`crate::ShellApp`].
 
-use axp_browser_proto::{LayoutPreference, ShellControlCommand};
+use axp_browser_proto::{LastTabCloseBehavior, LayoutPreference, ShellControlCommand};
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::devtools::DevToolsTab;
+use crate::dialogs::DialogOutcome;
 use crate::internal_pages::{enqueue_settings_write, open_or_focus_settings};
-use crate::model::{ShellState, SidebarMode, SplitAxis};
+use crate::model::{ShellState, SidebarMode};
 use crate::palette::execute_selected_palette_entry;
-use crate::text_input::ClipboardBackend;
+use crate::shell::control_hit::{
+    ChromeControlOutcome, PopoverAction, apply_modal_dialog_confirm,
+    dispatch_dynamic_popover_target, dispatch_popover_action,
+};
+use crate::text_input::{ClipboardBackend, strip_url_credentials};
 
 /// Return `true` when `mods` has the OS-native primary accelerator pressed (`Cmd` on macOS,
 /// `Ctrl` on Windows and Linux) without the opposite modifier.
@@ -33,6 +38,7 @@ pub(crate) enum PrimaryShortcutOutcome {
     None,
     Redraw,
     Command(ShellControlCommand),
+    CloseWindow { tab_id: Option<u64> },
     Quit,
 }
 
@@ -72,7 +78,9 @@ pub(crate) fn apply_primary_shortcut(
             state.devtools.set_active_tab(DevToolsTab::Network);
         }
         state.custom_rule_editor_focused = false;
-        return PrimaryShortcutOutcome::Redraw;
+        return PrimaryShortcutOutcome::Command(ShellControlCommand::SetDevToolsOpen {
+            open: state.devtools.open,
+        });
     }
     if !cfg!(target_os = "macos")
         && modifiers.alt_key()
@@ -140,7 +148,69 @@ pub(crate) fn apply_primary_shortcut(
     } else if !cfg!(target_os = "macos") && modifiers.shift_key() && lower == "q" {
         return PrimaryShortcutOutcome::Quit;
     }
+    if let Some(outcome) =
+        apply_omnibox_clipboard_shortcut(state, modifiers, lower.as_str(), clipboard)
+    {
+        return outcome;
+    }
     apply_primary_char_shortcut(state, modifiers, lower.as_str(), clipboard)
+}
+
+fn apply_omnibox_clipboard_shortcut(
+    state: &mut ShellState,
+    modifiers: ModifiersState,
+    key: &str,
+    clipboard: &mut dyn ClipboardBackend,
+) -> Option<PrimaryShortcutOutcome> {
+    if modifiers.shift_key() {
+        return None;
+    }
+    if state.home_search.focused {
+        return match key {
+            "c" => {
+                state.home_search.input.copy_to(clipboard);
+                Some(PrimaryShortcutOutcome::Redraw)
+            }
+            "x" => {
+                state.home_search.input.cut_to(clipboard);
+                Some(PrimaryShortcutOutcome::Redraw)
+            }
+            "v" => {
+                state.home_search.input.paste_from(clipboard);
+                Some(PrimaryShortcutOutcome::Redraw)
+            }
+            _ => None,
+        };
+    }
+    if !state.omnibox.focused {
+        return None;
+    }
+    if state.omnibox.input.text() != state.omnibox.text {
+        state.omnibox.input.set_text(state.omnibox.text.clone());
+    }
+    match key {
+        "c" => {
+            if state.omnibox.input.selection_range().is_some() {
+                state.omnibox.input.copy_to(clipboard);
+            } else if !state.omnibox.text.is_empty() {
+                let clean = strip_url_credentials(&state.omnibox.text);
+                clipboard.set_text(&clean);
+                state.last_copied_url = Some(clean);
+            }
+            Some(PrimaryShortcutOutcome::Redraw)
+        }
+        "x" => {
+            state.omnibox.input.cut_to(clipboard);
+            state.omnibox.text = state.omnibox.input.text().to_owned();
+            Some(PrimaryShortcutOutcome::Redraw)
+        }
+        "v" => {
+            state.omnibox.input.paste_from(clipboard);
+            state.omnibox.text = state.omnibox.input.text().to_owned();
+            Some(PrimaryShortcutOutcome::Redraw)
+        }
+        _ => None,
+    }
 }
 
 fn apply_primary_char_shortcut(
@@ -179,14 +249,26 @@ fn apply_primary_char_shortcut(
             PrimaryShortcutOutcome::Redraw
         }
         "t" => {
-            state.open_tab("New Tab", "about:blank");
+            state.internal_page_scroll_y = 0;
+            state.omnibox.text.clear();
+            state.omnibox.input.set_text(String::new());
             state.omnibox.focused = true;
-            PrimaryShortcutOutcome::Command(ShellControlCommand::CreateTab { url: None })
+            PrimaryShortcutOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("browsr://home".to_owned()),
+            })
         }
         "w" => {
-            if let Some(tid) = state.active_workspace().and_then(|w| w.active_tab_id) {
-                state.close_tab(tid);
-                PrimaryShortcutOutcome::Command(ShellControlCommand::CloseTab { tab_id: tid })
+            if let Some(ws) = state.active_workspace()
+                && let Some(tid) = ws.active_tab_id
+            {
+                let is_last = ws.tabs.len() <= 1;
+                if is_last
+                    && state.settings.last_tab_close_behavior == LastTabCloseBehavior::CloseWindow
+                {
+                    PrimaryShortcutOutcome::CloseWindow { tab_id: Some(tid) }
+                } else {
+                    PrimaryShortcutOutcome::Command(ShellControlCommand::CloseTab { tab_id: tid })
+                }
             } else {
                 PrimaryShortcutOutcome::Redraw
             }
@@ -199,10 +281,13 @@ fn apply_primary_char_shortcut(
         }
         "l" => {
             state.omnibox.focused = true;
+            if state.omnibox.input.text() != state.omnibox.text {
+                state.omnibox.input.set_text(state.omnibox.text.clone());
+            }
+            state.omnibox.input.select_all();
             PrimaryShortcutOutcome::Redraw
         }
         "\\" => {
-            let _ = state.split_active_tab(SplitAxis::Horizontal, "about:blank");
             PrimaryShortcutOutcome::Command(ShellControlCommand::ToggleSplitPane { window_id: 1 })
         }
         "," => {
@@ -213,6 +298,8 @@ fn apply_primary_char_shortcut(
     };
     if !matches!(outcome, PrimaryShortcutOutcome::None) {
         state.custom_rule_editor_focused = false;
+        state.home_search.focused = false;
+        state.home_search.input.clear_preedit();
     }
     outcome
 }
@@ -250,7 +337,11 @@ pub(crate) fn apply_escape_dismiss(state: &mut ShellState) -> bool {
         state.close_find_bar();
     } else if state.glance.is_some() {
         state.close_glance();
+    } else if state.home_search.focused {
+        state.home_search.input.clear_preedit();
+        state.home_search.focused = false;
     } else if state.omnibox.focused {
+        crate::omnibox::restore_omnibox_url_from_active_tab(state);
         state.omnibox.input.clear_preedit();
         state.omnibox.focused = false;
     } else {
@@ -264,9 +355,10 @@ pub(crate) fn apply_modal_dialog_key(
     state: &mut ShellState,
     modifiers: ModifiersState,
     event: &KeyEvent,
-) -> bool {
+    clipboard: &mut dyn ClipboardBackend,
+) -> Option<ChromeControlOutcome> {
     if !state.modal_dialog.is_open() {
-        return false;
+        return None;
     }
     match &event.logical_key {
         Key::Named(NamedKey::Tab) => {
@@ -275,53 +367,126 @@ pub(crate) fn apply_modal_dialog_key(
             } else {
                 state.modal_dialog.focus_next();
             }
-            true
+            Some(ChromeControlOutcome::Redraw)
         }
         Key::Named(NamedKey::Escape) => {
             let _ = state.modal_dialog.handle_escape();
-            true
+            Some(ChromeControlOutcome::Redraw)
+        }
+        Key::Named(NamedKey::Backspace) => {
+            let _ = state.modal_dialog.backspace();
+            Some(ChromeControlOutcome::Redraw)
         }
         Key::Named(NamedKey::Enter) => {
-            let _ = state.modal_dialog.handle_enter();
-            true
+            let outcome = state.modal_dialog.handle_enter();
+            if matches!(outcome, Some(DialogOutcome::Confirmed { .. })) {
+                let prev_copied = state.last_copied_url.take();
+                let ctrl = apply_modal_dialog_confirm(state);
+                if let Some(ref url) = state.last_copied_url {
+                    clipboard.set_text(url);
+                } else {
+                    state.last_copied_url = prev_copied;
+                }
+                return Some(ctrl);
+            }
+            Some(ChromeControlOutcome::Redraw)
         }
-        _ => false,
+        _ => {
+            if modifiers.control_key() || modifiers.super_key() || modifiers.alt_key() {
+                return Some(ChromeControlOutcome::None);
+            }
+            let text = event.text.as_deref().or(match &event.logical_key {
+                Key::Character(s) => Some(s.as_str()),
+                _ => None,
+            });
+            if let Some(raw) = text {
+                let printable: String = raw.chars().filter(|c| !c.is_control()).collect();
+                if !printable.is_empty() {
+                    if !state.modal_dialog.insert_text(&printable) && printable == " " {
+                        let mut dlg = std::mem::take(&mut state.modal_dialog);
+                        let _ = dlg.toggle_or_cycle_focused_field(Some(state));
+                        state.modal_dialog = dlg;
+                    }
+                    return Some(ChromeControlOutcome::Redraw);
+                }
+            }
+            Some(ChromeControlOutcome::None)
+        }
     }
 }
 
 /// Handle a key event while a popover menu stack is open.
-pub(crate) fn apply_popover_key(state: &mut ShellState, event: &KeyEvent) -> bool {
+pub(crate) fn apply_popover_key(
+    state: &mut ShellState,
+    event: &KeyEvent,
+    clipboard: &mut dyn ClipboardBackend,
+) -> Option<ChromeControlOutcome> {
     if !state.popovers.is_open() {
-        return false;
+        return None;
     }
     match &event.logical_key {
         Key::Named(NamedKey::ArrowUp) => {
-            state.popovers.move_selection(-1);
-            true
+            let mut stack = std::mem::take(&mut state.popovers);
+            stack.move_selection_for_state(state, -1);
+            state.popovers = stack;
+            Some(ChromeControlOutcome::Redraw)
         }
         Key::Named(NamedKey::ArrowDown) => {
-            state.popovers.move_selection(1);
-            true
+            let mut stack = std::mem::take(&mut state.popovers);
+            stack.move_selection_for_state(state, 1);
+            state.popovers = stack;
+            Some(ChromeControlOutcome::Redraw)
         }
-        Key::Named(NamedKey::ArrowLeft) => state.popovers.close_level(),
+        Key::Named(NamedKey::ArrowRight) => {
+            if let Some(target_id) = state.popovers.selected_target_for_state(state)
+                && let Some(static_id) = crate::popovers::menu_spec(&target_id).map(|s| s.id)
+            {
+                state.popovers.open_submenu(static_id);
+                return Some(ChromeControlOutcome::Redraw);
+            }
+            None
+        }
+        Key::Named(NamedKey::ArrowLeft) => {
+            if state.popovers.close_level() {
+                Some(ChromeControlOutcome::Redraw)
+            } else {
+                None
+            }
+        }
         Key::Named(NamedKey::Escape) => {
             state.popovers.dismiss_all();
-            true
+            Some(ChromeControlOutcome::Redraw)
         }
         Key::Named(NamedKey::Enter) => {
-            let target = state.popovers.selected_target();
-            if let Some(target_id) = target {
-                if crate::popovers::menu_spec(target_id).is_some() {
-                    state.popovers.open_submenu(target_id);
-                } else {
-                    state.popovers.dismiss_all();
-                }
-            } else {
+            let Some(target_id) = state.popovers.selected_target_for_state(state) else {
                 state.popovers.dismiss_all();
+                return Some(ChromeControlOutcome::Redraw);
+            };
+            if let Some(static_id) = crate::popovers::menu_spec(&target_id).map(|s| s.id) {
+                state.popovers.open_submenu(static_id);
+                return Some(ChromeControlOutcome::Redraw);
             }
-            true
+            state.popovers.dismiss_all();
+            if let Some(outcome) = dispatch_dynamic_popover_target(state, &target_id) {
+                return Some(outcome);
+            }
+            if let Some(spec) = crate::dialogs::dialog_spec_for_state(&target_id, state) {
+                state.modal_dialog.open_from_spec(spec);
+                return Some(ChromeControlOutcome::Redraw);
+            }
+            if let Some(action) = PopoverAction::parse(&target_id) {
+                let prev_copied = state.last_copied_url.take();
+                let ctrl = dispatch_popover_action(state, action);
+                if let Some(ref url) = state.last_copied_url {
+                    clipboard.set_text(url);
+                } else {
+                    state.last_copied_url = prev_copied;
+                }
+                return Some(ctrl);
+            }
+            Some(ChromeControlOutcome::Redraw)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -396,4 +561,72 @@ pub(crate) fn is_new_window_shortcut(modifiers: ModifiersState, event: &KeyEvent
     }
     let primary = is_primary_accel(modifiers);
     matches!(&event.logical_key, Key::Character(ch) if primary && ch.eq_ignore_ascii_case("n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_input::MemoryClipboard;
+
+    #[test]
+    fn ctrl_w_and_ctrl_backslash_do_not_double_emit_commands() {
+        let mut state = ShellState::new_host_backed();
+        state.reconcile_host_tabs(
+            &[
+                (1, "One".to_owned(), "https://one.example".to_owned()),
+                (2, "Two".to_owned(), "https://two.example".to_owned()),
+            ],
+            Some(2),
+        );
+        let _ = state.drain_control_commands();
+        let mut clip = MemoryClipboard::new();
+
+        // Ctrl+W emits exactly one CloseTab via return outcome and zero queued duplicates.
+        let w_outcome =
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "w", &mut clip);
+        assert_eq!(
+            w_outcome,
+            PrimaryShortcutOutcome::Command(ShellControlCommand::CloseTab { tab_id: 2 })
+        );
+        assert!(state.drain_control_commands().is_empty());
+
+        // Ctrl+\ emits only ToggleSplitPane and zero stray CreateTab("about:blank").
+        let split_outcome =
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "\\", &mut clip);
+        assert_eq!(
+            split_outcome,
+            PrimaryShortcutOutcome::Command(ShellControlCommand::ToggleSplitPane { window_id: 1 })
+        );
+        assert!(state.drain_control_commands().is_empty());
+
+        // Ctrl+T opens browsr://home with empty auto-focused omnibox and zero queued duplicates.
+        let t_outcome =
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "t", &mut clip);
+        assert_eq!(
+            t_outcome,
+            PrimaryShortcutOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("browsr://home".to_owned()),
+            })
+        );
+        assert!(state.omnibox.focused);
+        assert!(state.omnibox.text.is_empty());
+        assert!(state.drain_control_commands().is_empty());
+    }
+
+    #[test]
+    fn ctrl_w_on_last_tab_respects_close_window_setting() {
+        let mut state = ShellState::new_host_backed();
+        state.settings.last_tab_close_behavior = LastTabCloseBehavior::CloseWindow;
+        state.reconcile_host_tabs(
+            &[(1, "Only".to_owned(), "https://only.example".to_owned())],
+            Some(1),
+        );
+        let mut clip = MemoryClipboard::new();
+        let outcome =
+            apply_primary_char_shortcut(&mut state, ModifiersState::CONTROL, "w", &mut clip);
+        assert_eq!(
+            outcome,
+            PrimaryShortcutOutcome::CloseWindow { tab_id: Some(1) }
+        );
+    }
 }

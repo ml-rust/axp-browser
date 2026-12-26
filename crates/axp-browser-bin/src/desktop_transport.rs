@@ -15,6 +15,9 @@ use axp_browser_present::{SidebandServer, bind_validated_listener};
 use axp_browser_proto::{ControlPrivilege, HostEvent, ShellControlAuth, ShellControlCommand};
 use axp_browser_shell::{ControlEndpoint, SidebandEndpoint};
 
+/// Environment variable overriding the desktop presentation and control transport.
+pub const DESKTOP_TRANSPORT_ENV: &str = "AXP_DESKTOP_TRANSPORT";
+
 /// Transport backend selected for desktop host-to-shell sideband and control IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopTransportConfig {
@@ -50,6 +53,45 @@ impl DesktopTransportConfig {
     #[must_use]
     pub const fn loopback_tcp() -> Self {
         Self::LoopbackTcp
+    }
+
+    /// Parse a transport override value (`auto`, `unix`, or `loopback-tcp`).
+    pub fn parse_override(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::platform_default()),
+            "loopback-tcp" | "loopback_tcp" | "tcp" => Ok(Self::LoopbackTcp),
+            "unix" => {
+                #[cfg(target_os = "linux")]
+                {
+                    Ok(Self::Unix)
+                }
+                #[cfg(all(unix, not(target_os = "linux")))]
+                {
+                    Ok(Self::UnixControlLoopbackSideband)
+                }
+                #[cfg(not(unix))]
+                {
+                    Err("unix desktop transport is not supported on this platform".to_owned())
+                }
+            }
+            other => Err(format!(
+                "invalid desktop transport `{other}`; expected auto, unix, or loopback-tcp"
+            )),
+        }
+    }
+
+    /// Resolve transport config from an optional CLI `--transport` value, falling back to
+    /// `AXP_DESKTOP_TRANSPORT` and then [`Self::platform_default`].
+    pub fn resolve(cli_override: Option<&str>) -> Result<Self, String> {
+        if let Some(raw) = cli_override {
+            return Self::parse_override(raw);
+        }
+        if let Ok(env_val) = std::env::var(DESKTOP_TRANSPORT_ENV)
+            && !env_val.trim().is_empty()
+        {
+            return Self::parse_override(&env_val);
+        }
+        Ok(Self::platform_default())
     }
 }
 
@@ -146,6 +188,42 @@ impl BoundControlServer {
             .await
             .map_err(|err| err.to_string())
     }
+}
+
+pub(crate) fn spawn_control_accept_task(
+    control_server: BoundControlServer,
+    ctrl_tx: tokio::sync::mpsc::Sender<ShellControlCommand>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if ctrl_tx.is_closed() {
+                break;
+            }
+            let res = control_server
+                .accept_one(|privilege, command| {
+                    if privilege != ControlPrivilege::PrivilegedShell
+                        && command.requires_privileged_shell()
+                    {
+                        return Err("privileged shell token required".to_owned());
+                    }
+                    if crate::desktop_settings::is_allowed_desktop_control_command(&command) {
+                        ctrl_tx
+                            .try_send(command)
+                            .map_err(|err| format!("control channel unavailable: {err}"))
+                    } else {
+                        Err(format!(
+                            "unsupported desktop control command: {}",
+                            command.kind_name()
+                        ))
+                    }
+                })
+                .await;
+            if let Err(err) = res {
+                eprintln!("axp-browser desktop control error: {err}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    })
 }
 
 pub(crate) async fn bind_desktop_endpoints(
@@ -331,4 +409,31 @@ async fn bind_unix_control_loopback_sideband(
             temp_dir: Some(dir),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_override_accepts_auto_loopback_tcp_and_unix() {
+        assert_eq!(
+            DesktopTransportConfig::parse_override("auto").expect("auto"),
+            DesktopTransportConfig::platform_default()
+        );
+        assert_eq!(
+            DesktopTransportConfig::parse_override("loopback-tcp").expect("loopback-tcp"),
+            DesktopTransportConfig::LoopbackTcp
+        );
+        assert_eq!(
+            DesktopTransportConfig::parse_override("LOOPBACK_TCP").expect("loopback_tcp"),
+            DesktopTransportConfig::LoopbackTcp
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            DesktopTransportConfig::parse_override("unix").expect("unix"),
+            DesktopTransportConfig::Unix
+        );
+        assert!(DesktopTransportConfig::parse_override("bogus").is_err());
+    }
 }

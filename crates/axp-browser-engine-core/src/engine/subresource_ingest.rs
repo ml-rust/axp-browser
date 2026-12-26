@@ -222,7 +222,9 @@ impl CoreRenderer {
                 super::bench_subresources::subresource_url_header(&completed.headers)
             && let Some(frame) = self.frames.get_mut(&frame_id)
         {
-            if !decoded_ok {
+            if decoded_ok {
+                frame.layout_dirty = true;
+            } else {
                 let ls_key = (
                     super::frame_state::schemeful_site(&frame.url),
                     normalized_origin(&frame.url),
@@ -275,12 +277,20 @@ impl CoreRenderer {
             let Some(frame) = self.frames.get_mut(&frame_id) else {
                 return;
             };
+            let stylesheet_base_url = url_opt
+                .as_deref()
+                .map(|raw_url| resolve_url_against_base(&frame.url, raw_url))
+                .unwrap_or_else(|| frame.url.clone());
             let wrapped_css = url_opt.as_deref().and_then(|raw_url| {
                 wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css)
             });
             let effective_css = wrapped_css.as_deref().unwrap_or(css);
             append_external_stylesheet(&mut frame.dom, effective_css);
-            super::subresource_ingest_helpers::register_font_faces_from_css(frame, effective_css);
+            super::subresource_ingest_helpers::register_font_faces_from_css(
+                frame,
+                effective_css,
+                &stylesheet_base_url,
+            );
             frame.styles_dirty = true;
             frame.layout_dirty = true;
             frame.mutation_seq = frame.mutation_seq.saturating_add(1);
@@ -289,6 +299,7 @@ impl CoreRenderer {
         if let Some(ref raw_url) = url_opt {
             self.dispatch_dynamic_stylesheet_event(frame_id, raw_url, "load", limits);
         }
+        let _ = self.refresh_frame_layout_with_resources(frame_id);
     }
 
     fn dispatch_dynamic_stylesheet_event(
@@ -327,32 +338,38 @@ impl CoreRenderer {
         else {
             return;
         };
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return;
-        };
-        let resolved = resolve_url_against_base(&frame.url, &url_opt);
-        let base_url = frame.url.clone();
-        let match_fn = |candidate: &str| {
-            candidate == url_opt || resolve_url_against_base(&base_url, candidate) == resolved
-        };
-        if !(200..300).contains(&completed.status) {
-            let _ = frame.font_faces.mark_error_by_url(match_fn);
-            return;
-        }
-        match crate::font_decode::decode_web_font(&completed.body) {
-            Ok(sfnt) => {
-                let updated = frame.font_faces.mark_loaded_by_url(match_fn, &sfnt);
-                if updated > 0 {
-                    frame.styles_dirty = true;
-                    frame.layout_dirty = true;
-                    frame.ensure_layout_fresh();
-                    frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-                    frame.cursor = frame.cursor.saturating_add(1);
+        let mut needs_refresh = false;
+        {
+            let Some(frame) = self.frames.get_mut(&frame_id) else {
+                return;
+            };
+            let resolved = resolve_url_against_base(&frame.url, &url_opt);
+            let base_url = frame.url.clone();
+            let match_fn = |candidate: &str| {
+                candidate == url_opt || resolve_url_against_base(&base_url, candidate) == resolved
+            };
+            if !(200..300).contains(&completed.status) {
+                let _ = frame.font_faces.mark_error_by_url(match_fn);
+                return;
+            }
+            match crate::font_decode::decode_web_font(&completed.body) {
+                Ok(sfnt) => {
+                    let updated = frame.font_faces.mark_loaded_by_url(match_fn, &sfnt);
+                    if updated > 0 {
+                        frame.styles_dirty = true;
+                        frame.layout_dirty = true;
+                        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+                        frame.cursor = frame.cursor.saturating_add(1);
+                        needs_refresh = true;
+                    }
+                }
+                Err(_) => {
+                    let _ = frame.font_faces.mark_error_by_url(match_fn);
                 }
             }
-            Err(_) => {
-                let _ = frame.font_faces.mark_error_by_url(match_fn);
-            }
+        }
+        if needs_refresh {
+            let _ = self.refresh_frame_layout_with_resources(frame_id);
         }
     }
 
@@ -1855,5 +1872,93 @@ document.body.appendChild(s);
         };
         assert!(found);
         assert_eq!(text.as_deref(), Some("same|cross"));
+    }
+
+    #[test]
+    fn stylesheet_and_font_ingestion_preserves_intrinsic_image_and_font_layout() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html>
+<html><head>
+<link rel="stylesheet" href="/site.css">
+</head><body style="margin:0;padding:0;font-family:'WideFace', sans-serif;font-size:16px;">
+<img id="hero" src="/hero.png">
+<p id="label">Measurement sample</p>
+</body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(120, 48)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode 120x48 png");
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "image".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                ("content-type".to_owned(), "image/png".to_owned()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/hero.png".to_owned(),
+                ),
+            ],
+            body: png_bytes,
+        });
+
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "stylesheet".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/site.css".to_owned(),
+                ),
+            ],
+            body: br#"@font-face { font-family: 'WideFace'; src: url('/wide.ttf'); font-weight: 400; } p { margin: 0; }"#
+                .to_vec(),
+        });
+
+        let wide_font_bytes =
+            crate::fonts::resolve_bundled_orlo_font(Some("Orlo Mono"), 700, false).to_vec();
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 3,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "font".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/wide.ttf".to_owned(),
+                ),
+            ],
+            body: wide_font_bytes,
+        });
+
+        let _ = renderer
+            .capture(frame_id, 400, 300)
+            .expect("capture after stylesheet and font ingestion");
+        let dom = renderer.dom(frame_id).expect("dom");
+        let layout = renderer.layout(frame_id).expect("layout");
+        let img_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("hero"))
+            .expect("hero img")
+            .slot_index;
+        let bounds = layout.bounds(img_slot).expect("hero bounds");
+        assert_eq!(
+            (bounds[2], bounds[3]),
+            (120.0, 48.0),
+            "intrinsic <img> dimensions must survive stylesheet and font ingestion"
+        );
     }
 }

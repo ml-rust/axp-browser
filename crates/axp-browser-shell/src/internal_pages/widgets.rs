@@ -110,12 +110,15 @@ pub(super) fn internal_hit_id(target: &InternalHitTarget) -> String {
         InternalHitTarget::ToggleShield => "toggle:shield".to_owned(),
         InternalHitTarget::ToggleCheckForUpdates => "toggle:updates".to_owned(),
         InternalHitTarget::StartBrowsing => "action:start_browsing".to_owned(),
+        InternalHitTarget::OnboardingSkip => "action:onboarding_skip".to_owned(),
+        InternalHitTarget::OnboardingNext => "action:onboarding_next".to_owned(),
         InternalHitTarget::SelectSettingsCategory(c) => format!("cat:{c:?}"),
         InternalHitTarget::SelectTheme(t) => format!("theme:{t:?}"),
         InternalHitTarget::ZoomOut => "zoom:out".to_owned(),
         InternalHitTarget::ZoomIn => "zoom:in".to_owned(),
         InternalHitTarget::ToggleFilterList(l) => format!("filter:{l:?}"),
         InternalHitTarget::FocusCustomRuleInput => "input:custom_rule".to_owned(),
+        InternalHitTarget::FocusFilterInput => "input:filter".to_owned(),
         InternalHitTarget::AddCustomRule => "action:add_rule".to_owned(),
         InternalHitTarget::RemoveCustomRule(i) => format!("action:rm_rule:{i}"),
         InternalHitTarget::ToggleExtensionEnabled(i) => format!("ext:toggle:{i}"),
@@ -135,13 +138,23 @@ pub(super) fn internal_hit_id(target: &InternalHitTarget) -> String {
         InternalHitTarget::RetryDownload(id) => format!("dl:retry:{id}"),
         InternalHitTarget::ClearFinishedDownloads => "dl:clear".to_owned(),
         InternalHitTarget::OpenDownloadFolder(id) => format!("dl:open:{id}"),
-        InternalHitTarget::FocusOmnibox => "input:home_search".to_owned(),
+        InternalHitTarget::FocusOmnibox | InternalHitTarget::FocusHomeSearch => {
+            "input:home_search".to_owned()
+        }
         InternalHitTarget::NavigateUrl { url, .. } => format!("nav:{url}"),
         InternalHitTarget::GoBack => "action:go_back".to_owned(),
         InternalHitTarget::AgentPause => "agent:pause".to_owned(),
         InternalHitTarget::AgentResume => "agent:resume".to_owned(),
         InternalHitTarget::AgentTakeover => "agent:takeover".to_owned(),
         InternalHitTarget::AgentDisconnect => "agent:disconnect".to_owned(),
+        InternalHitTarget::OpenDialog(id) => format!("dialog:{id}"),
+        InternalHitTarget::UpdateSetting { key, value } => format!("setting:{key}={value}"),
+        InternalHitTarget::RemoveBookmark(i) => format!("bm:rm:{i}"),
+        InternalHitTarget::RemoveExtension(i) => format!("ext:rm:{i}"),
+        InternalHitTarget::OpenDevTools => "devtools:open".to_owned(),
+        InternalHitTarget::SwitchProfile(i) => format!("profile:switch:{i}"),
+        InternalHitTarget::SwitchWorkspace(i) => format!("space:switch:{i}"),
+        InternalHitTarget::CloseTab(id) => format!("tab:close:{id}"),
     }
 }
 
@@ -149,9 +162,10 @@ pub(super) fn internal_hit_id(target: &InternalHitTarget) -> String {
 #[must_use]
 pub(super) const fn internal_hit_kind(target: &InternalHitTarget) -> InternalHitKind {
     match target {
-        InternalHitTarget::FocusCustomRuleInput | InternalHitTarget::FocusOmnibox => {
-            InternalHitKind::TextInput
-        }
+        InternalHitTarget::FocusCustomRuleInput
+        | InternalHitTarget::FocusFilterInput
+        | InternalHitTarget::FocusOmnibox
+        | InternalHitTarget::FocusHomeSearch => InternalHitKind::TextInput,
         InternalHitTarget::ToggleSearchSuggestions
         | InternalHitTarget::ToggleShield
         | InternalHitTarget::ToggleCheckForUpdates
@@ -159,9 +173,9 @@ pub(super) const fn internal_hit_kind(target: &InternalHitTarget) -> InternalHit
         | InternalHitTarget::ToggleExtensionEnabled(_)
         | InternalHitTarget::ToggleSyncEnabled
         | InternalHitTarget::ToggleAskDownloadLocation => InternalHitKind::Toggle,
-        InternalHitTarget::NavigateUrl { .. } | InternalHitTarget::SelectSettingsCategory(_) => {
-            InternalHitKind::Link
-        }
+        InternalHitTarget::NavigateUrl { .. }
+        | InternalHitTarget::SelectSettingsCategory(_)
+        | InternalHitTarget::OpenDialog(_) => InternalHitKind::Link,
         InternalHitTarget::SelectAccent(_)
         | InternalHitTarget::SelectSyncBackend(_)
         | InternalHitTarget::SelectReportCategory(_) => InternalHitKind::Card,
@@ -196,12 +210,23 @@ pub(super) fn paint_internal_interaction_overlays(
         if !hovered && !pressed && !focused {
             continue;
         }
-        let radius = match hit.kind {
-            InternalHitKind::Toggle => f64::from(hit.rect.height) * 0.5,
-            InternalHitKind::TextInput => 10.0,
-            InternalHitKind::Card => CARD_RADIUS,
-            InternalHitKind::Button | InternalHitKind::Link => 8.0,
+        let is_home_pill = hit.id == "input:home_search";
+        let radius = if is_home_pill {
+            f64::from(hit.rect.height) * 0.5
+        } else {
+            match hit.kind {
+                InternalHitKind::Toggle => f64::from(hit.rect.height) * 0.5,
+                InternalHitKind::TextInput => 10.0,
+                InternalHitKind::Card => CARD_RADIUS,
+                InternalHitKind::Button | InternalHitKind::Link => 8.0,
+            }
         };
+        if is_home_pill {
+            if hovered && !pressed && !focused {
+                painter.fill_rounded_rect(hit.rect, radius, hover_tint);
+            }
+            continue;
+        }
         if pressed {
             painter.fill_rounded_rect(hit.rect, radius, press_tint);
             painter.stroke_rounded_rect(hit.rect, radius, 1.5, accent);

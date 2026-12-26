@@ -23,7 +23,9 @@ use super::draw_list::{
     ContentClipRect, DrawLayer, SceneDrawList, SdfRectInstance, srgb_rgba_to_linear,
 };
 use super::scene_overlays::emit_overlays_gpu;
-use super::scene_text::{emit_text_run_gpu, flush_vector_recorder_to_scene};
+use super::scene_text::{
+    emit_text_run_gpu, flush_vector_recorder_to_scene, flush_vector_recorder_to_scene_clipped,
+};
 
 /// Emit a complete GPU [`SceneDrawList`] and matching [`FrameHitMap`] in a single pass
 /// with zero full-frame CPU framebuffer allocation.
@@ -48,6 +50,7 @@ pub(crate) fn emit_gpu_scene_and_hit_map(
     scene.reset(phys_w, phys_h);
     scene.set_clear_color_srgb([palette.bg[0], palette.bg[1], palette.bg[2]]);
 
+    let chrome_batch = scene.begin_chrome_batch();
     emit_chrome_containers_gpu(scene, &layout, &palette, s);
     let omnibox_inner = emit_chrome_controls_gpu(
         scene,
@@ -59,7 +62,7 @@ pub(crate) fn emit_gpu_scene_and_hit_map(
         interaction,
         s,
     );
-    emit_chrome_labels_gpu(
+    let omnibox_caret = emit_chrome_labels_gpu(
         scene,
         shared_gpu,
         state,
@@ -70,7 +73,15 @@ pub(crate) fn emit_gpu_scene_and_hit_map(
         interaction,
         s,
     );
+    scene.finish_chrome_batch(chrome_batch);
 
+    if let Some(caret) = omnibox_caret {
+        let caret_batch = scene.begin_chrome_batch();
+        scene.push_sdf_rect(DrawLayer::Chrome, caret);
+        scene.finish_chrome_batch(caret_batch);
+    }
+
+    let internal_batch = scene.begin_chrome_batch();
     let internal_hits = emit_content_or_internal_gpu(
         scene,
         shared_gpu,
@@ -81,6 +92,8 @@ pub(crate) fn emit_gpu_scene_and_hit_map(
         interaction,
         s,
     );
+    scene.finish_chrome_batch(internal_batch);
+
     emit_overlays_gpu(
         scene,
         shared_gpu,
@@ -160,25 +173,32 @@ fn emit_chrome_controls_gpu(
     interaction: &UiInteractionState,
     s: f32,
 ) -> PixelRect {
+    if state.sidebar_mode != SidebarMode::AutoHide {
+        let mut nav_rec = VectorPainter::new_sdf_recorder(1.0);
+        paint_sidebar_chrome_vector(&mut nav_rec, state, layout, palette, accent, interaction, s);
+        paint_tabs_vector(&mut nav_rec, state, layout, palette, accent, interaction, s);
+        if let Some(sb) = layout.sidebar {
+            let sb_phys = scale_rect(sb, s);
+            if sb_phys.width > 0 && sb_phys.height > 0 {
+                flush_vector_recorder_to_scene_clipped(
+                    nav_rec,
+                    scene,
+                    DrawLayer::Chrome,
+                    shared_gpu,
+                    s,
+                    [
+                        sb_phys.x as f32,
+                        sb_phys.y as f32,
+                        sb_phys.width as f32,
+                        sb_phys.height as f32,
+                    ],
+                );
+            }
+        } else {
+            flush_vector_recorder_to_scene(nav_rec, scene, DrawLayer::Chrome, shared_gpu, s);
+        }
+    }
     let mut chrome_rec = VectorPainter::new_sdf_recorder(1.0);
-    paint_sidebar_chrome_vector(
-        &mut chrome_rec,
-        state,
-        layout,
-        palette,
-        accent,
-        interaction,
-        s,
-    );
-    paint_tabs_vector(
-        &mut chrome_rec,
-        state,
-        layout,
-        palette,
-        accent,
-        interaction,
-        s,
-    );
     let omnibox_inner = paint_omnibox_vector(
         &mut chrome_rec,
         state,
@@ -213,6 +233,13 @@ fn emit_content_or_internal_gpu(
         let mut hits = Vec::new();
         if layout.panes.len() > 1 {
             for (_, pane_rect) in &layout.panes {
+                let pane_phys = scale_rect(*pane_rect, s);
+                scene.set_active_clip([
+                    pane_phys.x as f32,
+                    pane_phys.y as f32,
+                    pane_phys.width as f32,
+                    pane_phys.height as f32,
+                ]);
                 hits.extend(emit_internal_page_to_gpu_scene(
                     scene,
                     shared_gpu,
@@ -223,11 +250,18 @@ fn emit_content_or_internal_gpu(
                     s,
                     interaction,
                 ));
+                scene.clear_active_clip();
             }
             let mut split_rec = VectorPainter::new_sdf_recorder(1.0);
             paint_split_handle_vector(&mut split_rec, &layout.panes, palette, s);
             flush_vector_recorder_to_scene(split_rec, scene, DrawLayer::Chrome, shared_gpu, s);
         } else {
+            scene.set_active_clip([
+                content_phys.x as f32,
+                content_phys.y as f32,
+                content_phys.width as f32,
+                content_phys.height as f32,
+            ]);
             hits = emit_internal_page_to_gpu_scene(
                 scene,
                 shared_gpu,
@@ -238,6 +272,7 @@ fn emit_content_or_internal_gpu(
                 s,
                 interaction,
             );
+            scene.clear_active_clip();
         }
         return hits;
     }
@@ -254,9 +289,11 @@ fn emit_content_or_internal_gpu(
         clip_radius,
     ));
     if layout.panes.len() > 1 {
+        let split_batch = scene.begin_overlay_batch();
         let mut split_rec = VectorPainter::new_sdf_recorder(1.0);
         paint_split_handle_vector(&mut split_rec, &layout.panes, palette, s);
         flush_vector_recorder_to_scene(split_rec, scene, DrawLayer::Overlay, shared_gpu, s);
+        scene.finish_overlay_batch(split_batch);
     }
     Vec::new()
 }
@@ -272,10 +309,10 @@ fn emit_chrome_labels_gpu(
     accent: [u8; 4],
     interaction: &UiInteractionState,
     s: f32,
-) {
+) -> Option<SdfRectInstance> {
     emit_sidebar_labels_gpu(scene, shared_gpu, state, layout, palette, accent, s);
     emit_tab_labels_gpu(scene, shared_gpu, state, layout, palette, accent, s);
-    emit_omnibox_labels_gpu(
+    let caret = emit_omnibox_labels_gpu(
         scene,
         shared_gpu,
         state,
@@ -289,6 +326,7 @@ fn emit_chrome_labels_gpu(
     if let Some(banner) = layout.takeover_banner {
         emit_takeover_labels_gpu(scene, shared_gpu, banner, palette, accent, s);
     }
+    caret
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -343,6 +381,7 @@ fn emit_sidebar_labels_gpu(
                 s,
             );
         }
+        emit_sidebar_section_header_gpu(scene, shared_gpu, state, layout, pill, palette, s);
     }
     let prof = layout.profile_button;
     if prof.is_non_empty()
@@ -395,6 +434,52 @@ fn emit_sidebar_labels_gpu(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_sidebar_section_header_gpu(
+    scene: &mut SceneDrawList,
+    shared_gpu: &GpuSharedContext,
+    state: &ShellState,
+    layout: &ShellLayout,
+    pill: PixelRect,
+    palette: &ShellPalette,
+    s: f32,
+) {
+    if !pill.is_non_empty() {
+        return;
+    }
+    let Some((_, first_tab)) = layout.tab_rects.first() else {
+        return;
+    };
+    let section_top = pill.y.saturating_add(pill.height);
+    let section_h = first_tab.y.saturating_sub(section_top);
+    if section_h < 16 {
+        return;
+    }
+    let any_pinned = state
+        .active_workspace()
+        .is_some_and(|ws| ws.tabs.iter().any(|t| t.is_pinned));
+    let label = if any_pinned { "Pinned" } else { "Today" };
+    let section_rect = PixelRect {
+        x: first_tab.x,
+        y: section_top.saturating_add(2),
+        width: first_tab.width,
+        height: section_h.saturating_sub(2),
+    };
+    emit_text_run_gpu(
+        scene,
+        DrawLayer::Chrome,
+        shared_gpu,
+        scale_u32(first_tab.x.saturating_add(10), s),
+        centered_text_top_y(section_rect, 11.0, UiFont::Medium, s),
+        scale_u32(first_tab.width.saturating_sub(14), s),
+        11.0 * s,
+        UiFont::Medium,
+        palette.text_muted,
+        label,
+        s,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_tab_labels_gpu(
     scene: &mut SceneDrawList,
     shared_gpu: &GpuSharedContext,
@@ -407,11 +492,17 @@ fn emit_tab_labels_gpu(
     let Some(ws) = state.active_workspace() else {
         return;
     };
-    if state.sidebar_mode == SidebarMode::VerticalCompact {
+    if matches!(
+        state.sidebar_mode,
+        SidebarMode::VerticalCompact | SidebarMode::AutoHide
+    ) {
         return;
     }
     let active_id = ws.active_tab_id;
     for (tab_id, rect) in &layout.tab_rects {
+        if rect.width < 110 {
+            continue;
+        }
         let Some(tab) = ws.tabs.iter().find(|t| t.tab_id == *tab_id) else {
             continue;
         };
@@ -443,6 +534,57 @@ fn emit_tab_labels_gpu(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_omnibox_selection_gpu(
+    scene: &mut SceneDrawList,
+    state: &ShellState,
+    box_phys: PixelRect,
+    text_x_phys: u32,
+    max_w_phys: u32,
+    text_px: f32,
+    palette: &ShellPalette,
+    s: f32,
+) {
+    if !state.omnibox.focused {
+        return;
+    }
+    let Some((sel_start, sel_end)) = state.omnibox.input.selection_range() else {
+        return;
+    };
+    let start = sel_start.min(state.omnibox.text.len());
+    let end = sel_end.min(state.omnibox.text.len());
+    if end <= start {
+        return;
+    }
+    let (Some(pre), Some(upto)) = (
+        state.omnibox.text.get(..start),
+        state.omnibox.text.get(..end),
+    ) else {
+        return;
+    };
+    let x0_off = measure_text_styled(text_px, UiFont::Regular, pre).min(max_w_phys);
+    let x1_off = measure_text_styled(text_px, UiFont::Regular, upto).min(max_w_phys);
+    let sel_w = x1_off.saturating_sub(x0_off);
+    if sel_w == 0 {
+        return;
+    }
+    let sel_h = (18.0 * s).round().max(12.0);
+    let sel_y = box_phys.y as f32 + (box_phys.height as f32 - sel_h) * 0.5;
+    scene.push_sdf_rect(
+        DrawLayer::Chrome,
+        SdfRectInstance::rounded_rect(
+            [
+                text_x_phys.saturating_add(x0_off) as f32,
+                sel_y,
+                sel_w as f32,
+                sel_h,
+            ],
+            3.0 * s,
+            srgb_rgba_to_linear(palette.tint),
+        ),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_omnibox_labels_gpu(
     scene: &mut SceneDrawList,
     shared_gpu: &GpuSharedContext,
@@ -453,7 +595,8 @@ fn emit_omnibox_labels_gpu(
     accent: [u8; 4],
     interaction: &UiInteractionState,
     s: f32,
-) {
+) -> Option<SdfRectInstance> {
+    let mut caret_rect = None;
     if box_rect.width > 56 {
         let text_x = box_rect.x.saturating_add(32);
         let max_w = box_rect
@@ -464,6 +607,24 @@ fn emit_omnibox_labels_gpu(
         let text_px = 13.0 * s;
         let text_x_phys = scale_u32(text_x, s);
         let max_w_phys = scale_u32(max_w, s);
+        let box_phys = scale_rect(box_rect, s);
+
+        emit_omnibox_selection_gpu(
+            scene,
+            state,
+            box_phys,
+            text_x_phys,
+            max_w_phys,
+            text_px,
+            palette,
+            s,
+        );
+
+        let (display_text, display_color) = if state.omnibox.text.is_empty() {
+            ("Search or enter address", palette.text_muted)
+        } else {
+            (state.omnibox.text.as_str(), palette.text)
+        };
         emit_text_run_gpu(
             scene,
             DrawLayer::Chrome,
@@ -473,8 +634,8 @@ fn emit_omnibox_labels_gpu(
             max_w_phys,
             text_px,
             UiFont::Regular,
-            palette.text,
-            &state.omnibox.text,
+            display_color,
+            display_text,
             s,
         );
         if state.omnibox.focused && interaction.caret_visible {
@@ -487,21 +648,17 @@ fn emit_omnibox_labels_gpu(
             let caret_offset =
                 measure_text_styled(text_px, UiFont::Regular, prefix).min(max_w_phys);
             let caret_h = (16.0 * s).round().max(10.0);
-            let box_phys = scale_rect(box_rect, s);
             let caret_y = box_phys.y as f32 + (box_phys.height as f32 - caret_h) * 0.5;
-            scene.push_sdf_rect(
-                DrawLayer::Chrome,
-                SdfRectInstance::rounded_rect(
-                    [
-                        (text_x_phys.saturating_add(caret_offset)) as f32,
-                        caret_y,
-                        (1.5 * s).max(1.0),
-                        caret_h,
-                    ],
-                    0.5,
-                    srgb_rgba_to_linear(accent),
-                ),
-            );
+            caret_rect = Some(SdfRectInstance::rounded_rect(
+                [
+                    (text_x_phys.saturating_add(caret_offset)) as f32,
+                    caret_y,
+                    (1.5 * s).max(1.0),
+                    caret_h,
+                ],
+                0.5,
+                srgb_rgba_to_linear(accent),
+            ));
         }
     }
     if layout.sidebar.is_none()
@@ -530,6 +687,7 @@ fn emit_omnibox_labels_gpu(
             s,
         );
     }
+    caret_rect
 }
 
 fn emit_takeover_labels_gpu(

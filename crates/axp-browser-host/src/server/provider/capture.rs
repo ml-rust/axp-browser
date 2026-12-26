@@ -1,7 +1,6 @@
 //! Handler for `browser.capture`: mandatory full-frame split masking, optional
 //! `region`/`target_ref` crop, deterministic `max_side` downscale, and bounded PNG output.
 
-use axp_browser_compositor::{CompositorFrameInput, WebPaneSurface, composite_frame};
 use axp_browser_ipc::WireObservation;
 use axp_browser_net::sha256_hex;
 use axp_browser_present::{
@@ -11,12 +10,12 @@ use axp_browser_present::{
     validate_canvas_budget,
 };
 use axp_browser_proto::{BROWSER_CAPTURE, ModalityKind};
-use axp_browser_ui::{build_chrome_control_tree, compute_chrome_layout};
 use axp_core::{Error as AxpError, InProcessOutput};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::server::provider::capture_chrome::capture_chrome_or_window_surface;
 use crate::server::provider::capture_media::{
     CaptureMediaOptions, CaptureMode, ScreenshotFormat, bounded_record_frame_count,
     encode_mono_wav, encode_rgba_pdf, encode_rgba_ppm, encode_rgba_y4m, negotiate_loopback_stream,
@@ -28,9 +27,16 @@ use crate::server::provider::schemas::{
 };
 use crate::server::refs::decode_hex_opaque_ref;
 use crate::server::state::{BrowserServerState, TabRecord};
-use crate::server::ui_state::ui_sensitive_rects_to_present;
 
 const MAX_OBSERVE_NODES_FOR_TARGET_CROP: u32 = 4_096;
+
+pub(crate) struct CapturedSurface {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) redacted_regions: usize,
+    pub(crate) web_pane_rect: DamageRect,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestedCaptureTarget {
@@ -76,11 +82,39 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     };
     validate_canvas_budget(max_width, max_height).map_err(exec_failed)?;
 
-    let (frame_w, frame_h, mut rgba, redacted_regions) =
-        capture_surface(state, &tab, req.target, max_width, max_height, &mut barrier).await?;
+    let explicit_size = req.media.width.zip(req.media.height);
+    let surface = capture_surface(
+        state,
+        &tab,
+        req.target,
+        req.scale as f32,
+        max_width,
+        max_height,
+        explicit_size,
+        &mut barrier,
+    )
+    .await?;
+    let (frame_w, frame_h, mut rgba, redacted_regions) = (
+        surface.width,
+        surface.height,
+        surface.rgba,
+        surface.redacted_regions,
+    );
 
-    let eff_scale_x = f64::from(max_width) / f64::from(DEFAULT_VIEWPORT_WIDTH);
-    let eff_scale_y = f64::from(max_height) / f64::from(DEFAULT_VIEWPORT_HEIGHT);
+    let (eff_scale_x, eff_scale_y, offset_x, offset_y) = match req.target {
+        RequestedCaptureTarget::Viewport => (
+            f64::from(max_width) / f64::from(DEFAULT_VIEWPORT_WIDTH),
+            f64::from(max_height) / f64::from(DEFAULT_VIEWPORT_HEIGHT),
+            0,
+            0,
+        ),
+        RequestedCaptureTarget::Chrome | RequestedCaptureTarget::Window => (
+            f64::from(surface.web_pane_rect.width) / f64::from(DEFAULT_VIEWPORT_WIDTH),
+            f64::from(surface.web_pane_rect.height) / f64::from(DEFAULT_VIEWPORT_HEIGHT),
+            surface.web_pane_rect.x,
+            surface.web_pane_rect.y,
+        ),
+    };
     let crop_rect = match (req.target_ref.as_deref(), req.region) {
         (Some(ref_hex), None) => Some(
             resolve_target_ref_region(
@@ -89,6 +123,8 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
                 ref_hex,
                 eff_scale_x,
                 eff_scale_y,
+                offset_x,
+                offset_y,
                 frame_w,
                 frame_h,
             )
@@ -129,83 +165,52 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn capture_surface<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     target: RequestedCaptureTarget,
+    scale: f32,
     max_width: u32,
     max_height: u32,
+    explicit_size: Option<(u32, u32)>,
     barrier: &mut CaptureBarrier,
-) -> Result<(u32, u32, Vec<u8>, usize), AxpError> {
+) -> Result<CapturedSurface, AxpError> {
     match target {
         RequestedCaptureTarget::Viewport => {
             let (width, height, rgba, redacted) =
                 capture_masked_tab_rgba(state, tab, max_width, max_height).await?;
             barrier.frame_ready(tab.viewport_rev).map_err(exec_failed)?;
-            Ok((width, height, rgba, redacted))
+            Ok(CapturedSurface {
+                width,
+                height,
+                rgba,
+                redacted_regions: redacted,
+                web_pane_rect: DamageRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            })
         }
         RequestedCaptureTarget::Chrome | RequestedCaptureTarget::Window => {
-            let (web_panes, mut redacted) = if target == RequestedCaptureTarget::Window {
-                let (pw, ph, rgba, pane_redacted) =
-                    capture_masked_tab_rgba(state, tab, max_width, max_height).await?;
-                (
-                    vec![WebPaneSurface {
-                        tab_id: tab.tab_id,
-                        width: pw,
-                        height: ph,
-                        rgba,
-                    }],
-                    pane_redacted,
-                )
-            } else {
-                (Vec::new(), 0)
-            };
-            barrier.frame_ready(tab.viewport_rev).map_err(exec_failed)?;
-
-            let live_tabs = state.list_snapshots();
-            let active_tab_id = state.active_tab_id(tab.window_id).or(Some(tab.tab_id));
-            let (layout_input, (win_w, win_h)) = state
-                .with_ui_state(|ui| {
-                    (
-                        ui.layout_input_with_tabs(&live_tabs, active_tab_id),
-                        ui.viewport(),
-                    )
-                })
-                .map_err(map_host_err)?;
-            let layout = compute_chrome_layout(&layout_input, win_w, win_h);
-            let controls = build_chrome_control_tree(&layout, &layout_input);
-
-            let mut composited = composite_frame(&CompositorFrameInput {
-                width: win_w,
-                height: win_h,
-                layout_input: &layout_input,
-                web_panes: &web_panes,
-                overlays: &[],
-                frame_rev: tab.viewport_rev,
-            })
-            .map_err(exec_failed)?;
-
-            // Security invariant: always pass the FULL composited frame through
-            // mask_rgba_for_agent BEFORE any crop, downscale, digest, or PNG encode.
-            let chrome_sensitive_rects = ui_sensitive_rects_to_present(&controls, 1.0);
-            redacted += mask_rgba_for_agent(
-                composited.width,
-                composited.height,
-                &mut composited.rgba,
-                &chrome_sensitive_rects,
+            capture_chrome_or_window_surface(
+                state,
+                tab,
+                target == RequestedCaptureTarget::Window,
+                scale,
+                max_width,
+                max_height,
+                explicit_size,
+                barrier,
             )
-            .map_err(exec_failed)?;
-            Ok((
-                composited.width,
-                composited.height,
-                composited.rgba,
-                redacted,
-            ))
+            .await
         }
     }
 }
 
-async fn capture_masked_tab_rgba<A: EngineAdapter + 'static>(
+pub(crate) async fn capture_masked_tab_rgba<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     max_width: u32,
@@ -617,12 +622,15 @@ fn parse_region(value: &Value) -> Result<DamageRect, AxpError> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     ref_hex: &str,
     scale_x: f64,
     scale_y: f64,
+    offset_x: u32,
+    offset_y: u32,
     frame_w: u32,
     frame_h: u32,
 ) -> Result<DamageRect, AxpError> {
@@ -671,14 +679,28 @@ async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
             n.slot_index == payload.slot_index && n.slot_generation == payload.slot_generation
         })
         .ok_or_else(|| invalid_params("target_ref element not found in live frame"))?;
-    bounds_to_clamped_rect(node.bounds, scale_x, scale_y, frame_w, frame_h)
+    bounds_to_clamped_rect(
+        node.bounds,
+        scale_x,
+        scale_y,
+        offset_x,
+        offset_y,
+        frame_w,
+        frame_h,
+    )
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
 fn bounds_to_clamped_rect(
     bounds: [f32; 4],
     scale_x: f64,
     scale_y: f64,
+    offset_x: u32,
+    offset_y: u32,
     frame_w: u32,
     frame_h: u32,
 ) -> Result<DamageRect, AxpError> {
@@ -698,10 +720,10 @@ fn bounds_to_clamped_rect(
     let y0 = (f64::from(by) * scale_y).floor().max(0.0) as u32;
     let x1 = ((f64::from(bx) + f64::from(bw)) * scale_x).ceil().max(0.0) as u32;
     let y1 = ((f64::from(by) + f64::from(bh)) * scale_y).ceil().max(0.0) as u32;
-    let cx0 = x0.min(frame_w);
-    let cy0 = y0.min(frame_h);
-    let cx1 = x1.min(frame_w);
-    let cy1 = y1.min(frame_h);
+    let cx0 = x0.saturating_add(offset_x).min(frame_w);
+    let cy0 = y0.saturating_add(offset_y).min(frame_h);
+    let cx1 = x1.saturating_add(offset_x).min(frame_w);
+    let cy1 = y1.saturating_add(offset_y).min(frame_h);
     if cx1 <= cx0 || cy1 <= cy0 {
         return Err(invalid_params(
             "target_ref element bounds lie outside captured frame",
@@ -744,5 +766,25 @@ fn scaled_canvas_bounds(scale: f64) -> (u32, u32) {
 fn exec_failed(err: impl std::fmt::Display) -> AxpError {
     AxpError::ExecutionFailed {
         reason: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_to_clamped_rect_applies_window_content_offset() {
+        let rect = bounds_to_clamped_rect([10.0, 20.0, 100.0, 50.0], 1.0, 1.0, 240, 52, 1280, 800)
+            .expect("clamped rect");
+        assert_eq!(
+            rect,
+            DamageRect {
+                x: 250,
+                y: 72,
+                width: 100,
+                height: 50,
+            }
+        );
     }
 }

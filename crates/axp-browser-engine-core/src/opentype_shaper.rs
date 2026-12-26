@@ -82,13 +82,20 @@ pub fn shape_run_opentype(
         if slots.len() >= MAX_GLYPH_BUFFER {
             break;
         }
-        let gid = charmap.map(ch).unwrap_or_default();
+        let mapped_ch = if ch == '\t' {
+            ' '
+        } else if matches!(ch, '\x00'..='\x1F' | '\x7F' | '\u{200B}' | '\u{FEFF}') {
+            continue;
+        } else {
+            ch
+        };
+        let gid = charmap.map(mapped_ch).unwrap_or_default();
         slots.push(GlyphSlot {
             glyph_id: gid,
             cluster: u32::try_from(byte_idx).unwrap_or(u32::MAX),
             feature_mask: FEAT_GLOBAL,
         });
-        chars_for_joining.push(ch);
+        chars_for_joining.push(mapped_ch);
     }
 
     if script == ScriptKind::Arabic {

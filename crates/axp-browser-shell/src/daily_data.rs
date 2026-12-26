@@ -130,33 +130,67 @@ impl ShellState {
         self.find_bar.highlights.clear();
     }
 
-    /// Navigate the active tab to `self.settings.home_url` (or open a tab if none is active).
+    /// Navigate the active tab to `self.settings.home_url` (defaulting to `browsr://home`).
     pub fn open_home(&mut self) {
         let target = if self.settings.home_url.trim().is_empty() {
-            axp_browser_proto::WELCOME_URL.to_owned()
+            "browsr://home".to_owned()
         } else {
             self.settings.home_url.clone()
         };
-        let updated = if let Some(ws) = self.active_workspace_mut() {
+        let navigated_tab_id = if let Some(ws) = self.active_workspace_mut() {
             if let Some(active_id) = ws.active_tab_id {
                 if let Some(tab) = ws.tabs.iter_mut().find(|t| t.tab_id == active_id) {
                     tab.url.clone_from(&target);
                     tab.title.clone_from(&target);
                     tab.tls_secure = target.starts_with("https://");
-                    true
+                    Some(active_id)
                 } else {
-                    false
+                    None
                 }
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         };
-        if updated {
-            self.omnibox.text = target;
+        if let Some(tab_id) = navigated_tab_id {
+            self.omnibox.text = target.clone();
+            self.pending_control_commands
+                .push(axp_browser_proto::ShellControlCommand::Navigate {
+                    tab_id,
+                    url: target,
+                });
         } else {
             self.open_tab("Home", &target);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axp_browser_proto::ShellControlCommand;
+
+    #[test]
+    fn open_home_defaults_to_browsr_home_and_emits_navigate() {
+        let mut state = ShellState::new("default", Some("https://example.com"));
+        state.apply_host_tab_sync(
+            &[(5, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(5),
+        );
+        state.settings.home_url.clear();
+        let _ = state.drain_control_commands();
+        state.open_home();
+        assert_eq!(
+            state.active_tab().map(|t| t.url.as_str()),
+            Some("browsr://home")
+        );
+        assert_eq!(
+            state.drain_control_commands(),
+            vec![ShellControlCommand::Navigate {
+                tab_id: 5,
+                url: "browsr://home".to_owned(),
+            }]
+        );
     }
 }

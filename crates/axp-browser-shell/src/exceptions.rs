@@ -94,7 +94,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
     ExceptionSpec {
         id: "invalid",
         title: "This connection is unsafe",
-        body: "The certificate expired yesterday. No data was sent.",
+        body: "The site's security certificate is not valid. No data was sent.",
         cta_label: "View details",
         target_route: "cert-warning",
         icon: UiIcon::ShieldOutline,
@@ -102,7 +102,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
     ExceptionSpec {
         id: "blocked",
         title: "Page blocked",
-        body: "This site matches a blocked rule in Personal.",
+        body: "This site matches a blocked rule in the current profile.",
         cta_label: "Review privacy rules",
         target_route: "privacy",
         icon: UiIcon::Shield,
@@ -134,7 +134,7 @@ const EXCEPTION_SPECS: &[ExceptionSpec] = &[
     ExceptionSpec {
         id: "extension-error",
         title: "Extension stopped",
-        body: "Tracker guard failed to start. Review access or disable it.",
+        body: "An extension failed to start. Review access or disable it.",
         cta_label: "Manage extensions",
         target_route: "extensions",
         icon: UiIcon::Puzzle,

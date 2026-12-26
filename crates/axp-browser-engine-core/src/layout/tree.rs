@@ -91,10 +91,41 @@ pub enum HitLayer {
     TopLayer,
 }
 
+/// Single positioned text run inside an inline formatting context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineRun {
+    /// Source DOM text slot index (used to resolve element font family/weight/italic).
+    pub slot_index: u32,
+    /// Exact normalized text slice painted for this run on its line.
+    pub text: String,
+    /// Horizontal offset relative to the owning `LayoutBox`'s `bounds.x`.
+    pub x: f32,
+    /// Vertical offset (line top) relative to the owning `LayoutBox`'s `bounds.y`.
+    pub y: f32,
+    /// Measured horizontal advance width in CSS pixels.
+    pub width: f32,
+    /// Line height in CSS pixels.
+    pub height: f32,
+    /// Optional inline highlight background fill color.
+    pub background: Option<Color>,
+    /// Inherited text foreground color.
+    pub color: Option<Color>,
+    /// Inherited font size in CSS pixels.
+    pub font_size: f32,
+    /// Inherited font weight (`100..=900`).
+    pub font_weight: u16,
+    /// Inherited italic/oblique flag.
+    pub font_italic: bool,
+    /// Inherited font stretch percentage.
+    pub font_stretch: f32,
+    /// Effective opacity clamped to `0.0..=1.0`.
+    pub opacity: f32,
+}
+
 /// Rare visual paint effects boxed lazily onto [`LayoutBox`].
 ///
 /// Only allocated when at least one of `background_gradient`, `box_shadow`,
-/// non-zero `border_radii`, or a non-identity `transform` is present.
+/// non-zero `border_radii`, a non-identity `transform`, or `inline_runs` is present.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BoxPaintEffects {
     /// Optional `linear-gradient(...)` background fill.
@@ -105,6 +136,8 @@ pub struct BoxPaintEffects {
     pub border_radii: BorderRadii,
     /// Parsed 2D `transform` (`translate` / `scale`).
     pub transform: Transform2D,
+    /// Positioned inline text runs owned by this container box.
+    pub inline_runs: Vec<InlineRun>,
 }
 
 impl BoxPaintEffects {
@@ -121,6 +154,7 @@ impl BoxPaintEffects {
                 box_shadow: style.box_shadow,
                 border_radii: style.border_radii,
                 transform: style.transform,
+                inline_runs: Vec::new(),
             })
         })
     }
@@ -208,6 +242,25 @@ impl LayoutBox {
         self.effects
             .as_deref()
             .map_or_else(Transform2D::default, |e| e.transform)
+    }
+
+    /// Return positioned inline text runs owned by this container box.
+    #[must_use]
+    pub fn inline_runs(&self) -> &[InlineRun] {
+        self.effects
+            .as_deref()
+            .map_or(&[], |e| e.inline_runs.as_slice())
+    }
+
+    /// Append positioned inline text runs onto this container box.
+    pub(super) fn push_inline_runs(&mut self, runs: Vec<InlineRun>) {
+        if runs.is_empty() {
+            return;
+        }
+        let effects = self
+            .effects
+            .get_or_insert_with(|| Box::new(BoxPaintEffects::default()));
+        effects.inline_runs.extend(runs);
     }
 }
 

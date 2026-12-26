@@ -97,6 +97,29 @@ pub enum UiCommand {
         /// Identifier of the pane's tab.
         tab_id: u64,
     },
+    /// Zoom the active tab in by one step.
+    UiZoomIn,
+    /// Zoom the active tab out by one step.
+    UiZoomOut,
+    /// Reset the active tab zoom to 100%.
+    UiZoomReset,
+    /// Open or focus the find-in-page bar.
+    UiFindInPage,
+    /// Toggle split-pane mode in the active window.
+    UiSplitPaneToggle,
+    /// Toggle bookmark state for the active tab.
+    UiBookmarkToggle,
+    /// Toggle the browser overflow/app menu popover.
+    UiMenuToggle,
+    /// Toggle the site identity / security popover.
+    UiSiteIdentityToggle,
+    /// Toggle the workspace / space switcher popover.
+    UiSpaceSwitcherToggle,
+    /// Open a new browser window (standard or private).
+    WindowCreate {
+        /// Whether the new window uses an ephemeral private session.
+        private: bool,
+    },
 }
 
 impl UiCommand {
@@ -122,6 +145,17 @@ impl UiCommand {
             Self::DevToolsSelectTab { .. } => "devtools.select_tab",
             Self::DevToolsFocus => "devtools.focus",
             Self::PaneFocus { .. } => "pane.focus",
+            Self::UiZoomIn => "ui.zoom.in",
+            Self::UiZoomOut => "ui.zoom.out",
+            Self::UiZoomReset => "ui.zoom.reset",
+            Self::UiFindInPage => "ui.find_in_page",
+            Self::UiSplitPaneToggle => "ui.split_pane.toggle",
+            Self::UiBookmarkToggle => "bookmarks.toggle",
+            Self::UiMenuToggle => "ui.menu.toggle",
+            Self::UiSiteIdentityToggle => "ui.site_identity.toggle",
+            Self::UiSpaceSwitcherToggle => "ui.space_switcher.toggle",
+            Self::WindowCreate { private: false } => "window.create",
+            Self::WindowCreate { private: true } => "window.create_private",
         }
     }
 }
@@ -288,6 +322,16 @@ impl UiCommandHandler for UiState {
                 self.omnibox_focused = false;
                 vec!["state://browser/session".to_owned()]
             }
+            UiCommand::UiZoomIn
+            | UiCommand::UiZoomOut
+            | UiCommand::UiZoomReset
+            | UiCommand::UiFindInPage
+            | UiCommand::UiSplitPaneToggle
+            | UiCommand::UiMenuToggle
+            | UiCommand::UiSiteIdentityToggle => vec!["state://browser/ui".to_owned()],
+            UiCommand::UiBookmarkToggle => vec!["state://browser/bookmarks".to_owned()],
+            UiCommand::UiSpaceSwitcherToggle => vec!["state://browser/workspaces".to_owned()],
+            UiCommand::WindowCreate { .. } => vec!["state://browser/ui".to_owned()],
         };
         self.revision = self.revision.saturating_add(1);
         Ok(changed)
@@ -422,6 +466,17 @@ mod tests {
             UiCommand::NavBack,
             UiCommand::NavForward,
             UiCommand::NavReload,
+            UiCommand::UiZoomIn,
+            UiCommand::UiZoomOut,
+            UiCommand::UiZoomReset,
+            UiCommand::UiFindInPage,
+            UiCommand::UiSplitPaneToggle,
+            UiCommand::UiBookmarkToggle,
+            UiCommand::UiMenuToggle,
+            UiCommand::UiSiteIdentityToggle,
+            UiCommand::UiSpaceSwitcherToggle,
+            UiCommand::WindowCreate { private: false },
+            UiCommand::WindowCreate { private: true },
             UiCommand::TabsClose { tab_id: 2 },
         ]
     }

@@ -1,7 +1,8 @@
 //! Unified 19-section Settings route definitions and live state bindings.
 
 use axp_browser_proto::{
-    AutoplayPolicy, LayoutPreference, SearchEngine, ShieldMode, ThemePreference,
+    AutoplayPolicy, LastTabCloseBehavior, LayoutPreference, SearchEngine, ShieldMode,
+    ThemePreference,
 };
 
 use super::sync_settings::SyncBackendOption;
@@ -138,7 +139,9 @@ pub fn settings_section_spec(route_id: &str, state: &ShellState) -> Option<Setti
 }
 
 fn section_items(route_id: &str, state: &ShellState) -> Option<Vec<SettingControl>> {
-    section_items_core(route_id, state).or_else(|| section_items_system(route_id, state))
+    section_items_core(route_id, state)
+        .or_else(|| section_items_privacy(route_id, state))
+        .or_else(|| section_items_system(route_id, state))
 }
 
 fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingControl>> {
@@ -147,10 +150,13 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
             select(
                 "Open on startup",
                 &["New tab", "Continue session", "Home page"],
-                0,
+                open_on_startup_index(state),
             ),
             drill("Default browser", "default"),
-            toggle("Confirm before closing", true),
+            toggle(
+                "Confirm before closing",
+                state.extra_settings.confirm_before_closing,
+            ),
             drill("Keyboard shortcuts", "shortcuts"),
             drill("Version & updates", "about"),
         ],
@@ -160,9 +166,9 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
             select(
                 "Toolbar density",
                 &["Standard", "Compact", "Comfortable"],
-                0,
+                toolbar_density_index(state),
             ),
-            toggle("Show bookmarks bar", false),
+            toggle("Show bookmarks bar", state.extra_settings.bookmarks_bar),
             drill("Customize new tab", "wallpaper"),
         ],
         "tabs-settings" => vec![
@@ -171,14 +177,22 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
                 &["Vertical", "Horizontal"],
                 layout_index(state),
             ),
+            select(
+                "When closing the last tab",
+                &["Show home page", "Close window"],
+                last_tab_close_index(state),
+            ),
             select("Space switcher", &["Dropdown", "Icon strip"], 0),
             select(
                 "Auto-archive",
                 &["Off", "12 hours", "24 hours", "7 days"],
                 0,
             ),
-            toggle("Show tab previews", true),
-            toggle("Restore pinned tabs", true),
+            toggle("Show tab previews", state.extra_settings.show_tab_previews),
+            toggle(
+                "Restore pinned tabs",
+                state.extra_settings.restore_pinned_tabs,
+            ),
             drill("Tab groups", "groups"),
         ],
         "profile-settings" => vec![
@@ -198,6 +212,13 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
             toggle("Include history", true),
             drill("Add engine", "add-engine"),
         ],
+        _ => return None,
+    };
+    Some(items)
+}
+
+fn section_items_privacy(route_id: &str, state: &ShellState) -> Option<Vec<SettingControl>> {
+    let items = match route_id {
         "privacy" => vec![
             select(
                 "Tracker protection",
@@ -332,6 +353,22 @@ fn section_items_system(route_id: &str, state: &ShellState) -> Option<Vec<Settin
     Some(items)
 }
 
+fn open_on_startup_index(state: &ShellState) -> usize {
+    match state.extra_settings.open_on_startup.as_str() {
+        "continue_session" => 1,
+        "home_page" => 2,
+        _ => 0,
+    }
+}
+
+fn toolbar_density_index(state: &ShellState) -> usize {
+    match state.extra_settings.toolbar_density.as_str() {
+        "compact" => 1,
+        "comfortable" => 2,
+        _ => 0,
+    }
+}
+
 fn theme_index(state: &ShellState) -> usize {
     match state.settings.theme {
         ThemePreference::Dark => 0,
@@ -353,6 +390,13 @@ fn layout_index(state: &ShellState) -> usize {
     match state.settings.layout {
         LayoutPreference::TabsOnTop => 1,
         LayoutPreference::TabsOnSide | LayoutPreference::UnifiedSidebar => 0,
+    }
+}
+
+fn last_tab_close_index(state: &ShellState) -> usize {
+    match state.settings.last_tab_close_behavior {
+        LastTabCloseBehavior::ShowHomePage => 0,
+        LastTabCloseBehavior::CloseWindow => 1,
     }
 }
 
@@ -479,6 +523,95 @@ const fn sync_backend_index(backend: SyncBackendOption) -> usize {
     }
 }
 
+fn parse_last_tab_close(value: &str) -> Option<LastTabCloseBehavior> {
+    match value.to_ascii_lowercase().as_str() {
+        "show home page" | "show_home_page" => Some(LastTabCloseBehavior::ShowHomePage),
+        "close window" | "close_window" => Some(LastTabCloseBehavior::CloseWindow),
+        _ => None,
+    }
+}
+
+/// Map a settings UI `(key, option)` pair into canonical `(wire_key, wire_value)` for `SettingsUpdate`.
+#[must_use]
+pub(super) fn setting_wire_key_value(key: &str, option: &str) -> (String, String) {
+    match key {
+        "When closing the last tab" => {
+            let v = if option.eq_ignore_ascii_case("close window") {
+                "close_window"
+            } else {
+                "show_home_page"
+            };
+            ("last_tab_close_behavior".to_owned(), v.to_owned())
+        }
+        "Tracker protection" => {
+            let v = match option.to_ascii_lowercase().as_str() {
+                "strict" => "Strict",
+                "off" => "Off",
+                _ => "Standard",
+            };
+            ("shield_mode".to_owned(), v.to_owned())
+        }
+        "Page zoom" => (
+            "default_zoom_percent".to_owned(),
+            option.trim().trim_end_matches('%').to_owned(),
+        ),
+        "Open on startup" => (
+            "open_on_startup".to_owned(),
+            option.to_ascii_lowercase().replace(' ', "_"),
+        ),
+        "Toolbar density" => ("toolbar_density".to_owned(), option.to_ascii_lowercase()),
+        "Show bookmarks bar" => ("bookmarks_bar".to_owned(), option.to_owned()),
+        "Confirm before closing" => ("confirm_before_closing".to_owned(), option.to_owned()),
+        "Show tab previews" => ("show_tab_previews".to_owned(), option.to_owned()),
+        "Restore pinned tabs" => ("restore_pinned_tabs".to_owned(), option.to_owned()),
+        _ => (
+            key.to_ascii_lowercase().replace([' ', '&', '-'], "_"),
+            option.to_ascii_lowercase().replace(' ', "_"),
+        ),
+    }
+}
+
+/// Resolve the [`super::actions::InternalHitTarget`] for a Settings `Select` control option.
+#[must_use]
+pub(super) fn hit_for_select(key: &str, option: &str) -> super::actions::InternalHitTarget {
+    use super::actions::InternalHitTarget;
+    let fallback = || {
+        let (k, v) = setting_wire_key_value(key, option);
+        InternalHitTarget::UpdateSetting { key: k, value: v }
+    };
+    match key {
+        "Theme" => parse_theme(option)
+            .map(InternalHitTarget::SelectTheme)
+            .unwrap_or_else(fallback),
+        "Tab layout" => parse_layout(option)
+            .map(InternalHitTarget::SelectLayout)
+            .unwrap_or_else(fallback),
+        "Accent" => parse_accent(option)
+            .map(InternalHitTarget::SelectAccent)
+            .unwrap_or_else(fallback),
+        "Default engine" => parse_engine(option)
+            .map(InternalHitTarget::SelectSearchEngine)
+            .unwrap_or_else(fallback),
+        _ => fallback(),
+    }
+}
+
+/// Resolve the [`super::actions::InternalHitTarget`] for a Settings `Toggle` control.
+#[must_use]
+pub(super) fn hit_for_toggle(key: &str, checked: bool) -> super::actions::InternalHitTarget {
+    use super::actions::InternalHitTarget;
+    match key {
+        "Block ads" => InternalHitTarget::ToggleShield,
+        "Online suggestions" => InternalHitTarget::ToggleSearchSuggestions,
+        "Ask where to save" => InternalHitTarget::ToggleAskDownloadLocation,
+        _ => {
+            let next = if checked { "false" } else { "true" };
+            let (k, v) = setting_wire_key_value(key, next);
+            InternalHitTarget::UpdateSetting { key: k, value: v }
+        }
+    }
+}
+
 /// Apply a live preference mutation from the unified settings UI to [`ShellState`].
 ///
 /// Returns `true` when `key` and `value` matched a known setting update.
@@ -501,6 +634,9 @@ pub fn apply_settings_change(state: &mut ShellState, key: &str, value: &str) -> 
                 state.settings.layout = layout;
                 state.sync_from_settings();
             })
+            .is_some(),
+        "When closing the last tab" | "last_tab_close_behavior" => parse_last_tab_close(value)
+            .map(|behavior| state.settings.last_tab_close_behavior = behavior)
             .is_some(),
         "Default engine" => parse_engine(value)
             .map(|engine| state.settings.search_engine = engine)
@@ -577,6 +713,36 @@ pub fn apply_settings_change(state: &mut ShellState, key: &str, value: &str) -> 
             .is_some(),
         "Sync backend" => parse_sync_backend(value)
             .map(|backend| state.sync_ui.backend = backend)
+            .is_some(),
+        _ => apply_extra_settings_change(state, key, value),
+    }
+}
+
+fn apply_extra_settings_change(state: &mut ShellState, key: &str, value: &str) -> bool {
+    match key {
+        "Open on startup" | "open_on_startup" => {
+            let norm = value.trim().to_ascii_lowercase().replace(' ', "_");
+            matches!(norm.as_str(), "new_tab" | "continue_session" | "home_page")
+                .then(|| state.extra_settings.open_on_startup = norm)
+                .is_some()
+        }
+        "Confirm before closing" | "confirm_before_closing" => parse_bool(value)
+            .map(|on| state.extra_settings.confirm_before_closing = on)
+            .is_some(),
+        "Toolbar density" | "toolbar_density" => {
+            let norm = value.trim().to_ascii_lowercase();
+            matches!(norm.as_str(), "standard" | "compact" | "comfortable")
+                .then(|| state.extra_settings.toolbar_density = norm)
+                .is_some()
+        }
+        "Show bookmarks bar" | "bookmarks_bar" => parse_bool(value)
+            .map(|on| state.extra_settings.bookmarks_bar = on)
+            .is_some(),
+        "Show tab previews" | "show_tab_previews" => parse_bool(value)
+            .map(|on| state.extra_settings.show_tab_previews = on)
+            .is_some(),
+        "Restore pinned tabs" | "restore_pinned_tabs" => parse_bool(value)
+            .map(|on| state.extra_settings.restore_pinned_tabs = on)
             .is_some(),
         _ => false,
     }

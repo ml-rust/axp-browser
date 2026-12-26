@@ -733,10 +733,19 @@ mod tests {
             .iter_slots()
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
+        let out_text = dom.text_content(out_slot.slot_index);
+        let parts: Vec<&str> = out_text.split('|').collect();
+        assert_eq!(parts.len(), 9, "unexpected output: {out_text}");
         assert_eq!(
-            dom.text_content(out_slot.slot_index),
-            "alpha beta|red|true|false|true|true|1280|19.2|true"
+            &parts[..7],
+            ["alpha beta", "red", "true", "false", "true", "true", "1280"]
         );
+        let rect_h: f64 = parts[7].parse().expect("rect height f64");
+        assert!(
+            (rect_h - 19.2).abs() < 1.0,
+            "expected measured single-line height ~19.2px, got {rect_h}"
+        );
+        assert_eq!(parts[8], "true");
     }
 
     #[test]
