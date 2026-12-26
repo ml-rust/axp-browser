@@ -763,6 +763,24 @@ mod tests {
     use crate::dom::parse_html_chunked;
 
     #[test]
+    fn text_under_the_hidden_attribute_is_not_observed() {
+        let dom = parse_html_chunked(
+            "<!doctype html><style>.shown { display: block }</style><body><p>one</p><div hidden><p>two</p></div><div hidden class=shown>three</div><div hidden=until-found>four</div></body>",
+        );
+        let styles = crate::css::compute_styles(&dom);
+        let layout =
+            crate::layout::compute_layout(&dom, &styles, crate::layout::Viewport::default());
+        let patch = project_snapshot_with_layout(&dom, &layout, &styles, 1, 1, 1, 1, 1, 100);
+        let labels: Vec<&str> = patch
+            .nodes
+            .iter()
+            .filter(|node| node.role == "text")
+            .map(|node| node.label.as_str())
+            .collect();
+        assert_eq!(labels, ["one", "three", "four"]);
+    }
+
+    #[test]
     fn document_title_scopes_to_head_skips_empty_and_ignores_svg_title() {
         let svg_only = parse_html_chunked(
             "<!doctype html><html><head></head><body><svg><title>SVG Icon</title></svg></body></html>",
