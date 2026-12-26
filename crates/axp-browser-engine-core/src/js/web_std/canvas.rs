@@ -19,7 +19,7 @@ use crate::js::iframe::with_doc_dom;
 use super::helpers::read_str_arg;
 use super::path2d::{extract_path2d_commands, push_rect_on_canvas, replay_commands_on_canvas};
 
-const MAX_CANVAS_SURFACES: usize = 32;
+const MAX_CANVAS_SURFACES: usize = 256;
 const MAX_LINE_DASH_SEGMENTS: usize = 256;
 pub(super) const DEFAULT_CANVAS_WIDTH: u32 = 300;
 pub(super) const DEFAULT_CANVAS_HEIGHT: u32 = 150;
@@ -841,5 +841,37 @@ mod tests {
             dom.text_content(out_slot.slot_index),
             "true|true|true|true|true"
         );
+    }
+
+    #[test]
+    fn canvas_allows_more_than_32_active_surfaces_within_byte_budget() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var ok = 0;
+                for (var i = 0; i < 64; i++) {
+                    var c = document.createElement("canvas");
+                    c.width = 4;
+                    c.height = 4;
+                    if (c.getContext("2d")) ok++;
+                }
+                document.getElementById("out").textContent = String(ok);
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval 64 canvases");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "64");
     }
 }
