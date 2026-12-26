@@ -227,16 +227,19 @@ fn install_window_global_bindings(
 
 fn install_extended_web_apis(vm: &mut Vm, win: Handle, doc: Handle) -> EcmaResult<()> {
     crate::js::element::install_specific_element_proto_members(vm)?;
+    let doc_target = crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.document_proto)
+        .unwrap_or(doc);
     if let Some(p) = crate::js::element::dom_prototypes(vm).map(|p| p.html_element_proto) {
-        crate::js::focus_forms::install_section5_apis(vm, win, doc, p)?;
-        crate::js::cssom_sheet::install_cssom_and_geometry_apis(vm, win, doc, p)?;
+        crate::js::focus_forms::install_section5_apis(vm, win, doc_target, p)?;
+        crate::js::cssom_sheet::install_cssom_and_geometry_apis(vm, win, doc_target, p)?;
     }
     crate::js::streams::install_streams_apis(vm, win)?;
     crate::js::css_api::install_css_api(vm, win)?;
-    crate::js::web_modern::install_modern_web_apis(vm, win, doc)?;
+    crate::js::web_modern::install_modern_web_apis(vm, win, doc_target)?;
     crate::js::webaudio::install_webaudio_apis(vm, win)?;
     if let Some(p) = crate::js::element::dom_prototypes(vm).map(|p| p.html_element_proto) {
-        crate::js::dom_extras::install_std_members_apis(vm, win, doc, p)?;
+        crate::js::dom_extras::install_std_members_apis(vm, win, doc_target, p)?;
     }
     install_specialized_interface_protos(vm)?;
     Ok(())

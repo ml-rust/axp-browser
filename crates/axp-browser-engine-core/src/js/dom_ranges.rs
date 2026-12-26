@@ -1,8 +1,6 @@
 //! `DocumentFragment`, `Range`, `TreeWalker`, `Selection`, `XMLSerializer`, and `document.elementFromPoint`.
 
-use std::any::Any;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::{any::Any, cell::RefCell, rc::Rc};
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
@@ -11,11 +9,12 @@ use crate::js::dom_bridge::{cache_element_wrapper, evict_element_wrappers};
 use crate::js::dom_constructors::{
     notify_custom_elements_connected, upgrade_custom_elements_in_subtree,
 };
+use crate::js::dom_extras::validate_document_child_insert;
 use crate::js::ecmar_rt::{
-    StatelessMethodFn, alloc_array, alloc_object, alloc_object_with_proto, arg, arg_f64,
-    define_readonly_prop, define_stateless_accessor, define_stateless_method, get_this_data,
-    get_vm_data, install_host_data_object, js_null, js_num, pin_internal_gc_root, range_error,
-    set_vm_data, throw_dom_exception, type_error,
+    StatelessMethodFn, alloc_array, alloc_object_with_proto, arg, arg_f64,
+    define_stateless_accessor, define_stateless_method, get_this_data, get_vm_data,
+    install_host_data_object, js_null, pin_internal_gc_root, range_error, set_vm_data,
+    throw_dom_exception, type_error,
 };
 use crate::js::element::{
     ElementHandle, collect_subtree_handles, is_ancestor_or_too_deep, make_element_object,
@@ -199,6 +198,9 @@ fn validate_child_insert(
     let Some(node) = dom.get(child_slot) else {
         return Err(("NotFoundError", "target child is stale or removed"));
     };
+    if parent_slot == dom.document_slot() {
+        validate_document_child_insert(dom, parent_slot, child_slot)?;
+    }
     let (h, err) = (
         "HierarchyRequestError",
         match &node.kind {
@@ -495,22 +497,9 @@ pub(crate) fn document_create_document_fragment(
     Ok(JsValue::from_handle(make_element_object(handle, vm)?))
 }
 
-/// Allocate a `DOMRect`-shaped object with `x`, `y`, `left`, `top`, `right`, `bottom`, `width`, `height`.
+/// Allocate a `DOMRect`-shaped object inheriting from `DOMRect.prototype`.
 pub(crate) fn build_dom_rect(vm: &mut Vm, x: f64, y: f64, w: f64, h: f64) -> EcmaResult<Handle> {
-    let rect = alloc_object(vm)?;
-    for (k, v) in [
-        ("x", x),
-        ("y", y),
-        ("left", x),
-        ("top", y),
-        ("right", x + w),
-        ("bottom", y + h),
-        ("width", w),
-        ("height", h),
-    ] {
-        define_readonly_prop(vm, rect, k, js_num(v))?;
-    }
-    Ok(rect)
+    crate::js::dom_extras::build_dom_rect_obj(vm, x, y, w, h)
 }
 
 /// Internal range boundary state shared between `Range` and `Selection`.

@@ -59,29 +59,6 @@ const MAX_DESCENDANT_RESULTS: usize = 4_096;
 const MAX_ANCESTOR_HOPS: usize = 512;
 use super::node_std::tag_ns;
 
-fn el_child_handles_array(
-    vm: &mut Vm,
-    this: JsValue,
-    tag_filter: Option<&str>,
-) -> EcmaResult<JsValue> {
-    let list = with_live_handle(vm, this, |st, h, n| {
-        n.children
-            .iter()
-            .filter_map(|&idx| {
-                let c = st.dom.get(idx)?;
-                let keep =
-                    tag_filter.is_none_or(|t| c.tag().is_some_and(|x| x.eq_ignore_ascii_case(t)));
-                keep.then_some(ElementHandle {
-                    slot: c.slot_index,
-                    generation: c.generation,
-                    doc_id: h.doc_id,
-                })
-            })
-            .collect()
-    })?;
-    handles_to_js_array(vm, list)
-}
-
 fn handle_to_js_or_null(vm: &mut Vm, found: Option<ElementHandle>) -> EcmaResult<JsValue> {
     match found {
         Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
@@ -306,9 +283,6 @@ pub(super) fn el_get_last_child(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> Ecma
 }
 pub(crate) fn el_get_last_el_child(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
     el_last_child_step(vm, t, true)
-}
-pub(crate) fn el_get_child_nodes(vm: &mut Vm, t: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
-    el_child_handles_array(vm, t, None)
 }
 
 pub(super) fn el_get_node_type(

@@ -1,16 +1,17 @@
 //! `Element.prototype.attributes` (`NamedNodeMap`) implementation.
 
 use std::any::Any;
+use std::collections::HashMap;
 
 use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_str, define_method, define_stateless_method,
-    define_symbol_iterator, dom_exception, get_this_data, get_this_data_mut, get_vm_data,
-    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root,
-    set_prop, set_vm_data,
+    alloc_array, alloc_object, alloc_object_with_proto, arg, arg_str, define_accessor,
+    define_method, define_stateless_method, define_symbol_iterator, dom_exception, get_this_data,
+    get_this_data_mut, get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null,
+    js_num, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -211,12 +212,18 @@ fn named_node_map_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
     }
     if let Some(idx) = parse_attr_index(&key) {
         return match read_live_attr_at(vm, &owner, idx)? {
-            Some((name, value)) => alloc_attr_object(vm, &name, &value, owner_val),
+            Some((name, _value)) => match &owner {
+                Some(h) => get_or_alloc_owned_attr(vm, h, owner_val, &name),
+                None => alloc_attr_object(vm, &name, "", owner_val),
+            },
             None => Ok(js_undef()),
         };
     }
-    if let Some((name, value)) = read_live_attr_by_name(vm, &owner, &key)? {
-        return alloc_attr_object(vm, &name, &value, owner_val);
+    if let Some((name, _value)) = read_live_attr_by_name(vm, &owner, &key)? {
+        return match &owner {
+            Some(h) => get_or_alloc_owned_attr(vm, h, owner_val, &name),
+            None => alloc_attr_object(vm, &name, "", owner_val),
+        };
     }
     vm.get_property(target, &key)
 }
@@ -295,22 +302,248 @@ fn named_node_map_proxy_own_keys(
     Ok(JsValue::from_handle(alloc_array(vm, keys)?))
 }
 
+type AttrCacheKey = (Option<u32>, u32, u32, String);
+
+#[derive(Default)]
+struct AttrObjectCache {
+    entries: HashMap<AttrCacheKey, Handle>,
+}
+
+impl HostData for AttrObjectCache {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AttrObjectCacheRoot(Handle);
+
+#[derive(Default)]
+struct AttrNamespaceStore {
+    entries: HashMap<AttrCacheKey, String>,
+}
+
+fn ensure_attr_cache_root(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<AttrObjectCacheRoot>(vm).map(|r| r.0) {
+        return Ok(root);
+    }
+    let root = install_host_data_object(vm, None, AttrObjectCache::default())?;
+    pin_internal_gc_root(vm, root);
+    set_vm_data(vm, AttrObjectCacheRoot(root));
+    Ok(root)
+}
+
+/// Look up `window.Attr.prototype` if registered.
+pub(in crate::js::dom_extras) fn attr_proto(vm: &mut Vm) -> Option<Handle> {
+    vm.get_global("Attr")
+        .and_then(|v| v.as_handle())
+        .and_then(|ctor| crate::js::ecmar_rt::get_prop(vm, ctor, "prototype").ok())
+        .and_then(|v| v.as_handle())
+}
+
+/// Record (or clear) the namespace URI for an element attribute.
+pub(in crate::js::dom_extras) fn record_attr_ns(
+    vm: &mut Vm,
+    owner: &ElementHandle,
+    attr_name: &str,
+    ns: Option<&str>,
+) {
+    let key = (
+        owner.doc_id,
+        owner.slot,
+        owner.generation,
+        attr_name.to_owned(),
+    );
+    if let Some(store) = get_vm_data_mut::<AttrNamespaceStore>(vm) {
+        match ns {
+            Some(uri) if !uri.is_empty() => {
+                store.entries.insert(key, uri.to_owned());
+            }
+            _ => {
+                store.entries.remove(&key);
+            }
+        }
+    } else if let Some(uri) = ns.filter(|s| !s.is_empty()) {
+        let mut store = AttrNamespaceStore::default();
+        store.entries.insert(key, uri.to_owned());
+        set_vm_data(vm, store);
+    }
+}
+
+/// Look up the recorded namespace URI for an element attribute.
+pub(in crate::js::dom_extras) fn lookup_attr_ns(
+    vm: &Vm,
+    owner: &ElementHandle,
+    attr_name: &str,
+) -> Option<String> {
+    let key = (
+        owner.doc_id,
+        owner.slot,
+        owner.generation,
+        attr_name.to_owned(),
+    );
+    get_vm_data::<AttrNamespaceStore>(vm).and_then(|s| s.entries.get(&key).cloned())
+}
+
+/// Cache an `Attr` JS object under `(owner, attr_name)`.
+pub(in crate::js::dom_extras) fn cache_owned_attr(
+    vm: &mut Vm,
+    owner: &ElementHandle,
+    attr_name: &str,
+    attr_obj: Handle,
+) -> EcmaResult<()> {
+    let root = ensure_attr_cache_root(vm)?;
+    let key = (
+        owner.doc_id,
+        owner.slot,
+        owner.generation,
+        attr_name.to_ascii_lowercase(),
+    );
+    if let Some(cache) = vm.host_data_mut::<AttrObjectCache>(root) {
+        cache.entries.insert(key, attr_obj);
+    }
+    Ok(())
+}
+
+/// Return the cached live `Attr` JS object for `(owner, attr_name)`, creating one if absent.
+pub(in crate::js::dom_extras) fn get_or_alloc_owned_attr(
+    vm: &mut Vm,
+    owner: &ElementHandle,
+    owner_val: JsValue,
+    attr_name: &str,
+) -> EcmaResult<JsValue> {
+    let root = ensure_attr_cache_root(vm)?;
+    let key = (
+        owner.doc_id,
+        owner.slot,
+        owner.generation,
+        attr_name.to_ascii_lowercase(),
+    );
+    if let Some(cached) = vm
+        .host_data::<AttrObjectCache>(root)
+        .and_then(|c| c.entries.get(&key).copied())
+    {
+        return Ok(JsValue::from_handle(cached));
+    }
+    let proto = attr_proto(vm);
+    let attr = alloc_object_with_proto(vm, proto)?;
+    let (prefix, local) = match attr_name.split_once(':') {
+        Some((p, l)) => (Some(p), l),
+        None => (None, attr_name),
+    };
+    let name_val = js_str(vm, attr_name)?;
+    let local_val = js_str(vm, local)?;
+    let pfx_val = match prefix {
+        Some(p) => js_str(vm, p)?,
+        None => js_null(),
+    };
+    let ns_val = match lookup_attr_ns(vm, owner, attr_name) {
+        Some(uri) => js_str(vm, &uri)?,
+        None => js_null(),
+    };
+    set_prop(vm, attr, "name", name_val)?;
+    set_prop(vm, attr, "localName", local_val)?;
+    set_prop(vm, attr, "nodeName", name_val)?;
+    set_prop(vm, attr, "prefix", pfx_val)?;
+    set_prop(vm, attr, "namespaceURI", ns_val)?;
+    set_prop(vm, attr, "nodeType", js_num(2.0))?;
+    set_prop(vm, attr, "specified", js_bool(true))?;
+    set_prop(vm, attr, "ownerElement", owner_val)?;
+    for prop_name in ["value", "nodeValue", "textContent"] {
+        let hg = owner.clone();
+        let ng = attr_name.to_owned();
+        let hs = owner.clone();
+        let ns = attr_name.to_owned();
+        define_accessor(
+            vm,
+            attr,
+            prop_name,
+            Some(Box::new(move |vm, _, _| {
+                let val = with_doc_dom(vm, hg.doc_id, |state| {
+                    state
+                        .dom
+                        .get_checked(hg.slot, hg.generation)
+                        .and_then(|n| n.attr(&ng))
+                        .unwrap_or("")
+                        .to_owned()
+                })?;
+                js_str(vm, &val)
+            })),
+            Some(Box::new(move |vm, _, args| {
+                let new_val = arg_str(vm, args, 0);
+                with_doc_dom(vm, hs.doc_id, |state| {
+                    if let Some(node) = state.dom.get_mut(hs.slot)
+                        && node.generation == hs.generation
+                    {
+                        let old = node.attr(&ns).map(str::to_owned);
+                        node.set_attr(&ns, new_val.clone());
+                        state
+                            .dom
+                            .note_index_attr_change(hs.slot, &ns, old, Some(new_val));
+                        state.dom_mutated = true;
+                    }
+                })?;
+                Ok(js_undef())
+            })),
+        )?;
+    }
+    if let Some(cache) = vm.host_data_mut::<AttrObjectCache>(root) {
+        cache.entries.insert(key, attr);
+    }
+    Ok(JsValue::from_handle(attr))
+}
+
 fn alloc_attr_object(
     vm: &mut Vm,
     name: &str,
     value: &str,
     owner_val: JsValue,
 ) -> EcmaResult<JsValue> {
-    let attr = alloc_object(vm)?;
+    let proto = attr_proto(vm);
+    let attr = alloc_object_with_proto(vm, proto)?;
     let name_val = js_str(vm, name)?;
     let value_val = js_str(vm, value)?;
-    set_prop(vm, attr, "name", name_val)?;
-    set_prop(vm, attr, "localName", name_val)?;
-    set_prop(vm, attr, "nodeName", name_val)?;
-    set_prop(vm, attr, "value", value_val)?;
-    set_prop(vm, attr, "nodeValue", value_val)?;
-    set_prop(vm, attr, "textContent", value_val)?;
-    set_prop(vm, attr, "nodeType", js_num(2.0))?;
+    let _ = vm.define_property(
+        attr,
+        "name",
+        name_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "localName",
+        name_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "nodeName",
+        name_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "value",
+        value_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "nodeValue",
+        value_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "textContent",
+        value_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, attr, "nodeType", js_num(2.0));
     set_prop(vm, attr, "specified", js_bool(true))?;
     set_prop(vm, attr, "ownerElement", owner_val)?;
     Ok(JsValue::from_handle(attr))
@@ -327,7 +560,10 @@ fn named_node_map_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     }
     let idx = num as usize;
     match read_live_attr_at(vm, &owner, idx)? {
-        Some((name, value)) => alloc_attr_object(vm, &name, &value, owner_val),
+        Some((name, value)) => match &owner {
+            Some(h) => get_or_alloc_owned_attr(vm, h, owner_val, &name),
+            None => alloc_attr_object(vm, &name, &value, owner_val),
+        },
         None => Ok(js_null()),
     }
 }
@@ -343,7 +579,10 @@ fn named_node_map_get_named_item(
     };
     let target = arg_str(vm, args, 0);
     match read_live_attr_by_name(vm, &owner, &target)? {
-        Some((name, value)) => alloc_attr_object(vm, &name, &value, owner_val),
+        Some((name, value)) => match &owner {
+            Some(h) => get_or_alloc_owned_attr(vm, h, owner_val, &name),
+            None => alloc_attr_object(vm, &name, &value, owner_val),
+        },
         None => Ok(js_null()),
     }
 }

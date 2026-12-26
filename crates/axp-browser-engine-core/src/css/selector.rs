@@ -77,6 +77,8 @@ pub(crate) enum PseudoClass {
     Active,
     Checked,
     PlaceholderShown,
+    /// `:popover-open` — matches an element currently shown as a popover.
+    PopoverOpen,
 }
 
 /// Single compound selector matching one element.
@@ -427,6 +429,7 @@ fn parse_simple_pseudo(name: &str, current: &mut CompoundSelector) -> Option<(u3
         "active" => PseudoClass::Active,
         "checked" => PseudoClass::Checked,
         "placeholder-shown" => PseudoClass::PlaceholderShown,
+        "popover-open" => PseudoClass::PopoverOpen,
         "after" => {
             current.is_after_pseudo = true;
             return Some((0, 0, 1));

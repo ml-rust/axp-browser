@@ -45,6 +45,13 @@ pub(super) fn install_element_std_members(vm: &mut Vm, el_proto: Handle) -> Ecma
     define_stateless_accessor(
         vm,
         el_proto,
+        "assignedSlot",
+        Some(el_get_assigned_slot),
+        None,
+    )?;
+    define_stateless_accessor(
+        vm,
+        el_proto,
         "scrollTop",
         Some(el_get_scroll_top),
         Some(el_set_scroll_top),
@@ -71,6 +78,40 @@ pub(super) fn install_element_std_members(vm: &mut Vm, el_proto: Handle) -> Ecma
         define_stateless_method(vm, el_proto, name, f)?;
     }
     Ok(())
+}
+
+fn el_get_assigned_slot(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = require_live_handle(vm, this)?;
+    let found = with_doc_dom(vm, h.doc_id, |state| {
+        let node = state.dom.get_checked(h.slot, h.generation)?;
+        if node.parent == NO_NODE {
+            return None;
+        }
+        let target_name = node.attr("slot").unwrap_or("");
+        let sr_slot = state.dom.get(node.parent)?.shadow_root?;
+        let mut stack = vec![sr_slot];
+        while let Some(idx) = stack.pop() {
+            let Some(s) = state.dom.get(idx) else {
+                continue;
+            };
+            if s.tag().is_some_and(|t| t.eq_ignore_ascii_case("slot")) {
+                let slot_name = s.attr("name").unwrap_or("");
+                if slot_name == target_name {
+                    return Some(ElementHandle {
+                        slot: s.slot_index,
+                        generation: s.generation,
+                        doc_id: h.doc_id,
+                    });
+                }
+            }
+            stack.extend(s.children.iter().rev().copied());
+        }
+        None
+    })?;
+    match found {
+        Some(sh) => Ok(JsValue::from_handle(make_element_object(sh, vm)?)),
+        None => Ok(js_null()),
+    }
 }
 
 fn el_get_slot(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -142,19 +183,38 @@ fn el_set_scroll_left(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     Ok(js_undef())
 }
 
-fn match_attr_ns(attrs: &[(String, String)], local_name: &str) -> Option<usize> {
+fn normalize_ns_arg(vm: &mut Vm, val: JsValue) -> Option<String> {
+    if val.is_nullish() {
+        return None;
+    }
+    let s = vm.format_value(val);
+    (!s.is_empty()).then_some(s)
+}
+
+fn match_attr_ns(
+    vm: &Vm,
+    owner: &ElementHandle,
+    attrs: &[(String, String)],
+    ns_filter: Option<&str>,
+    local_name: &str,
+) -> Option<usize> {
     attrs.iter().position(|(k, _)| {
         let k_local = k.split_once(':').map_or(k.as_str(), |(_, l)| l);
-        k == local_name || k_local == local_name
+        if k != local_name && k_local != local_name {
+            return false;
+        }
+        let stored_ns = crate::js::dom_extras::attributes::lookup_attr_ns(vm, owner, k);
+        stored_ns.as_deref() == ns_filter
     })
 }
 
 fn el_get_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
+    let ns_filter = normalize_ns_arg(vm, arg(args, 0));
     let local_name = arg_str_cow(vm, args, 1);
     let found = with_doc_dom(vm, h.doc_id, |state| {
         let node = state.dom.get_checked(h.slot, h.generation)?;
-        let idx = match_attr_ns(&node.attrs, &local_name)?;
+        let idx = match_attr_ns(vm, &h, &node.attrs, ns_filter.as_deref(), &local_name)?;
         node.attrs.get(idx).map(|(_, v)| v.clone())
     })?;
     match found {
@@ -165,22 +225,26 @@ fn el_get_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 
 fn el_has_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
+    let ns_filter = normalize_ns_arg(vm, arg(args, 0));
     let local_name = arg_str_cow(vm, args, 1);
     let has = with_doc_dom(vm, h.doc_id, |state| {
         state
             .dom
             .get_checked(h.slot, h.generation)
-            .is_some_and(|n| match_attr_ns(&n.attrs, &local_name).is_some())
+            .is_some_and(|n| {
+                match_attr_ns(vm, &h, &n.attrs, ns_filter.as_deref(), &local_name).is_some()
+            })
     })?;
     Ok(js_bool(has))
 }
 
 fn el_remove_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = require_live_handle(vm, this)?;
+    let ns_filter = normalize_ns_arg(vm, arg(args, 0));
     let local_name = arg_str_cow(vm, args, 1);
     let removed_key = with_doc_dom(vm, h.doc_id, |state| {
         let node = state.dom.get_checked(h.slot, h.generation)?;
-        let idx = match_attr_ns(&node.attrs, &local_name)?;
+        let idx = match_attr_ns(vm, &h, &node.attrs, ns_filter.as_deref(), &local_name)?;
         let (k, old) = node.attrs.get(idx)?.clone();
         let node_mut = state.dom.get_mut(h.slot)?;
         node_mut.attrs.remove(idx);
@@ -191,6 +255,7 @@ fn el_remove_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         Some(k)
     })?;
     if let Some(k) = removed_key {
+        crate::js::dom_extras::attributes::record_attr_ns(vm, &h, &k, None);
         crate::js::observer::record_attribute_mutation(vm, h, &k);
     }
     Ok(js_undef())
@@ -210,24 +275,12 @@ fn el_get_attribute_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
         node.attrs
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&name))
-            .cloned()
+            .map(|(k, _)| k.clone())
     })?;
-    let Some((attr_name, attr_val)) = found else {
+    let Some(attr_name) = found else {
         return Ok(js_null());
     };
-    let (prefix, local) = match attr_name.split_once(':') {
-        Some((p, l)) => (Some(p), l),
-        None => (None, attr_name.as_str()),
-    };
-    let attr_js = alloc_detached_attr(vm, None, prefix, local, &attr_name)?;
-    if let Some(attr_obj) = attr_js.as_handle() {
-        let v = js_str(vm, &attr_val)?;
-        set_prop(vm, attr_obj, "value", v)?;
-        set_prop(vm, attr_obj, "nodeValue", v)?;
-        set_prop(vm, attr_obj, "textContent", v)?;
-        set_prop(vm, attr_obj, "ownerElement", this)?;
-    }
-    Ok(attr_js)
+    crate::js::dom_extras::attributes::get_or_alloc_owned_attr(vm, &h, this, &attr_name)
 }
 
 fn el_set_attribute_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -236,6 +289,19 @@ fn el_set_attribute_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     let attr_obj = attr_val
         .as_handle()
         .ok_or_else(|| type_error("setAttributeNode requires an Attr object"))?;
+    let cur_owner = get_prop(vm, attr_obj, "ownerElement")?;
+    if !cur_owner.is_nullish()
+        && let Some(owner_h) = read_handle_from_value(vm, cur_owner)
+        && (owner_h.doc_id != h.doc_id
+            || owner_h.slot != h.slot
+            || owner_h.generation != h.generation)
+    {
+        return Err(throw_dom_exception(
+            vm,
+            "InUseAttributeError",
+            "The node is in use elsewhere.",
+        ));
+    }
     let name_val = get_prop(vm, attr_obj, "name")?;
     let val_val = get_prop(vm, attr_obj, "value")?;
     let name = vm.format_value(name_val);
@@ -256,6 +322,7 @@ fn el_set_attribute_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     })?
     .flatten();
     set_prop(vm, attr_obj, "ownerElement", this)?;
+    crate::js::dom_extras::attributes::cache_owned_attr(vm, &h, &name, attr_obj)?;
     crate::js::observer::record_attribute_mutation(vm, h, &name);
     match old {
         Some(prev) => {
@@ -590,15 +657,18 @@ mod tests {
             pop.togglePopover(false);
             var popNo = false;
             try { host.showPopover(); } catch (e) { popNo = e.name === "NotSupportedError"; }
-            var internals = host.attachInternals();
+            var customHost = document.createElement("my-host");
+            var internals = customHost.attachInternals();
             internals.states.add("active");
             var intDup = false;
-            try { host.attachInternals(); } catch (e) { intDup = e.name === "NotSupportedError"; }
+            try { customHost.attachInternals(); } catch (e) { intDup = e.name === "NotSupportedError"; }
+            var intNonCustom = false;
+            try { host.attachInternals(); } catch (e) { intNonCustom = e.name === "NotSupportedError"; }
             document.getElementById("out").textContent = [
                 host.slot, nsVal, nsHas, nsRemoved, attrOk, circles, badPos, ghtml,
                 host.scrollLeft, host.scrollTop, vis, drag, spell, host.spellcheck,
                 pop.popover, events.join(","), popNo,
-                internals.shadowRoot === sr, internals.states.has("active"), intDup
+                internals.shadowRoot === null, internals.states.has("active"), intDup && intNonCustom
             ].join("|");
             "##,
         );

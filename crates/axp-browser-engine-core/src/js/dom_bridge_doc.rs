@@ -69,8 +69,10 @@ pub(crate) fn origin_from_url_str(url: Option<&str>) -> String {
     )
 }
 
-/// Construct a JS `document` object bound to `doc_id` (`None` = main document, `Some(slot)` = iframe).
-pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<Handle> {
+#[derive(Clone, Copy)]
+struct DocumentProtoInstalled;
+
+fn doc_get_implementation(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let impl_obj = alloc_object(vm)?;
     define_method(
         vm,
@@ -90,38 +92,36 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         "createDocumentType",
         Box::new(document_create_document_type),
     )?;
-    let doc_proto = crate::js::dom_constructors::dom_interface_protos(vm)
-        .and_then(|p| p.document_proto)
-        .or_else(|| vm.object_proto());
-    let doc_obj = install_host_data_object(vm, doc_proto, DocumentHandle { doc_id })?;
-    attach_document_methods(vm, doc_obj)?;
+    Ok(JsValue::from_handle(impl_obj))
+}
+
+fn install_document_proto_once(vm: &mut Vm, doc_proto: Handle) -> EcmaResult<()> {
+    if get_vm_data::<DocumentProtoInstalled>(vm).is_some() {
+        return Ok(());
+    }
+    attach_document_methods(vm, doc_proto)?;
     let doc_name = js_str(vm, "#document")?;
     let compat = js_str(vm, "CSS1Compat")?;
-    define_readonly_prop(vm, doc_obj, "nodeType", js_num(9.0))?;
-    define_readonly_prop(vm, doc_obj, "nodeName", doc_name)?;
-    define_readonly_prop(vm, doc_obj, "compatMode", compat)?;
-    define_readonly_prop(vm, doc_obj, "parentNode", js_null())?;
-    define_readonly_prop(vm, doc_obj, "parentElement", js_null())?;
-    define_readonly_prop(vm, doc_obj, "ownerDocument", js_null())?;
-    define_readonly_prop(
-        vm,
-        doc_obj,
-        "implementation",
-        JsValue::from_handle(impl_obj),
-    )?;
+    define_readonly_prop(vm, doc_proto, "nodeType", js_num(9.0))?;
+    define_readonly_prop(vm, doc_proto, "nodeName", doc_name)?;
+    define_readonly_prop(vm, doc_proto, "compatMode", compat)?;
+    define_readonly_prop(vm, doc_proto, "parentNode", js_null())?;
+    define_readonly_prop(vm, doc_proto, "parentElement", js_null())?;
+    define_readonly_prop(vm, doc_proto, "ownerDocument", js_null())?;
     for &(k, v) in NODE_TYPE_CONSTANTS {
-        define_readonly_prop(vm, doc_obj, k, js_num(v))?;
+        define_readonly_prop(vm, doc_proto, k, js_num(v))?;
     }
     for &(k, v) in DOCUMENT_POSITION_CONSTANTS {
-        define_readonly_prop(vm, doc_obj, k, js_num(v))?;
+        define_readonly_prop(vm, doc_proto, k, js_num(v))?;
     }
     for name in STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
-        set_prop(vm, doc_obj, name, JsValue::null())?;
+        set_prop(vm, doc_proto, name, JsValue::null())?;
     }
 
     type DocGetter = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     for (name, getter) in [
-        ("head", document_get_head as DocGetter),
+        ("implementation", doc_get_implementation as DocGetter),
+        ("head", document_get_head),
         ("body", document_get_body),
         ("activeElement", document_get_body),
         ("documentElement", document_get_document_element),
@@ -142,26 +142,49 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
             crate::js::focus_forms::doc_get_fullscreen_element,
         ),
     ] {
-        define_accessor(vm, doc_obj, name, Some(Box::new(getter)), None)?;
+        define_accessor(vm, doc_proto, name, Some(Box::new(getter)), None)?;
     }
     for (name, getter, setter) in [
         (
-            "location",
-            document_get_location as DocGetter,
-            document_set_location as DocGetter,
+            "title",
+            document_get_title as DocGetter,
+            document_set_title as DocGetter,
         ),
-        ("title", document_get_title, document_set_title),
         ("cookie", document_get_cookie, document_set_cookie),
         ("domain", document_get_domain, document_set_domain),
     ] {
         define_accessor(
             vm,
-            doc_obj,
+            doc_proto,
             name,
             Some(Box::new(getter)),
             Some(Box::new(setter)),
         )?;
     }
+    crate::js::ecmar_rt::set_vm_data(vm, DocumentProtoInstalled);
+    Ok(())
+}
+
+/// Construct a JS `document` object bound to `doc_id` (`None` = main document, `Some(slot)` = iframe).
+pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<Handle> {
+    let doc_proto = crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.document_proto)
+        .or_else(|| vm.object_proto());
+    if let Some(proto) = doc_proto
+        && crate::js::dom_constructors::dom_interface_protos(vm)
+            .and_then(|p| p.document_proto)
+            .is_some()
+    {
+        install_document_proto_once(vm, proto)?;
+    }
+    let doc_obj = install_host_data_object(vm, doc_proto, DocumentHandle { doc_id })?;
+    define_accessor(
+        vm,
+        doc_obj,
+        "location",
+        Some(Box::new(document_get_location)),
+        Some(Box::new(document_set_location)),
+    )?;
     attach_doc_fragment_html_methods(vm);
     crate::js::focus_forms::install_document_named_access(vm, doc_obj, doc_id)?;
     Ok(doc_obj)

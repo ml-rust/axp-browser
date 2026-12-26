@@ -456,6 +456,7 @@ fn simple_pseudo_matches(
         PseudoClass::Active => is_same_or_ancestor(dom, state.active_slot, slot.slot_index),
         PseudoClass::Checked => is_checked_element(slot),
         PseudoClass::PlaceholderShown => super::selector::is_placeholder_shown(dom, slot),
+        PseudoClass::PopoverOpen => slot.popover_open,
         PseudoClass::Is(_) | PseudoClass::Where(_) | PseudoClass::Not(_) | PseudoClass::Has(_) => {
             false
         }

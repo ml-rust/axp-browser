@@ -62,6 +62,7 @@ pub(super) fn ua_default_style(
                 Display::None
             }
         }
+        _ if slot.attr("popover").is_some() && !slot.popover_open => Display::None,
         "table" => Display::Table,
         "tr" => Display::TableRow,
         "td" | "th" => Display::TableCell,

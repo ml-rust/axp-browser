@@ -9,9 +9,9 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_constructors::upgrade_custom_elements_in_subtree;
 use crate::js::dom_ranges::element_append_child_impl;
 use crate::js::ecmar_rt::{
-    StatelessMethodFn, alloc_array, alloc_object, arg, define_method, define_readonly_prop,
-    define_stateless_accessor, define_stateless_method, dom_exception, get_prop, js_null, js_num,
-    js_str, js_undef, set_prop, type_error,
+    StatelessMethodFn, alloc_array, arg, define_method, define_stateless_accessor,
+    define_stateless_method, dom_exception, get_prop, js_null, js_num, js_str, js_undef, set_prop,
+    type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, reclaim_unwrapped_subtrees,
@@ -23,6 +23,7 @@ use crate::js::observer::record_attribute_mutation;
 use crate::js::web_apis::arg_str_cow;
 
 use super::attributes::element_get_attributes;
+use super::child_nodes::el_get_child_nodes;
 use super::node_ops::{
     el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
     el_insert_adjacent_text, el_is_equal_node, el_is_same_node,
@@ -32,7 +33,7 @@ use super::outer_html::{
 };
 use super::style::element_get_style;
 use super::traversal::{
-    el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name, el_get_elements_by_tag_name,
+    el_get_dataset, el_get_elements_by_class_name, el_get_elements_by_tag_name,
     el_get_is_connected, el_get_last_child, el_get_last_el_child, el_get_local_name,
     el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type,
     el_get_owner_doc, el_get_parent_element, el_get_prev_el_sib, el_get_prev_sib,
@@ -328,25 +329,33 @@ fn element_set_class_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
 fn element_set_attribute_ns(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let name = arg_str_cow(vm, args, 1);
-    let value = arg_str_cow(vm, args, 2);
+    let ns_arg = arg(args, 0);
+    let ns_opt: Option<String> = if ns_arg.is_nullish() {
+        None
+    } else {
+        let s = vm.format_value(ns_arg);
+        check_string_limit(&s, max_bytes, "namespaceURI")?;
+        (!s.is_empty()).then_some(s)
+    };
+    let name = arg_str_cow(vm, args, 1).into_owned();
+    let value = arg_str_cow(vm, args, 2).into_owned();
     check_string_limit(&name, max_bytes, "attribute name")?;
     check_string_limit(&value, max_bytes, "attribute value")?;
+    super::attributes::record_attr_ns(vm, &handle, &name, ns_opt.as_deref());
     let _prev_val = with_doc_dom(vm, handle.doc_id, |state| {
         let old = state
             .dom
             .get_checked(handle.slot, handle.generation)?
             .attr(&name)
             .map(str::to_owned);
-        if old.as_deref() == Some(value.as_ref()) {
+        if old.as_deref() == Some(value.as_str()) {
             return None;
         }
         if let Some(node) = state.dom.get_mut(handle.slot) {
-            let new_val = value.into_owned();
-            node.set_attr(&name, new_val.clone());
+            node.set_attr(&name, value.clone());
             state
                 .dom
-                .note_index_attr_change(handle.slot, &name, old.clone(), Some(new_val));
+                .note_index_attr_change(handle.slot, &name, old.clone(), Some(value));
             state.dom_mutated = true;
             return Some(old);
         }
@@ -592,15 +601,7 @@ fn element_get_bounding_client_rect(
     let handle = require_live_handle(vm, this)?;
     let w = element_layout_dim(vm, &handle, "width", DEFAULT_VIEWPORT_WIDTH);
     let h = element_layout_dim(vm, &handle, "height", DEFAULT_VIEWPORT_HEIGHT);
-    let rect = alloc_object(vm)?;
-    define_readonly_prop(vm, rect, "x", js_num(0.0))?;
-    define_readonly_prop(vm, rect, "y", js_num(0.0))?;
-    define_readonly_prop(vm, rect, "left", js_num(0.0))?;
-    define_readonly_prop(vm, rect, "top", js_num(0.0))?;
-    define_readonly_prop(vm, rect, "right", js_num(w))?;
-    define_readonly_prop(vm, rect, "bottom", js_num(h))?;
-    define_readonly_prop(vm, rect, "width", js_num(w))?;
-    define_readonly_prop(vm, rect, "height", js_num(h))?;
+    let rect = crate::js::dom_ranges::build_dom_rect(vm, 0.0, 0.0, w, h)?;
     Ok(JsValue::from_handle(rect))
 }
 

@@ -9,16 +9,17 @@ use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::class_list::alloc_html_collection;
 use crate::js::dom_bridge::{build_document_object_for, check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    StatelessMethodFn, alloc_object, arg, arg_str, define_stateless_accessor,
-    define_stateless_method, get_vm_data, get_vm_data_mut, js_bool, js_null, js_num, js_str,
-    js_undef, range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
+    StatelessMethodFn, arg, arg_str, define_stateless_accessor, define_stateless_method,
+    get_vm_data, get_vm_data_mut, js_bool, js_null, js_num, js_str, js_undef, range_error,
+    set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::element::{
     ElementHandle, is_ancestor_or_too_deep, make_element_object, read_handle_from_value,
 };
 use crate::js::iframe::{ChildFrameDoc, child_window_store_mut, read_doc_id, with_doc_dom};
-use crate::js::web_apis::{arg_str_cow, find_all_matching};
+use crate::js::web_apis::arg_str_cow;
 
+use super::doc_collections::{DocCollectionKind, alloc_doc_all, live_doc_collection};
 use super::node_ns::inferred_element_ns;
 
 const MAX_COLLECTION_RESULTS: usize = 16_384;
@@ -72,6 +73,88 @@ pub(super) fn install_document_std_proto(vm: &mut Vm, proto: Handle) -> EcmaResu
         define_stateless_method(vm, proto, name, f)?;
     }
     Ok(())
+}
+
+/// Validate inserting `child_slot` directly under `Document`.
+pub(crate) fn validate_document_child_insert(
+    dom: &SlabDom,
+    parent_slot: u32,
+    child_slot: u32,
+) -> Result<(), (&'static str, &'static str)> {
+    let Some(node) = dom.get(child_slot) else {
+        return Err(("NotFoundError", "target child is stale or removed"));
+    };
+    match &node.kind {
+        NodeKind::Text(_) | NodeKind::CDataSection(_) => Err((
+            "HierarchyRequestError",
+            "Cannot insert Text node as a child of Document.",
+        )),
+        NodeKind::Element { tag } if tag == "#doctype" => {
+            let has_doctype = dom.get(parent_slot).is_some_and(|p| {
+                p.children.iter().any(|&c| {
+                    c != child_slot && dom.get(c).and_then(NodeSlot::tag) == Some("#doctype")
+                })
+            });
+            if has_doctype {
+                Err((
+                    "HierarchyRequestError",
+                    "Only one doctype on document allowed.",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        NodeKind::Element { tag } if tag != "#fragment" => {
+            let has_el = dom.get(parent_slot).is_some_and(|p| {
+                p.children
+                    .iter()
+                    .any(|&c| c != child_slot && dom.get(c).is_some_and(NodeSlot::is_real_element))
+            });
+            if has_el {
+                Err((
+                    "HierarchyRequestError",
+                    "Only one element on document allowed.",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Allocate a `DOMRect`-shaped object inheriting from `DOMRect.prototype`.
+pub(crate) fn build_dom_rect_obj(
+    vm: &mut Vm,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> EcmaResult<Handle> {
+    let proto = vm
+        .get_global("DOMRect")
+        .and_then(|v| v.as_handle())
+        .and_then(|c| {
+            crate::js::ecmar_rt::get_prop(vm, c, "prototype")
+                .ok()?
+                .as_handle()
+        });
+    let rect = crate::js::ecmar_rt::alloc_object_with_proto(vm, proto)?;
+    let (left, right) = (x.min(x + w), x.max(x + w));
+    let (top, bottom) = (y.min(y + h), y.max(y + h));
+    for (k, v) in [
+        ("x", x),
+        ("y", y),
+        ("left", left),
+        ("top", top),
+        ("right", right),
+        ("bottom", bottom),
+        ("width", w),
+        ("height", h),
+    ] {
+        crate::js::ecmar_rt::define_readonly_prop(vm, rect, k, js_num(v))?;
+    }
+    Ok(rect)
 }
 
 /// Clone a `Document` node into a new synthetic document.
@@ -173,10 +256,6 @@ fn clone_across_doms(
 
 pub(in crate::js::dom_extras) fn is_real_element(slot: &NodeSlot) -> bool {
     slot.is_real_element()
-}
-
-fn has_tag_ci(slot: &NodeSlot, target: &str) -> bool {
-    slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(target))
 }
 
 fn doc_get_doctype(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -316,56 +395,32 @@ fn doc_set_design_mode(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     Ok(js_undef())
 }
 
-fn doc_collection(
-    vm: &mut Vm,
-    this: JsValue,
-    pred: impl Fn(&NodeSlot) -> bool,
-) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let handles = with_doc_dom(vm, doc_id, |state| {
-        find_all_matching(&state.dom, |slot| pred(slot), MAX_COLLECTION_RESULTS)
-            .into_iter()
-            .map(|mut h| {
-                h.doc_id = doc_id;
-                h
-            })
-            .collect::<Vec<_>>()
-    })?;
-    let mut vals = Vec::with_capacity(handles.len());
-    for h in handles {
-        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_html_collection(vm, vals)?))
-}
-
 fn doc_get_images(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    doc_collection(vm, this, |s| has_tag_ci(s, "img"))
+    live_doc_collection(vm, this, DocCollectionKind::Images)
 }
 
 fn doc_get_embeds(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    doc_collection(vm, this, |s| has_tag_ci(s, "embed"))
+    live_doc_collection(vm, this, DocCollectionKind::Embeds)
 }
 
 fn doc_get_links(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    doc_collection(vm, this, |s| {
-        (has_tag_ci(s, "a") || has_tag_ci(s, "area")) && s.attr("href").is_some()
-    })
+    live_doc_collection(vm, this, DocCollectionKind::Links)
 }
 
 fn doc_get_forms(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    doc_collection(vm, this, |s| has_tag_ci(s, "form"))
+    live_doc_collection(vm, this, DocCollectionKind::Forms)
 }
 
 fn doc_get_scripts(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    doc_collection(vm, this, |s| has_tag_ci(s, "script"))
+    live_doc_collection(vm, this, DocCollectionKind::Scripts)
 }
 
 fn doc_get_anchors(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    doc_collection(vm, this, |s| has_tag_ci(s, "a") && s.attr("name").is_some())
+    live_doc_collection(vm, this, DocCollectionKind::Anchors)
 }
 
 fn doc_get_all(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    doc_collection(vm, this, is_real_element)
+    alloc_doc_all(vm, this)
 }
 
 fn doc_adopt_node(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -476,7 +531,8 @@ pub(in crate::js::dom_extras) fn alloc_detached_attr(
     local_name: &str,
     qualified_name: &str,
 ) -> EcmaResult<JsValue> {
-    let attr = alloc_object(vm)?;
+    let proto = crate::js::dom_extras::attributes::attr_proto(vm);
+    let attr = crate::js::ecmar_rt::alloc_object_with_proto(vm, proto)?;
     let name_val = js_str(vm, qualified_name)?;
     let local_val = js_str(vm, local_name)?;
     let ns_val = match ns {
@@ -488,15 +544,55 @@ pub(in crate::js::dom_extras) fn alloc_detached_attr(
         None => js_null(),
     };
     let empty = js_str(vm, "")?;
-    set_prop(vm, attr, "nodeType", js_num(2.0))?;
-    set_prop(vm, attr, "name", name_val)?;
-    set_prop(vm, attr, "nodeName", name_val)?;
-    set_prop(vm, attr, "localName", local_val)?;
-    set_prop(vm, attr, "namespaceURI", ns_val)?;
-    set_prop(vm, attr, "prefix", pfx_val)?;
-    set_prop(vm, attr, "value", empty)?;
-    set_prop(vm, attr, "nodeValue", empty)?;
-    set_prop(vm, attr, "textContent", empty)?;
+    let _ = vm.define_property(
+        attr,
+        "name",
+        name_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "nodeName",
+        name_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "localName",
+        local_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "namespaceURI",
+        ns_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "prefix",
+        pfx_val,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, attr, "nodeType", js_num(2.0));
+    let _ = vm.define_property(
+        attr,
+        "value",
+        empty,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "nodeValue",
+        empty,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
+    let _ = vm.define_property(
+        attr,
+        "textContent",
+        empty,
+        ecmar::PropertyAttributes::DATA_DEFAULT,
+    );
     set_prop(vm, attr, "ownerElement", js_null())?;
     set_prop(vm, attr, "specified", js_bool(true))?;
     Ok(JsValue::from_handle(attr))

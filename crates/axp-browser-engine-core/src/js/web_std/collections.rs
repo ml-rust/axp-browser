@@ -259,8 +259,97 @@ fn hdr_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     build_pair_iterator(vm, pairs, PairIterKind::Values)
 }
 
-fn form_data_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let obj = install_host_data_object(vm, vm.object_proto(), FormDataState::default())?;
+fn collect_form_data_entries(vm: &Vm, form_val: JsValue) -> EcmaResult<Vec<(String, String)>> {
+    let Some(form_h) = crate::js::element::read_handle_from_value(vm, form_val) else {
+        return Ok(Vec::new());
+    };
+    let candidates = crate::js::iframe::with_doc_dom(vm, form_h.doc_id, |state| {
+        let mut out = Vec::new();
+        let Some(root) = state.dom.get_checked(form_h.slot, form_h.generation) else {
+            return out;
+        };
+        if !root.tag().is_some_and(|t| t.eq_ignore_ascii_case("form")) {
+            return out;
+        }
+        let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
+        while let Some(slot) = stack.pop() {
+            let Some(n) = state.dom.get(slot) else {
+                continue;
+            };
+            if let Some(tag) = n.tag()
+                && !n.disabled
+            {
+                let name = n.attr("name").unwrap_or("").to_owned();
+                if !name.is_empty() {
+                    if tag.contains('-') {
+                        out.push((
+                            name,
+                            crate::js::element::ElementHandle {
+                                slot,
+                                generation: n.generation,
+                                doc_id: form_h.doc_id,
+                            },
+                            None,
+                        ));
+                    } else if tag.eq_ignore_ascii_case("input") {
+                        let ty = n.attr("type").unwrap_or("text");
+                        let checked = n.attr("checked").is_some();
+                        if !((ty.eq_ignore_ascii_case("checkbox")
+                            || ty.eq_ignore_ascii_case("radio"))
+                            && !checked)
+                            && !ty.eq_ignore_ascii_case("submit")
+                            && !ty.eq_ignore_ascii_case("button")
+                            && !ty.eq_ignore_ascii_case("reset")
+                            && !ty.eq_ignore_ascii_case("image")
+                        {
+                            let h = crate::js::element::ElementHandle {
+                                slot,
+                                generation: n.generation,
+                                doc_id: form_h.doc_id,
+                            };
+                            let val = crate::js::focus_forms::node_value_string(&state.dom, &h);
+                            out.push((name, h, Some(val)));
+                        }
+                    } else if tag.eq_ignore_ascii_case("textarea")
+                        || tag.eq_ignore_ascii_case("select")
+                    {
+                        let h = crate::js::element::ElementHandle {
+                            slot,
+                            generation: n.generation,
+                            doc_id: form_h.doc_id,
+                        };
+                        let val = crate::js::focus_forms::node_value_string(&state.dom, &h);
+                        out.push((name, h, Some(val)));
+                    }
+                }
+            }
+            stack.extend(n.children.iter().rev().copied());
+        }
+        out
+    })?;
+    let mut entries = Vec::new();
+    for (name, h, std_val) in candidates {
+        if let Some(v) = std_val {
+            entries.push((name, v));
+        } else if let Some(v) = crate::js::dom_extras::form_associated_value(vm, &h) {
+            entries.push((name, v));
+        }
+    }
+    Ok(entries)
+}
+
+fn form_data_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let initial = match args.first().copied() {
+        Some(v) if !v.is_nullish() => collect_form_data_entries(vm, v)?,
+        _ => Vec::new(),
+    };
+    let obj = install_host_data_object(
+        vm,
+        vm.object_proto(),
+        FormDataState {
+            entries: std::rc::Rc::new(std::cell::RefCell::new(initial)),
+        },
+    )?;
     define_method(vm, obj, "append", Box::new(fd_append))?;
     define_method(vm, obj, "set", Box::new(fd_set))?;
     define_method(vm, obj, "get", Box::new(fd_get))?;

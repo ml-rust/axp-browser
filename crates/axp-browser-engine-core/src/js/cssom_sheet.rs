@@ -479,19 +479,7 @@ fn el_get_bcr(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
             .map_or((0.0, 0.0, 0.0, 0.0), |r| (r.x, r.y, r.width, r.height));
         (f64::from(rx), f64::from(ry), f64::from(rw), f64::from(rh))
     })?;
-    let obj = alloc_object(vm)?;
-    for (k, v) in [
-        ("x", x),
-        ("y", y),
-        ("top", y),
-        ("left", x),
-        ("right", x + w),
-        ("bottom", y + h),
-        ("width", w),
-        ("height", h),
-    ] {
-        define_readonly_prop(vm, obj, k, js_num(v))?;
-    }
+    let obj = crate::js::dom_ranges::build_dom_rect(vm, x, y, w, h)?;
     Ok(JsValue::from_handle(obj))
 }
 

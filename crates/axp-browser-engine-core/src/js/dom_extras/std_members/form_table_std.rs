@@ -3,22 +3,23 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::{NO_NODE, NodeKind, SlabDom};
+use crate::dom::{NodeKind, SlabDom};
 use crate::js::class_list::alloc_html_collection;
 use crate::js::ecmar_rt::{
-    StatelessMethodFn, alloc_array, alloc_object, arg, arg_str, define_method,
-    define_readonly_prop, define_stateless_accessor, define_stateless_method, get_prop, js_null,
-    js_num, js_str, js_undef, set_prop, throw_dom_exception,
+    StatelessMethodFn, alloc_array, arg, arg_str, define_method, define_readonly_prop,
+    define_stateless_accessor, define_stateless_method, get_prop, js_null, js_num, js_undef,
+    throw_dom_exception,
 };
-use crate::js::element::{
-    ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
-};
-use crate::js::events::element_dispatch_event;
+use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::focus_forms::{
     collect_listed_form_controls, get_input_selection, is_text_control_slot, node_value_string,
     set_input_selection, utf16_len, utf16_to_byte,
 };
 use crate::js::iframe::with_doc_dom;
+
+use super::form_submit_std::{
+    form_request_submit, option_get_text, option_set_text, table_create_tbody,
+};
 
 const MAX_ANCESTOR_HOPS: usize = 512;
 const MAX_TRAVERSAL_NODES: usize = 16_384;
@@ -27,8 +28,14 @@ const MAX_TRAVERSAL_NODES: usize = 16_384;
 pub(super) fn install_form_table_std_members(vm: &mut Vm, _html_proto: Handle) -> EcmaResult<()> {
     use crate::js::dom_constructors::html_proto_for_ctor;
 
-    let accessors: [(&[&str], &str, StatelessMethodFn, Option<StatelessMethodFn>); 7] = [
+    let accessors: [(&[&str], &str, StatelessMethodFn, Option<StatelessMethodFn>); 8] = [
         (&["HTMLInputElement"], "files", input_get_files, None),
+        (
+            &["HTMLOptionElement"],
+            "text",
+            option_get_text,
+            Some(option_set_text),
+        ),
         (
             &[
                 "HTMLInputElement",
@@ -147,7 +154,12 @@ fn input_get_files(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
     if !is_file {
         return Ok(js_null());
     }
-    let list = alloc_object(vm)?;
+    let proto = vm
+        .get_global("FileList")
+        .and_then(|v| v.as_handle())
+        .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
+        .and_then(|v| v.as_handle());
+    let list = crate::js::ecmar_rt::alloc_object_with_proto(vm, proto)?;
     define_readonly_prop(vm, list, "length", js_num(0.0))?;
     define_method(vm, list, "item", Box::new(|_, _, _| Ok(js_null())))?;
     Ok(JsValue::from_handle(list))
@@ -589,58 +601,6 @@ fn form_or_select_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     Ok(js_num(len as f64))
 }
 
-fn form_request_submit(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let form_h = require_live_handle(vm, this)?;
-    let submitter_val = arg(args, 0);
-    if !submitter_val.is_nullish() {
-        let Some(sub_h) = read_handle_from_value(vm, submitter_val) else {
-            return Err(crate::js::ecmar_rt::type_error(
-                "requestSubmit submitter must be an HTMLElement",
-            ));
-        };
-        let valid_sub = with_doc_dom(vm, form_h.doc_id, |state| {
-            let mut cur = sub_h.slot;
-            for _ in 0..MAX_ANCESTOR_HOPS {
-                if cur == form_h.slot {
-                    return true;
-                }
-                let Some(n) = state.dom.get(cur) else {
-                    return false;
-                };
-                if n.parent == NO_NODE {
-                    return false;
-                }
-                cur = n.parent;
-            }
-            false
-        })?;
-        if !valid_sub {
-            return Err(throw_dom_exception(
-                vm,
-                "NotFoundError",
-                "The specified element is not owned by this form element.",
-            ));
-        }
-    }
-    let event_init = alloc_object(vm)?;
-    set_prop(vm, event_init, "bubbles", JsValue::from_bool(true))?;
-    set_prop(vm, event_init, "cancelable", JsValue::from_bool(true))?;
-    if !submitter_val.is_nullish() {
-        set_prop(vm, event_init, "submitter", submitter_val)?;
-    }
-    let ev = if let Some(ctor) = vm.get_global("SubmitEvent") {
-        let ev_type = js_str(vm, "submit")?;
-        super::nav_window_std::construct_js(vm, ctor, &[ev_type, JsValue::from_handle(event_init)])?
-    } else if let Some(ctor) = vm.get_global("Event") {
-        let ev_type = js_str(vm, "submit")?;
-        super::nav_window_std::construct_js(vm, ctor, &[ev_type, JsValue::from_handle(event_init)])?
-    } else {
-        js_str(vm, "submit")?
-    };
-    let _ = element_dispatch_event(vm, this, &[ev])?;
-    Ok(js_undef())
-}
-
 fn select_get_selected_options(
     vm: &mut Vm,
     this: JsValue,
@@ -759,33 +719,6 @@ fn select_set_length(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         }
     })?;
     Ok(js_undef())
-}
-
-fn table_create_tbody(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let tbody = with_doc_dom(vm, h.doc_id, |state| {
-        if !has_tag_ci(&state.dom, h.slot, "table") {
-            return None;
-        }
-        let slot = state.dom.alloc_slot(
-            NodeKind::Element {
-                tag: "tbody".to_owned(),
-            },
-            Vec::new(),
-        );
-        state.dom.append_child(h.slot, slot);
-        let generation = state.dom.get(slot).map_or(0, |n| n.generation);
-        state.dom_mutated = true;
-        Some(ElementHandle {
-            slot,
-            generation,
-            doc_id: h.doc_id,
-        })
-    })?;
-    match tbody {
-        Some(th) => Ok(JsValue::from_handle(make_element_object(th, vm)?)),
-        None => Ok(js_undef()),
-    }
 }
 
 #[cfg(test)]

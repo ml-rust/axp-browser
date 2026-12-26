@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
-use html5ever::parse_document;
-use html5ever::tendril::TendrilSink;
+use html5ever::{parse_document, tendril::TendrilSink};
 use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use markup5ever::{Attribute, LocalName, Namespace, QualName};
 use tendril::StrTendril;
@@ -67,13 +66,13 @@ pub enum NodeKind {
 pub struct NodeSlot {
     /// Dense slab slot index.
     pub slot_index: u32,
-    /// Monotonic generation incremented every time the slot is reused.
+    /// Monotonic generation incremented on reuse.
     pub generation: u32,
-    /// Parent slot index, or `NO_NODE` for the document root or detached nodes.
+    /// Parent slot index, or `NO_NODE`.
     pub parent: u32,
-    /// Previous sibling slot index, or `NO_NODE` if first child or detached.
+    /// Previous sibling slot index, or `NO_NODE`.
     pub prev_sibling: u32,
-    /// Next sibling slot index, or `NO_NODE` if last child or detached.
+    /// Next sibling slot index, or `NO_NODE`.
     pub next_sibling: u32,
     /// Ordered child slot indices.
     pub children: Vec<u32>,
@@ -81,10 +80,12 @@ pub struct NodeSlot {
     pub kind: NodeKind,
     /// Element attributes as `(name, value)` pairs.
     pub attrs: Vec<(String, String)>,
-    /// Live interactive control value for `<input>` or `<textarea>`.
+    /// Live control value for `<input>` or `<textarea>`.
     pub value: Option<String>,
-    /// Whether the control is currently disabled.
+    /// Whether the control is disabled.
     pub disabled: bool,
+    /// Whether open as a popover (`:popover-open`).
+    pub popover_open: bool,
     /// Attached shadow root slot index, if this element is a shadow host.
     pub shadow_root: Option<u32>,
     /// Host element slot index, if this node is a shadow root.
@@ -300,6 +301,7 @@ impl SlabDom {
             attrs,
             value,
             disabled,
+            popover_open: false,
             shadow_root: None,
             shadow_host: None,
         });
@@ -785,7 +787,6 @@ impl TreeSink for SlabDomSink<'_> {
     fn remove_from_parent(&self, target: &Self::Handle) {
         self.dom.borrow_mut().detach(target.slot);
     }
-
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
         let mut dom = self.dom.borrow_mut();
         let children = dom

@@ -217,6 +217,7 @@ pub(super) enum InternedPseudoClass {
     Active,
     Checked,
     PlaceholderShown,
+    PopoverOpen,
 }
 
 /// Pre-interned compound selector whose tag, id, and classes compare `u32` IDs.
@@ -367,6 +368,7 @@ fn compile_pseudo(
         PseudoClass::Active => InternedPseudoClass::Active,
         PseudoClass::Checked => InternedPseudoClass::Checked,
         PseudoClass::PlaceholderShown => InternedPseudoClass::PlaceholderShown,
+        PseudoClass::PopoverOpen => InternedPseudoClass::PopoverOpen,
     }
 }
 

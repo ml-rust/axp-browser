@@ -391,9 +391,14 @@ pub(crate) fn document_get_base_uri(
 /// Property getter for `document.defaultView`.
 pub(crate) fn document_get_default_view(
     vm: &mut Vm,
-    _this: JsValue,
+    this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
+    if let Some(doc_id) = read_doc_id(vm, this) {
+        let child_win =
+            child_window_store(vm).and_then(|store| store.windows.get(&doc_id).map(|(_, w)| *w));
+        return Ok(child_win.map_or_else(JsValue::null, JsValue::from_handle));
+    }
     Ok(vm.get_global("window").unwrap_or_else(JsValue::undefined))
 }
 

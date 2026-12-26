@@ -52,8 +52,27 @@ fn ensure_navigator(vm: &mut Vm, window: Handle) -> EcmaResult<Handle> {
     Ok(nav)
 }
 
-fn alloc_empty_named_list(vm: &mut Vm) -> EcmaResult<Handle> {
-    let obj = alloc_object(vm)?;
+fn install_interface_stub_ctor(
+    vm: &mut Vm,
+    window: Handle,
+    name: &str,
+    parent_proto: Option<Handle>,
+) -> EcmaResult<Handle> {
+    let (ctor, proto) =
+        vm.create_constructor(Box::new(|_, _, _| Err(type_error("Illegal constructor"))))?;
+    if let Some(pp) = parent_proto
+        && let Some(mut obj) = vm.heap.obj_mut(proto)
+    {
+        obj.set_proto(Some(pp));
+    }
+    let val = JsValue::from_handle(ctor);
+    set_prop(vm, window, name, val)?;
+    vm.set_global(name, val);
+    Ok(proto)
+}
+
+fn alloc_empty_named_list(vm: &mut Vm, proto: Option<Handle>) -> EcmaResult<Handle> {
+    let obj = crate::js::ecmar_rt::alloc_object_with_proto(vm, proto)?;
     define_readonly_prop(vm, obj, "length", js_num(0.0))?;
     define_method(vm, obj, "item", Box::new(|_, _, _| Ok(js_null())))?;
     define_method(vm, obj, "namedItem", Box::new(|_, _, _| Ok(js_null())))?;
@@ -83,9 +102,11 @@ fn install_navigator_std_members(vm: &mut Vm, window: Handle) -> EcmaResult<()> 
     define_readonly_prop(vm, nav, "product", gecko)?;
     define_readonly_prop(vm, nav, "maxTouchPoints", js_num(0.0))?;
     define_readonly_prop(vm, nav, "webdriver", js_bool(false))?;
-    let plugins = alloc_empty_named_list(vm)?;
+    let plugin_array_proto = install_interface_stub_ctor(vm, window, "PluginArray", None)?;
+    let mime_array_proto = install_interface_stub_ctor(vm, window, "MimeTypeArray", None)?;
+    let plugins = alloc_empty_named_list(vm, Some(plugin_array_proto))?;
     define_readonly_prop(vm, nav, "plugins", JsValue::from_handle(plugins))?;
-    let mime_types = alloc_empty_named_list(vm)?;
+    let mime_types = alloc_empty_named_list(vm, Some(mime_array_proto))?;
     define_readonly_prop(vm, nav, "mimeTypes", JsValue::from_handle(mime_types))?;
     define_method(vm, nav, "sendBeacon", Box::new(nav_send_beacon))?;
     Ok(())
@@ -151,6 +172,10 @@ fn install_window_std_members(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
         "reportError",
         Box::new(|vm, args| window_report_error(vm, js_undef(), args)),
     )?;
+    let node_proto = crate::js::element::dom_prototypes(vm).map(|p| p.node_proto);
+    install_interface_stub_ctor(vm, window, "Attr", node_proto)?;
+    install_interface_stub_ctor(vm, window, "FileList", None)?;
+    install_interface_stub_ctor(vm, window, "ElementInternals", None)?;
     install_image_data_ctor(vm, window)?;
     install_dom_rect_ctor(vm, window)?;
     install_style_sheet_ctor(vm, window)?;
@@ -170,15 +195,26 @@ fn window_report_error(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     } else {
         vm.format_value(err_val)
     };
-    let ev = alloc_object(vm)?;
-    let ev_type = js_str(vm, "error")?;
-    let ev_msg = js_str(vm, &msg)?;
-    set_prop(vm, ev, "type", ev_type)?;
-    set_prop(vm, ev, "error", err_val)?;
-    set_prop(vm, ev, "message", ev_msg)?;
-    set_prop(vm, ev, "bubbles", js_bool(false))?;
-    set_prop(vm, ev, "cancelable", js_bool(true))?;
-    dispatch_window_event_obj(vm, "error", JsValue::from_handle(ev))?;
+    let ev_val = if let Some(ev_ctor) = vm.get_global("Event") {
+        let ev_init = alloc_object(vm)?;
+        set_prop(vm, ev_init, "bubbles", js_bool(false))?;
+        set_prop(vm, ev_init, "cancelable", js_bool(true))?;
+        let ev_type = js_str(vm, "error")?;
+        construct_js(vm, ev_ctor, &[ev_type, JsValue::from_handle(ev_init)])?
+    } else {
+        let obj = alloc_object(vm)?;
+        let ev_type = js_str(vm, "error")?;
+        set_prop(vm, obj, "type", ev_type)?;
+        set_prop(vm, obj, "bubbles", js_bool(false))?;
+        set_prop(vm, obj, "cancelable", js_bool(true))?;
+        JsValue::from_handle(obj)
+    };
+    if let Some(ev) = ev_val.as_handle() {
+        let ev_msg = js_str(vm, &msg)?;
+        set_prop(vm, ev, "error", err_val)?;
+        set_prop(vm, ev, "message", ev_msg)?;
+    }
+    dispatch_window_event_obj(vm, "error", ev_val)?;
     Ok(js_undef())
 }
 

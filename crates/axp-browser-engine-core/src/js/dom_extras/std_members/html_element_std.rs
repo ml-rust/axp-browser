@@ -3,16 +3,16 @@
 //! `togglePopover`, and `attachInternals` (with real `CustomStateSet`).
 
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::dom::NO_NODE;
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    define_stateless_accessor, define_stateless_method, get_this_data, get_this_data_mut,
-    get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null, js_num, js_str,
-    js_undef, set_prop, set_vm_data, throw_dom_exception,
+    arg, arg_str, define_accessor, define_method, define_readonly_prop, define_stateless_accessor,
+    define_stateless_method, get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut,
+    install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, set_prop, set_vm_data,
+    throw_dom_exception,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
 use crate::js::events::element_dispatch_event;
@@ -32,6 +32,15 @@ struct PopoverState {
 #[derive(Default)]
 struct InternalsState {
     attached: HashSet<NodeKey>,
+    form_values: HashMap<NodeKey, Option<String>>,
+}
+
+/// Return the value previously set via `ElementInternals.prototype.setFormValue` for `h`.
+pub(crate) fn form_associated_value(vm: &Vm, h: &ElementHandle) -> Option<String> {
+    let key = node_key(h);
+    get_vm_data::<InternalsState>(vm)
+        .and_then(|st| st.form_values.get(&key))
+        .and_then(Clone::clone)
 }
 
 fn node_key(h: &ElementHandle) -> NodeKey {
@@ -203,7 +212,12 @@ fn require_popover_attr(vm: &mut Vm, h: &ElementHandle) -> EcmaResult<()> {
 
 fn set_popover_open(vm: &mut Vm, h: &ElementHandle, open: bool) -> EcmaResult<()> {
     let key = node_key(h);
-    let was_open = get_vm_data::<PopoverState>(vm).is_some_and(|st| st.open.contains(&key));
+    let was_open = with_doc_dom(vm, h.doc_id, |state| {
+        state
+            .dom
+            .get_checked(h.slot, h.generation)
+            .is_some_and(|n| n.popover_open)
+    })?;
     if was_open == open {
         return Ok(());
     }
@@ -219,6 +233,14 @@ fn set_popover_open(vm: &mut Vm, h: &ElementHandle, open: bool) -> EcmaResult<()
             st.open.remove(&key);
         }
     }
+    with_doc_dom(vm, h.doc_id, |state| {
+        if let Some(n) = state.dom.get_mut(h.slot)
+            && n.generation == h.generation
+        {
+            n.popover_open = open;
+            state.dom_mutated = true;
+        }
+    })?;
     let toggle = make_toggle_event(vm, "toggle", old_s, new_s)?;
     let _ = element_dispatch_event(vm, target_val, &[toggle])?;
     Ok(())
@@ -328,21 +350,7 @@ fn alloc_custom_state_set(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(set_obj)
 }
 
-fn el_attach_internals(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let key = node_key(&h);
-    let already = get_vm_data::<InternalsState>(vm).is_some_and(|st| st.attached.contains(&key));
-    if already {
-        return Err(throw_dom_exception(
-            vm,
-            "NotSupportedError",
-            "ElementInternals for the specified element was already attached.",
-        ));
-    }
-    if let Some(st) = get_vm_data_mut::<InternalsState>(vm) {
-        st.attached.insert(key);
-    }
-    let obj = alloc_object(vm)?;
+fn attach_internals_accessors(vm: &mut Vm, obj: Handle, h: ElementHandle) -> EcmaResult<()> {
     let h_sr = h.clone();
     define_accessor(
         vm,
@@ -395,16 +403,71 @@ fn el_attach_internals(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         })),
         None,
     )?;
-    let h_labels = h;
     define_accessor(
         vm,
         obj,
         "labels",
         Some(Box::new(move |vm, _, _| {
-            super::form_table_std::collect_labels_js(vm, &h_labels)
+            super::form_table_std::collect_labels_js(vm, &h)
         })),
         None,
     )?;
+    Ok(())
+}
+
+fn el_attach_internals(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = require_live_handle(vm, this)?;
+    let is_custom = with_doc_dom(vm, h.doc_id, |state| {
+        state
+            .dom
+            .get_checked(h.slot, h.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.contains('-'))
+    })?;
+    if !is_custom {
+        return Err(throw_dom_exception(
+            vm,
+            "NotSupportedError",
+            "Unable to attach ElementInternals to non-custom elements.",
+        ));
+    }
+    let key = node_key(&h);
+    let already = get_vm_data::<InternalsState>(vm).is_some_and(|st| st.attached.contains(&key));
+    if already {
+        return Err(throw_dom_exception(
+            vm,
+            "NotSupportedError",
+            "ElementInternals for the specified element was already attached.",
+        ));
+    }
+    if let Some(st) = get_vm_data_mut::<InternalsState>(vm) {
+        st.attached.insert(key);
+    }
+    let proto = vm
+        .get_global("ElementInternals")
+        .and_then(|v| v.as_handle())
+        .and_then(|ctor| crate::js::ecmar_rt::get_prop(vm, ctor, "prototype").ok())
+        .and_then(|v| v.as_handle());
+    let obj = crate::js::ecmar_rt::alloc_object_with_proto(vm, proto)?;
+    let h_fv = h.clone();
+    define_method(
+        vm,
+        obj,
+        "setFormValue",
+        Box::new(move |vm, _this, args| {
+            let val = arg(args, 0);
+            let stored = if val.is_nullish() {
+                None
+            } else {
+                Some(vm.format_value(val))
+            };
+            if let Some(st) = get_vm_data_mut::<InternalsState>(vm) {
+                st.form_values.insert(node_key(&h_fv), stored);
+            }
+            Ok(js_undef())
+        }),
+    )?;
+    attach_internals_accessors(vm, obj, h)?;
     let states = alloc_custom_state_set(vm)?;
     define_readonly_prop(vm, obj, "states", JsValue::from_handle(states))?;
     define_readonly_prop(vm, obj, "willValidate", js_bool(false))?;

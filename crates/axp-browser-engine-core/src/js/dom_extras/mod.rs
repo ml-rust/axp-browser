@@ -4,6 +4,7 @@
 //! `console` methods).
 
 mod attributes;
+mod child_nodes;
 mod computed_style;
 mod element;
 mod inline_script;
@@ -18,6 +19,7 @@ mod style;
 mod traversal;
 mod window;
 
+pub(crate) use child_nodes::el_get_child_nodes;
 pub(crate) use computed_style::invalidate_computed_style_cache;
 pub(crate) use element::{
     attach_extra_element_apis, attach_extra_node_apis, element_append, element_remove_child,
@@ -37,12 +39,13 @@ pub(crate) use node_ops::{
     element_get_content_editable, element_is_content_editable, element_set_content_editable,
     node_normalize,
 };
-pub(crate) use node_std::install_std_node_protos;
-pub(crate) use std_members::install_std_members_apis;
+pub(crate) use node_std::{
+    build_dom_rect_obj, install_std_node_protos, validate_document_child_insert,
+};
+pub(crate) use std_members::{form_associated_value, install_std_members_apis};
 pub(crate) use style::{camel_to_kebab, evict_doc_style_proxies, set_style_prop};
 pub(crate) use traversal::{
-    el_get_child_nodes, el_query_selector, el_query_selector_all, el_replace_child,
-    evict_doc_dataset_proxies,
+    el_query_selector, el_query_selector_all, el_replace_child, evict_doc_dataset_proxies,
 };
 pub(crate) use window::{
     document_close, document_create_element_ns, document_element_from_point,
