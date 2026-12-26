@@ -831,6 +831,18 @@ function gradeSite(row, chrome, browsr) {
       first_cause: "blocked",
     };
   }
+  if (row.status === "recording incomplete") {
+    return {
+      result: "recording_incomplete",
+      chrome_pass: false,
+      required_present: false,
+      chrome_required_present: false,
+      extra_script_error: false,
+      word_overlap: 0,
+      missing_web_api: null,
+      first_cause: "recording_incomplete",
+    };
+  }
 
   const reqNorm = normalizeText(row.required_text);
   const chromeNorm = normalizeText(chrome.visible_text);
@@ -994,7 +1006,9 @@ function buildUnrecordedNote(browsr, chrome) {
 function buildCauses(results) {
   const counts = new Map();
   for (const r of results) {
-    if (r.result === "pass" || r.result === "blocked") continue;
+    if (r.result === "pass" || r.result === "blocked" || r.result === "recording_incomplete") {
+      continue;
+    }
     const cause = r.first_cause || "unknown";
     counts.set(cause, (counts.get(cause) ?? 0) + 1);
   }
@@ -1008,6 +1022,7 @@ function buildSummary(results) {
   let partial = 0;
   let fail = 0;
   let blocked = 0;
+  let recordingIncomplete = 0;
   let chromePass = 0;
   let overlapSum = 0;
   let scoredCount = 0;
@@ -1017,8 +1032,9 @@ function buildSummary(results) {
     else if (r.result === "partial") partial += 1;
     else if (r.result === "fail") fail += 1;
     else if (r.result === "blocked") blocked += 1;
+    else if (r.result === "recording_incomplete") recordingIncomplete += 1;
 
-    if (r.result !== "blocked") {
+    if (r.result !== "blocked" && r.result !== "recording_incomplete") {
       scoredCount += 1;
       overlapSum += r.word_overlap;
       if (r.chrome_pass) chromePass += 1;
@@ -1032,6 +1048,7 @@ function buildSummary(results) {
     partial,
     fail,
     blocked,
+    recording_incomplete: recordingIncomplete,
     chrome_pass: chromePass,
     avg_word_overlap: scoredCount > 0 ? Number((overlapSum / scoredCount).toFixed(4)) : 0,
   };
@@ -1205,6 +1222,10 @@ async function runVerifyChromeCache(rows, opts, chromeCachePath, chromeCache, ch
       console.log(`${row.id}: blocked (${row.url})`);
       continue;
     }
+    if (row.status === "recording incomplete") {
+      console.log(`${row.id}: recording_incomplete (${row.url})`);
+      continue;
+    }
 
     const har = resolveHar(opts.snapshot, row.id);
     if (!har.snapshot) {
@@ -1353,6 +1374,21 @@ async function main() {
       console.log(`${row.id}: blocked (${row.url})`);
       continue;
     }
+    if (row.status === "recording incomplete") {
+      const incompleteGrade = gradeSite(row, null, null);
+      results.push({
+        id: row.id,
+        group: row.group,
+        url: row.url,
+        required_text: row.required_text,
+        site_status: row.status,
+        ...incompleteGrade,
+        chrome: null,
+        browsr: null,
+      });
+      console.log(`${row.id}: recording_incomplete (${row.url})`);
+      continue;
+    }
 
     const har = resolveHar(opts.snapshot, row.id);
     if (!har.snapshot) {
@@ -1494,7 +1530,7 @@ async function main() {
   fs.writeFileSync(outPath, `${JSON.stringify(output, null, 2)}\n`, "utf8");
 
   console.log(
-    `\nSummary: pass=${summary.pass} partial=${summary.partial} fail=${summary.fail} blocked=${summary.blocked} chrome_pass=${summary.chrome_pass}/${summary.scored}`
+    `\nSummary: pass=${summary.pass} partial=${summary.partial} fail=${summary.fail} blocked=${summary.blocked} recording_incomplete=${summary.recording_incomplete} chrome_pass=${summary.chrome_pass}/${summary.scored}`
   );
   console.log(`Output: ${outPath}`);
 
