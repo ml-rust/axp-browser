@@ -15,6 +15,7 @@ pub(super) const USAGE_DERIVE_KEY: u8 = 1 << 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HashAlg {
+    Sha1,
     Sha256,
     Sha384,
     Sha512,
@@ -23,6 +24,7 @@ pub(super) enum HashAlg {
 impl HashAlg {
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_uppercase().as_str() {
+            "SHA-1" => Some(Self::Sha1),
             "SHA-256" => Some(Self::Sha256),
             "SHA-384" => Some(Self::Sha384),
             "SHA-512" => Some(Self::Sha512),
@@ -32,6 +34,7 @@ impl HashAlg {
 
     pub(super) fn as_str(self) -> &'static str {
         match self {
+            Self::Sha1 => "SHA-1",
             Self::Sha256 => "SHA-256",
             Self::Sha384 => "SHA-384",
             Self::Sha512 => "SHA-512",
@@ -40,6 +43,7 @@ impl HashAlg {
 
     pub(super) fn jwk_hmac_alg(self) -> &'static str {
         match self {
+            Self::Sha1 => "HS1",
             Self::Sha256 => "HS256",
             Self::Sha384 => "HS384",
             Self::Sha512 => "HS512",
@@ -48,6 +52,7 @@ impl HashAlg {
 
     pub(super) fn digest_alg(self) -> &'static digest::Algorithm {
         match self {
+            Self::Sha1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
             Self::Sha256 => &digest::SHA256,
             Self::Sha384 => &digest::SHA384,
             Self::Sha512 => &digest::SHA512,
@@ -56,6 +61,7 @@ impl HashAlg {
 
     pub(super) fn hmac_alg(self) -> hmac::Algorithm {
         match self {
+            Self::Sha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
             Self::Sha256 => hmac::HMAC_SHA256,
             Self::Sha384 => hmac::HMAC_SHA384,
             Self::Sha512 => hmac::HMAC_SHA512,
@@ -64,6 +70,7 @@ impl HashAlg {
 
     pub(super) fn hkdf_alg(self) -> hkdf::Algorithm {
         match self {
+            Self::Sha1 => hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY,
             Self::Sha256 => hkdf::HKDF_SHA256,
             Self::Sha384 => hkdf::HKDF_SHA384,
             Self::Sha512 => hkdf::HKDF_SHA512,
@@ -72,6 +79,7 @@ impl HashAlg {
 
     pub(super) fn pbkdf2_alg(self) -> pbkdf2::Algorithm {
         match self {
+            Self::Sha1 => pbkdf2::PBKDF2_HMAC_SHA1,
             Self::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256,
             Self::Sha384 => pbkdf2::PBKDF2_HMAC_SHA384,
             Self::Sha512 => pbkdf2::PBKDF2_HMAC_SHA512,
@@ -226,4 +234,43 @@ pub(super) fn base64url_decode(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn subtle_digest_supports_lowercase_sha1() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var data = new TextEncoder().encode("abc");
+                crypto.subtle.digest("sha-1", data).then(function(buf) {
+                    var hex = Array.from(new Uint8Array(buf))
+                        .map(function(b) { return b.toString(16).padStart(2, "0"); })
+                        .join("");
+                    document.getElementById("out").textContent = hex;
+                });
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval sha-1 digest");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+    }
 }
