@@ -152,7 +152,8 @@ pub use shell::{
     OrloFontRole, PERMISSION_ALLOW_GUARD_MS, PendingPermissionPrompt, PermissionQueue, PixelRect,
     ShellHitTarget, ShellLayout, StoredPermissionRow, TextRenderAudit, UiIcon,
     apply_horizontal_fade_mask, compute_shell_layout, hit_test_shell, monotonic_now_ms,
-    render_browser_frame, render_browser_frame_scaled, render_browser_frame_with_interaction,
+    render_browser_chrome_only_scaled, render_browser_frame, render_browser_frame_scaled,
+    render_browser_frame_with_interaction,
 };
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 pub use svg_wgpu::{
