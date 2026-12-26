@@ -59,12 +59,21 @@ pub(super) fn install_document_std_proto(vm: &mut Vm, proto: Handle) -> EcmaResu
         };
         define_stateless_accessor(vm, proto, name, Some(getter), setter)?;
     }
-    let methods: [(&str, StatelessMethodFn); 5] = [
+    let methods: [(&str, StatelessMethodFn); 8] = [
         ("adoptNode", doc_adopt_node),
         ("getElementsByTagNameNS", doc_get_elements_by_tag_name_ns),
         ("createAttribute", doc_create_attribute),
         ("createAttributeNS", doc_create_attribute_ns),
         ("replaceChildren", doc_replace_children),
+        ("evaluate", crate::js::xpath::document_evaluate),
+        (
+            "createExpression",
+            crate::js::xpath::document_create_expression,
+        ),
+        (
+            "createNSResolver",
+            crate::js::xpath::document_create_ns_resolver,
+        ),
     ];
     for (name, f) in methods {
         define_stateless_method(vm, proto, name, f)?;

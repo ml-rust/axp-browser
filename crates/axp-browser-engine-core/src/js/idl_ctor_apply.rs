@@ -135,10 +135,10 @@ mod tests {
                 "MediaQueryList", "ResizeObserverEntry", "Selection", "VisualViewport",
                 "Performance", "PerformanceEntry", "PerformanceMeasure",
                 "Crypto", "SubtleCrypto", "CanvasRenderingContext2D",
-                "XMLHttpRequestUpload"
+                "XMLHttpRequestUpload", "XPathResult"
             ];
             var skipped = [
-                "SharedWorker", "XPathResult", "XPathEvaluator"
+                "SharedWorker"
             ];
             var failed = [];
             function check(cond, label) { if (!cond) failed.push(label); }

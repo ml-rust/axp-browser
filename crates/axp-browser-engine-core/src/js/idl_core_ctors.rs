@@ -47,6 +47,7 @@ const NON_CONSTRUCTABLE_CORE: &[&str] = &[
     "SubtleCrypto",
     "CanvasRenderingContext2D",
     "XMLHttpRequestUpload",
+    "XPathResult",
 ];
 
 fn lookup_idl_spec(name: &str) -> Option<(&'static str, Option<&'static str>, u8, bool)> {
@@ -462,10 +463,12 @@ pub(crate) fn install_core_idl_constructors(vm: &mut Vm, window: Handle) -> Ecma
             "IntersectionObserverEntry",
             intersection_observer_entry_ctor,
         ),
+        ("XPathEvaluator", crate::js::xpath::xpath_evaluator_ctor),
     ];
     for &(name, ctor_fn) in constructable {
         let _ = install_one_ctor(vm, window, name, ctor_fn)?;
     }
+    crate::js::xpath::install_xpath_globals(vm, window)?;
     wire_existing_singletons(vm, window);
     Ok(())
 }

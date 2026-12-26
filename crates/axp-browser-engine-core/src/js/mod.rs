@@ -129,6 +129,7 @@ mod xhr;
 mod xhr_pending;
 mod xhr_response;
 mod xhr_upload;
+mod xpath;
 
 pub(crate) use actor::{JsRealmActor, TurnState};
 pub(crate) use autoplay::monotonic_now_ms;
