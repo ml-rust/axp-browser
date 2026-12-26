@@ -267,66 +267,57 @@ fn install_specialized_interface_protos(vm: &mut Vm) -> EcmaResult<()> {
     Ok(())
 }
 
+fn window_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(js_undef);
+    let key = arg_str(vm, args, 1);
+    if key == "length" {
+        let count = crate::js::cross_origin::connected_iframe_count(vm, None)?;
+        return Ok(crate::js::ecmar_rt::js_num(count as f64));
+    }
+    if !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(idx) = key.parse::<usize>()
+    {
+        return crate::js::cross_origin::connected_iframe_window_at(vm, None, idx);
+    }
+    let val = vm.get_property(target, &key)?;
+    if !val.is_undefined() {
+        return Ok(val);
+    }
+    if let Some(global) = vm.get_global(&key) {
+        return Ok(global);
+    }
+    lookup_window_named_access(vm, &key)
+}
+
+fn window_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(js_undef);
+    let key = arg_str(vm, args, 1);
+    let val = args.get(2).copied().unwrap_or_else(js_undef);
+    vm.set_property(target, &key, val)?;
+    if key != "location" && !key.starts_with("__axp_") {
+        vm.set_global(key, val);
+    }
+    Ok(js_bool(true))
+}
+
+fn window_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = args.first().copied().unwrap_or_else(js_undef);
+    let key = arg_str(vm, args, 1);
+    if !vm.get_property(target, &key)?.is_undefined() {
+        return Ok(js_bool(true));
+    }
+    if vm.get_global(&key).is_some() {
+        return Ok(js_bool(true));
+    }
+    Ok(js_bool(has_window_named_access(vm, &key)?))
+}
+
 pub(crate) fn wrap_global_window_proxy(vm: &mut Vm, window_obj: Handle) -> EcmaResult<Handle> {
     let handler = alloc_object(vm)?;
-    define_method(
-        vm,
-        handler,
-        "get",
-        Box::new(|vm, _this, args| {
-            let target = args.first().copied().unwrap_or_else(js_undef);
-            let key = arg_str(vm, args, 1);
-            if key == "length" {
-                let count = crate::js::cross_origin::connected_iframe_count(vm, None)?;
-                return Ok(crate::js::ecmar_rt::js_num(count as f64));
-            }
-            if !key.is_empty()
-                && key.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(idx) = key.parse::<usize>()
-            {
-                return crate::js::cross_origin::connected_iframe_window_at(vm, None, idx);
-            }
-            let val = vm.get_property(target, &key)?;
-            if !val.is_undefined() {
-                return Ok(val);
-            }
-            if let Some(global) = vm.get_global(&key) {
-                return Ok(global);
-            }
-            lookup_window_named_access(vm, &key)
-        }),
-    )?;
-    define_method(
-        vm,
-        handler,
-        "set",
-        Box::new(|vm, _this, args| {
-            let target = args.first().copied().unwrap_or_else(js_undef);
-            let key = arg_str(vm, args, 1);
-            let val = args.get(2).copied().unwrap_or_else(js_undef);
-            vm.set_property(target, &key, val)?;
-            if key != "location" && !key.starts_with("__axp_") {
-                vm.set_global(key, val);
-            }
-            Ok(js_bool(true))
-        }),
-    )?;
-    define_method(
-        vm,
-        handler,
-        "has",
-        Box::new(|vm, _this, args| {
-            let target = args.first().copied().unwrap_or_else(js_undef);
-            let key = arg_str(vm, args, 1);
-            if !vm.get_property(target, &key)?.is_undefined() {
-                return Ok(js_bool(true));
-            }
-            if vm.get_global(&key).is_some() {
-                return Ok(js_bool(true));
-            }
-            Ok(js_bool(has_window_named_access(vm, &key)?))
-        }),
-    )?;
+    define_stateless_method(vm, handler, "get", window_proxy_get)?;
+    define_stateless_method(vm, handler, "set", window_proxy_set)?;
+    define_stateless_method(vm, handler, "has", window_proxy_has)?;
     vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(window_obj),
         handler: JsValue::from_handle(handler),
@@ -607,5 +598,35 @@ mod tests {
             dom.text_content(out_slot.slot_index),
             "hi|true|PRE|true|2|one|two|A|true|true|1|2"
         );
+    }
+
+    #[test]
+    fn window_proxy_traps_allow_reentrant_access() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        let logs = realm
+            .eval_script(
+                &mut dom,
+                r#"
+                window.base = 40;
+                Object.defineProperty(window, "derived", {
+                    get: function() { return window.base + 2; },
+                    set: function(v) { window.base = v - 2; },
+                    configurable: true
+                });
+                var a = window.derived;
+                window.derived = 100;
+                var b = window.base;
+                var c = ("derived" in window);
+                console.log(a, b, c);
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval reentrant window proxy");
+        assert_eq!(logs.console_logs, vec!["42 98 true"]);
     }
 }

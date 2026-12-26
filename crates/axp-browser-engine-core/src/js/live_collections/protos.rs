@@ -291,11 +291,11 @@ fn install_node_list_proto_members(
     sym_iter_key: Option<&str>,
     sym_tag_key: Option<&str>,
 ) -> EcmaResult<()> {
-    let item_fn = vm.alloc_host_method(Box::new(proto_collection_item))?;
-    let for_each_fn = vm.alloc_host_method(Box::new(proto_node_list_for_each))?;
-    let keys_fn = vm.alloc_host_method(Box::new(proto_node_list_keys))?;
-    let values_fn = vm.alloc_host_method(Box::new(proto_collection_values))?;
-    let entries_fn = vm.alloc_host_method(Box::new(proto_node_list_entries))?;
+    let item_fn = vm.alloc_stateless_method(proto_collection_item)?;
+    let for_each_fn = vm.alloc_stateless_method(proto_node_list_for_each)?;
+    let keys_fn = vm.alloc_stateless_method(proto_node_list_keys)?;
+    let values_fn = vm.alloc_stateless_method(proto_collection_values)?;
+    let entries_fn = vm.alloc_stateless_method(proto_node_list_entries)?;
     let method_attrs = PropertyAttributes::new(true, false, true);
     vm.define_property(proto, "item", item_fn, method_attrs)?;
     vm.define_property(proto, "forEach", for_each_fn, method_attrs)?;
@@ -319,9 +319,9 @@ fn install_html_collection_proto_members(
     sym_iter_key: Option<&str>,
     sym_tag_key: Option<&str>,
 ) -> EcmaResult<()> {
-    let item_fn = vm.alloc_host_method(Box::new(proto_collection_item))?;
-    let named_item_fn = vm.alloc_host_method(Box::new(proto_html_collection_named_item))?;
-    let iter_fn = vm.alloc_host_method(Box::new(proto_collection_values))?;
+    let item_fn = vm.alloc_stateless_method(proto_collection_item)?;
+    let named_item_fn = vm.alloc_stateless_method(proto_html_collection_named_item)?;
+    let iter_fn = vm.alloc_stateless_method(proto_collection_values)?;
     let method_attrs = PropertyAttributes::new(true, false, true);
     vm.define_property(proto, "item", item_fn, method_attrs)?;
     vm.define_property(proto, "namedItem", named_item_fn, method_attrs)?;
@@ -421,4 +421,45 @@ pub(crate) fn alloc_static_html_collection(vm: &mut Vm, vals: Vec<JsValue>) -> E
         PropertyAttributes::new(false, false, true),
     )?;
     Ok(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::{FetchCacheMap, FrameJsRealm};
+
+    #[test]
+    fn node_list_for_each_allows_nested_reentrant_calls() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><body><div class="a"></div><div class="a"></div><span class="b"></span><span class="b"></span><div id="out"></div></body>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var count = 0;
+                var outer = document.querySelectorAll(".a");
+                var inner = document.querySelectorAll(".b");
+                outer.forEach(function() {
+                    inner.forEach(function() {
+                        count++;
+                    });
+                });
+                document.getElementById("out").textContent = String(count);
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval nested NodeList.forEach");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out.slot_index), "4");
+    }
 }
