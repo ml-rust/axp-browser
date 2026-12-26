@@ -67,11 +67,11 @@ fn read_iter_meta(
     ))
 }
 
-fn set_iter_pos(vm: &Vm, this: JsValue, node: ElementHandle, before: bool) -> EcmaResult<()> {
-    let st = get_this_data::<NodeIteratorState>(vm, this)
-        .ok_or_else(|| type_error("invalid NodeIterator handle"))?;
+fn set_iter_pos(vm: &mut Vm, this: JsValue, node: ElementHandle, before: bool) -> EcmaResult<()> {
     let wrapper =
         crate::js::ecmar_rt::get_cached_wrapper(vm, (node.doc_id, node.slot, node.generation));
+    let st = crate::js::ecmar_rt::get_this_data_mut::<NodeIteratorState>(vm, this)
+        .ok_or_else(|| type_error("invalid NodeIterator handle"))?;
     *st.reference.borrow_mut() = node;
     *st.reference_wrapper.borrow_mut() = wrapper;
     st.pointer_before.set(before);

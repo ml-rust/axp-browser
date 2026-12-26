@@ -88,7 +88,10 @@ fn construct_registered_custom_element(vm: &mut Vm, this: JsValue) -> EcmaResult
             doc_id,
         }
     })?;
-    vm.set_host_data(this_h, Box::new(handle.clone()))?;
+    vm.set_host_data(
+        this_h,
+        Box::new(crate::js::element::ElementWrapperData::new(handle.clone())),
+    )?;
     crate::js::dom_bridge::cache_detached_element_wrapper(
         vm,
         handle.doc_id,

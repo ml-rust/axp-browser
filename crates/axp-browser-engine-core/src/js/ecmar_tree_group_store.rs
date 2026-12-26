@@ -1,41 +1,61 @@
-//! Low-level `TreeGroupData`, `TreeGroupTable`, and `WeakMap` edge storage for detached DOM trees.
+//! Low-level `ElementWrapperData`, `TreeGroupData`, and `TreeGroupTable` storage for detached DOM trees.
 
 use std::any::Any;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use ecmar::{Handle, HostData, JsValue, Vm};
 
 use crate::js::ecmar_cache::WrapperCacheKey;
-use crate::js::internal_roots::pin_internal_gc_root;
+use crate::js::element::ElementHandle;
+
+/// GC-traced wrapper metadata attached as [`HostData`] on cached DOM node wrappers.
+#[derive(Clone, Debug)]
+pub(crate) struct ElementWrapperData {
+    pub(crate) handle: ElementHandle,
+    pub(crate) tree_group: Option<Handle>,
+}
+
+impl ElementWrapperData {
+    #[inline]
+    pub(crate) fn new(handle: ElementHandle) -> Self {
+        Self {
+            handle,
+            tree_group: None,
+        }
+    }
+}
+
+impl HostData for ElementWrapperData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(group) = self.tree_group {
+            visitor(JsValue::from_handle(group));
+        }
+    }
+}
 
 /// GC-traced lifetime group holding all cached DOM wrappers for one detached tree.
 pub(super) struct TreeGroupData {
     /// All cached DOM wrapper handles belonging to this detached tree.
-    members: RefCell<HashSet<Handle>>,
+    members: HashSet<Handle>,
 }
 
 impl TreeGroupData {
     pub(super) fn new() -> Self {
         Self {
-            members: RefCell::new(HashSet::new()),
+            members: HashSet::new(),
         }
     }
 
-    pub(super) fn insert(&self, handle: Handle) {
-        self.members.borrow_mut().insert(handle);
-    }
-
-    pub(super) fn remove(&self, handle: Handle) {
-        self.members.borrow_mut().remove(&handle);
-    }
-
     pub(super) fn len(&self) -> usize {
-        self.members.borrow().len()
-    }
-
-    pub(super) fn take_all(&self) -> Vec<Handle> {
-        self.members.borrow_mut().drain().collect()
+        self.members.len()
     }
 }
 
@@ -49,15 +69,11 @@ impl HostData for TreeGroupData {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &h in self.members.borrow().iter() {
+        for &h in &self.members {
             visitor(JsValue::from_handle(h));
         }
     }
 }
-
-/// Rooted handle pointing at the internal `WeakMap<Handle, TreeGroup>`.
-#[derive(Debug, Clone, Copy)]
-struct WrapperToTreeGroupRoot(Handle);
 
 /// Untraced map from `(doc_id, root_slot, root_gen)` to its `TreeGroup` handle.
 #[derive(Default)]
@@ -65,16 +81,12 @@ pub(super) struct TreeGroupTable {
     pub(super) groups: HashMap<WrapperCacheKey, Handle>,
 }
 
-const WEAK_MAP_ENTRY_BYTES: usize = 24;
+const TREE_GROUP_SWEEP_THRESHOLD: usize = 4_096;
 
-fn ensure_wrapper_to_tree_group_map(vm: &mut Vm) -> Option<Handle> {
-    if let Some(root) = vm.host_state::<WrapperToTreeGroupRoot>() {
-        return Some(root.0);
-    }
-    let wm = vm.eval_source("new WeakMap()").ok()?.as_handle()?;
-    pin_internal_gc_root(vm, wm);
-    vm.set_host_state(WrapperToTreeGroupRoot(wm));
-    Some(wm)
+/// Resolve the underlying target handle holding [`ElementWrapperData`] for `wrapper`.
+#[inline]
+pub(super) fn element_host_data_target(vm: &Vm, wrapper: Handle) -> Handle {
+    crate::js::element::unwrap_proxy_target(vm, wrapper)
 }
 
 pub(super) fn is_live_tree_group(vm: &Vm, handle: Handle) -> bool {
@@ -82,77 +94,51 @@ pub(super) fn is_live_tree_group(vm: &Vm, handle: Handle) -> bool {
 }
 
 pub(super) fn get_group_for_wrapper(vm: &Vm, wrapper: Handle) -> Option<Handle> {
-    let root = vm.host_state::<WrapperToTreeGroupRoot>()?;
-    let wm = vm.heap.weak_map(root.0)?;
-    let group = wm.entries.get(&wrapper)?.as_handle()?;
+    let target = element_host_data_target(vm, wrapper);
+    let group = vm.host_data::<ElementWrapperData>(target)?.tree_group?;
     is_live_tree_group(vm, group).then_some(group)
 }
 
-pub(super) fn insert_weak_map_edge(vm: &mut Vm, key: Handle, group: Handle) {
-    let Some(wm_handle) = ensure_wrapper_to_tree_group_map(vm) else {
-        return;
-    };
-    let is_new = vm
-        .heap
-        .weak_map(wm_handle)
-        .is_some_and(|wm| !wm.entries.contains_key(&key));
-    if is_new && vm.heap.grow_accounting(WEAK_MAP_ENTRY_BYTES).is_err() {
-        return;
-    }
-    if let Some(wm) = vm.heap.weak_map_mut(wm_handle) {
-        wm.entries.insert(key, JsValue::from_handle(group));
-    }
-}
-
-pub(super) fn remove_weak_map_edge(vm: &mut Vm, key: Handle) {
-    let Some(root) = vm.host_state::<WrapperToTreeGroupRoot>().copied() else {
-        return;
-    };
-    let removed = vm
-        .heap
-        .weak_map_mut(root.0)
-        .is_some_and(|wm| wm.entries.remove(&key).is_some());
-    if removed {
-        vm.heap.shrink_accounting(WEAK_MAP_ENTRY_BYTES);
-    }
-}
-
-pub(super) fn remove_weak_map_edges_batch(
+/// Set `wrapper`'s direct `tree_group` edge and fire the generational write barrier via `host_data_mut`.
+pub(super) fn set_wrapper_tree_group(
     vm: &mut Vm,
-    handles: &[Handle],
-) -> Vec<(Handle, Handle)> {
-    if handles.is_empty() {
-        return Vec::new();
-    }
-    let Some(root) = vm.host_state::<WrapperToTreeGroupRoot>().copied() else {
-        return Vec::new();
+    wrapper: Handle,
+    group: Option<Handle>,
+) -> Option<Handle> {
+    let target = element_host_data_target(vm, wrapper);
+    let prev = {
+        let data = vm.host_data_mut::<ElementWrapperData>(target)?;
+        std::mem::replace(&mut data.tree_group, group)
     };
-    let detached: Vec<(Handle, Handle)> = {
-        let Some(wm) = vm.heap.weak_map_mut(root.0) else {
-            return Vec::new();
-        };
-        if wm.entries.is_empty() {
-            return Vec::new();
-        }
-        handles
-            .iter()
-            .filter_map(|&h| wm.entries.remove(&h)?.as_handle().map(|g| (h, g)))
-            .collect()
-    };
-    if !detached.is_empty() {
-        vm.heap
-            .shrink_accounting(WEAK_MAP_ENTRY_BYTES.saturating_mul(detached.len()));
+    if prev.is_some() != group.is_some() {
+        crate::js::ecmar_cache::set_wrapper_in_group(vm, wrapper, group.is_some());
     }
-    detached
+    prev
+}
+
+pub(super) fn insert_group_member(vm: &mut Vm, group: Handle, wrapper: Handle) {
+    if let Some(data) = vm.host_data_mut::<TreeGroupData>(group) {
+        data.members.insert(wrapper);
+    }
+}
+
+pub(super) fn remove_group_member(vm: &mut Vm, group: Handle, wrapper: Handle) {
+    if let Some(data) = vm.host_data_mut::<TreeGroupData>(group) {
+        data.members.remove(&wrapper);
+    }
+}
+
+pub(super) fn take_all_group_members(vm: &mut Vm, group: Handle) -> Vec<Handle> {
+    vm.host_data_mut::<TreeGroupData>(group)
+        .map_or_else(Vec::new, |data| data.members.drain().collect())
 }
 
 pub(super) fn remove_wrapper_from_group(vm: &mut Vm, wrapper: Handle) {
-    if let Some(group) = get_group_for_wrapper(vm, wrapper)
-        && let Some(data) = vm.host_data::<TreeGroupData>(group)
+    if let Some(group) = set_wrapper_tree_group(vm, wrapper, None)
+        && is_live_tree_group(vm, group)
     {
-        data.remove(wrapper);
+        remove_group_member(vm, group, wrapper);
     }
-    remove_weak_map_edge(vm, wrapper);
 }
 
 pub(super) fn move_wrapper_to_group(vm: &mut Vm, wrapper: Handle, target_group: Handle) {
@@ -160,14 +146,10 @@ pub(super) fn move_wrapper_to_group(vm: &mut Vm, wrapper: Handle, target_group: 
         if old_group == target_group {
             return;
         }
-        if let Some(old_data) = vm.host_data::<TreeGroupData>(old_group) {
-            old_data.remove(wrapper);
-        }
+        remove_group_member(vm, old_group, wrapper);
     }
-    insert_weak_map_edge(vm, wrapper, target_group);
-    if let Some(target_data) = vm.host_data::<TreeGroupData>(target_group) {
-        target_data.insert(wrapper);
-    }
+    set_wrapper_tree_group(vm, wrapper, Some(target_group));
+    insert_group_member(vm, target_group, wrapper);
 }
 
 pub(super) fn get_live_group(vm: &Vm, key: WrapperCacheKey) -> Option<Handle> {
@@ -187,6 +169,15 @@ pub(super) fn set_table_entry(vm: &mut Vm, key: WrapperCacheKey, group: Handle) 
     }
 }
 
+fn maybe_sweep_dead_entries(vm: &mut Vm) {
+    let len = vm
+        .host_state::<TreeGroupTable>()
+        .map_or(0, |t| t.groups.len());
+    if len >= TREE_GROUP_SWEEP_THRESHOLD && len.is_multiple_of(1_024) {
+        crate::js::ecmar_tree_group::sweep_dead_tree_groups(vm);
+    }
+}
+
 pub(super) fn get_or_create_tree_group(
     vm: &mut Vm,
     key: WrapperCacheKey,
@@ -194,6 +185,7 @@ pub(super) fn get_or_create_tree_group(
     if let Some(existing) = get_live_group(vm, key) {
         return Some((existing, false));
     }
+    maybe_sweep_dead_entries(vm);
     let group = vm.heap.alloc_object(None).ok()?;
     if vm
         .set_host_data(group, Box::new(TreeGroupData::new()))
@@ -227,14 +219,10 @@ pub(super) fn merge_two_groups(
     } else {
         (group_b, group_a)
     };
-    let drained = vm
-        .host_data::<TreeGroupData>(small)
-        .map_or_else(Vec::new, TreeGroupData::take_all);
+    let drained = take_all_group_members(vm, small);
     for h in drained {
-        insert_weak_map_edge(vm, h, big);
-        if let Some(big_data) = vm.host_data::<TreeGroupData>(big) {
-            big_data.insert(h);
-        }
+        set_wrapper_tree_group(vm, h, Some(big));
+        insert_group_member(vm, big, h);
     }
     set_table_entry(vm, keep_root_key, big);
     big

@@ -28,6 +28,8 @@ pub(crate) fn promote_subtree_wrappers(vm: &mut Vm, doc_id: Option<u32>, roots: 
     for (slot, generation) in root_gens {
         let _ = clear_root_tree_group(vm, doc_id, slot, generation);
     }
-    let handles = promote_cached_wrappers(vm, doc_id, &keys);
-    detach_wrappers_from_tree_groups(vm, doc_id, &keys, &handles);
+    let (grouped_keys, grouped_handles) = promote_cached_wrappers(vm, doc_id, &keys);
+    if !grouped_handles.is_empty() {
+        detach_wrappers_from_tree_groups(vm, doc_id, &grouped_keys, &grouped_handles);
+    }
 }

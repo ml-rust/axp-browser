@@ -433,8 +433,11 @@ fn collect_iterable(vm: &mut Vm, helpers: Handle, iterable: JsValue) -> EcmaResu
 }
 
 pub(super) fn is_non_cloneable_global(vm: &Vm, h: Handle) -> bool {
-    vm.host_data::<crate::js::element::ElementHandle>(h)
+    vm.host_data::<crate::js::element::ElementWrapperData>(h)
         .is_some()
+        || vm
+            .host_data::<crate::js::element::ElementHandle>(h)
+            .is_some()
         || vm
             .host_data::<crate::js::iframe::ChildWindowHandle>(h)
             .is_some()

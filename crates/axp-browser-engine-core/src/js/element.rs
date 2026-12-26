@@ -28,6 +28,8 @@ use crate::js::web_apis::arg_str_cow;
 
 pub(super) const MAX_PARENT_HOPS: usize = 512;
 
+pub(crate) use crate::js::ecmar_tree_group_store::ElementWrapperData;
+
 /// Unforgeable generational reference stored as [`HostData`] on JS element handles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ElementHandle {
@@ -74,7 +76,7 @@ pub(crate) fn wrap_new_html_element(
         .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
         .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
-    vm.set_host_data(obj, Box::new(handle))?;
+    vm.set_host_data(obj, Box::new(ElementWrapperData::new(handle)))?;
     let wrapped = if tag.eq_ignore_ascii_case("form") {
         super::element_proto::wrap_form_proxy(vm, obj)?
     } else if tag.eq_ignore_ascii_case("select") {
@@ -155,7 +157,7 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
     .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
-    vm.set_host_data(obj, Box::new(handle))?;
+    vm.set_host_data(obj, Box::new(ElementWrapperData::new(handle)))?;
     let wrapped = match kind {
         NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Form) => {
             super::element_proto::wrap_form_proxy(vm, obj)?
@@ -196,12 +198,17 @@ pub(crate) fn unwrap_proxy_target(vm: &Vm, mut obj: Handle) -> Handle {
 pub(crate) fn read_element_handle(vm: &Vm, this: JsValue) -> Option<ElementHandle> {
     if let Some(h) = this.as_handle()
         && h.kind() == HeapKind::Object
-        && let Some(eh) = vm.host_data::<ElementHandle>(h)
     {
-        return Some(eh.clone());
+        if let Some(d) = vm.host_data::<ElementWrapperData>(h) {
+            return Some(d.handle.clone());
+        }
+        if let Some(eh) = vm.host_data::<ElementHandle>(h) {
+            return Some(eh.clone());
+        }
     }
-    get_this_data::<ElementHandle>(vm, this)
-        .cloned()
+    get_this_data::<ElementWrapperData>(vm, this)
+        .map(|d| d.handle.clone())
+        .or_else(|| get_this_data::<ElementHandle>(vm, this).cloned())
         .or_else(|| crate::js::iframe::document_element_handle(vm, this))
 }
 

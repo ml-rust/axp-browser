@@ -604,19 +604,21 @@ pub(crate) fn read_range(vm: &Vm, this: JsValue) -> EcmaResult<RangeInner> {
 }
 
 pub(crate) fn update_range(
-    vm: &Vm,
+    vm: &mut Vm,
     this: JsValue,
     f: impl FnOnce(&mut RangeInner),
 ) -> EcmaResult<()> {
-    let state =
-        get_this_data::<RangeState>(vm, this).ok_or_else(|| type_error("invalid Range handle"))?;
     let (start_opt, end_opt) = {
+        let state = get_this_data::<RangeState>(vm, this)
+            .ok_or_else(|| type_error("invalid Range handle"))?;
         let mut inner = state.0.inner.borrow_mut();
         f(&mut inner);
         (inner.start_container.clone(), inner.end_container.clone())
     };
     let start_wrapper = cached_wrapper_for_opt(vm, &start_opt);
     let end_wrapper = cached_wrapper_for_opt(vm, &end_opt);
+    let state = crate::js::ecmar_rt::get_this_data_mut::<RangeState>(vm, this)
+        .ok_or_else(|| type_error("invalid Range handle"))?;
     *state.0.start_wrapper.borrow_mut() = start_wrapper;
     *state.0.end_wrapper.borrow_mut() = end_wrapper;
     Ok(())

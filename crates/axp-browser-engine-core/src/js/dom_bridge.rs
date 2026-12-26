@@ -18,10 +18,10 @@ pub(crate) use crate::js::dom_bridge_install::{RootWindowRef, install_dom_global
 pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event_obj};
 use crate::js::dom_index::FxHashMap;
 use crate::js::ecmar_rt::{
-    arg_str, cache_weak_wrapper, cache_wrapper, detached_reclaim_threshold, evict_wrappers,
-    get_cached_wrapper, get_vm_data, has_cached_wrapper, range_error,
+    PromoteOutcome, arg_str, cache_weak_wrapper, cache_wrapper, detached_reclaim_threshold,
+    evict_wrappers, get_cached_wrapper, get_vm_data, has_cached_wrapper,
+    mark_detached_full_gc_done, range_error, record_detached_reclaim_and_needs_full_gc,
     should_trigger_detached_reclaim, sweep_dead_weak_wrappers, update_detached_reclaim_threshold,
-    weak_wrapper_count,
 };
 
 pub(super) const MAX_CONNECT_HOPS: usize = 65_536;
@@ -96,12 +96,13 @@ pub(crate) fn is_node_connected(dom: &SlabDom, slot: u32) -> bool {
 }
 
 /// Sweep dead weak wrappers and reclaim unreachable detached DOM subtrees.
-pub(crate) fn reclaim_dead_detached_dom_nodes(vm: &mut Vm) {
+pub(crate) fn reclaim_dead_detached_dom_nodes(vm: &mut Vm) -> usize {
     crate::js::ecmar_rt::sweep_dead_tree_groups(vm);
     let dead = sweep_dead_weak_wrappers(vm);
     if dead.is_empty() {
-        return;
+        return 0;
     }
+    let swept = dead.len();
     let mut reclaimed_keys: Vec<(Option<u32>, u32, u32)> = Vec::new();
     let _ = with_bridge(vm, |state| {
         let mut stack = Vec::new();
@@ -176,6 +177,7 @@ pub(crate) fn reclaim_dead_detached_dom_nodes(vm: &mut Vm) {
     if !reclaimed_keys.is_empty() {
         crate::js::focus_forms::evict_template_fragment_keys(vm, &reclaimed_keys);
     }
+    swept
 }
 
 fn live_and_limit(vm: &Vm, doc_id: Option<u32>) -> EcmaResult<(usize, usize)> {
@@ -187,7 +189,8 @@ fn live_and_limit(vm: &Vm, doc_id: Option<u32>) -> EcmaResult<(usize, usize)> {
 
 /// Ensure `doc_id` can allocate `needed` more live DOM nodes within `max_created_elements`.
 ///
-/// Reclaims unreachable detached nodes (and runs GC if needed) before reporting the limit hit.
+/// Reclaims unreachable detached nodes (and runs GC only on budget exhaustion) before reporting
+/// the limit hit.
 pub(crate) fn ensure_dom_node_budget(
     vm: &mut Vm,
     doc_id: Option<u32>,
@@ -197,10 +200,11 @@ pub(crate) fn ensure_dom_node_budget(
     if live.saturating_add(needed) <= limit {
         if should_trigger_detached_reclaim(vm) {
             let threshold = detached_reclaim_threshold(vm);
-            reclaim_dead_detached_dom_nodes(vm);
-            if weak_wrapper_count(vm) >= threshold / 2 {
+            let swept = reclaim_dead_detached_dom_nodes(vm);
+            if record_detached_reclaim_and_needs_full_gc(vm, swept, threshold) {
                 let _ = vm.collect_garbage();
-                reclaim_dead_detached_dom_nodes(vm);
+                let _ = reclaim_dead_detached_dom_nodes(vm);
+                mark_detached_full_gc_done(vm);
             }
             update_detached_reclaim_threshold(vm);
         }
@@ -213,7 +217,8 @@ pub(crate) fn ensure_dom_node_budget(
         return Ok(true);
     }
     let _ = vm.collect_garbage();
-    reclaim_dead_detached_dom_nodes(vm);
+    let _ = reclaim_dead_detached_dom_nodes(vm);
+    mark_detached_full_gc_done(vm);
     update_detached_reclaim_threshold(vm);
     let (live, limit) = live_and_limit(vm, doc_id)?;
     Ok(live.saturating_add(needed) <= limit)
@@ -225,10 +230,11 @@ pub(crate) fn remaining_dom_node_budget(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
     if live < limit {
         if should_trigger_detached_reclaim(vm) {
             let threshold = detached_reclaim_threshold(vm);
-            reclaim_dead_detached_dom_nodes(vm);
-            if weak_wrapper_count(vm) >= threshold / 2 {
+            let swept = reclaim_dead_detached_dom_nodes(vm);
+            if record_detached_reclaim_and_needs_full_gc(vm, swept, threshold) {
                 let _ = vm.collect_garbage();
-                reclaim_dead_detached_dom_nodes(vm);
+                let _ = reclaim_dead_detached_dom_nodes(vm);
+                mark_detached_full_gc_done(vm);
             }
             update_detached_reclaim_threshold(vm);
             let (live, limit) = live_and_limit(vm, doc_id)?;
@@ -237,7 +243,8 @@ pub(crate) fn remaining_dom_node_budget(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         return Ok(limit.saturating_sub(live));
     }
     let _ = vm.collect_garbage();
-    reclaim_dead_detached_dom_nodes(vm);
+    let _ = reclaim_dead_detached_dom_nodes(vm);
+    mark_detached_full_gc_done(vm);
     update_detached_reclaim_threshold(vm);
     let (live, limit) = live_and_limit(vm, doc_id)?;
     Ok(limit.saturating_sub(live))
@@ -749,13 +756,12 @@ pub(crate) fn sync_inserted_wrapper_lifetimes(
     if parent_connected {
         if is_single_leaf && let Some(h) = moved.first() {
             let key = (h.doc_id, h.slot, h.generation);
-            if !crate::js::ecmar_rt::is_strongly_cached(vm, key) {
-                crate::js::ecmar_rt::promote_cached_wrapper(vm, key);
-            }
-            if let Some(wrapper) = get_cached_wrapper(vm, key) {
+            if let PromoteOutcome::Detach(wrapper) =
+                crate::js::ecmar_rt::promote_cached_wrapper_in_place(vm, key)
+            {
                 crate::js::ecmar_rt::detach_wrapper_from_tree_group(vm, wrapper);
+                crate::js::ecmar_rt::remove_tree_group_entry(vm, h.doc_id, h.slot, h.generation);
             }
-            crate::js::ecmar_rt::remove_tree_group_entry(vm, h.doc_id, h.slot, h.generation);
             return;
         }
         let slots: Vec<u32> = moved.iter().map(|h| h.slot).collect();

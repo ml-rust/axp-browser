@@ -1,11 +1,12 @@
-//! Unified tree-root GC lifetime groups (`TreeGroup` + `WeakMap`) for detached DOM trees.
+//! Unified tree-root GC lifetime groups (`TreeGroup`) for detached DOM trees.
 //!
-//! Invariant: only DOM node wrappers have `WeakMap` edges pointing to a `TreeGroup`.
-//! Helper objects (`classList`, `style`, `dataset`, `attributes`, `Attr`, live collections,
-//! `Range`, `TreeWalker`, `NodeIterator`) keep their target DOM node wrapper(s) alive directly.
-//! When any node wrapper of a detached tree is reachable, its `TreeGroup` stays live in the
-//! `WrapperToTreeGroup` `WeakMap` and keeps all cached DOM wrappers of that tree alive. When
-//! nothing in the tree is reachable, the `TreeGroup` and all its wrappers are collected together.
+//! Invariant: only DOM node wrappers store direct `tree_group` edges pointing to a `TreeGroup`
+//! on [`ElementWrapperData`]. Helper objects (`classList`, `style`, `dataset`, `attributes`,
+//! `Attr`, live collections, `Range`, `TreeWalker`, `NodeIterator`) keep their target DOM node
+//! wrapper(s) alive directly. When any node wrapper of a detached tree is reachable, its
+//! `tree_group` edge keeps the `TreeGroup` live, which keeps all cached DOM wrappers of that
+//! tree alive. When nothing in the tree is reachable, the `TreeGroup` and all its wrappers are
+//! collected together.
 
 use std::collections::HashSet;
 
@@ -13,11 +14,11 @@ use ecmar::{Handle, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_bridge::{MAX_CONNECT_HOPS, is_node_connected, with_bridge};
-use crate::js::ecmar_cache::{WrapperCacheKey, demote_cached_wrapper, get_cached_wrapper};
+use crate::js::ecmar_cache::{WrapperCacheKey, demote_cached_wrapper_in_place, get_cached_wrapper};
 use crate::js::ecmar_tree_group_store::{
-    TreeGroupData, TreeGroupTable, get_live_group, get_or_create_tree_group, insert_weak_map_edge,
-    is_live_tree_group, merge_two_groups, move_wrapper_to_group, remove_weak_map_edges_batch,
-    remove_wrapper_from_group, set_table_entry,
+    TreeGroupData, TreeGroupTable, get_live_group, get_or_create_tree_group, insert_group_member,
+    is_live_tree_group, merge_two_groups, move_wrapper_to_group, remove_group_member,
+    remove_wrapper_from_group, set_table_entry, set_wrapper_tree_group, take_all_group_members,
 };
 use crate::js::element::ElementHandle;
 
@@ -75,7 +76,7 @@ pub(crate) fn detach_wrapper_from_tree_group(vm: &mut Vm, wrapper: Handle) {
 }
 
 /// Batch-remove `keys` from `TreeGroupTable` and detach `handles` from any `TreeGroup`
-/// and `WeakMap` edges in a single pass.
+/// in a single pass.
 pub(crate) fn detach_wrappers_from_tree_groups(
     vm: &mut Vm,
     doc_id: Option<u32>,
@@ -90,16 +91,16 @@ pub(crate) fn detach_wrappers_from_tree_groups(
             table.groups.remove(&(doc_id, slot, generation));
         }
     }
-    for (wrapper, group) in remove_weak_map_edges_batch(vm, handles) {
-        if is_live_tree_group(vm, group)
-            && let Some(data) = vm.host_data::<TreeGroupData>(group)
+    for &wrapper in handles {
+        if let Some(group) = set_wrapper_tree_group(vm, wrapper, None)
+            && is_live_tree_group(vm, group)
         {
-            data.remove(wrapper);
+            remove_group_member(vm, group, wrapper);
         }
     }
 }
 
-/// Clear a promoted detached root's `TreeGroup` (removing all its members' `WeakMap` edges)
+/// Clear a promoted detached root's `TreeGroup` (clearing all its members' `tree_group` edges)
 /// and drop its `TreeGroupTable` entry. Returns `true` if a live group existed.
 pub(crate) fn clear_root_tree_group(
     vm: &mut Vm,
@@ -112,10 +113,10 @@ pub(crate) fn clear_root_tree_group(
         return false;
     };
     remove_tree_group_entry(vm, doc_id, root_slot, root_gen);
-    let members = vm
-        .host_data::<TreeGroupData>(group)
-        .map_or_else(Vec::new, TreeGroupData::take_all);
-    let _ = remove_weak_map_edges_batch(vm, &members);
+    let members = take_all_group_members(vm, group);
+    for wrapper in members {
+        set_wrapper_tree_group(vm, wrapper, None);
+    }
     true
 }
 
@@ -530,20 +531,22 @@ pub(crate) fn detach_subtree_tree_group(
 
     if is_leaf {
         let key = (doc_id, child_slot, child_gen);
-        demote_cached_wrapper(vm, key);
-        if let Some(h) = get_cached_wrapper(vm, key) {
+        if let Some((h, in_group)) = demote_cached_wrapper_in_place(vm, key)
+            && in_group
+        {
             remove_wrapper_from_group(vm, h);
+            remove_tree_group_entry(vm, doc_id, child_slot, child_gen);
         }
-        remove_tree_group_entry(vm, doc_id, child_slot, child_gen);
         return;
     }
 
     let mut child_wrappers = Vec::new();
     for &(slot, generation) in &child_keys {
         let key = (doc_id, slot, generation);
-        demote_cached_wrapper(vm, key);
-        if let Some(h) = get_cached_wrapper(vm, key) {
-            remove_wrapper_from_group(vm, h);
+        if let Some((h, in_group)) = demote_cached_wrapper_in_place(vm, key) {
+            if in_group {
+                remove_wrapper_from_group(vm, h);
+            }
             child_wrappers.push(h);
         }
     }
@@ -556,10 +559,8 @@ pub(crate) fn detach_subtree_tree_group(
         return;
     };
     for h in child_wrappers {
-        insert_weak_map_edge(vm, h, child_group);
-        if let Some(data) = vm.host_data::<TreeGroupData>(child_group) {
-            data.insert(h);
-        }
+        set_wrapper_tree_group(vm, h, Some(child_group));
+        insert_group_member(vm, child_group, h);
     }
 }
 

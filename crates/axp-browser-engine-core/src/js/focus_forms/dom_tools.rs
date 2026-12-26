@@ -147,11 +147,11 @@ fn read_walker_meta(
     ))
 }
 
-fn set_walker_current(vm: &Vm, this: JsValue, next: ElementHandle) -> EcmaResult<()> {
-    let st = get_this_data::<TreeWalkerState>(vm, this)
-        .ok_or_else(|| type_error("invalid TreeWalker handle"))?;
+fn set_walker_current(vm: &mut Vm, this: JsValue, next: ElementHandle) -> EcmaResult<()> {
     let wrapper =
         crate::js::ecmar_rt::get_cached_wrapper(vm, (next.doc_id, next.slot, next.generation));
+    let st = crate::js::ecmar_rt::get_this_data_mut::<TreeWalkerState>(vm, this)
+        .ok_or_else(|| type_error("invalid TreeWalker handle"))?;
     *st.current.borrow_mut() = Some(next);
     *st.current_wrapper.borrow_mut() = wrapper;
     Ok(())

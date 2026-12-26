@@ -390,7 +390,10 @@ fn form_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
             PropertyKind::Accessor { getter: None, .. } => Ok(js_undef()),
         };
     }
-    let Some(h) = vm.host_data::<ElementHandle>(target_h) else {
+    let Some(h) = vm
+        .host_data::<crate::js::element::ElementWrapperData>(target_h)
+        .map(|d| &d.handle)
+    else {
         return Ok(js_undef());
     };
     // 2. Numeric index access returns listed form controls in tree order.
@@ -452,7 +455,10 @@ fn form_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     if has_prop_in_chain(vm, target_h, prop) {
         return Ok(js_bool(true));
     }
-    let Some(h) = vm.host_data::<ElementHandle>(target_h) else {
+    let Some(h) = vm
+        .host_data::<crate::js::element::ElementWrapperData>(target_h)
+        .map(|d| &d.handle)
+    else {
         return Ok(js_bool(false));
     };
     if let Some(idx) = form_parse_index(prop) {
@@ -496,7 +502,10 @@ fn form_proxy_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     let Some(target_h) = target.as_handle() else {
         return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     };
-    let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+    let Some(h) = vm
+        .host_data::<crate::js::element::ElementWrapperData>(target_h)
+        .map(|d| d.handle.clone())
+    else {
         return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     };
     let (len, named_keys) = with_doc_dom(vm, h.doc_id, |state| {
@@ -598,7 +607,10 @@ fn form_proxy_get_own_prop_desc(
             None => Ok(js_undef()),
         };
     }
-    let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+    let Some(h) = vm
+        .host_data::<crate::js::element::ElementWrapperData>(target_h)
+        .map(|d| d.handle.clone())
+    else {
         return Ok(js_undef());
     };
     let prop = arg_str(vm, args, 1);

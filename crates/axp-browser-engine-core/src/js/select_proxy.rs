@@ -550,7 +550,10 @@ fn select_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
         return crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &sym_key, receiver);
     }
     if let Some(idx) = select_parse_key_index(vm, args) {
-        let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+        let Some(h) = vm
+            .host_data::<crate::js::element::ElementWrapperData>(target_h)
+            .map(|d| d.handle.clone())
+        else {
             return Ok(js_undef());
         };
         let found = with_doc_dom(vm, h.doc_id, |state| {
@@ -583,7 +586,10 @@ fn select_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
         return Ok(js_bool(true));
     }
     if let Some(idx) = select_parse_key_index(vm, args) {
-        let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+        let Some(h) = vm
+            .host_data::<crate::js::element::ElementWrapperData>(target_h)
+            .map(|d| d.handle.clone())
+        else {
             return Ok(js_bool(false));
         };
         let opt = if value.is_null() || value.is_undefined() {
@@ -628,7 +634,10 @@ fn select_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
         return Ok(js_bool(has_prop_in_chain(vm, target_h, &sym_key)));
     }
     if let Some(idx) = select_parse_key_index(vm, args) {
-        let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+        let Some(h) = vm
+            .host_data::<crate::js::element::ElementWrapperData>(target_h)
+            .map(|d| d.handle.clone())
+        else {
             return Ok(js_bool(false));
         };
         let len = with_doc_dom(vm, h.doc_id, |state| {
@@ -645,7 +654,10 @@ fn select_proxy_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
     let Some(target_h) = target.as_handle() else {
         return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     };
-    let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+    let Some(h) = vm
+        .host_data::<crate::js::element::ElementWrapperData>(target_h)
+        .map(|d| d.handle.clone())
+    else {
         return Ok(JsValue::from_handle(alloc_array(vm, Vec::new())?));
     };
     let len = with_doc_dom(vm, h.doc_id, |state| {
@@ -717,7 +729,10 @@ fn select_proxy_get_own_prop_desc(
         };
     }
     if let Some(idx) = select_parse_key_index(vm, args) {
-        let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+        let Some(h) = vm
+            .host_data::<crate::js::element::ElementWrapperData>(target_h)
+            .map(|d| d.handle.clone())
+        else {
             return Ok(js_undef());
         };
         let found = with_doc_dom(vm, h.doc_id, |state| {

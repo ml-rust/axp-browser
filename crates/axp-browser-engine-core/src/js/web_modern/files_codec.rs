@@ -13,7 +13,6 @@ use crate::js::ecmar_rt::{
     js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise, pin_internal_gc_root,
     range_error, set_prop, set_vm_data, type_error,
 };
-use crate::js::element::ElementHandle;
 use crate::js::fetch_response::{alloc_array_buffer, alloc_uint8_array};
 use crate::js::iframe::with_target_dom;
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
@@ -702,10 +701,10 @@ pub(super) fn install_input_files_accessor(vm: &mut Vm) -> EcmaResult<()> {
 }
 
 fn input_get_files(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(eh) = this
-        .as_handle()
-        .and_then(|h| vm.host_data::<ElementHandle>(h).cloned())
-    else {
+    let Some(eh) = this.as_handle().and_then(|h| {
+        vm.host_data::<crate::js::element::ElementWrapperData>(h)
+            .map(|d| d.handle.clone())
+    }) else {
         return Ok(js_null());
     };
     let is_file_input = with_target_dom(vm, eh.doc_id, |dom, _limits, _has_frames| {

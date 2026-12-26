@@ -116,7 +116,11 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
     let adopted = alloc_array(vm, Vec::new())?;
     let proto = shadow_root_proto(vm);
-    let obj = install_host_data_object(vm, proto, handle.clone())?;
+    let obj = install_host_data_object(
+        vm,
+        proto,
+        crate::js::element::ElementWrapperData::new(handle.clone()),
+    )?;
     let node_name = js_str(vm, "#document-fragment")?;
     define_readonly_prop(vm, obj, "nodeType", js_num(11.0))?;
     define_readonly_prop(vm, obj, "nodeName", node_name)?;
