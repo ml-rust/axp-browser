@@ -4,7 +4,6 @@
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NodeKind, SlabDom};
-use crate::js::class_list::alloc_html_collection;
 use crate::js::ecmar_rt::{
     StatelessMethodFn, alloc_array, arg, arg_str, define_method, define_readonly_prop,
     define_stateless_accessor, define_stateless_method, get_prop, js_null, js_num, js_undef,
@@ -606,37 +605,12 @@ fn select_get_selected_options(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let h = require_live_handle(vm, this)?;
-    let selected = with_doc_dom(vm, h.doc_id, |state| {
-        if !has_tag_ci(&state.dom, h.slot, "select") {
-            return Vec::new();
-        }
-        let multiple = state
-            .dom
-            .get(h.slot)
-            .is_some_and(|n| n.attr("multiple").is_some());
-        let opts = collect_select_options(&state.dom, h.slot, h.doc_id);
-        let explicitly: Vec<ElementHandle> = opts
-            .iter()
-            .filter(|oh| {
-                state
-                    .dom
-                    .get_checked(oh.slot, oh.generation)
-                    .is_some_and(|n| n.attr("selected").is_some())
-            })
-            .cloned()
-            .collect();
-        if !explicitly.is_empty() || multiple {
-            explicitly
-        } else {
-            opts.into_iter().take(1).collect()
-        }
-    })?;
-    let mut vals = Vec::with_capacity(selected.len());
-    for oh in selected {
-        vals.push(JsValue::from_handle(make_element_object(oh, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_html_collection(vm, vals)?))
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::SelectSelectedOptions,
+        crate::js::live_collections::LiveCollectionKind::SelectSelectedOptions,
+    )
 }
 
 fn select_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

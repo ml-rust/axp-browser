@@ -7,10 +7,9 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, ShadowMode};
-use crate::js::class_list::alloc_html_collection;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_extras::computed_style::resolve_computed_style_data;
-use crate::js::dom_extras::node_std::{alloc_detached_attr, inferred_element_ns, is_real_element};
+use crate::js::dom_extras::node_std::alloc_detached_attr;
 use crate::js::dom_extras::outer_html::serialize_node;
 use crate::js::ecmar_rt::{
     StatelessMethodFn, arg, arg_str, define_stateless_accessor, define_stateless_method, get_prop,
@@ -24,7 +23,6 @@ use crate::js::element::{
 use crate::js::iframe::with_doc_dom;
 use crate::js::web_apis::arg_str_cow;
 
-const MAX_COLLECTION_RESULTS: usize = 16_384;
 const MAX_ANCESTOR_HOPS: usize = 512;
 
 type NodeKey = (Option<u32>, u32, u32);
@@ -357,55 +355,18 @@ fn el_get_elements_by_tag_name_ns(
     };
     let local_name = arg_str_cow(vm, args, 1);
     check_string_limit(&local_name, max_bytes, "localName")?;
-    let ns_star = ns_filter.as_deref() == Some("*");
-    let local_star = local_name == "*";
-    let handles = with_doc_dom(vm, h.doc_id, |state| {
-        let mut out = Vec::new();
-        let Some(root) = state.dom.get_checked(h.slot, h.generation) else {
-            return out;
-        };
-        let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
-        while let Some(slot) = stack.pop() {
-            if out.len() >= MAX_COLLECTION_RESULTS {
-                break;
-            }
-            let Some(node) = state.dom.get(slot) else {
-                continue;
-            };
-            if is_real_element(node)
-                && let Some(tag) = node.tag()
-            {
-                let el_local = tag.split_once(':').map_or(tag, |(_, l)| l);
-                if local_star || el_local == local_name.as_ref() {
-                    let ns_ok = if ns_star {
-                        true
-                    } else {
-                        let el_ns = inferred_element_ns(
-                            &state.dom,
-                            &state.element_namespaces,
-                            h.doc_id,
-                            slot,
-                        );
-                        el_ns.as_deref() == ns_filter.as_deref()
-                    };
-                    if ns_ok {
-                        out.push(ElementHandle {
-                            slot,
-                            generation: node.generation,
-                            doc_id: h.doc_id,
-                        });
-                    }
-                }
-            }
-            stack.extend(node.children.iter().rev().copied());
-        }
-        out
-    })?;
-    let mut vals = Vec::with_capacity(handles.len());
-    for item in handles {
-        vals.push(JsValue::from_handle(make_element_object(item, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_html_collection(vm, vals)?))
+    let spec = crate::js::live_collections::LiveCollectionSpec::new(
+        h.doc_id,
+        h.slot,
+        h.generation,
+        crate::js::live_collections::LiveCollectionKind::ElByTagNameNs {
+            ns: ns_filter,
+            local: local_name.into_owned(),
+        },
+    );
+    Ok(JsValue::from_handle(
+        crate::js::live_collections::make_live_collection_proxy(vm, spec)?,
+    ))
 }
 
 fn el_insert_adjacent_element(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

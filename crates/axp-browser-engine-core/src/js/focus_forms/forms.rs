@@ -295,13 +295,12 @@ fn collect_descendants(
 }
 
 fn form_get_elements(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let controls = collect_descendants(vm, &handle, is_form_control_tag)?;
-    let mut vals = Vec::with_capacity(controls.len());
-    for h in controls {
-        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::FormElements,
+        crate::js::live_collections::LiveCollectionKind::FormElements,
+    )
 }
 
 fn form_reset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

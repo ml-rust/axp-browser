@@ -340,7 +340,7 @@ pub(super) fn element_set_attribute(
     Ok(JsValue::undefined())
 }
 
-pub(super) fn set_presence_attr(node: &mut NodeSlot, attr: &str, on: bool) -> bool {
+pub(crate) fn set_presence_attr(node: &mut NodeSlot, attr: &str, on: bool) -> bool {
     if on && node.attr(attr).is_none() {
         node.set_attr(attr, String::new());
         true

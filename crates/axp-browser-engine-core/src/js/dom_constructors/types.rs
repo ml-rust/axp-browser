@@ -197,7 +197,12 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             vm.create_constructor(ctor_fn)?
         };
         let ctor_val = JsValue::from_handle(ctor);
-        let _ = set_prop(vm, proto, "constructor", ctor_val);
+        let _ = vm.define_property(
+            proto,
+            "constructor",
+            ctor_val,
+            ecmar::PropertyAttributes::new(true, false, true),
+        );
         if shared.is_none()
             && let Some(parent_proto) = parent_name.and_then(|p| protos.get(p).copied())
             && let Some(mut obj) = vm.heap.obj_mut(proto)
@@ -234,6 +239,7 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             document_proto: protos.get("Document").copied(),
             doc_fragment_proto: protos.get("DocumentFragment").copied(),
             doc_type_proto: protos.get("DocumentType").copied(),
+            node_list_proto: protos.get("NodeList").copied(),
             html_collection_proto: protos.get("HTMLCollection").copied(),
         },
     );

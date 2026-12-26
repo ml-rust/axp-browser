@@ -14,7 +14,6 @@ use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::get_or_create_child_document;
 use crate::js::observer::record_attribute_mutation;
 
-const MAX_CHILDREN_RESULTS: usize = 4_096;
 const MAX_SUBMITTED_FORMS: usize = 64;
 
 /// Return a static uppercase tag name for common HTML/SVG tags to avoid allocating.
@@ -101,33 +100,18 @@ pub(crate) fn element_get_parent_node(
     }
 }
 
-/// Getter for `el.children` returning direct element children capped at `4_096`.
+/// Getter for `el.children` returning a cached live `HTMLCollection`.
 pub(crate) fn element_get_children(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let handles = with_live_handle(vm, this, |state, handle, node| {
-        node.children
-            .iter()
-            .filter_map(|&idx| {
-                let child = state.dom.get(idx)?;
-                matches!(child.kind, NodeKind::Element { .. }).then_some(ElementHandle {
-                    slot: child.slot_index,
-                    generation: child.generation,
-                    doc_id: handle.doc_id,
-                })
-            })
-            .take(MAX_CHILDREN_RESULTS)
-            .collect::<Vec<_>>()
-    })?;
-    let mut vals = Vec::with_capacity(handles.len());
-    for child in handles {
-        vals.push(JsValue::from_handle(make_element_object(child, vm)?));
-    }
-    Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, vals)?,
-    ))
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::Children,
+        crate::js::live_collections::LiveCollectionKind::Children,
+    )
 }
 
 /// Getter for `el.firstElementChild`.

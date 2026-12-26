@@ -14,26 +14,13 @@ use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::iframe::{ChildFrameDoc, child_window_store_mut, read_doc_id, with_doc_dom};
-use crate::js::web_apis::{
-    SimpleSelector, arg_str_cow, find_all_matching, find_first_matching, slot_to_handle,
-};
+use crate::js::web_apis::{arg_str_cow, find_first_matching};
 
-const MAX_QUERY_RESULTS: usize = 4_096;
 const MAX_CLONE_DEPTH: usize = 64;
 const MAX_ANCESTOR_STEPS: usize = 65_536;
 const SYNTHETIC_DOC_ID_BASE: u32 = 0xC000_0000;
 
 pub(crate) use super::node_position::el_compare_document_position;
-
-fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<JsValue> {
-    let mut vals = Vec::with_capacity(handles.len());
-    for handle in handles {
-        vals.push(JsValue::from_handle(make_element_object(handle, vm)?));
-    }
-    Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, vals)?,
-    ))
-}
 
 /// Implementation of the `document.head` getter.
 pub(crate) fn document_get_head(
@@ -67,32 +54,15 @@ pub(crate) fn document_get_elements_by_tag_name(
     let tag = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&tag, max_bytes, "tag name")?;
-    let match_all = tag == "*";
-    let handles = with_doc_dom(vm, doc_id, |state| {
-        if !match_all
-            && let Some(indexed) = state.with_dom_index_if_ready(doc_id, |dom, index| {
-                index
-                    .all_simple(SimpleSelector::Tag(tag.as_ref()), MAX_QUERY_RESULTS)
-                    .iter()
-                    .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
-                    .collect::<Vec<_>>()
-            })
-        {
-            return indexed;
-        }
-        find_all_matching(
-            &state.dom,
-            |slot| match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&tag)),
-            MAX_QUERY_RESULTS,
-        )
-        .into_iter()
-        .map(|mut h| {
-            h.doc_id = doc_id;
-            h
-        })
-        .collect::<Vec<_>>()
-    })?;
-    handles_to_js_array(vm, handles)
+    let spec = crate::js::live_collections::LiveCollectionSpec::new(
+        doc_id,
+        0,
+        0,
+        crate::js::live_collections::LiveCollectionKind::DocByTagName(tag.into_owned()),
+    );
+    Ok(JsValue::from_handle(
+        crate::js::live_collections::make_live_collection_proxy(vm, spec)?,
+    ))
 }
 
 /// Implementation of `document.getElementsByClassName(names)`.
@@ -105,43 +75,16 @@ pub(crate) fn document_get_elements_by_class_name(
     let raw = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&raw, max_bytes, "class name")?;
-    let wanted: Vec<&str> = raw.split_ascii_whitespace().collect();
-    if wanted.is_empty() {
-        return Ok(JsValue::from_handle(
-            crate::js::class_list::alloc_dom_collection(vm, Vec::new())?,
-        ));
-    }
-    let handles = with_doc_dom(vm, doc_id, |state| {
-        if let [single] = wanted.as_slice()
-            && let Some(indexed) = state.with_dom_index_if_ready(doc_id, |dom, index| {
-                index
-                    .all_simple(SimpleSelector::Class(single), MAX_QUERY_RESULTS)
-                    .iter()
-                    .filter_map(|&slot| slot_to_handle(dom, slot, doc_id))
-                    .collect::<Vec<_>>()
-            })
-        {
-            return indexed;
-        }
-        find_all_matching(
-            &state.dom,
-            |slot| {
-                slot.attr("class").is_some_and(|cls| {
-                    wanted
-                        .iter()
-                        .all(|w| cls.split_ascii_whitespace().any(|c| c == *w))
-                })
-            },
-            MAX_QUERY_RESULTS,
-        )
-        .into_iter()
-        .map(|mut h| {
-            h.doc_id = doc_id;
-            h
-        })
-        .collect::<Vec<_>>()
-    })?;
-    handles_to_js_array(vm, handles)
+    let wanted: Vec<String> = raw.split_ascii_whitespace().map(str::to_owned).collect();
+    let spec = crate::js::live_collections::LiveCollectionSpec::new(
+        doc_id,
+        0,
+        0,
+        crate::js::live_collections::LiveCollectionKind::DocByClassName(wanted),
+    );
+    Ok(JsValue::from_handle(
+        crate::js::live_collections::make_live_collection_proxy(vm, spec)?,
+    ))
 }
 
 /// Implementation of `document.getElementsByName(name)`.
@@ -154,20 +97,15 @@ pub(crate) fn document_get_elements_by_name(
     let name = arg_str_cow(vm, args, 0);
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     check_string_limit(&name, max_bytes, "element name")?;
-    let handles = with_doc_dom(vm, doc_id, |state| {
-        find_all_matching(
-            &state.dom,
-            |slot| slot.attr("name") == Some(name.as_ref()),
-            MAX_QUERY_RESULTS,
-        )
-        .into_iter()
-        .map(|mut h| {
-            h.doc_id = doc_id;
-            h
-        })
-        .collect::<Vec<_>>()
-    })?;
-    handles_to_js_array(vm, handles)
+    let spec = crate::js::live_collections::LiveCollectionSpec::new(
+        doc_id,
+        0,
+        0,
+        crate::js::live_collections::LiveCollectionKind::DocByName(name.into_owned()),
+    );
+    Ok(JsValue::from_handle(
+        crate::js::live_collections::make_live_collection_proxy(vm, spec)?,
+    ))
 }
 
 /// Implementation of `document.implementation.createHTMLDocument(title?)`.

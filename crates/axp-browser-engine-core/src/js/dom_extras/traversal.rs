@@ -11,8 +11,7 @@ use crate::css::selector_list_matches_with_scope;
 use crate::dom::{NO_NODE, NodeKind, NodeSlot};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::dom_index::{
-    find_descendants, try_descendants_by_name_indexed, try_descendants_list_indexed,
-    try_descendants_simple_indexed,
+    find_descendants, try_descendants_list_indexed, try_descendants_simple_indexed,
 };
 use crate::js::ecmar_rt::{
     MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_str, define_method,
@@ -493,7 +492,7 @@ fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<J
         vals.push(JsValue::from_handle(make_element_object(h, vm)?));
     }
     Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+        crate::js::live_collections::alloc_static_node_list(vm, vals)?,
     ))
 }
 
@@ -553,65 +552,22 @@ pub(crate) fn el_query_selector_all(
     handles_to_js_array(vm, handles)
 }
 
-fn el_matching_descendants(
-    vm: &Vm,
-    this: JsValue,
-    args: &[JsValue],
-    label: &str,
-    by_class: bool,
-) -> EcmaResult<Vec<ElementHandle>> {
-    let handle = require_live_handle(vm, this)?;
-    let raw = check_arg_cow(vm, args, label)?;
-    let wanted: Vec<&str> = if by_class {
-        raw.split_ascii_whitespace().collect()
-    } else {
-        Vec::new()
-    };
-    if by_class && wanted.is_empty() {
-        return Ok(Vec::new());
-    }
-    let match_all = !by_class && raw.as_ref() == "*";
-    with_doc_dom(vm, handle.doc_id, |st| {
-        if !match_all
-            && let Some(indexed) = try_descendants_by_name_indexed(
-                st,
-                handle.slot,
-                handle.doc_id,
-                raw.as_ref(),
-                &wanted,
-                by_class,
-                MAX_DESCENDANT_RESULTS,
-            )
-        {
-            return indexed;
-        }
-        find_descendants(
-            &st.dom,
-            handle.slot,
-            handle.doc_id,
-            MAX_DESCENDANT_RESULTS,
-            |slot| {
-                if by_class {
-                    slot.attr("class").is_some_and(|cls| {
-                        wanted
-                            .iter()
-                            .all(|w| cls.split_ascii_whitespace().any(|c| c == *w))
-                    })
-                } else {
-                    match_all || slot.tag().is_some_and(|t| t.eq_ignore_ascii_case(&raw))
-                }
-            },
-        )
-    })
-}
-
 pub(super) fn el_get_elements_by_tag_name(
     vm: &mut Vm,
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let handles = el_matching_descendants(vm, this, args, "tag name", false)?;
-    handles_to_js_array(vm, handles)
+    let handle = require_live_handle(vm, this)?;
+    let raw = check_arg_cow(vm, args, "tag name")?;
+    let spec = crate::js::live_collections::LiveCollectionSpec::new(
+        handle.doc_id,
+        handle.slot,
+        handle.generation,
+        crate::js::live_collections::LiveCollectionKind::ElByTagName(raw.into_owned()),
+    );
+    Ok(JsValue::from_handle(
+        crate::js::live_collections::make_live_collection_proxy(vm, spec)?,
+    ))
 }
 
 pub(super) fn el_get_elements_by_class_name(
@@ -619,8 +575,18 @@ pub(super) fn el_get_elements_by_class_name(
     this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let handles = el_matching_descendants(vm, this, args, "class name", true)?;
-    handles_to_js_array(vm, handles)
+    let handle = require_live_handle(vm, this)?;
+    let raw = check_arg_cow(vm, args, "class name")?;
+    let wanted: Vec<String> = raw.split_ascii_whitespace().map(str::to_owned).collect();
+    let spec = crate::js::live_collections::LiveCollectionSpec::new(
+        handle.doc_id,
+        handle.slot,
+        handle.generation,
+        crate::js::live_collections::LiveCollectionKind::ElByClassName(wanted),
+    );
+    Ok(JsValue::from_handle(
+        crate::js::live_collections::make_live_collection_proxy(vm, spec)?,
+    ))
 }
 
 pub(crate) fn el_replace_children(

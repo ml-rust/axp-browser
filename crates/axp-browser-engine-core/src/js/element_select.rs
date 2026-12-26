@@ -2,11 +2,11 @@
 
 use ecmar::{EcmaResult, JsValue, Vm};
 
-use crate::js::ecmar_rt::{alloc_array, arg_bool, arg_f64, js_bool, js_num, set_prop};
+use crate::js::ecmar_rt::{arg_bool, arg_f64, js_bool, js_num};
 
 use super::element::{
-    ElementHandle, collect_select_options, has_tag, make_element_object, set_presence_attr,
-    with_live_node, with_live_node_mut,
+    ElementHandle, collect_select_options, has_tag, set_presence_attr, with_live_node,
+    with_live_node_mut,
 };
 
 fn select_state(vm: &mut Vm, this: JsValue) -> EcmaResult<Option<(Vec<ElementHandle>, i32)>> {
@@ -36,16 +36,12 @@ pub(super) fn element_get_options(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let Some((opts, sel)) = select_state(vm, this)? else {
-        return Ok(JsValue::undefined());
-    };
-    let vals = opts
-        .into_iter()
-        .map(|h| Ok(JsValue::from_handle(make_element_object(h, vm)?)))
-        .collect::<EcmaResult<Vec<_>>>()?;
-    let arr = alloc_array(vm, vals)?;
-    set_prop(vm, arr, "selectedIndex", js_num(f64::from(sel)))?;
-    Ok(JsValue::from_handle(arr))
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::SelectOptions,
+        crate::js::live_collections::LiveCollectionKind::SelectOptions,
+    )
 }
 
 pub(super) fn element_get_selected_index(

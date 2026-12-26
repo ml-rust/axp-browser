@@ -6,7 +6,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
-use crate::js::class_list::alloc_html_collection;
 use crate::js::dom_bridge::{build_document_object_for, check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     StatelessMethodFn, arg, arg_str, define_stateless_accessor, define_stateless_method,
@@ -20,9 +19,7 @@ use crate::js::iframe::{ChildFrameDoc, child_window_store_mut, read_doc_id, with
 use crate::js::web_apis::arg_str_cow;
 
 use super::doc_collections::{DocCollectionKind, alloc_doc_all, live_doc_collection};
-use super::node_ns::inferred_element_ns;
 
-const MAX_COLLECTION_RESULTS: usize = 16_384;
 const MAX_CLONE_DEPTH: usize = 64;
 const SYNTHETIC_DOC_ID_BASE: u32 = 0xC000_0000;
 
@@ -475,53 +472,18 @@ fn doc_get_elements_by_tag_name_ns(
     };
     let local_name = arg_str_cow(vm, args, 1);
     check_string_limit(&local_name, max_bytes, "localName")?;
-    let ns_star = ns_filter.as_deref() == Some("*");
-    let local_star = local_name == "*";
-    let handles = with_doc_dom(vm, doc_id, |state| {
-        let mut out = Vec::new();
-        let mut stack = vec![state.dom.document_slot()];
-        while let Some(slot) = stack.pop() {
-            if out.len() >= MAX_COLLECTION_RESULTS {
-                break;
-            }
-            let Some(node) = state.dom.get(slot) else {
-                continue;
-            };
-            if is_real_element(node)
-                && let Some(tag) = node.tag()
-            {
-                let el_local = tag.split_once(':').map_or(tag, |(_, l)| l);
-                let local_ok = local_star || el_local == local_name.as_ref();
-                if local_ok {
-                    let ns_ok = if ns_star {
-                        true
-                    } else {
-                        let el_ns = inferred_element_ns(
-                            &state.dom,
-                            &state.element_namespaces,
-                            doc_id,
-                            slot,
-                        );
-                        el_ns.as_deref() == ns_filter.as_deref()
-                    };
-                    if ns_ok {
-                        out.push(ElementHandle {
-                            slot,
-                            generation: node.generation,
-                            doc_id,
-                        });
-                    }
-                }
-            }
-            stack.extend(node.children.iter().rev().copied());
-        }
-        out
-    })?;
-    let mut vals = Vec::with_capacity(handles.len());
-    for h in handles {
-        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_html_collection(vm, vals)?))
+    let spec = crate::js::live_collections::LiveCollectionSpec::new(
+        doc_id,
+        0,
+        0,
+        crate::js::live_collections::LiveCollectionKind::DocByTagNameNs {
+            ns: ns_filter,
+            local: local_name.into_owned(),
+        },
+    );
+    Ok(JsValue::from_handle(
+        crate::js::live_collections::make_live_collection_proxy(vm, spec)?,
+    ))
 }
 
 pub(in crate::js::dom_extras) fn alloc_detached_attr(

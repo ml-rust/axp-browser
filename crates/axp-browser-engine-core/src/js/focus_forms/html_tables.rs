@@ -5,8 +5,8 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::ecmar_rt::{
-    alloc_array, arg, arg_f64, define_stateless_accessor, define_stateless_method, dom_exception,
-    js_null, js_num, js_undef,
+    arg, arg_f64, define_stateless_accessor, define_stateless_method, dom_exception, js_null,
+    js_num, js_undef,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
@@ -293,13 +293,12 @@ fn table_delete_tfoot(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 }
 
 fn table_get_tbodies(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let bodies = with_doc_dom(vm, handle.doc_id, |state| {
-        direct_children_by_pred(&state.dom, handle.slot, handle.doc_id, |t| {
-            t.eq_ignore_ascii_case("tbody")
-        })
-    })?;
-    handles_to_js_array(vm, bodies)
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::TableTBodies,
+        crate::js::live_collections::LiveCollectionKind::TableTBodies,
+    )
 }
 
 fn collect_ordered_table_rows(
@@ -347,11 +346,12 @@ fn collect_rows_for_target(dom: &SlabDom, slot: u32, doc_id: Option<u32>) -> Vec
 }
 
 pub(super) fn table_get_rows(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let rows = with_doc_dom(vm, handle.doc_id, |state| {
-        collect_rows_for_target(&state.dom, handle.slot, handle.doc_id)
-    })?;
-    handles_to_js_array(vm, rows)
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::TableRows,
+        crate::js::live_collections::LiveCollectionKind::TableRows,
+    )
 }
 
 fn parse_index_arg(vm: &Vm, args: &[JsValue]) -> isize {
@@ -516,17 +516,12 @@ fn collect_tr_cells(dom: &SlabDom, tr_slot: u32, doc_id: Option<u32>) -> Vec<Ele
 }
 
 fn tr_get_cells(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let cells = with_doc_dom(vm, handle.doc_id, |state| {
-        if !has_tag(&state.dom, handle.slot, "tr") {
-            return None;
-        }
-        Some(collect_tr_cells(&state.dom, handle.slot, handle.doc_id))
-    })?;
-    match cells {
-        None => Ok(js_undef()),
-        Some(list) => handles_to_js_array(vm, list),
-    }
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::TrCells,
+        crate::js::live_collections::LiveCollectionKind::TrCells,
+    )
 }
 
 fn tr_insert_cell(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -572,14 +567,6 @@ fn tr_delete_cell(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         return Err(dom_exception("IndexSizeError", "cell index out of bounds"));
     }
     Ok(js_undef())
-}
-
-fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<JsValue> {
-    let mut vals = Vec::with_capacity(handles.len());
-    for h in handles {
-        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
 #[cfg(test)]

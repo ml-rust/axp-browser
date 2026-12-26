@@ -355,48 +355,12 @@ pub(crate) fn collect_listed_form_controls(
 }
 
 fn form_get_elements(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let controls = with_doc_dom(vm, handle.doc_id, |state| {
-        if !has_tag(&state.dom, handle.slot, "form") {
-            return Vec::new();
-        }
-        collect_listed_form_controls(&state.dom, handle.slot, handle.doc_id)
-    })?;
-    let mut vals = Vec::with_capacity(controls.len());
-    let mut named: HashMap<String, Vec<JsValue>> = HashMap::new();
-    let mut named_order: Vec<String> = Vec::new();
-    for (ctrl_h, name, id) in controls {
-        let js_el = JsValue::from_handle(make_element_object(ctrl_h, vm)?);
-        vals.push(js_el);
-        for key in [name, id].into_iter().flatten() {
-            let entry = named.entry(key.clone()).or_insert_with(|| {
-                named_order.push(key);
-                Vec::new()
-            });
-            entry.push(js_el);
-        }
-    }
-    let arr = alloc_array(vm, vals)?;
-    let form_handle = this.as_handle();
-    for key in named_order {
-        let Some(group) = named.remove(&key) else {
-            continue;
-        };
-        let prop_val = if group.len() == 1 {
-            group[0]
-        } else {
-            JsValue::from_handle(alloc_array(vm, group)?)
-        };
-        set_prop(vm, arr, &key, prop_val)?;
-        if let Some(fh) = form_handle
-            && vm
-                .get_property(JsValue::from_handle(fh), &key)?
-                .is_undefined()
-        {
-            set_prop(vm, fh, &key, prop_val)?;
-        }
-    }
-    Ok(JsValue::from_handle(arr))
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::FormElements,
+        crate::js::live_collections::LiveCollectionKind::FormElements,
+    )
 }
 
 fn control_get_form(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

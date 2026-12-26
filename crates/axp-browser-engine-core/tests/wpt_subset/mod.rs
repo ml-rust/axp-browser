@@ -148,7 +148,7 @@ fn wpt_dom_nodes_insert_before_preserves_order_and_appends_on_null() {
             last.setText('L');
             list.insertBefore(first, mid);
             list.insertBefore(last, null);
-            console.log(list.children.map(function (c) { return c.getText(); }).join(','));
+            console.log(Array.from(list.children).map(function (c) { return c.getText(); }).join(','));
         </script>
     </body></html>"#;
     let mut dom = parse_html_chunked(html);

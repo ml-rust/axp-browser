@@ -686,21 +686,9 @@ pub(crate) fn alloc_dom_collection(vm: &mut Vm, vals: Vec<JsValue>) -> EcmaResul
     Ok(arr)
 }
 
-/// Allocate an `HTMLCollection` object inheriting from `HTMLCollection.prototype` when installed.
+/// Allocate a static `HTMLCollection` inheriting from the captured `HTMLCollection.prototype`.
 pub(crate) fn alloc_html_collection(vm: &mut Vm, vals: Vec<JsValue>) -> EcmaResult<Handle> {
-    let Some(proto) =
-        crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.html_collection_proto)
-    else {
-        return alloc_dom_collection(vm, vals);
-    };
-    let obj = alloc_object_with_proto(vm, Some(proto))?;
-    let len = vals.len();
-    for (i, val) in vals.into_iter().enumerate() {
-        let _ = crate::js::ecmar_rt::set_prop(vm, obj, &i.to_string(), val);
-    }
-    let _ = crate::js::ecmar_rt::define_readonly_prop(vm, obj, "length", js_num(len as f64));
-    define_stateless_method(vm, obj, "item", collection_item)?;
-    Ok(obj)
+    crate::js::live_collections::alloc_static_html_collection(vm, vals)
 }
 
 fn class_list_values(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {

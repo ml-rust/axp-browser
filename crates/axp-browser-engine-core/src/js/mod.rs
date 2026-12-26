@@ -59,6 +59,7 @@ mod iframe_store;
 mod indexed_db;
 mod internal_roots;
 mod isolated_world;
+mod live_collections;
 pub(crate) mod location;
 mod media_api;
 mod media_mse;

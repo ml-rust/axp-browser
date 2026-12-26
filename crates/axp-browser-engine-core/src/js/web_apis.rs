@@ -384,7 +384,7 @@ pub(crate) fn document_query_selector_all(
         elements.push(JsValue::from_handle(make_element_object(handle, vm)?));
     }
     Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, elements)?,
+        crate::js::live_collections::alloc_static_node_list(vm, elements)?,
     ))
 }
 

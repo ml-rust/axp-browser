@@ -1262,7 +1262,7 @@ fn insert_before_orders_appends_on_null_and_rejects_invalid_targets() {
             const c = document.createElement('span');
             c.setText('C');
             list.insertBefore(c, null);
-            const tags = list.children.map(function (el) { return el.getText(); });
+            const tags = Array.from(list.children).map(function (el) { return el.getText(); });
             console.log(tags.join(','));
         </script>
     </body></html>"#;

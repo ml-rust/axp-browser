@@ -312,16 +312,8 @@ fn document_get_child_element_count(
     Ok(js_num(if doc_el.is_nullish() { 0.0 } else { 1.0 }))
 }
 
-fn document_get_children(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_el = document_get_document_element(vm, this, args)?;
-    let items = if doc_el.is_nullish() {
-        Vec::new()
-    } else {
-        vec![doc_el]
-    };
-    Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, items)?,
-    ))
+fn document_get_children(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    crate::js::live_collections::get_doc_children_cached(vm, this)
 }
 
 fn document_get_domain(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
