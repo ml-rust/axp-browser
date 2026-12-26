@@ -13,13 +13,13 @@ use wasmtime::{
 };
 
 use crate::js::ecmar_rt::{
-    alloc_object, alloc_object_with_proto, arg, define_accessor, define_method, get_this_data,
-    get_vm_data, js_null, js_num, js_str, js_undef, make_dom_exception_obj, make_rejected_promise,
-    make_resolved_promise, pin_internal_gc_root, range_error, set_prop, set_vm_data,
-    throw_dom_exception, type_error,
+    alloc_object, alloc_object_with_proto, arg, define_accessor, define_method,
+    define_stateless_method, get_this_data, get_vm_data, js_null, js_num, js_str, js_undef,
+    make_dom_exception_obj, make_rejected_promise, make_resolved_promise, pin_internal_gc_root,
+    range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 
-use super::export_index::parse_func_export_indices;
+use super::export_index::{parse_custom_sections, parse_func_export_indices};
 use super::instance::{instantiate_module, js_to_wasm_val, wasm_func_trampoline, wasm_val_to_js};
 use super::memory::wasm_memory_ctor;
 use super::table::wasm_table_ctor;
@@ -154,6 +154,7 @@ impl HostData for WasmGlobalData {
 pub(super) struct WasmModuleData {
     pub(super) module: Module,
     pub(super) func_export_indices: HashMap<String, u32>,
+    pub(super) custom_sections: Vec<(String, Vec<u8>)>,
 }
 
 impl HostData for WasmModuleData {
@@ -259,13 +260,14 @@ pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle, allow_jit: bool) -> 
     );
 
     let wasm_obj = alloc_object(vm)?;
+    define_stateless_method(vm, mod_ctor, "customSections", wasm_module_custom_sections)?;
     set_prop(vm, wasm_obj, "Memory", JsValue::from_handle(mem_ctor))?;
     set_prop(vm, wasm_obj, "Table", JsValue::from_handle(tbl_ctor))?;
     set_prop(vm, wasm_obj, "Module", JsValue::from_handle(mod_ctor))?;
     set_prop(vm, wasm_obj, "Instance", JsValue::from_handle(inst_ctor))?;
     set_prop(vm, wasm_obj, "Global", JsValue::from_handle(glb_ctor))?;
-    define_method(vm, wasm_obj, "compile", Box::new(wasm_compile))?;
-    define_method(vm, wasm_obj, "instantiate", Box::new(wasm_instantiate))?;
+    define_stateless_method(vm, wasm_obj, "compile", wasm_compile)?;
+    define_stateless_method(vm, wasm_obj, "instantiate", wasm_instantiate)?;
 
     let wasm_val = JsValue::from_handle(wasm_obj);
     vm.set_global("WebAssembly", wasm_val);
@@ -516,43 +518,56 @@ fn wasm_global_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(js_undef())
 }
 
-fn compile_module_from_bytes(
-    vm: &mut Vm,
-    bytes: &[u8],
-) -> EcmaResult<(Module, HashMap<String, u32>)> {
+fn compile_module_from_bytes(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<WasmModuleData> {
     let engine = ensure_wasm_ready(vm)?;
     let module =
         Module::new(&engine, bytes).map_err(|e| EcmaError::Thrown(format!("CompileError: {e}")))?;
-    let func_export_indices = parse_func_export_indices(bytes);
-    Ok((module, func_export_indices))
+    Ok(WasmModuleData {
+        module,
+        func_export_indices: parse_func_export_indices(bytes),
+        custom_sections: parse_custom_sections(bytes),
+    })
 }
 
-fn build_module_object(
-    vm: &mut Vm,
-    module: Module,
-    func_export_indices: HashMap<String, u32>,
-) -> EcmaResult<Handle> {
+fn build_module_object(vm: &mut Vm, data: WasmModuleData) -> EcmaResult<Handle> {
     let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.module_proto);
     let obj = alloc_object_with_proto(vm, proto)?;
-    vm.set_host_data(
-        obj,
-        Box::new(WasmModuleData {
-            module,
-            func_export_indices,
-        }),
-    )?;
+    vm.set_host_data(obj, Box::new(data))?;
     Ok(obj)
+}
+
+fn wasm_module_custom_sections(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let mod_h = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("Argument 0 must be a WebAssembly.Module"))?;
+    let md = vm
+        .host_data::<WasmModuleData>(mod_h)
+        .ok_or_else(|| type_error("Argument 0 must be a WebAssembly.Module"))?;
+    let target_name = vm.format_value(arg(args, 1));
+    let matching: Vec<Vec<u8>> = md
+        .custom_sections
+        .iter()
+        .filter(|(name, _)| name == &target_name)
+        .map(|(_, data)| data.clone())
+        .collect();
+    let mut buffers = Vec::with_capacity(matching.len());
+    for data in matching {
+        let buf = crate::js::fetch_response::alloc_array_buffer(vm, data)?;
+        buffers.push(JsValue::from_handle(buf));
+    }
+    let arr = crate::js::ecmar_rt::alloc_array(vm, buffers)?;
+    Ok(JsValue::from_handle(arr))
 }
 
 fn wasm_module_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = ensure_wasm_ready(vm)?;
     let bytes = extract_wasm_bytes(vm, arg(args, 0))?;
-    let (module, func_export_indices) = compile_module_from_bytes(vm, &bytes)?;
-    Ok(JsValue::from_handle(build_module_object(
-        vm,
-        module,
-        func_export_indices,
-    )?))
+    let data = compile_module_from_bytes(vm, &bytes)?;
+    Ok(JsValue::from_handle(build_module_object(vm, data)?))
 }
 
 fn wasm_compile(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -561,8 +576,8 @@ fn wasm_compile(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     }
     let res = extract_wasm_bytes(vm, arg(args, 0)).and_then(|b| compile_module_from_bytes(vm, &b));
     match res {
-        Ok((m, indices)) => {
-            let mod_obj = build_module_object(vm, m, indices)?;
+        Ok(data) => {
+            let mod_obj = build_module_object(vm, data)?;
             make_resolved_promise(vm, JsValue::from_handle(mod_obj))
         }
         Err(e) => {
@@ -592,9 +607,9 @@ fn wasm_instantiate(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
         };
     }
     let res = extract_wasm_bytes(vm, src).and_then(|bytes| {
-        let (module, indices) = compile_module_from_bytes(vm, &bytes)?;
-        let inst_obj = instantiate_module(vm, &module, &indices, imports)?;
-        let mod_obj = build_module_object(vm, module, indices)?;
+        let data = compile_module_from_bytes(vm, &bytes)?;
+        let inst_obj = instantiate_module(vm, &data.module, &data.func_export_indices, imports)?;
+        let mod_obj = build_module_object(vm, data)?;
         let pair = alloc_object(vm)?;
         vm.define_property(
             pair,
