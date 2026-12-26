@@ -16,8 +16,10 @@ axp-browser-present = { workspace = true }
 axp-browser-proto = { workspace = true }
 axp-browser-ui = { workspace = true }
 accesskit = { workspace = true }
+accesskit_winit = { workspace = true }
+arboard = { workspace = true }
 pollster = { workspace = true }
-rendr = { workspace = true }
+rfd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 skrifa = { workspace = true }
@@ -27,6 +29,9 @@ tokio = { workspace = true }
 vello_cpu = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, features = ["wayland-data-control"] }
 
 [lints]
 workspace = true

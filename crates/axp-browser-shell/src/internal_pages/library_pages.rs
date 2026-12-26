@@ -679,7 +679,8 @@ fn draw_standard_row(
 mod tests {
     use super::*;
     use crate::bookmarks::BookmarkEntry;
-    use crate::internal_pages::widgets::dummy_palette;
+    use crate::internal_pages::widgets::theme_palette;
+    use crate::model::ThemeMode;
 
     fn rect(width: u32, height: u32) -> PixelRect {
         PixelRect {
@@ -758,7 +759,7 @@ mod tests {
         assert_eq!(mid.end, 56);
         assert_eq!(mid.total, 75);
 
-        let palette = dummy_palette();
+        let palette = theme_palette(ThemeMode::Light);
         let scene = build_library_page_scene(
             "bookmarks",
             &state,
@@ -817,7 +818,7 @@ mod tests {
     #[test]
     fn all_15_library_routes_build_non_empty_scenes() {
         let state = ShellState::new("default", None);
-        let palette = dummy_palette();
+        let palette = theme_palette(ThemeMode::Light);
         assert_eq!(LIBRARY_ROUTES.len(), 15);
         for (route_id, expected_title) in LIBRARY_ROUTES {
             let scene = build_library_page_scene(

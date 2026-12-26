@@ -3,11 +3,17 @@
 use crate::error::ShellError;
 use crate::gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
-/// WGSL shader that renders a quad in NDC and converts YUV420p `R8Unorm` planes to RGB.
+/// WGSL shader that renders a quad in NDC, converts YUV420p `R8Unorm` planes to RGB,
+/// and applies the shared content-pane SDF rounded-corner clip with premultiplied alpha.
 pub const VIDEO_YUV_WGSL: &str = r#"
 struct VideoPlaneUniform {
     dst_rect_ndc: vec4<f32>,
     color_params: vec4<f32>,
+};
+
+struct ContentClipUniform {
+    rect_px: vec4<f32>,
+    params: vec4<f32>,
 };
 
 struct VertexOut {
@@ -29,6 +35,9 @@ var video_sampler: sampler;
 
 @group(0) @binding(4)
 var<uniform> params: VideoPlaneUniform;
+
+@group(0) @binding(5)
+var<uniform> content_clip: ContentClipUniform;
 
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
@@ -60,6 +69,15 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
     return out;
 }
 
+fn sdf_rounded_clip_alpha(frag_xy: vec2<f32>, rect: vec4<f32>, radius: f32) -> f32 {
+    let half_size = rect.zw * 0.5;
+    let center = rect.xy + half_size;
+    let r = min(max(radius, 0.0), min(half_size.x, half_size.y));
+    let q = abs(frag_xy - center) - (half_size - vec2<f32>(r));
+    let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    return clamp(0.5 - dist, 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let y = textureSample(y_tex, video_sampler, in.uv).r;
@@ -83,13 +101,17 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         );
     }
     let clamped = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var out_rgb = clamped;
     if (params.color_params.y >= 0.5) {
         let low = clamped / 12.92;
         let high = pow((clamped + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
-        let linear = select(high, low, clamped <= vec3<f32>(0.04045));
-        return vec4<f32>(linear, 1.0);
+        out_rgb = select(high, low, clamped <= vec3<f32>(0.04045));
     }
-    return vec4<f32>(clamped, 1.0);
+    var clip_alpha = 1.0;
+    if (content_clip.params.y >= 0.5 && content_clip.rect_px.z > 0.0 && content_clip.rect_px.w > 0.0) {
+        clip_alpha = sdf_rounded_clip_alpha(in.position.xy, content_clip.rect_px, content_clip.params.x);
+    }
+    return vec4<f32>(out_rgb * clip_alpha, clip_alpha);
 }
 "#;
 
@@ -282,6 +304,7 @@ pub struct GpuVideoPlane {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
+    clip_uniform_buffer: std::sync::Arc<wgpu::Buffer>,
     y_texture: wgpu::Texture,
     u_texture: wgpu::Texture,
     v_texture: wgpu::Texture,
@@ -293,9 +316,27 @@ pub struct GpuVideoPlane {
 }
 
 impl GpuVideoPlane {
-    /// Create the YUV420p video plane pipeline and initial placeholder textures.
+    /// Create the YUV420p video plane pipeline with an owned content-clip uniform buffer.
     #[must_use]
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let clip_uniform_buffer =
+            std::sync::Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("axp-shell-video-clip-uniform"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        Self::new_with_clip_buffer(device, format, clip_uniform_buffer)
+    }
+
+    /// Create the YUV420p video plane pipeline sharing an existing 32-byte `ContentClipUniform`
+    /// GPU buffer owned by the compositor's content layer.
+    #[must_use]
+    pub fn new_with_clip_buffer(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        clip_uniform_buffer: std::sync::Arc<wgpu::Buffer>,
+    ) -> Self {
         let (bind_group_layout, sampler, pipeline) = create_video_pipeline(device, format);
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("axp-shell-video-uniform"),
@@ -303,14 +344,22 @@ impl GpuVideoPlane {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (y_texture, u_texture, v_texture, bind_group) =
-            create_yuv_textures(device, &bind_group_layout, &sampler, &uniform_buffer, 2, 2);
+        let (y_texture, u_texture, v_texture, bind_group) = create_yuv_textures(
+            device,
+            &bind_group_layout,
+            &sampler,
+            &uniform_buffer,
+            &clip_uniform_buffer,
+            2,
+            2,
+        );
 
         Self {
             pipeline,
             bind_group_layout,
             sampler,
             uniform_buffer,
+            clip_uniform_buffer,
             y_texture,
             u_texture,
             v_texture,
@@ -320,6 +369,31 @@ impl GpuVideoPlane {
             target_is_srgb: format.is_srgb(),
             active: false,
         }
+    }
+
+    /// Update the content-pane rounded-corner SDF clip rectangle in physical pixels.
+    pub fn set_content_clip(
+        &self,
+        queue: &wgpu::Queue,
+        x_px: f32,
+        y_px: f32,
+        width_px: f32,
+        height_px: f32,
+        radius_px: f32,
+    ) {
+        let vals = [
+            x_px, y_px, width_px, height_px, radius_px, 1.0_f32, 0.0, 0.0,
+        ];
+        let mut bytes = [0u8; 32];
+        for (i, val) in vals.iter().enumerate() {
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        queue.write_buffer(&self.clip_uniform_buffer, 0, &bytes);
+    }
+
+    /// Disable rounded-corner SDF clipping on the video plane.
+    pub fn clear_content_clip(&self, queue: &wgpu::Queue) {
+        queue.write_buffer(&self.clip_uniform_buffer, 0, &[0u8; 32]);
     }
 
     /// Upload a YUV420p frame and update the destination NDC rectangle and color matrix.
@@ -353,6 +427,7 @@ impl GpuVideoPlane {
                 &self.bind_group_layout,
                 &self.sampler,
                 &self.uniform_buffer,
+                &self.clip_uniform_buffer,
                 width,
                 height,
             );
@@ -448,6 +523,16 @@ fn create_video_pipeline(
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -475,7 +560,7 @@ fn create_video_pipeline(
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -511,6 +596,7 @@ fn create_yuv_textures(
     layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     uniform_buffer: &wgpu::Buffer,
+    clip_uniform_buffer: &wgpu::Buffer,
     width: u32,
     height: u32,
 ) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
@@ -545,6 +631,10 @@ fn create_yuv_textures(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: clip_uniform_buffer.as_entire_binding(),
             },
         ],
     });

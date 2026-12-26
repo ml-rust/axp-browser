@@ -64,6 +64,8 @@ pub struct ContextMenuState {
     pub items: Vec<ContextMenuAction>,
     /// Optional hovered row index.
     pub hovered_index: Option<usize>,
+    /// Optional pressed row index.
+    pub pressed_index: Option<usize>,
     /// Optional viewport `(width, height)` in CSS pixels used to clamp menu bounds.
     pub viewport: Option<(u32, u32)>,
 }
@@ -91,6 +93,7 @@ impl ContextMenuState {
         self.link_url = safe_link.map(|url| url.trim().to_owned());
         self.items = items;
         self.hovered_index = None;
+        self.pressed_index = None;
     }
 
     /// Close the context menu and clear transient state.
@@ -99,6 +102,33 @@ impl ContextMenuState {
         self.link_url = None;
         self.items.clear();
         self.hovered_index = None;
+        self.pressed_index = None;
+    }
+
+    /// Update `hovered_index` on pointer movement. Returns `true` when hover changed.
+    pub fn update_hover(&mut self, x: f32, y: f32) -> bool {
+        let next = self.hit_test_index(x, y);
+        if self.hovered_index != next {
+            self.hovered_index = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update `pressed_index` on pointer press/release. Returns `true` when pressed row changed.
+    pub fn update_press(&mut self, x: f32, y: f32, pressed: bool) -> bool {
+        let next = if pressed {
+            self.hit_test_index(x, y)
+        } else {
+            None
+        };
+        if self.pressed_index != next {
+            self.pressed_index = next;
+            true
+        } else {
+            false
+        }
     }
 
     /// Return the outer bounding rectangle of the open context menu.
@@ -261,7 +291,10 @@ pub fn draw_context_menu_scaled(
             width: rect.width.saturating_sub(8),
             height: MENU_ITEM_H_PX,
         };
-        if menu.hovered_index == Some(idx) {
+        if menu.pressed_index == Some(idx) {
+            painter.fill_rounded_rect(row_rect, 8.0, tokens.tint);
+            painter.stroke_rounded_rect(row_rect, 8.0, 1.5, accent);
+        } else if menu.hovered_index == Some(idx) {
             painter.fill_rounded_rect(row_rect, 8.0, tokens.hover);
             painter.stroke_rounded_rect(row_rect, 8.0, 1.0, accent);
         }

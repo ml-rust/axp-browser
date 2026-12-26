@@ -2,6 +2,7 @@
 
 use crate::agent_sessions::AGENT_ROUTES;
 use crate::exceptions::{exception_spec, paint_exception_page};
+use crate::interaction::{FrameHitMap, UiInteractionState};
 use crate::model::ShellState;
 use crate::shell::font_bitmap::draw_text_rgba_scaled;
 use crate::shell::font_vector::{UiFont, draw_text_styled};
@@ -18,7 +19,7 @@ use super::managers::build_manager_scene;
 use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled, paint_onboarding_card};
 use super::settings_pages::build_settings_route_styled;
 use super::settings_specs::SETTINGS_ROUTES;
-use super::widgets::PageScene;
+use super::widgets::{PageScene, paint_internal_interaction_overlays};
 
 struct RenderedInternalPage {
     scene: PageScene,
@@ -26,9 +27,9 @@ struct RenderedInternalPage {
     legacy_heading: Option<(u32, u32, u32, &'static str)>,
 }
 
-/// Render the active `browsr://` screen inside logical `content_rect`.
+/// Render the active `browsr://` screen with hover/pressed/focus overlays and optional `FrameHitMap` caching.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_internal_page(
+pub(crate) fn render_internal_page_with_interaction(
     buf: &mut [u8],
     cw: u32,
     ch: u32,
@@ -37,6 +38,8 @@ pub(crate) fn render_internal_page(
     palette: &ShellPalette,
     accent: [u8; 4],
     scale: f32,
+    interaction: Option<&UiInteractionState>,
+    hit_map: Option<&mut FrameHitMap>,
 ) {
     let Some(url) = state.active_tab().map(|t| t.url.as_str()) else {
         return;
@@ -47,6 +50,10 @@ pub(crate) fn render_internal_page(
         && let Some(spec) = exception_spec(route_id)
     {
         paint_exception_page(buf, cw, ch, content_rect, s, spec, palette, accent);
+        if let Some(hm) = hit_map {
+            let hits = super::actions::build_internal_page_hits(state, content_rect);
+            hm.push_internal_hits(hits);
+        }
         return;
     }
     let mut painter = VectorPainter::new(cw, ch);
@@ -56,6 +63,13 @@ pub(crate) fn render_internal_page(
     else {
         return;
     };
+    let internal_hits = page.scene.to_internal_page_hits();
+    if let Some(ui) = interaction {
+        paint_internal_interaction_overlays(&mut painter, &internal_hits, ui, palette, accent);
+    }
+    if let Some(hm) = hit_map {
+        hm.push_internal_hits(internal_hits);
+    }
     painter.render_into_rgba(buf, cw, ch);
     paint_internal_page_labels(buf, cw, ch, page, palette, s);
 }

@@ -644,38 +644,99 @@ fn extensions_manager_renders_in_light_and_dark_themes_and_toggles() {
 }
 
 #[test]
-fn rendr_shell_compositor_tracks_damage_and_skips_static_frames() {
-    use std::sync::Arc;
+fn coalescing_pointer_moves_never_set_a11y_and_skip_static_recomposite() {
+    use axp_browser_shell::{DirtyFlags, ShellApp, ShellLaunchConfig};
 
-    use axp_browser_shell::RendrShellCompositor;
+    let mut app = ShellApp::new(ShellLaunchConfig {
+        width: 800,
+        height: 600,
+        ..ShellLaunchConfig::default()
+    });
+    app.composite_and_upload().expect("initial frame");
+    assert_eq!(app.render_pass_count(), 1);
+    assert!(!app.dirty_flags().contains(DirtyFlags::CHROME));
 
-    let state = ShellState::new("default", Some("https://example.com"));
-    let layout = compute_shell_layout(&state, 320, 240);
-    let mut comp = RendrShellCompositor::new(&layout, &LIGHT_TOKENS).expect("create compositor");
+    // 100 sequential hover moves coalesce without rasterizing or marking A11Y dirty.
+    for i in 0..100 {
+        let _ = app.record_headless_pointer_move(20.0 + (i as f32), 20.0);
+    }
+    assert_eq!(
+        app.render_pass_count(),
+        1,
+        "pointer moves must never synchronously rasterize"
+    );
+    assert!(
+        !app.dirty_flags().contains(DirtyFlags::A11Y),
+        "pointer hover must never mark DirtyFlags::A11Y"
+    );
 
-    let initial = comp.composite_frame().expect("first composite");
-    assert!(initial.dirty_tiles > 0);
-    assert!(initial.layers_drawn > 0);
-    assert!(comp.pending_damage().is_empty());
+    // Static composite when nothing changed skips upload.
+    app.composite_and_upload().expect("coalesced composite");
+    let count_after = app.render_pass_count();
+    app.composite_and_upload().expect("static composite");
+    assert!(app.last_upload_skipped());
+    assert_eq!(app.render_pass_count(), count_after);
+}
 
-    // Static frame must produce zero dirty tiles and zero drawn layers.
-    let static_frame = comp.composite_frame().expect("static composite");
-    assert_eq!(static_frame.dirty_tiles, 0);
-    assert_eq!(static_frame.layers_drawn, 0);
+#[test]
+fn os_primary_accel_and_cursor_mapping_match_cross_os_rules() {
+    use axp_browser_proto::CursorKind;
+    use axp_browser_shell::{cursor_kind_to_icon, is_primary_accel_for_os};
+    use winit::keyboard::ModifiersState;
+    use winit::window::CursorIcon;
 
-    // Updating the web pane invalidates only the pane region and recomposites cleanly.
-    let pane = layout.content;
-    let rgba: Arc<[u8]> = vec![0x66_u8; (pane.width * pane.height * 4) as usize].into();
-    comp.update_web_pane_rgba(pane, rgba)
-        .expect("update web pane");
-    assert!(!comp.pending_damage().is_empty());
+    let cmd = ModifiersState::SUPER;
+    let ctrl = ModifiersState::CONTROL;
+    let both = ModifiersState::SUPER | ModifiersState::CONTROL;
 
-    let dirty = comp.composite_frame().expect("dirty composite");
-    assert!(dirty.dirty_tiles > 0);
-    assert!(dirty.layers_drawn > 0);
+    assert!(is_primary_accel_for_os(cmd, true));
+    assert!(!is_primary_accel_for_os(ctrl, true));
+    assert!(!is_primary_accel_for_os(both, true));
 
-    let idle_again = comp.composite_frame().expect("idle again");
-    assert_eq!(idle_again.dirty_tiles, 0);
+    assert!(is_primary_accel_for_os(ctrl, false));
+    assert!(!is_primary_accel_for_os(cmd, false));
+    assert!(!is_primary_accel_for_os(both, false));
+
+    assert_eq!(
+        cursor_kind_to_icon(CursorKind::Pointer),
+        CursorIcon::Pointer
+    );
+    assert_eq!(cursor_kind_to_icon(CursorKind::Text), CursorIcon::Text);
+    assert_eq!(cursor_kind_to_icon(CursorKind::None), CursorIcon::Default);
+    assert_eq!(
+        cursor_kind_to_icon(CursorKind::EwResize),
+        CursorIcon::EwResize
+    );
+}
+
+#[test]
+fn fault_injection_pending_command_and_canceled_targets_reconcile_cleanly() {
+    use std::time::Instant;
+
+    use axp_browser_shell::{
+        CanceledTargets, PendingCommand, PendingCommandTracker, ShellControlCommand,
+    };
+
+    let mut targets = CanceledTargets::default();
+    targets.cancel_tab(7);
+    assert!(targets.is_command_canceled(&ShellControlCommand::SetZoom {
+        tab_id: 7,
+        delta_milli: 100,
+    }));
+    assert!(!targets.is_command_canceled(&ShellControlCommand::CloseTab { tab_id: 7 }));
+
+    let mut tracker = PendingCommandTracker::default();
+    tracker.record(PendingCommand {
+        command_id: 1,
+        command_kind: "SetZoom",
+        expected_uri: Some("state://browser/tabs".to_owned()),
+        base_revision: 10,
+        sent_at: Instant::now(),
+    });
+    assert_eq!(tracker.len(), 1);
+    let cleared = tracker.reconcile_state_event("state://browser/tabs", 11);
+    assert_eq!(cleared, vec![1]);
+    assert!(tracker.is_empty());
 }
 
 #[test]
@@ -928,23 +989,42 @@ fn file_dialog_validation_and_mock_round_trip() {
 }
 
 #[test]
-fn rendr_shell_compositor_sync_skips_static_redraws() {
-    use axp_browser_shell::{RendrShellCompositor, tokens_for_theme};
+fn scene_draw_list_and_hit_map_csd_edges_work_end_to_end() {
+    use axp_browser_shell::gpu_sdf::{ContentClipRect, DrawLayer, SceneDrawList, SdfRectInstance};
+    use axp_browser_shell::{FrameHitMap, FrameHitTarget, PixelRect};
+    use winit::window::ResizeDirection;
 
-    let state = ShellState::new("default", Some("https://example.test"));
-    let layout = compute_shell_layout(&state, 640, 480);
-    let tokens = tokens_for_theme(ThemeMode::Light);
-    let mut comp = RendrShellCompositor::new(&layout, &tokens).expect("create compositor");
+    let mut scene = SceneDrawList::new(1280, 720);
+    scene.set_clear_color_srgb([18, 20, 24]);
+    scene.set_content_clip(ContentClipRect::new(0.0, 48.0, 1280.0, 672.0, 10.0));
+    scene.push_sdf_rect(
+        DrawLayer::Chrome,
+        SdfRectInstance::rounded_rect([8.0, 8.0, 120.0, 32.0], 8.0, [0.2, 0.2, 0.2, 1.0]),
+    );
+    assert_eq!(scene.total_instances(), 1);
 
-    let first = comp.sync_frame(&layout, &tokens, None).expect("first sync");
-    assert!(first.dirty_tiles > 0);
-    assert_eq!(comp.last_dirty_tiles(), first.dirty_tiles);
-
-    let second = comp
-        .sync_frame(&layout, &tokens, None)
-        .expect("static sync");
-    assert_eq!(second.dirty_tiles, 0);
-    assert_eq!(comp.last_dirty_tiles(), 0);
+    let mut map = FrameHitMap::new();
+    map.invalidate(2);
+    map.populate_csd_edges(
+        1280,
+        720,
+        6,
+        Some(PixelRect {
+            x: 80,
+            y: 0,
+            width: 1120,
+            height: 36,
+        }),
+    );
+    assert!(map.is_valid_for(2));
+    assert_eq!(
+        map.hit_test(640.0, 2.0).map(|e| &e.target),
+        Some(&FrameHitTarget::ResizeEdge(ResizeDirection::North))
+    );
+    assert_eq!(
+        map.hit_test(200.0, 20.0).map(|e| &e.target),
+        Some(&FrameHitTarget::TitlebarDrag)
+    );
 }
 
 #[test]

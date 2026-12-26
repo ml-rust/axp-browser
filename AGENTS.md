@@ -20,7 +20,8 @@ Enforced automatically by `scripts/check-hygiene.sh`. Never break these layer bo
 | Crate | Allowed workspace deps | Hard prohibitions |
 | --- | --- | --- |
 | `axp-browser-proto` | None | Zero engine, host, IPC, net, sandbox, or `axp-proto` `preview` deps |
-| `axp-browser-sandbox` | None | Zero workspace deps; Linux renderer isolation only |
+| `axp-browser-sandbox` | None | Zero workspace deps; cross-OS renderer isolation only |
+| `axp-browser-macos-events` | None | Zero workspace deps; minimal macOS `NSAppleEventManager` shim wired only from `axp-browser-bin` |
 | `axp-browser-ipc` | `axp-browser-proto` | Wire framing, `rkyv`+`bytecheck`, `SCM_RIGHTS` only |
 | `axp-browser-engine-core` | `axp-browser-proto`, `axp-browser-ipc` | Zero host, net, sandbox, present, projection, Servo, V8/SpiderMonkey, or GPU/Skia/WebRender deps |
 | `axp-browser-net` | `axp-browser-proto` | Zero engine, projection, present, or host deps; never parse HTML/CSS/JS/images |
@@ -40,7 +41,7 @@ Enforced automatically by `scripts/check-hygiene.sh`. Never break these layer bo
 
 ## Safety & Error Discipline
 
-- `unsafe_code = "deny"` applies workspace-wide. `#[allow(unsafe_code)]` is allowed ONLY inside `crates/axp-browser-ipc` and `crates/axp-browser-sandbox`. Every `unsafe` block requires a `// SAFETY:` comment.
+- `unsafe_code = "deny"` applies workspace-wide. `#[allow(unsafe_code)]` is allowed ONLY inside `crates/axp-browser-ipc`, `crates/axp-browser-sandbox`, and `crates/axp-browser-macos-events`. Every `unsafe` block requires a `// SAFETY:` comment.
 - NEVER use `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or `unreachable!()` in non-test library code. Return typed `thiserror` errors.
 - Document every public item (`missing_docs = "warn"` with `-D warnings` in CI).
 - Depend only on stable `axp-proto 1.0` capabilities (`default-features = false` on `axp-core` and `axp-transport`).

@@ -791,7 +791,8 @@ mod tests {
 
     use super::*;
     use crate::internal_pages::settings_specs::apply_settings_change;
-    use crate::internal_pages::widgets::dummy_palette;
+    use crate::internal_pages::widgets::theme_palette;
+    use crate::model::ThemeMode;
 
     fn test_state() -> ShellState {
         ShellState::new("personal", Some("browsr://settings"))
@@ -866,7 +867,7 @@ mod tests {
     #[test]
     fn filter_narrows_visible_rows_in_scene() {
         let state = test_state();
-        let palette = dummy_palette();
+        let palette = theme_palette(ThemeMode::Light);
         let rect = PixelRect {
             x: 0,
             y: 0,

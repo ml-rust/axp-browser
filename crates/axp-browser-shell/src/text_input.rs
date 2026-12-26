@@ -1,4 +1,6 @@
-//! Pure-Rust UTF-8 text input state, IME preedit, clipboard trait, and URL credential stripping.
+//! Pure-Rust UTF-8 text input state, IME preedit, clipboard backends, and URL credential stripping.
+
+use std::fmt;
 
 /// Maximum number of snapshots retained in each undo/redo stack.
 const MAX_UNDO_ENTRIES: usize = 64;
@@ -9,6 +11,138 @@ pub trait ClipboardBackend {
     fn get_text(&mut self) -> Option<String>;
     /// Write UTF-8 `text` to the clipboard, returning `true` on success.
     fn set_text(&mut self, text: &str) -> bool;
+}
+
+/// Typed error returned by [`SystemClipboard`] when the OS clipboard is unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardError(pub String);
+
+impl fmt::Display for ClipboardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "system clipboard error: {}", self.0)
+    }
+}
+
+impl std::error::Error for ClipboardError {}
+
+/// OS-native [`ClipboardBackend`] backed by `arboard` (Win32, `NSPasteboard`, Wayland/X11).
+///
+/// Degrades gracefully if the desktop clipboard seat is temporarily unavailable.
+pub struct SystemClipboard {
+    inner: Option<arboard::Clipboard>,
+    last_error: Option<String>,
+}
+
+impl fmt::Debug for SystemClipboard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SystemClipboard")
+            .field("connected", &self.inner.is_some())
+            .field("last_error", &self.last_error)
+            .finish()
+    }
+}
+
+impl Default for SystemClipboard {
+    fn default() -> Self {
+        Self::new_graceful()
+    }
+}
+
+impl SystemClipboard {
+    /// Open a connection to the native OS clipboard, returning a typed error if unavailable.
+    pub fn new() -> Result<Self, ClipboardError> {
+        let clipboard = arboard::Clipboard::new().map_err(|err| ClipboardError(err.to_string()))?;
+        Ok(Self {
+            inner: Some(clipboard),
+            last_error: None,
+        })
+    }
+
+    /// Open the native OS clipboard, degrading gracefully with [`Self::last_error`] if unavailable.
+    #[must_use]
+    pub fn new_graceful() -> Self {
+        match arboard::Clipboard::new() {
+            Ok(clipboard) => Self {
+                inner: Some(clipboard),
+                last_error: None,
+            },
+            Err(err) => Self {
+                inner: None,
+                last_error: Some(err.to_string()),
+            },
+        }
+    }
+
+    /// Return the most recent OS clipboard error message, if any.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn ensure_connected(&mut self) -> Result<&mut arboard::Clipboard, ClipboardError> {
+        if self.inner.is_none() {
+            match arboard::Clipboard::new() {
+                Ok(clipboard) => {
+                    self.inner = Some(clipboard);
+                    self.last_error = None;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.last_error = Some(msg.clone());
+                    return Err(ClipboardError(msg));
+                }
+            }
+        }
+        self.inner
+            .as_mut()
+            .ok_or_else(|| ClipboardError("clipboard handle unavailable".to_owned()))
+    }
+
+    /// Read UTF-8 text from the OS clipboard, returning `Ok(None)` when empty.
+    pub fn read_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        let clipboard = self.ensure_connected()?;
+        match clipboard.get_text() {
+            Ok(text) => {
+                self.last_error = None;
+                Ok(Some(text))
+            }
+            Err(arboard::Error::ContentNotAvailable) => {
+                self.last_error = None;
+                Ok(None)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                Err(ClipboardError(msg))
+            }
+        }
+    }
+
+    /// Write UTF-8 `text` to the OS clipboard.
+    pub fn write_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        let clipboard = self.ensure_connected()?;
+        match clipboard.set_text(text) {
+            Ok(()) => {
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                Err(ClipboardError(msg))
+            }
+        }
+    }
+}
+
+impl ClipboardBackend for SystemClipboard {
+    fn get_text(&mut self) -> Option<String> {
+        self.read_text().ok().flatten()
+    }
+
+    fn set_text(&mut self, text: &str) -> bool {
+        self.write_text(text).is_ok()
+    }
 }
 
 /// Deterministic in-memory [`ClipboardBackend`] for tests and headless runs.
@@ -549,5 +683,15 @@ mod tests {
         input.move_end(false);
         assert!(input.paste_from(&mut clip));
         assert_eq!(input.text(), " betaalpha");
+    }
+
+    #[test]
+    fn system_clipboard_graceful_init_never_panics() {
+        let clip = SystemClipboard::new_graceful();
+        let dbg = format!("{clip:?}");
+        assert!(dbg.contains("SystemClipboard"));
+        if clip.inner.is_none() {
+            assert!(clip.last_error().is_some());
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Chrome container and tab strip painting helpers for browser chrome.
 
-use crate::interaction::UiInteractionState;
+use crate::interaction::{UiInteractionState, tab_close_button_rect};
 use crate::model::{ShellState, SidebarMode, TabItem};
 use crate::shell::font_vector::{UiFont, draw_text_styled};
 use crate::shell::icons::{UiIcon, draw_icon};
@@ -69,14 +69,17 @@ pub(crate) fn paint_tabs_vector(
         let target = ShellHitTarget::Tab(*tab_id);
         let pr = scale_rect(*rect, s);
 
-        if is_active {
-            painter.fill_rounded_rect(pr, tab_r, palette.tint);
-        } else if interaction.is_pressed(&target) {
+        if interaction.is_pressed(&target) && !is_active {
             painter.fill_rounded_rect(pr, tab_r, palette.press_bg);
+        } else if is_active {
+            painter.fill_rounded_rect(pr, tab_r, palette.tint);
         } else if interaction.is_hovered(&target) {
             painter.fill_rounded_rect(pr, tab_r, palette.hover_bg);
         } else if layout.top_tab_strip.is_some() {
             painter.fill_rounded_rect(pr, tab_r, palette.tab_active_bg);
+        }
+        if interaction.is_focused(&target) {
+            painter.stroke_rounded_rect(pr, tab_r, scale_f64(2.0, s), accent);
         }
 
         let cy = f64::from(pr.y) + f64::from(pr.height) * 0.5;
@@ -111,22 +114,60 @@ pub(crate) fn paint_tabs_vector(
             icon_color,
         );
 
-        if !compact && rect.width >= 76 && interaction.is_hovered(&target) {
-            let close_cx = scale_f64(
-                f64::from(rect.x.saturating_add(rect.width).saturating_sub(14)),
-                s,
-            );
-            draw_icon(
+        if !compact
+            && rect.width >= 76
+            && (is_active
+                || interaction.is_hovered(&target)
+                || interaction.is_tab_close_hovered(*tab_id))
+        {
+            paint_tab_close_button(
                 painter,
-                UiIcon::Close,
-                close_cx,
+                *tab_id,
+                *rect,
                 cy,
-                scale_f64(12.0, s),
                 stroke_w,
-                palette.text_muted,
+                palette,
+                interaction,
+                s,
             );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tab_close_button(
+    painter: &mut VectorPainter,
+    tab_id: u64,
+    tab_rect: PixelRect,
+    cy: f64,
+    stroke_w: f64,
+    palette: &ShellPalette,
+    interaction: &UiInteractionState,
+    s: f32,
+) {
+    let close_pr = scale_rect(tab_close_button_rect(tab_rect), s);
+    let close_r = scale_f64(5.0, s);
+    if interaction.is_tab_close_pressed(tab_id) {
+        painter.fill_rounded_rect(close_pr, close_r, palette.press_bg);
+    } else if interaction.is_tab_close_hovered(tab_id) {
+        painter.fill_rounded_rect(close_pr, close_r, palette.hover_bg);
+    }
+    let close_cx = f64::from(close_pr.x) + f64::from(close_pr.width) * 0.5;
+    let close_color =
+        if interaction.is_tab_close_hovered(tab_id) || interaction.is_tab_close_pressed(tab_id) {
+            palette.text
+        } else {
+            palette.text_muted
+        };
+    draw_icon(
+        painter,
+        UiIcon::Close,
+        close_cx,
+        cy,
+        scale_f64(12.0, s),
+        stroke_w,
+        close_color,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

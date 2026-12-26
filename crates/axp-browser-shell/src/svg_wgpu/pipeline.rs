@@ -31,7 +31,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return in.color;
+    return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
 }
 "#;
 
@@ -40,6 +40,25 @@ pub const SVG_VERTEX_STRIDE: u64 = 24;
 
 /// Maximum offscreen width or height accepted by [`SvgWgpuPipeline::render_display_list_to_rgba`].
 pub const MAX_SVG_DIM: u32 = 4096;
+
+/// Default offscreen MSAA sample count for standalone vector surface rendering.
+pub const SVG_MSAA_SAMPLE_COUNT: u32 = 4;
+
+/// Resolved single-sample premultiplied SVG texture ready for single-pass compositing.
+pub struct ResolvedSvgSurface {
+    /// Resolved `sample_count: 1` texture (`TEXTURE_BINDING | COPY_SRC | RENDER_ATTACHMENT`).
+    pub texture: wgpu::Texture,
+    /// Texture view for binding inside the main single-pass compositor.
+    pub view: wgpu::TextureView,
+    /// Width in physical pixels.
+    pub width: u32,
+    /// Height in physical pixels.
+    pub height: u32,
+    /// Offscreen MSAA sample count used during rasterization (`1` or `4`).
+    pub msaa_sample_count: u32,
+    /// Number of tessellated vertices submitted.
+    pub vertex_count: usize,
+}
 
 struct SvgVertexScratch {
     buffer: Option<(wgpu::Buffer, usize)>,
@@ -86,13 +105,36 @@ impl SvgVertexScratch {
 pub struct SvgWgpuPipeline {
     pipeline: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
+    sample_count: u32,
     scratch: Mutex<SvgVertexScratch>,
 }
 
 impl SvgWgpuPipeline {
-    /// Compile [`SVG_WGSL`] and build a render pipeline targeting `format`.
+    /// Compile [`SVG_WGSL`] and build a single-sample render pipeline targeting `format`.
     #[must_use]
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self::with_sample_count(device, format, 1)
+    }
+
+    /// Compile [`SVG_WGSL`] and build an offscreen 4x MSAA pipeline targeting `format`.
+    #[must_use]
+    pub fn new_msaa(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self::with_sample_count(device, format, SVG_MSAA_SAMPLE_COUNT)
+    }
+
+    /// Compile [`SVG_WGSL`] and build a render pipeline with the requested MSAA `sample_count`
+    /// (`1` or `4`; any other value clamps to `1`).
+    #[must_use]
+    pub fn with_sample_count(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> Self {
+        let count = if sample_count == SVG_MSAA_SAMPLE_COUNT {
+            SVG_MSAA_SAMPLE_COUNT
+        } else {
+            1
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("axp-shell-svg-shader"),
             source: wgpu::ShaderSource::Wgsl(SVG_WGSL.into()),
@@ -132,7 +174,7 @@ impl SvgWgpuPipeline {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -142,13 +184,18 @@ impl SvgWgpuPipeline {
                 ..Default::default()
             },
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
         Self {
             pipeline,
             format,
+            sample_count: count,
             scratch: Mutex::new(SvgVertexScratch {
                 buffer: None,
                 bytes: Vec::new(),
@@ -162,6 +209,56 @@ impl SvgWgpuPipeline {
         self.format
     }
 
+    /// Return the MSAA sample count configured for this pipeline (`1` or `4`).
+    #[must_use]
+    pub const fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// Render `list` into a cached offscreen MSAA+resolve texture ready for single-pass compositing.
+    pub fn render_display_list_to_resolved_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        clear_color: [f64; 4],
+        list: &SvgDisplayList,
+    ) -> Result<ResolvedSvgSurface, ShellError> {
+        if width == 0 || height == 0 || width > MAX_SVG_DIM || height > MAX_SVG_DIM {
+            return Err(ShellError::Present(format!(
+                "SVG render dimensions {width}x{height} out of bounds (1..={MAX_SVG_DIM})"
+            )));
+        }
+        let resolved = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("axp-shell-svg-resolved"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let vertex_count =
+            self.render_with_optional_msaa(device, queue, &resolved, clear_color, list)?;
+        let view = resolved.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok(ResolvedSvgSurface {
+            texture: resolved,
+            view,
+            width,
+            height,
+            msaa_sample_count: self.sample_count,
+            vertex_count,
+        })
+    }
+
     /// Tessellate `list` and render it onto `target`, returning the submitted vertex count.
     pub fn render_display_list_to_texture(
         &self,
@@ -171,15 +268,24 @@ impl SvgWgpuPipeline {
         clear_color: [f64; 4],
         list: &SvgDisplayList,
     ) -> Result<usize, ShellError> {
-        if target.width() == 0 || target.height() == 0 {
+        self.render_with_optional_msaa(device, queue, target, clear_color, list)
+    }
+
+    fn validate_render_inputs(
+        &self,
+        resolved_target: &wgpu::Texture,
+        clear_color: [f64; 4],
+        list: &SvgDisplayList,
+    ) -> Result<Vec<SvgVertex>, ShellError> {
+        if resolved_target.width() == 0 || resolved_target.height() == 0 {
             return Err(ShellError::Present(
                 "SVG render target dimensions must be non-zero".to_owned(),
             ));
         }
-        if target.format() != self.format {
+        if resolved_target.format() != self.format {
             return Err(ShellError::Present(format!(
                 "SVG target format {:?} does not match pipeline format {:?}",
-                target.format(),
+                resolved_target.format(),
                 self.format
             )));
         }
@@ -188,7 +294,8 @@ impl SvgWgpuPipeline {
                 "SVG clear_color components must be finite".to_owned(),
             ));
         }
-        let vertices = tessellate_svg_display_list(list, target.width(), target.height());
+        let vertices =
+            tessellate_svg_display_list(list, resolved_target.width(), resolved_target.height());
         if vertices.len() > MAX_SVG_VERTICES {
             return Err(ShellError::Present(format!(
                 "SVG vertex count {} exceeds MAX_SVG_VERTICES ({MAX_SVG_VERTICES})",
@@ -202,13 +309,49 @@ impl SvgWgpuPipeline {
                 "SVG vertex position and color components must be finite".to_owned(),
             ));
         }
+        Ok(vertices)
+    }
+
+    fn render_with_optional_msaa(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        resolved_target: &wgpu::Texture,
+        clear_color: [f64; 4],
+        list: &SvgDisplayList,
+    ) -> Result<usize, ShellError> {
+        let vertices = self.validate_render_inputs(resolved_target, clear_color, list)?;
         let mut scratch = self
             .scratch
             .lock()
             .map_err(|_| ShellError::Present("SVG vertex scratch mutex poisoned".to_owned()))?;
         let byte_len = scratch.upload(device, queue, &vertices)?;
 
-        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let resolved_view = resolved_target.create_view(&wgpu::TextureViewDescriptor::default());
+        let msaa_texture = (self.sample_count > 1).then(|| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("axp-shell-svg-msaa"),
+                size: wgpu::Extent3d {
+                    width: resolved_target.width(),
+                    height: resolved_target.height(),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: self.sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        });
+        let msaa_view = msaa_texture
+            .as_ref()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let (color_view, resolve_target, store_op) = match msaa_view.as_ref() {
+            Some(mv) => (mv, Some(&resolved_view), wgpu::StoreOp::Discard),
+            None => (&resolved_view, None, wgpu::StoreOp::Store),
+        };
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("axp-shell-svg-encoder"),
         });
@@ -216,9 +359,9 @@ impl SvgWgpuPipeline {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("axp-shell-svg-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: color_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: clear_color[0],
@@ -226,7 +369,7 @@ impl SvgWgpuPipeline {
                             b: clear_color[2],
                             a: clear_color[3],
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: store_op,
                     },
                 })],
                 depth_stencil_attachment: None,

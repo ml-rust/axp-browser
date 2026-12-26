@@ -688,8 +688,8 @@ mod tests {
 
     use crate::daily_data::DownloadEntry;
     use crate::internal_pages::actions::{InternalHitTarget, control_command_for_internal_target};
-    use crate::internal_pages::widgets::{PageScene, dummy_palette};
-    use crate::model::ShellState;
+    use crate::internal_pages::widgets::{PageScene, theme_palette};
+    use crate::model::{ShellState, ThemeMode};
     use crate::shell::layout::PixelRect;
 
     use super::build_downloads_scene;
@@ -729,7 +729,7 @@ mod tests {
             width: 800,
             height: 600,
         };
-        let palette = dummy_palette();
+        let palette = theme_palette(ThemeMode::Light);
         let mut scene = PageScene::new();
         build_downloads_scene(None, &mut scene, &state, rect, &palette, [0, 120, 255, 255]);
 

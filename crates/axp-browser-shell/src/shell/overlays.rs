@@ -86,7 +86,7 @@ pub(crate) fn draw_overlays(buf: &mut [u8], cw: u32, ch: u32, ctx: &OverlayPaint
         draw_omnibox_dropdown(buf, cw, ch, ctx, s);
     }
     if state.command_palette.open {
-        draw_command_palette(buf, cw, ch, c, state, palette, accent, s);
+        draw_command_palette(buf, cw, ch, c, state, palette, accent, interaction, s);
     }
     if let Some(glance) = state.glance.as_ref() {
         let w = 520u32.min(c.width.saturating_sub(24).max(1));
@@ -142,6 +142,7 @@ fn draw_command_palette(
     state: &ShellState,
     palette: &ShellPalette,
     accent: [u8; 4],
+    interaction: &UiInteractionState,
     s: f32,
 ) {
     let entries = state.command_palette.matching_entries(state);
@@ -207,26 +208,19 @@ fn draw_command_palette(
         0.0,
         palette.divider,
     );
-    for idx in 0..visible_count {
-        let ry = divider_y
-            .saturating_add(4)
-            .saturating_add((idx as u32) * row_h);
-        if ry.saturating_add(row_h) > card.y.saturating_add(card.height).saturating_sub(footer_h) {
-            break;
-        }
-        if idx == selected_idx {
-            painter.fill_rounded_rect(
-                PixelRect {
-                    x: card.x.saturating_add(8),
-                    y: ry,
-                    width: card.width.saturating_sub(16),
-                    height: row_h.saturating_sub(2),
-                },
-                row_r,
-                palette.tint,
-            );
-        }
-    }
+    paint_command_palette_rows(
+        &mut painter,
+        card,
+        divider_y,
+        visible_count,
+        row_h,
+        footer_h,
+        selected_idx,
+        row_r,
+        palette,
+        accent,
+        interaction,
+    );
     painter.render_into_rgba(buf, cw, ch);
     draw_command_palette_labels(
         buf,
@@ -244,6 +238,45 @@ fn draw_command_palette(
         accent,
         s,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_command_palette_rows(
+    painter: &mut VectorPainter,
+    card: PixelRect,
+    divider_y: u32,
+    visible_count: usize,
+    row_h: u32,
+    footer_h: u32,
+    selected_idx: usize,
+    row_r: f64,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+    interaction: &UiInteractionState,
+) {
+    for idx in 0..visible_count {
+        let ry = divider_y
+            .saturating_add(4)
+            .saturating_add((idx as u32) * row_h);
+        if ry.saturating_add(row_h) > card.y.saturating_add(card.height).saturating_sub(footer_h) {
+            break;
+        }
+        let row_rect = PixelRect {
+            x: card.x.saturating_add(8),
+            y: ry,
+            width: card.width.saturating_sub(16),
+            height: row_h.saturating_sub(2),
+        };
+        if interaction.press_slot.popover_row == Some(idx) {
+            painter.fill_rounded_rect(row_rect, row_r, palette.press_bg);
+            painter.stroke_rounded_rect(row_rect, row_r, 1.5, accent);
+        } else if idx == selected_idx {
+            painter.fill_rounded_rect(row_rect, row_r, palette.tint);
+            painter.stroke_rounded_rect(row_rect, row_r, 1.5, accent);
+        } else if interaction.hover_slot.popover_row == Some(idx) {
+            painter.fill_rounded_rect(row_rect, row_r, palette.hover_bg);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -2,6 +2,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -69,11 +71,79 @@ pub enum ShellUserEvent {
     Disconnected(String),
 }
 
+/// Zero-copy sealed `memfd` frame held in a bounded single-slot latest-frame mailbox on Linux.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct LatestMemfdFrame {
+    /// Monotonic frame identifier from the host presentation sideband.
+    pub frame_id: u64,
+    /// Frame width in physical pixels.
+    pub width: u32,
+    /// Frame height in physical pixels.
+    pub height: u32,
+    /// Clamped dirty rectangle covered by this frame.
+    pub damage: DamageRect,
+    /// Zero-copy read-only `memfd` mapping holding the RGBA8 pixel bytes.
+    pub map: Arc<SealedMemfdMap>,
+    /// Optional live DevTools snapshot associated with this frame.
+    pub devtools: Option<Box<DevToolsSnapshot>>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for LatestMemfdFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LatestMemfdFrame")
+            .field("frame_id", &self.frame_id)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("damage", &self.damage)
+            .field("byte_len", &self.map.as_slice().len())
+            .field("has_devtools", &self.devtools.is_some())
+            .finish()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LatestMemfdFrame {
+    /// Borrow the underlying zero-copy RGBA8 pixel bytes.
+    #[must_use]
+    pub fn as_rgba_slice(&self) -> &[u8] {
+        self.map.as_slice()
+    }
+}
+
+/// Bounded single-slot latest-frame mailbox holding at most one [`LatestMemfdFrame`] on Linux.
+#[cfg(target_os = "linux")]
+pub type LatestMemfdSlot = Arc<Mutex<Option<LatestMemfdFrame>>>;
+
+/// Store `frame` into `slot`, overwriting any unconsumed stale frame.
+///
+/// Returns `true` when an older unconsumed frame was replaced.
+#[cfg(target_os = "linux")]
+pub fn store_latest_memfd_frame(slot: &LatestMemfdSlot, frame: LatestMemfdFrame) -> bool {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.replace(frame).is_some()
+}
+
+/// Take the latest pending [`LatestMemfdFrame`] from `slot`, leaving the slot empty.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn take_latest_memfd_frame(slot: &LatestMemfdSlot) -> Option<LatestMemfdFrame> {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.take()
+}
+
 /// Handle to the background sideband client thread bridging frames and input events.
 pub struct SidebandBridgeHandle {
     input_tx: Option<mpsc::Sender<ViewerInputEvent>>,
     shutdown_tx: watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    latest_memfd: LatestMemfdSlot,
 }
 
 impl SidebandBridgeHandle {
@@ -87,6 +157,10 @@ impl SidebandBridgeHandle {
         let (input_tx, input_rx) = mpsc::channel(INPUT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shutdown_tx_worker = shutdown_tx.clone();
+        #[cfg(target_os = "linux")]
+        let latest_memfd: LatestMemfdSlot = Arc::new(Mutex::new(None));
+        #[cfg(target_os = "linux")]
+        let latest_memfd_worker = Arc::clone(&latest_memfd);
 
         let thread = std::thread::Builder::new()
             .name("axp-sideband-bridge".to_owned())
@@ -98,6 +172,8 @@ impl SidebandBridgeHandle {
                     shutdown_tx_worker,
                     shutdown_rx,
                     proxy,
+                    #[cfg(target_os = "linux")]
+                    latest_memfd_worker,
                 );
             })
             .map_err(|err| ShellError::Present(format!("spawn sideband bridge failed: {err}")))?;
@@ -106,7 +182,23 @@ impl SidebandBridgeHandle {
             input_tx: Some(input_tx),
             shutdown_tx,
             thread: Some(thread),
+            #[cfg(target_os = "linux")]
+            latest_memfd,
         })
+    }
+
+    /// Take the latest zero-copy `memfd` frame received on Linux, if any.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn take_latest_memfd_frame(&self) -> Option<LatestMemfdFrame> {
+        take_latest_memfd_frame(&self.latest_memfd)
+    }
+
+    /// Clone a handle to the bounded single-slot latest-frame mailbox on Linux.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn latest_memfd_slot(&self) -> LatestMemfdSlot {
+        Arc::clone(&self.latest_memfd)
     }
 
     /// Spawn a Linux `AF_UNIX` sideband bridge for `socket_path`.
@@ -193,7 +285,10 @@ enum ReceivedPacket {
 }
 
 impl ConnectedReader {
-    async fn recv_packet(&mut self) -> Result<ReceivedPacket, String> {
+    async fn recv_packet(
+        &mut self,
+        #[cfg(target_os = "linux")] latest_memfd: &LatestMemfdSlot,
+    ) -> Result<ReceivedPacket, String> {
         match self {
             #[cfg(target_os = "linux")]
             Self::Unix(reader) => match reader.recv_packet().await.map_err(|e| e.to_string())? {
@@ -202,17 +297,29 @@ impl ConnectedReader {
                         .map_err(|err| format!("invalid frame dimensions: {err}"))?;
                     let expected_len = usize::try_from(expected)
                         .map_err(|_| "frame byte length overflow".to_owned())?;
-                    let mapped = SealedMemfdMap::from_fd(fd, expected_len)
-                        .map_err(|err| format!("memfd map failed: {err}"))?;
-                    let rgba = mapped.as_slice().to_vec();
+                    let map = Arc::new(
+                        SealedMemfdMap::from_fd(fd, expected_len)
+                            .map_err(|err| format!("memfd map failed: {err}"))?,
+                    );
+                    let _overwrote_stale = store_latest_memfd_frame(
+                        latest_memfd,
+                        LatestMemfdFrame {
+                            frame_id: meta.frame_id,
+                            width: meta.width,
+                            height: meta.height,
+                            damage: meta.damage,
+                            map,
+                            devtools: meta.devtools.map(Box::new),
+                        },
+                    );
                     Ok(ReceivedPacket::Frame {
                         frame_id: meta.frame_id,
                         event: ShellUserEvent::Frame {
                             width: meta.width,
                             height: meta.height,
                             damage: meta.damage,
-                            rgba,
-                            devtools: meta.devtools.map(Box::new),
+                            rgba: Vec::new(),
+                            devtools: None,
                         },
                     })
                 }
@@ -246,6 +353,7 @@ fn run_bridge_thread(
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     proxy: EventLoopProxy<ShellUserEvent>,
+    #[cfg(target_os = "linux")] latest_memfd: LatestMemfdSlot,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -268,6 +376,8 @@ fn run_bridge_thread(
         shutdown_tx,
         shutdown_rx,
         proxy.clone(),
+        #[cfg(target_os = "linux")]
+        latest_memfd,
     )) {
         let _ = proxy.send_event(ShellUserEvent::Disconnected(reason));
     }
@@ -313,6 +423,7 @@ async fn bridge_loop(
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     proxy: EventLoopProxy<ShellUserEvent>,
+    #[cfg(target_os = "linux")] latest_memfd: LatestMemfdSlot,
 ) -> Result<(), String> {
     let client = connect_endpoint(endpoint, &surface_token).await?;
     if *shutdown_rx.borrow() {
@@ -334,7 +445,10 @@ async fn bridge_loop(
             let packet_res = tokio::select! {
                 biased;
                 _ = reader_shutdown.changed() => return Ok(()),
-                res = reader.recv_packet() => res,
+                res = reader.recv_packet(
+                    #[cfg(target_os = "linux")]
+                    &latest_memfd,
+                ) => res,
             };
             match packet_res {
                 Ok(ReceivedPacket::Frame { frame_id, event }) => {
@@ -410,5 +524,54 @@ async fn send_input_bounded(
         Ok(Err(err)) if !*shutdown_rx.borrow() => Err(format!("sideband {label} failed: {err}")),
         Err(_) if !*shutdown_rx.borrow() => Err(format!("sideband {label} timed out")),
         Ok(Err(_)) | Err(_) => Ok(false),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use axp_browser_present::create_frame_memfd;
+
+    #[test]
+    fn latest_memfd_slot_overwrites_unconsumed_stale_frame_without_copy() {
+        let slot: LatestMemfdSlot = Arc::new(Mutex::new(None));
+        let fd1 = create_frame_memfd(&[1, 2, 3, 4]).expect("memfd 1");
+        let map1 = Arc::new(SealedMemfdMap::from_fd(fd1, 4).expect("map 1"));
+        let frame1 = LatestMemfdFrame {
+            frame_id: 1,
+            width: 1,
+            height: 1,
+            damage: DamageRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            map: map1,
+            devtools: None,
+        };
+        assert!(!store_latest_memfd_frame(&slot, frame1));
+
+        let fd2 = create_frame_memfd(&[9, 8, 7, 6]).expect("memfd 2");
+        let map2 = Arc::new(SealedMemfdMap::from_fd(fd2, 4).expect("map 2"));
+        let frame2 = LatestMemfdFrame {
+            frame_id: 2,
+            width: 1,
+            height: 1,
+            damage: DamageRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            map: map2,
+            devtools: None,
+        };
+        assert!(store_latest_memfd_frame(&slot, frame2));
+
+        let taken = take_latest_memfd_frame(&slot).expect("latest frame present");
+        assert_eq!(taken.frame_id, 2);
+        assert_eq!(taken.as_rgba_slice(), &[9, 8, 7, 6]);
+        assert!(take_latest_memfd_frame(&slot).is_none());
     }
 }
