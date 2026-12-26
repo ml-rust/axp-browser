@@ -396,6 +396,9 @@ fn parse_pseudo_selector(
         Ok(Token::Ident(name)) if name.eq_ignore_ascii_case("after") => {
             current.is_after_pseudo = true;
         }
+        Ok(Token::Ident(_)) => {
+            current.never_match = true;
+        }
         Ok(Token::Function(_)) => {
             current.never_match = true;
             let _ = parser.parse_nested_block(|nested| {
@@ -403,9 +406,7 @@ fn parse_pseudo_selector(
                 Ok::<_, ParseError<()>>(())
             });
         }
-        _ => {
-            current.never_match = true;
-        }
+        _ => return None,
     }
     Some((0, 0, 1))
 }

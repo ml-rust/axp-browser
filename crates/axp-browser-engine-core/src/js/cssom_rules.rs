@@ -5,6 +5,7 @@ use std::any::Any;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
+use crate::css::parse_selector_list_strict;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
     dom_exception, get_prop, get_this_data, get_this_data_mut, install_host_data_object, js_null,
@@ -23,6 +24,7 @@ pub(super) const STYLE_RULE: f64 = 1.0;
 pub(super) const IMPORT_RULE: f64 = 3.0;
 pub(super) const MEDIA_RULE: f64 = 4.0;
 pub(super) const FONT_FACE_RULE: f64 = 5.0;
+pub(super) const PAGE_RULE: f64 = 6.0;
 pub(super) const KEYFRAMES_RULE: f64 = 7.0;
 pub(super) const KEYFRAME_RULE: f64 = 8.0;
 pub(super) const NAMESPACE_RULE: f64 = 10.0;
@@ -33,6 +35,7 @@ const CSS_RULE_CONSTANTS: &[(&str, f64)] = &[
     ("IMPORT_RULE", IMPORT_RULE),
     ("MEDIA_RULE", MEDIA_RULE),
     ("FONT_FACE_RULE", FONT_FACE_RULE),
+    ("PAGE_RULE", PAGE_RULE),
     ("KEYFRAMES_RULE", KEYFRAMES_RULE),
     ("KEYFRAME_RULE", KEYFRAME_RULE),
     ("NAMESPACE_RULE", NAMESPACE_RULE),
@@ -167,9 +170,17 @@ pub(super) fn parse_css_rule(
                 build_keyframes_rule(vm, trimmed, parent_sheet, parent_rule)
             }
             "font-face" => build_font_face_rule(vm, trimmed, parent_sheet, parent_rule),
+            "page" => build_unknown_rule(
+                vm,
+                trimmed,
+                "CSSPageRule",
+                PAGE_RULE,
+                parent_sheet,
+                parent_rule,
+            ),
             "import" => build_import_rule(vm, trimmed, parent_sheet, parent_rule),
             "namespace" => build_namespace_rule(vm, trimmed, parent_sheet, parent_rule),
-            _ => build_unknown_rule(vm, trimmed, parent_sheet, parent_rule),
+            _ => build_unknown_rule(vm, trimmed, "CSSRule", 0.0, parent_sheet, parent_rule),
         };
     }
     build_style_rule(vm, trimmed, parent_sheet, parent_rule)
@@ -195,11 +206,13 @@ pub(super) fn strip_at_prefix<'a>(prelude: &'a str, kw: &str) -> &'a str {
 fn build_unknown_rule(
     vm: &mut Vm,
     raw: &str,
+    iface: &str,
+    rule_type: f64,
     parent_sheet: Option<Handle>,
     parent_rule: Option<Handle>,
 ) -> EcmaResult<Handle> {
     let obj = alloc_object(vm)?;
-    attach_rule_common(vm, obj, "CSSRule", 0.0, parent_sheet, parent_rule)?;
+    attach_rule_common(vm, obj, iface, rule_type, parent_sheet, parent_rule)?;
     let val = js_str(vm, raw)?;
     define_readonly_prop(vm, obj, "cssText", val)?;
     Ok(obj)
@@ -242,7 +255,7 @@ fn build_style_rule(
         })),
         Some(Box::new(|vm, this, args| {
             let next = arg_str(vm, args, 0).trim().to_owned();
-            if !next.is_empty()
+            if parse_selector_list_strict(&next).is_ok()
                 && let Some(d) = get_this_data_mut::<StyleRuleData>(vm, this)
             {
                 d.selector_text = next;

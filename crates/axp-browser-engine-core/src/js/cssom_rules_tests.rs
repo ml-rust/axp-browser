@@ -33,6 +33,7 @@ fn css_rule_constants_and_media_list() {
             ["IMPORT_RULE", 3],
             ["MEDIA_RULE", 4],
             ["FONT_FACE_RULE", 5],
+            ["PAGE_RULE", 6],
             ["KEYFRAMES_RULE", 7],
             ["KEYFRAME_RULE", 8],
             ["NAMESPACE_RULE", 10],
@@ -186,6 +187,73 @@ fn css_at_rule_objects_parsing_and_mutation() {
         styleRule.style.backgroundColor = "blue";
         check(styleRule.style.getPropertyValue("background-color") === "blue", "styleRule.set-style");
         check(styleRule.parentStyleSheet === sheet && styleRule.parentRule === null, "styleRule.parent");
+
+        console.log(failed.length === 0 ? "ok" : "fail:" + failed.join(","));
+        "#,
+    );
+}
+
+#[test]
+fn style_rule_selector_text_rejects_invalid_selectors() {
+    eval_ok(
+        r#"<!doctype html><head><style>.style0 { color: red; }</style></head><body></body>"#,
+        r##"
+        var failed = [];
+        function check(cond, label) { if (!cond) failed.push(label); }
+
+        var rule = document.styleSheets[0].cssRules[0];
+        var invalid = [
+            "", " ", "!!", "123", "-", "$", ":", "::", ":::",
+            ".", "#", "[]", "[", "()", "(", "{}", "{",
+            "div > > p", "[href foo bar]", ":not()"
+        ];
+        for (var i = 0; i < invalid.length; i++) {
+            rule.selectorText = invalid[i];
+            check(rule.selectorText === ".style0", "reject:" + JSON.stringify(invalid[i]) + " got:" + rule.selectorText);
+        }
+
+        rule.selectorText = "span > div";
+        check(rule.selectorText === "span > div", "accept:span > div");
+
+        console.log(failed.length === 0 ? "ok" : "fail:" + failed.join(","));
+        "##,
+    );
+}
+
+#[test]
+fn media_list_methods_require_argument() {
+    eval_ok(
+        r#"<!doctype html><head><style></style></head><body></body>"#,
+        r#"
+        var failed = [];
+        function check(cond, label) { if (!cond) failed.push(label); }
+
+        var ml = document.styleSheets[0].media;
+        var deleteThrew = false;
+        try { ml.deleteMedium(); } catch (e) { deleteThrew = e instanceof TypeError; }
+        check(deleteThrew, "deleteMedium-TypeError");
+
+        var appendThrew = false;
+        try { ml.appendMedium(); } catch (e) { appendThrew = e instanceof TypeError; }
+        check(appendThrew, "appendMedium-TypeError");
+
+        console.log(failed.length === 0 ? "ok" : "fail:" + failed.join(","));
+        "#,
+    );
+}
+
+#[test]
+fn page_rule_sanity_check() {
+    eval_ok(
+        r#"<!doctype html><head><style>@page {}</style></head><body></body>"#,
+        r#"
+        var failed = [];
+        function check(cond, label) { if (!cond) failed.push(label); }
+
+        var rule = document.styleSheets[0].cssRules[0];
+        check(!!rule, "rule-exists");
+        check(CSSRule.PAGE_RULE === 6, "CSSRule.PAGE_RULE");
+        check(rule.type === CSSRule.PAGE_RULE, "rule.type=" + rule.type);
 
         console.log(failed.length === 0 ? "ok" : "fail:" + failed.join(","));
         "#,

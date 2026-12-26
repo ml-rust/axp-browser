@@ -9,7 +9,7 @@ use crate::js::ecmar_rt::{
     ValueIterKind, alloc_object, arg, arg_str, build_value_iterator, define_accessor,
     define_method, define_symbol_iterator, get_prop, get_property_with_receiver, get_vm_data,
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root,
-    set_vm_data,
+    set_vm_data, type_error,
 };
 use crate::js::element::unwrap_proxy_target;
 use crate::js::idl_core_ctors::core_iface_proto;
@@ -213,6 +213,11 @@ fn ml_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> 
 }
 
 fn ml_append_medium(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'appendMedium' on 'MediaList': 1 argument required, but only 0 present.",
+        ));
+    }
     let medium = arg_str(vm, args, 0).trim().to_owned();
     if medium.is_empty() {
         return Ok(js_undef());
@@ -226,6 +231,11 @@ fn ml_append_medium(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn ml_delete_medium(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'deleteMedium' on 'MediaList': 1 argument required, but only 0 present.",
+        ));
+    }
     let medium = arg_str(vm, args, 0).trim().to_owned();
     if medium.is_empty() {
         return Ok(js_undef());
