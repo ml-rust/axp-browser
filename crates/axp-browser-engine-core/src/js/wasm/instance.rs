@@ -851,8 +851,7 @@ mod tests {
                 "lenDesc=true",
                 "same=true",
                 "new=TypeError",
-                // ecmar 1609620 rejects digit-leading names in `is_valid_native_fn_name`.
-                "toString=function () { [native code] }",
+                "toString=function 0() { [native code] }",
                 "bindPatched=0",
                 "bindDeleted=7",
                 "tableSetGet=true",
