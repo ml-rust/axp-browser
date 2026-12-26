@@ -6,7 +6,14 @@ mkdir -p "$out_dir"
 
 cargo build --release -p axp-browser-bin --no-default-features --features desktop --bin axp-browser
 
-target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+if command -v jq >/dev/null 2>&1; then
+    target_dir="$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)"
+elif command -v python3 >/dev/null 2>&1; then
+    target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+else
+    echo "jq or python3 is required to parse cargo metadata" >&2
+    exit 1
+fi
 bin="${target_dir}/release/axp-browser"
 
 if [[ ! -x "$bin" ]]; then
