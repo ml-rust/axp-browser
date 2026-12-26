@@ -76,10 +76,12 @@ pub(crate) fn wrap_new_html_element(
         .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
         .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
+    let is_form = tag.eq_ignore_ascii_case("form");
+    if is_form {
+        super::form_proxy::attach_form_host_collection(vm, obj, handle.clone())?;
+    }
     vm.set_host_data(obj, Box::new(ElementWrapperData::new(handle)))?;
-    let wrapped = if tag.eq_ignore_ascii_case("form") {
-        super::element_proto::wrap_form_proxy(vm, obj)?
-    } else if tag.eq_ignore_ascii_case("select") {
+    let wrapped = if tag.eq_ignore_ascii_case("select") {
         super::select_proxy::wrap_select_proxy(vm, obj)?
     } else {
         obj
@@ -157,11 +159,14 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
     .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
+    if matches!(
+        kind,
+        NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Form)
+    ) {
+        super::form_proxy::attach_form_host_collection(vm, obj, handle.clone())?;
+    }
     vm.set_host_data(obj, Box::new(ElementWrapperData::new(handle)))?;
     let wrapped = match kind {
-        NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Form) => {
-            super::element_proto::wrap_form_proxy(vm, obj)?
-        }
         NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Select) => {
             super::select_proxy::wrap_select_proxy(vm, obj)?
         }

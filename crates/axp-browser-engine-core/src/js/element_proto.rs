@@ -374,11 +374,6 @@ fn svg_get_class_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     Ok(JsValue::from_handle(anim))
 }
 
-/// Wrap an `HTMLFormElement` target object in a `Proxy` providing indexed and named control access.
-pub(crate) fn wrap_form_proxy(vm: &mut Vm, target: Handle) -> EcmaResult<Handle> {
-    crate::js::form_proxy::wrap_form_proxy(vm, target)
-}
-
 /// Replace all children of an element node with a single text node.
 ///
 /// Rejects the document root, stale handles, and non-element targets.
