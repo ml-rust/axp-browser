@@ -462,11 +462,12 @@ impl SavedWindowGlobals {
 }
 
 fn restore_global(vm: &mut Vm, key: &str, prev: Option<JsValue>) {
-    if vm.get_global(key) == prev {
-        return;
-    }
     match prev {
-        Some(val) => vm.set_global(key.to_owned(), val),
+        Some(val) => {
+            if vm.get_global(key) != Some(val) {
+                vm.set_global(key.to_owned(), val);
+            }
+        }
         None => vm.remove_global(key),
     }
 }
