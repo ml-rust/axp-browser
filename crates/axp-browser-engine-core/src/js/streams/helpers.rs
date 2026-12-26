@@ -1,10 +1,89 @@
-use ecmar::{EcmaResult, Handle, HeapKind, JsValue, Vm};
+use std::any::Any;
 
-use crate::js::ecmar_rt::{alloc_object, get_prop, js_bool, set_prop};
+use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
+
+use crate::js::ecmar_rt::{
+    alloc_object, get_prop, get_vm_data, js_bool, pin_internal_gc_root, set_prop, set_vm_data,
+};
 
 use super::readable::readable_stream_ctor;
 use super::transform::{compression_stream_ctor, decompression_stream_ctor, transform_stream_ctor};
 use super::writable::writable_stream_ctor;
+
+struct ReadableStreamCtorProto {
+    proto: Handle,
+}
+
+impl HostData for ReadableStreamCtorProto {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.proto));
+    }
+}
+
+struct WritableStreamCtorProto {
+    proto: Handle,
+}
+
+impl HostData for WritableStreamCtorProto {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.proto));
+    }
+}
+
+struct TransformStreamCtorProto {
+    proto: Handle,
+}
+
+impl HostData for TransformStreamCtorProto {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.proto));
+    }
+}
+
+/// Return the stored `ReadableStream.prototype` handle if installed on `vm`.
+pub(super) fn readable_stream_proto(vm: &Vm) -> Option<Handle> {
+    get_vm_data::<ReadableStreamCtorProto>(vm)
+        .map(|p| p.proto)
+        .or_else(|| vm.object_proto())
+}
+
+/// Return the stored `WritableStream.prototype` handle if installed on `vm`.
+pub(super) fn writable_stream_proto(vm: &Vm) -> Option<Handle> {
+    get_vm_data::<WritableStreamCtorProto>(vm)
+        .map(|p| p.proto)
+        .or_else(|| vm.object_proto())
+}
+
+/// Return the stored `TransformStream.prototype` handle if installed on `vm`.
+pub(super) fn transform_stream_proto(vm: &Vm) -> Option<Handle> {
+    get_vm_data::<TransformStreamCtorProto>(vm)
+        .map(|p| p.proto)
+        .or_else(|| vm.object_proto())
+}
 
 /// Register Streams constructors on `window` and global scope.
 pub(crate) fn install_streams_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
@@ -30,7 +109,23 @@ pub(crate) fn install_streams_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()
             Box::new(decompression_stream_ctor) as ecmar::HostMethodFn,
         ),
     ] {
-        let (h, _proto) = vm.create_constructor(ctor)?;
+        let (h, proto) = vm.create_constructor(ctor)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
+        match name {
+            "ReadableStream" => {
+                pin_internal_gc_root(vm, proto);
+                set_vm_data(vm, ReadableStreamCtorProto { proto });
+            }
+            "WritableStream" => {
+                pin_internal_gc_root(vm, proto);
+                set_vm_data(vm, WritableStreamCtorProto { proto });
+            }
+            "TransformStream" => {
+                pin_internal_gc_root(vm, proto);
+                set_vm_data(vm, TransformStreamCtorProto { proto });
+            }
+            _ => {}
+        }
         let val = JsValue::from_handle(h);
         set_prop(vm, window, name, val)?;
         vm.set_global(name, val);

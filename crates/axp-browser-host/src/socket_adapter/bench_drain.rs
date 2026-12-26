@@ -221,8 +221,13 @@ impl SocketPairAdapter {
             )
             .await
         });
+        let mut completed: Vec<(usize, FetchedSubresource)> = Vec::new();
+        while let Some((idx, item)) = rx.recv().await {
+            completed.push((idx, item));
+        }
+        completed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.raw_url.cmp(&b.1.raw_url)));
         let mut total_pushed = 0u64;
-        while let Some((_, item)) = rx.recv().await {
+        for (_, item) in completed {
             if self
                 .push_fetched_subresource(frame_id, &base_url, &item)
                 .await

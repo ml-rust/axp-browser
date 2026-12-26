@@ -300,6 +300,9 @@ impl CoreRenderer {
             HostToRenderer::QuerySelectorText { frame_id, selector } => {
                 self.query_selector_text(frame_id, &selector)
             }
+            HostToRenderer::QueryFrameDiagnostics { frame_id } => {
+                self.query_frame_diagnostics(frame_id)
+            }
             _ => Err(CoreEngineError::UnknownFrame(0)),
         }
     }

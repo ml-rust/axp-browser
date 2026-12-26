@@ -130,7 +130,7 @@ fn find_element_by_id(dom: &SlabDom, id: &str) -> Option<u32> {
         return None;
     }
     dom.iter_slots()
-        .find(|slot| matches!(slot.kind, NodeKind::Element { .. }) && slot.attr("id") == Some(id))
+        .find(|slot| slot.is_real_element() && slot.attr("id") == Some(id))
         .map(|slot| slot.slot_index)
 }
 
@@ -223,7 +223,11 @@ fn register_attr_text_bridge(
             };
             guard.charge_mutation()?;
             if let Some(node) = guard.dom.get_mut(slot) {
-                node.set_attr(&name, val);
+                let old_val = node.attr(&name).map(str::to_owned);
+                node.set_attr(&name, val.clone());
+                guard
+                    .dom
+                    .note_index_attr_change(slot, &name, old_val, Some(val));
             }
             Ok(JsValue::from_bool(true))
         }),

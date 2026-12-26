@@ -6,7 +6,7 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::font_face::{FontFaceLoadState, FontFaceRegistry, FontFaceRule, FontFaceSrc};
 use crate::js::ecmar_rt::{
-    arg, arg_str, define_accessor, define_method, define_readonly_prop, get_this_data,
+    alloc_array, arg, arg_str, define_accessor, define_method, define_readonly_prop, get_this_data,
     get_this_data_mut, install_host_data_object, js_bool, js_num, js_str, make_resolved_promise,
     set_prop, type_error,
 };
@@ -40,12 +40,14 @@ impl HostData for FontFaceData {
 
 /// Install `FontFace` and `document.fonts` (`FontFaceSet`).
 pub(super) fn install_font_apis(vm: &mut Vm, window: Handle, doc: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(font_face_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(font_face_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "FontFace")?;
     let ctor_val = JsValue::from_handle(ctor);
     set_prop(vm, window, "FontFace", ctor_val)?;
     vm.set_global("FontFace", ctor_val);
 
     let set_obj = install_host_data_object(vm, vm.object_proto(), FontSetState::default())?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, set_obj, "FontFaceSet")?;
     define_accessor(vm, set_obj, "size", Some(Box::new(fonts_get_size)), None)?;
     define_accessor(
         vm,
@@ -56,6 +58,7 @@ pub(super) fn install_font_apis(vm: &mut Vm, window: Handle, doc: Handle) -> Ecm
     )?;
     define_accessor(vm, set_obj, "ready", Some(Box::new(fonts_get_ready)), None)?;
     define_method(vm, set_obj, "check", Box::new(fonts_check))?;
+    define_method(vm, set_obj, "load", Box::new(fonts_load))?;
     define_method(vm, set_obj, "add", Box::new(fonts_add))?;
     define_readonly_prop(vm, doc, "fonts", JsValue::from_handle(set_obj))?;
     Ok(())
@@ -147,6 +150,11 @@ fn font_face_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         load_state,
         bytes,
     };
+    make_font_face_object(vm, rule)
+}
+
+fn make_font_face_object(vm: &mut Vm, rule: FontFaceRule) -> EcmaResult<JsValue> {
+    let family = rule.family.clone();
     let obj = install_host_data_object(vm, vm.object_proto(), FontFaceData { rule })?;
     let fam_val = js_str(vm, &family)?;
     define_readonly_prop(vm, obj, "family", fam_val)?;
@@ -238,6 +246,27 @@ fn fonts_check(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         })
     });
     Ok(js_bool(ok))
+}
+
+fn fonts_load(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let spec = arg_str(vm, args, 0);
+    let lower = spec.to_ascii_lowercase();
+    let matching: Vec<FontFaceRule> = get_this_data::<FontSetState>(vm, this)
+        .map(|s| {
+            s.registry
+                .faces()
+                .iter()
+                .filter(|f| lower.contains(&f.family.to_ascii_lowercase()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut items = Vec::with_capacity(matching.len());
+    for rule in matching {
+        items.push(make_font_face_object(vm, rule)?);
+    }
+    let arr = alloc_array(vm, items)?;
+    make_resolved_promise(vm, JsValue::from_handle(arr))
 }
 
 fn fonts_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

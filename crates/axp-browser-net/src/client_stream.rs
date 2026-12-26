@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::client::{NetworkClient, NetworkRequest, redirect_location};
+use crate::client::{NetworkClient, redirect_location};
 use crate::client_http::{
     RequestOptions, TargetUrl, build_request, collect_response_headers, parse_target_url,
 };
@@ -25,6 +25,7 @@ use crate::client_proxy::{
     ProxyConfig, connect_checked_tcp, dial_proxy_stream, establish_connect_tunnel, with_proxy_auth,
 };
 use crate::client_tls::can_retry_h2_as_h1;
+use crate::client_types::NetworkRequest;
 use crate::error::NetError;
 use crate::ssrf::{check_ip_allowed, resolve_and_filter_host};
 use crate::tls_info::extract_tls_summary;
@@ -546,7 +547,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::client::NetworkClientConfig;
+    use crate::client_types::NetworkClientConfig;
     use crate::ssrf::IpFilterPolicy;
 
     #[tokio::test]

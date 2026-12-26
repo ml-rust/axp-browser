@@ -13,8 +13,8 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_bool, arg_f64, arg_str, define_readonly_prop, define_stateless_accessor,
     define_stateless_method, get_prop, get_this_data, get_vm_data, install_host_data_object,
-    js_bool, js_null, js_num, js_str, js_undef, set_prop, set_vm_data, throw_dom_exception,
-    type_error,
+    js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
+    throw_dom_exception, type_error,
 };
 use crate::js::fetch_api::{decode_data_url, parse_fetch_method, validate_fetch_header_name};
 use crate::js::fetch_response::{alloc_array_buffer, json_value_to_js};
@@ -77,7 +77,32 @@ struct XhrProto(Handle);
 
 /// Install the host-brokered `XMLHttpRequest` constructor onto `window` and globalThis.
 pub(crate) fn install_xml_http_request(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
+    let (xhr_et_ctor, xhr_et_proto) = vm.create_constructor(Box::new(|_vm, _this, _args| {
+        Err(type_error("Illegal constructor"))
+    }))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, xhr_et_proto, "XMLHttpRequestEventTarget")?;
+    let event_target_proto = crate::js::element::dom_prototypes(vm)
+        .map(|p| p.event_target_proto)
+        .or_else(|| {
+            vm.get_global("EventTarget")
+                .and_then(|c| vm.get_property(c, "prototype").ok())
+                .and_then(|v| v.as_handle())
+        });
+    if let Some(et_proto) = event_target_proto
+        && let Some(mut obj) = vm.heap.obj_mut(xhr_et_proto)
+    {
+        obj.set_proto(Some(et_proto));
+    }
+    let xhr_et_val = JsValue::from_handle(xhr_et_ctor);
+    set_prop(vm, window_obj, "XMLHttpRequestEventTarget", xhr_et_val)?;
+    vm.set_global("XMLHttpRequestEventTarget", xhr_et_val);
+
     let (ctor_handle, proto) = vm.create_constructor(Box::new(xhr_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "XMLHttpRequest")?;
+    if let Some(mut obj) = vm.heap.obj_mut(proto) {
+        obj.set_proto(Some(xhr_et_proto));
+    }
+    pin_internal_gc_root(vm, proto);
     set_vm_data(vm, XhrProto(proto));
     define_stateless_accessor(vm, proto, "responseText", Some(xhr_get_response_text), None)?;
     define_stateless_accessor(
@@ -264,7 +289,15 @@ fn xhr_override_mime_type(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-fn xhr_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn is_xhr_handle(vm: &Vm, target: Handle) -> bool {
+    vm.host_data::<XhrData>(target).is_some()
+}
+
+pub(crate) fn xhr_add_event_listener(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let (_h, _inner_rc) = require_xhr(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let event_type = arg_str(vm, args, 0);
@@ -289,7 +322,11 @@ fn xhr_add_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-fn xhr_remove_event_listener(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn xhr_remove_event_listener(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let (_h, _inner_rc) = require_xhr(vm, this)?;
     let event_type = arg_str(vm, args, 0);
     let callback = arg(args, 1);
@@ -540,6 +577,61 @@ pub(crate) fn complete_xhr_failure(
     dispatch_xhr_event(vm, this_handle, prop_name, event_type)
 }
 
+fn dispatch_xhr_lookup(
+    vm: &mut Vm,
+    this_handle: Handle,
+    inner_rc: Rc<RefCell<XhrInner>>,
+    method: String,
+    lookup: Result<Option<JsFetchResponse>, u64>,
+) -> EcmaResult<()> {
+    match lookup {
+        Ok(Some(resp)) if resp.timed_out => {
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                    prop_name: "ontimeout",
+                    event_type: "timeout",
+                },
+            )?;
+        }
+        Ok(Some(resp)) if resp.status != 0 => {
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Success { resp, method },
+            )?;
+        }
+        Ok(_) => {
+            crate::js::xhr_pending::schedule_xhr_completion(
+                vm,
+                this_handle,
+                inner_rc,
+                crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                    prop_name: "onerror",
+                    event_type: "error",
+                },
+            )?;
+        }
+        Err(request_id) => {
+            if !enqueue_pending_xhr(vm, request_id, this_handle, inner_rc.clone(), method)? {
+                crate::js::xhr_pending::schedule_xhr_completion(
+                    vm,
+                    this_handle,
+                    inner_rc,
+                    crate::js::xhr_pending::XhrImmediateOutcome::Failure {
+                        prop_name: "onerror",
+                        event_type: "error",
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (this_handle, inner_rc) = require_xhr(vm, this)?;
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
@@ -609,22 +701,7 @@ fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         }
     };
 
-    match lookup {
-        Ok(Some(resp)) if resp.timed_out => {
-            complete_xhr_failure(vm, this_handle, &inner_rc, "ontimeout", "timeout")?;
-        }
-        Ok(Some(resp)) if resp.status != 0 => {
-            complete_xhr_success(vm, this_handle, &inner_rc, resp, &method)?;
-        }
-        Ok(_) => {
-            complete_xhr_failure(vm, this_handle, &inner_rc, "onerror", "error")?;
-        }
-        Err(request_id) => {
-            if !enqueue_pending_xhr(vm, request_id, this_handle, inner_rc.clone(), method)? {
-                complete_xhr_failure(vm, this_handle, &inner_rc, "onerror", "error")?;
-            }
-        }
-    }
+    dispatch_xhr_lookup(vm, this_handle, inner_rc, method, lookup)?;
     Ok(js_undef())
 }
 
@@ -951,12 +1028,12 @@ mod tests {
                     x.response.byteLength + '|' +
                     bytes[0] + ',' + bytes[4] + '|' +
                     x.responseURL;
+                x.abort();
+                document.getElementById('props').textContent =
+                    initProps + '|' + updatedProps + '|' + afterCreds + '|' + x.responseURL;
             });
             x.send();
             var afterCreds = x.withCredentials;
-            x.abort();
-            document.getElementById('props').textContent =
-                initProps + '|' + updatedProps + '|' + afterCreds + '|' + x.responseURL;
         "#;
         let (_outcome, err) = eval_script_on_dom_with_fetch(
             &mut dom,
@@ -1180,5 +1257,67 @@ mod tests {
         );
         assert!(err.is_none(), "unexpected script error: {err:?}");
         assert_eq!(text_by_id(&dom, "log"), "prop:timeout:4|listener:timeout");
+    }
+
+    #[test]
+    fn xhr_inherits_from_xhr_event_target_and_event_target() {
+        let html = r#"<!doctype html><html><body><div id="out">init</div></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            var x = new XMLHttpRequest();
+            var ctorErr = 'ok';
+            try {
+                new XMLHttpRequestEventTarget();
+            } catch (e) {
+                ctorErr = e.name;
+            }
+            document.getElementById('out').textContent = [
+                x instanceof XMLHttpRequest,
+                x instanceof XMLHttpRequestEventTarget,
+                x instanceof EventTarget,
+                Object.getPrototypeOf(XMLHttpRequest.prototype) === XMLHttpRequestEventTarget.prototype,
+                Object.getPrototypeOf(XMLHttpRequestEventTarget.prototype) === EventTarget.prototype,
+                ctorErr
+            ].join('|');
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(
+            text_by_id(&dom, "out"),
+            "true|true|true|true|true|TypeError"
+        );
+    }
+
+    #[test]
+    fn event_target_add_event_listener_on_xhr_preserves_xhr_receiver() {
+        let html = r#"<!doctype html><html><body><div id="out">init</div></body></html>"#;
+        let mut dom = parse_html_chunked(html);
+        let script = r#"
+            var xhr = new XMLHttpRequest();
+            var fired = false;
+            EventTarget.prototype.addEventListener.call(xhr, "error", function() {
+                fired = true;
+            });
+            xhr.open("GET", "https://example.test/missing");
+            xhr.send();
+            document.getElementById("out").textContent = String(xhr.readyState >= 1) + "|" + String(fired);
+        "#;
+        let (_outcome, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected script error: {err:?}");
+        assert_eq!(text_by_id(&dom, "out"), "true|false");
     }
 }

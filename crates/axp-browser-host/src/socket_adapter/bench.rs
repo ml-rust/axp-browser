@@ -266,6 +266,20 @@ impl SocketPairAdapter {
         }
     }
 
+    /// Query per-frame diagnostics (URL, `readyState`, script/console/promise errors, open requests).
+    pub async fn query_frame_diagnostics(
+        &self,
+        frame_id: u64,
+    ) -> Result<Vec<axp_browser_ipc::WireFrameDiagnostics>, HostError> {
+        let reply = self
+            .call(HostToRenderer::QueryFrameDiagnostics { frame_id })
+            .await?;
+        match reply {
+            RendererToHost::FrameDiagnosticsResult { frames } => Ok(frames),
+            other => Err(unexpected_or_error(other, "FrameDiagnosticsResult")),
+        }
+    }
+
     /// Open `url` with pre-supplied `html` directly in the renderer (bypassing the initial fetch).
     pub async fn open_url_with_html(
         &self,

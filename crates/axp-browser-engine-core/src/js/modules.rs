@@ -1,10 +1,11 @@
 //! ES Modules (`<script type="module">`) and `<script type="importmap">` support for `ecmar`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use ecmar::{EcmaError, EcmaResult, ModuleLoader, Vm};
+use ecmar::{EcmaError, EcmaResult, ModuleLoader, ModuleSource, Vm};
 use serde_json::Value;
 use url::Url;
 
@@ -19,8 +20,8 @@ pub const MAX_MODULES: usize = 256;
 /// Response returned by a [`ModuleFetcher`] for an external ES module URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleFetchResponse {
-    /// UTF-8 JavaScript module source text.
-    pub source: String,
+    /// UTF-8 JavaScript module source text (shared across caches without duplicating bytes).
+    pub source: Arc<str>,
     /// Optional `Access-Control-Allow-Origin` response header value.
     pub allow_origin: Option<String>,
 }
@@ -48,7 +49,7 @@ impl MapModuleFetcher {
     pub fn insert(
         &mut self,
         url: impl Into<String>,
-        source: impl Into<String>,
+        source: impl Into<Arc<str>>,
         allow_origin: Option<String>,
     ) {
         self.entries.insert(
@@ -310,6 +311,8 @@ fn resolve_target_url(target: &str, referrer_url: Option<&str>) -> String {
     target.to_owned()
 }
 
+type PendingModuleRequests = Rc<RefCell<Vec<(String, Option<String>)>>>;
+
 /// Custom `ecmar` [`ModuleLoader`] backed by an [`ImportMap`] and in-memory module cache.
 #[derive(Clone)]
 pub(crate) struct ImportMapModuleLoader {
@@ -317,6 +320,8 @@ pub(crate) struct ImportMapModuleLoader {
     sources: Rc<RefCell<HashMap<String, ModuleFetchResponse>>>,
     fetched_count: Rc<RefCell<usize>>,
     missing_module_urls: Rc<RefCell<Vec<String>>>,
+    pending_requests: PendingModuleRequests,
+    async_mode: Rc<Cell<bool>>,
     fetcher: Option<Rc<dyn ModuleFetcher>>,
     base_url: Option<String>,
 }
@@ -329,8 +334,54 @@ impl ImportMapModuleLoader {
             sources: Rc::new(RefCell::new(HashMap::new())),
             fetched_count: Rc::new(RefCell::new(0)),
             missing_module_urls: Rc::new(RefCell::new(Vec::new())),
+            pending_requests: Rc::new(RefCell::new(Vec::new())),
+            async_mode: Rc::new(Cell::new(false)),
             fetcher: None,
             base_url,
+        }
+    }
+
+    /// Enable or disable asynchronous `ModuleSource::Pending` responses from `request`.
+    pub(crate) fn set_async_mode(&self, enabled: bool) {
+        self.async_mode.set(enabled);
+    }
+
+    /// Return whether this loader defers uncached module loads as `ModuleSource::Pending`.
+    pub(crate) fn is_async_mode(&self) -> bool {
+        self.async_mode.get()
+    }
+
+    /// Remove and return all pending `(resolved_key, import_type)` requests matching `resolved_url`
+    /// (including iframe-scoped keys whose un-scoped URL equals `resolved_url`).
+    pub(crate) fn take_matching_pending_requests(
+        &self,
+        resolved_url: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let Ok(mut guard) = self.pending_requests.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut matched = Vec::new();
+        let mut remaining = Vec::with_capacity(guard.len());
+        for (full_key, import_type) in guard.drain(..) {
+            let (_, real) = split_iframe_module_scope(&full_key);
+            if real == resolved_url || full_key == resolved_url {
+                matched.push((full_key, import_type));
+            } else {
+                remaining.push((full_key, import_type));
+            }
+        }
+        *guard = remaining;
+        matched
+    }
+
+    fn record_pending_request(&self, resolved: &str, import_type: Option<&str>) {
+        if let Ok(mut guard) = self.pending_requests.try_borrow_mut()
+            && guard.len() < MAX_MODULES
+            && !guard
+                .iter()
+                .any(|(u, ty)| u == resolved && ty.as_deref() == import_type)
+        {
+            guard.push((resolved.to_owned(), import_type.map(str::to_owned)));
         }
     }
 
@@ -380,7 +431,7 @@ impl ImportMapModuleLoader {
     pub(crate) fn register_source_with_cors(
         &self,
         url: impl Into<String>,
-        source: impl Into<String>,
+        source: impl Into<Arc<str>>,
         allow_origin: Option<String>,
     ) {
         if let Ok(mut guard) = self.sources.try_borrow_mut() {
@@ -420,7 +471,7 @@ impl ImportMapModuleLoader {
     }
 
     /// Return source text for `resolved`, enforcing fetch cap and CORS.
-    pub(crate) fn fetch_module_source(&self, resolved: &str) -> Result<String, CoreEngineError> {
+    pub(crate) fn fetch_module_source(&self, resolved: &str) -> Result<Arc<str>, CoreEngineError> {
         if let Some(entry) = self
             .sources
             .try_borrow()
@@ -474,7 +525,7 @@ impl ImportMapModuleLoader {
                 "CORS policy blocked module load: `{resolved}`"
             )));
         }
-        let source = resp.source.clone();
+        let source = Arc::clone(&resp.source);
         if let Ok(mut guard) = self.sources.try_borrow_mut() {
             guard.insert(resolved.to_owned(), resp);
         }
@@ -521,13 +572,79 @@ impl ModuleLoader for ImportMapModuleLoader {
     fn load(&self, resolved: &str, _import_type: Option<&str>) -> EcmaResult<String> {
         let (_, real_resolved) = split_iframe_module_scope(resolved);
         self.fetch_module_source(real_resolved)
+            .map(|src| src.as_ref().to_owned())
             .map_err(|err| EcmaError::TypeError(err.to_string()))
     }
+
+    fn request(&self, resolved: &str, import_type: Option<&str>) -> EcmaResult<ModuleSource> {
+        let (_, real_resolved) = split_iframe_module_scope(resolved);
+        if let Ok(guard) = self.sources.try_borrow()
+            && let Some(entry) = guard.get(real_resolved)
+        {
+            if !same_origin_or_cors(
+                self.base_url.as_deref(),
+                real_resolved,
+                entry.allow_origin.as_deref(),
+            ) {
+                return Err(EcmaError::TypeError(format!(
+                    "CORS policy blocked module load: `{real_resolved}`"
+                )));
+            }
+            return Ok(ModuleSource::Ready(entry.source.as_ref().to_owned()));
+        }
+        if self.fetcher.is_none() && self.is_async_mode() {
+            let trimmed = real_resolved.trim();
+            if trimmed.is_empty()
+                || trimmed.get(..5).is_some_and(|p| {
+                    p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:")
+                })
+            {
+                return Err(EcmaError::TypeError(format!(
+                    "module not found: `{real_resolved}`"
+                )));
+            }
+            self.record_missing_module_url(trimmed);
+            self.record_pending_request(resolved, import_type);
+            return Ok(ModuleSource::Pending);
+        }
+        self.fetch_module_source(real_resolved)
+            .map(|src| ModuleSource::Ready(src.as_ref().to_owned()))
+            .map_err(|err| EcmaError::TypeError(err.to_string()))
+    }
+}
+
+/// Dispatch `window.onerror` for a static module evaluation error on the active window.
+pub(crate) fn report_module_eval_error(vm: &mut Vm, entry_url: &str, err_msg: &str) {
+    let onerror_cb = vm
+        .get_global("onerror")
+        .filter(|&v| crate::js::iframe_lifecycle::is_callable(v))
+        .or_else(|| {
+            let win = vm.get_global("window")?.as_handle()?;
+            crate::js::ecmar_rt::get_prop(vm, win, "onerror")
+                .ok()
+                .filter(|&v| crate::js::iframe_lifecycle::is_callable(v))
+        });
+    let Some(cb) = onerror_cb else {
+        return;
+    };
+    let this_val = vm
+        .get_global("window")
+        .unwrap_or_else(crate::js::ecmar_rt::js_undef);
+    let (Ok(msg), Ok(src)) = (
+        crate::js::ecmar_rt::js_str(vm, err_msg),
+        crate::js::ecmar_rt::js_str(vm, entry_url),
+    ) else {
+        return;
+    };
+    let zero = crate::js::ecmar_rt::js_num(0.0);
+    let _ = vm.call_value(cb, this_val, &[msg, src, zero, zero, msg]);
 }
 
 /// Parse, load, link, and evaluate an ES module source string (supporting cyclic graphs).
 ///
 /// The caller installs `loader` on the `Realm`/`Vm` before calling this function.
+/// In async mode (`loader.is_async_mode()`), this uses `Vm::start_module` followed by
+/// an explicit microtask drain.
 pub(crate) fn evaluate_module_source_with_loader(
     source: &str,
     path: Option<&str>,
@@ -539,13 +656,28 @@ pub(crate) fn evaluate_module_source_with_loader(
     if let Some(wd) = watchdog {
         wd.check()?;
     }
-    let _ = loader;
     let entry_url = path.unwrap_or("inline://module.js");
+    if loader.is_some_and(|l| l.is_async_mode()) {
+        let promise = vm
+            .start_module(entry_url, source)
+            .map_err(|err| CoreEngineError::Script(err.to_string()))?;
+        let drain_res = drain_all_microtasks_watched(state, vm, watchdog);
+        if let Some(reason) = crate::js::ecmar_rt::rejected_promise_reason(vm, promise) {
+            report_module_eval_error(vm, entry_url, &reason);
+            let _ = drain_res;
+            return Err(CoreEngineError::Script(reason));
+        }
+        drain_res?;
+        return Ok(());
+    }
     let eval_res = vm
         .eval_module(entry_url, source)
         .map(|_| ())
         .map_err(|err| CoreEngineError::Script(err.to_string()));
     let drain_res = drain_all_microtasks_watched(state, vm, watchdog);
+    if let Err(ref err) = eval_res {
+        report_module_eval_error(vm, entry_url, &err.to_string());
+    }
     eval_res?;
     drain_res?;
     Ok(())
@@ -659,5 +791,24 @@ mod tests {
             .as_deref(),
             Some("https://example.test/scoped/pkg-jsm.js")
         );
+    }
+
+    #[test]
+    fn module_loader_shares_arc_str_allocations() {
+        let shared: Arc<str> = Arc::from("export const answer = 42;");
+        let mut map = HashMap::new();
+        map.insert(
+            "https://example.test/app.js".to_owned(),
+            ModuleFetchResponse {
+                source: Arc::clone(&shared),
+                allow_origin: None,
+            },
+        );
+        let loader = ImportMapModuleLoader::new(Some("https://example.test/".to_owned()));
+        loader.register_sources_from_map(&map);
+        let fetched = loader
+            .fetch_module_source("https://example.test/app.js")
+            .expect("fetch module source");
+        assert!(Arc::ptr_eq(&shared, &fetched));
     }
 }

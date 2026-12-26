@@ -7,8 +7,9 @@ use url::Url;
 
 use crate::js::dom_bridge::{dispatch_window_event_obj, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, define_readonly_prop, get_prop, get_vm_data, js_null, js_str,
-    js_undef, pin_internal_gc_root, set_vm_data, throw_dom_exception,
+    alloc_array, alloc_object, arg, define_method, define_readonly_prop, get_prop, get_this_data,
+    get_vm_data, install_host_data_object, js_null, js_str, js_undef, pin_internal_gc_root,
+    set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe::child_window_store;
@@ -392,6 +393,285 @@ fn deliver_next_post_message(
     res
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    Readable,
+    Writable,
+    Transform,
+}
+
+struct TransferredStreamHandle(JsValue);
+
+impl HostData for TransferredStreamHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(self.0);
+    }
+}
+
+fn stream_kind(vm: &mut Vm, h: Handle) -> Option<StreamKind> {
+    let val = JsValue::from_handle(h);
+    let has_locked = vm
+        .get_property(val, "locked")
+        .is_ok_and(|v| !v.is_undefined());
+    if has_locked {
+        if vm
+            .get_property(val, "getReader")
+            .is_ok_and(|v| !v.is_undefined())
+        {
+            return Some(StreamKind::Readable);
+        }
+        if vm
+            .get_property(val, "getWriter")
+            .is_ok_and(|v| !v.is_undefined())
+        {
+            return Some(StreamKind::Writable);
+        }
+        return None;
+    }
+    let readable = vm
+        .get_property(val, "readable")
+        .ok()
+        .and_then(|v| v.as_handle());
+    let writable = vm
+        .get_property(val, "writable")
+        .ok()
+        .and_then(|v| v.as_handle());
+    if let (Some(r), Some(w)) = (readable, writable)
+        && stream_kind(vm, r) == Some(StreamKind::Readable)
+        && stream_kind(vm, w) == Some(StreamKind::Writable)
+    {
+        return Some(StreamKind::Transform);
+    }
+    None
+}
+
+fn bind_to_obj(vm: &mut Vm, func: JsValue, target: Handle) -> EcmaResult<JsValue> {
+    let bind_fn = vm.get_property(func, "bind")?;
+    vm.call_value(bind_fn, func, &[JsValue::from_handle(target)])
+}
+
+fn ensure_stream_unlocked(vm: &mut Vm, stream: Handle, label: &str) -> EcmaResult<()> {
+    let locked = vm.get_property(JsValue::from_handle(stream), "locked")?;
+    if vm.is_truthy(locked) {
+        return Err(throw_dom_exception(
+            vm,
+            "DataCloneError",
+            &format!("Failed to execute 'postMessage': Cannot transfer a locked {label}."),
+        ));
+    }
+    Ok(())
+}
+
+fn transfer_read_fulfilled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ctrl = get_this_data::<TransferredStreamHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid transferred controller"))?
+        .0;
+    let res = arg(args, 0);
+    let done = vm.get_property(res, "done")?;
+    if vm.is_truthy(done) {
+        let close_fn = vm.get_property(ctrl, "close")?;
+        let _ = vm.call_value(close_fn, ctrl, &[])?;
+    } else {
+        let val = vm.get_property(res, "value")?;
+        let enqueue_fn = vm.get_property(ctrl, "enqueue")?;
+        let _ = vm.call_value(enqueue_fn, ctrl, &[val])?;
+    }
+    Ok(js_undef())
+}
+
+fn transfer_read_rejected(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let ctrl = get_this_data::<TransferredStreamHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid transferred controller"))?
+        .0;
+    let err_fn = vm.get_property(ctrl, "error")?;
+    let _ = vm.call_value(err_fn, ctrl, &[arg(args, 0)])?;
+    Ok(js_undef())
+}
+
+fn transfer_readable_pull(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let reader = get_this_data::<TransferredStreamHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid transferred ReadableStream source"))?
+        .0;
+    let ctrl = arg(args, 0);
+    let read_fn = vm.get_property(reader, "read")?;
+    let promise = vm.call_value(read_fn, reader, &[])?;
+    let ctx = install_host_data_object(vm, vm.object_proto(), TransferredStreamHandle(ctrl))?;
+    let fulfill_raw = vm.alloc_host_method(Box::new(transfer_read_fulfilled))?;
+    let reject_raw = vm.alloc_host_method(Box::new(transfer_read_rejected))?;
+    let on_fulfilled = bind_to_obj(vm, fulfill_raw, ctx)?;
+    let on_rejected = bind_to_obj(vm, reject_raw, ctx)?;
+    let then_fn = vm.get_property(promise, "then")?;
+    vm.call_value(then_fn, promise, &[on_fulfilled, on_rejected])
+}
+
+fn transfer_readable_cancel(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let reader = get_this_data::<TransferredStreamHandle>(vm, this)
+        .ok_or_else(|| type_error("invalid transferred ReadableStream source"))?
+        .0;
+    let cancel_fn = vm.get_property(reader, "cancel")?;
+    vm.call_value(cancel_fn, reader, &[arg(args, 0)])
+}
+
+fn transfer_readable_stream(vm: &mut Vm, orig: Handle) -> EcmaResult<JsValue> {
+    ensure_stream_unlocked(vm, orig, "ReadableStream")?;
+    let get_reader = vm.get_property(JsValue::from_handle(orig), "getReader")?;
+    let reader = vm.call_value(get_reader, JsValue::from_handle(orig), &[])?;
+    let source = install_host_data_object(vm, vm.object_proto(), TransferredStreamHandle(reader))?;
+    let pull_raw = vm.alloc_host_method(Box::new(transfer_readable_pull))?;
+    let cancel_raw = vm.alloc_host_method(Box::new(transfer_readable_cancel))?;
+    let pull_bound = bind_to_obj(vm, pull_raw, source)?;
+    let cancel_bound = bind_to_obj(vm, cancel_raw, source)?;
+    let _ = vm.set_property(JsValue::from_handle(source), "pull", pull_bound);
+    let _ = vm.set_property(JsValue::from_handle(source), "cancel", cancel_bound);
+    let ctor = vm
+        .get_global("ReadableStream")
+        .ok_or_else(|| type_error("ReadableStream constructor missing"))?;
+    vm.call_value(ctor, js_undef(), &[JsValue::from_handle(source)])
+}
+
+fn transfer_writable_stream(vm: &mut Vm, orig: Handle) -> EcmaResult<JsValue> {
+    ensure_stream_unlocked(vm, orig, "WritableStream")?;
+    let get_writer = vm.get_property(JsValue::from_handle(orig), "getWriter")?;
+    let writer = vm.call_value(get_writer, JsValue::from_handle(orig), &[])?;
+    let sink = install_host_data_object(vm, vm.object_proto(), TransferredStreamHandle(writer))?;
+    define_method(
+        vm,
+        sink,
+        "write",
+        Box::new(|vm, this, args| {
+            let w = get_this_data::<TransferredStreamHandle>(vm, this)
+                .ok_or_else(|| type_error("invalid transferred WritableStream sink"))?
+                .0;
+            let write_fn = vm.get_property(w, "write")?;
+            vm.call_value(write_fn, w, &[arg(args, 0)])
+        }),
+    )?;
+    define_method(
+        vm,
+        sink,
+        "close",
+        Box::new(|vm, this, _| {
+            let w = get_this_data::<TransferredStreamHandle>(vm, this)
+                .ok_or_else(|| type_error("invalid transferred WritableStream sink"))?
+                .0;
+            let close_fn = vm.get_property(w, "close")?;
+            vm.call_value(close_fn, w, &[])
+        }),
+    )?;
+    define_method(
+        vm,
+        sink,
+        "abort",
+        Box::new(|vm, this, args| {
+            let w = get_this_data::<TransferredStreamHandle>(vm, this)
+                .ok_or_else(|| type_error("invalid transferred WritableStream sink"))?
+                .0;
+            let abort_fn = vm.get_property(w, "abort")?;
+            vm.call_value(abort_fn, w, &[arg(args, 0)])
+        }),
+    )?;
+    let ctor = vm
+        .get_global("WritableStream")
+        .ok_or_else(|| type_error("WritableStream constructor missing"))?;
+    vm.call_value(ctor, js_undef(), &[JsValue::from_handle(sink)])
+}
+
+fn transfer_transform_stream(vm: &mut Vm, orig: Handle) -> EcmaResult<JsValue> {
+    let orig_val = JsValue::from_handle(orig);
+    let r = vm
+        .get_property(orig_val, "readable")?
+        .as_handle()
+        .ok_or_else(|| type_error("TransformStream readable missing"))?;
+    let w = vm
+        .get_property(orig_val, "writable")?
+        .as_handle()
+        .ok_or_else(|| type_error("TransformStream writable missing"))?;
+    ensure_stream_unlocked(vm, r, "ReadableStream")?;
+    ensure_stream_unlocked(vm, w, "WritableStream")?;
+    let new_r = transfer_readable_stream(vm, r)?;
+    let new_w = transfer_writable_stream(vm, w)?;
+    let proto = vm
+        .get_global("TransformStream")
+        .and_then(|ctor| vm.get_property(ctor, "prototype").ok())
+        .and_then(|p| p.as_handle())
+        .or_else(|| vm.object_proto());
+    let obj = vm.heap.alloc_object(proto)?;
+    define_readonly_prop(vm, obj, "readable", new_r)?;
+    define_readonly_prop(vm, obj, "writable", new_w)?;
+    Ok(JsValue::from_handle(obj))
+}
+
+fn transfer_stream(vm: &mut Vm, orig: Handle, kind: StreamKind) -> EcmaResult<JsValue> {
+    match kind {
+        StreamKind::Readable => transfer_readable_stream(vm, orig),
+        StreamKind::Writable => transfer_writable_stream(vm, orig),
+        StreamKind::Transform => transfer_transform_stream(vm, orig),
+    }
+}
+
+fn transfer_list_contains(vm: &mut Vm, transfer_val: JsValue, target: Handle) -> bool {
+    let Some(list_h) = transfer_val.as_handle() else {
+        return false;
+    };
+    let len = vm
+        .get_property(JsValue::from_handle(list_h), "length")
+        .map(|v| vm.to_number(v))
+        .unwrap_or(0.0);
+    if !len.is_finite() || len <= 0.0 {
+        return false;
+    }
+    let count = (len as usize).min(1024);
+    for idx in 0..count {
+        if let Ok(item) = get_prop(vm, list_h, &idx.to_string())
+            && item.as_handle() == Some(target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_one_from_transfer_list(
+    vm: &mut Vm,
+    transfer_val: JsValue,
+    target: Handle,
+) -> EcmaResult<JsValue> {
+    let Some(list_h) = transfer_val.as_handle() else {
+        return Ok(js_undef());
+    };
+    let len = vm
+        .get_property(JsValue::from_handle(list_h), "length")
+        .map(|v| vm.to_number(v))
+        .unwrap_or(0.0);
+    if !len.is_finite() || len <= 0.0 {
+        return Ok(js_undef());
+    }
+    let count = (len as usize).min(1024);
+    let mut kept = Vec::with_capacity(count.saturating_sub(1));
+    let mut removed = false;
+    for idx in 0..count {
+        let item = get_prop(vm, list_h, &idx.to_string())?;
+        if !removed && item.as_handle() == Some(target) {
+            removed = true;
+            continue;
+        }
+        kept.push(item);
+    }
+    if kept.is_empty() {
+        Ok(js_undef())
+    } else {
+        Ok(JsValue::from_handle(alloc_array(vm, kept)?))
+    }
+}
+
 /// Native `window.postMessage(data, targetOriginOrOptions, transfer?)` scheduling async message delivery.
 pub(crate) fn window_post_message(
     vm: &mut Vm,
@@ -417,8 +697,26 @@ pub(crate) fn window_post_message(
     } else {
         arg(args, 2)
     };
-    let (data, ports) =
-        crate::js::web_std::structured_clone_with_ports(vm, arg(args, 0), transfer_val)?;
+    let raw_msg = arg(args, 0);
+    let stream_transfer = raw_msg.as_handle().and_then(|h| {
+        transfer_list_contains(vm, transfer_val, h)
+            .then(|| stream_kind(vm, h).map(|kind| (h, kind)))
+            .flatten()
+    });
+    let (data, ports) = if let Some((sh, kind)) = stream_transfer {
+        // Bridge and lock the stream before structured_clone_with_ports parses the transfer list,
+        // otherwise parse_transfer_list locks it first and transfer_stream throws locked-stream.
+        let transferred = transfer_stream(vm, sh, kind)?;
+        let mark = save_gc_roots(vm);
+        push_gc_root(vm, transferred);
+        let remaining_res = remove_one_from_transfer_list(vm, transfer_val, sh)
+            .and_then(|rem| crate::js::web_std::structured_clone_with_ports(vm, js_undef(), rem));
+        restore_gc_roots(vm, mark);
+        let (_, ports) = remaining_res?;
+        (transferred, ports)
+    } else {
+        crate::js::web_std::structured_clone_with_ports(vm, raw_msg, transfer_val)?
+    };
     let target_win = if this.as_handle().is_some() {
         this
     } else {
@@ -618,5 +916,51 @@ mod tests {
             out.contains("from-navigated@https://child2.example:null"),
             "navigated iframe sender must have null source: {out}"
         );
+    }
+
+    #[test]
+    fn post_message_preserves_transferred_readable_stream() {
+        let script = r#"
+            var rs = new ReadableStream({
+                start: function(c) { c.enqueue("x"); c.enqueue("y"); c.close(); }
+            });
+            window.addEventListener("message", function(e) {
+                var ok = (e.data !== rs)
+                    && (e.data instanceof ReadableStream)
+                    && rs.locked === true
+                    && e.data.locked === false;
+                var reader = e.data.getReader();
+                var chunks = [];
+                reader.read().then(function(r1) {
+                    chunks.push(r1.value);
+                    return reader.read();
+                }).then(function(r2) {
+                    chunks.push(r2.value);
+                    return reader.read();
+                }).then(function(r3) {
+                    document.getElementById("out").textContent =
+                        ok + ":" + chunks.join(",") + ":" + r3.done;
+                });
+            });
+            window.postMessage(rs, "*", [rs]);
+        "#;
+        let out = eval_and_tick(script, "https://app.example/page", 8);
+        assert_eq!(out, "true:x,y:true");
+    }
+
+    #[test]
+    fn post_message_locked_stream_throws_data_clone_error() {
+        let script = r#"
+            var rs = new ReadableStream();
+            rs.getReader();
+            try {
+                window.postMessage(rs, "*", [rs]);
+                document.getElementById("out").textContent = "NO_THROW";
+            } catch (err) {
+                document.getElementById("out").textContent = err.name;
+            }
+        "#;
+        let out = eval_and_tick(script, "https://app.example/page", 2);
+        assert_eq!(out, "DataCloneError");
     }
 }

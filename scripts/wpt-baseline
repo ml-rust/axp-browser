@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BUN="$(command -v bun || echo "$HOME/.bun/bin/bun")"
+exec "$BUN" "$(dirname "$0")/wpt_baseline.mjs" "$@"

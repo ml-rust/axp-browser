@@ -19,6 +19,7 @@ use crate::js::modules::evaluate_module_source_with_loader;
 use crate::js::observer::drain_mutation_observers;
 use crate::js::realm::FrameJsRealm;
 use crate::js::runtime::drain_all_microtasks_watched;
+use crate::js::stop_timer::{is_timeout_error, with_turn_stop};
 use crate::js::web_apis::{
     dispatch_document_load_event, drain_due_timers, find_first_matching, next_timer_due_ms,
     pending_timer_count,
@@ -113,45 +114,53 @@ impl FrameJsRealm {
             );
         };
         let realtime_events = std::mem::take(&mut self.pending_realtime_events);
-        let vm = realm.vm_mut();
-        let turn_res = (|| -> Result<(), CoreEngineError> {
-            if !realtime_events.is_empty() {
-                crate::js::realtime::deliver_realtime_events(vm, realtime_events)
-                    .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            }
-            let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            let _ = crate::js::xhr_pending::resolve_pending_xhr_requests(vm)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            let _ = crate::js::worker::resolve_pending_worker_fetches(vm)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
-            drain_due_timers(vm, advance_ms, Some(&watchdog))?;
-            let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            let _ = crate::js::xhr_pending::resolve_pending_xhr_requests(vm)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            let _ = crate::js::worker::resolve_pending_worker_fetches(vm)
-                .map_err(|e| CoreEngineError::Script(e.to_string()))?;
-            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
-            drain_mutation_observers(vm, Some(&watchdog))?;
-            if run_raf {
-                let ts_ms = with_bridge(vm, |state| state.elapsed_ms()).unwrap_or(0.0);
-                drain_one_raf_wave(vm, ts_ms, Some(&watchdog))?;
-                drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
-                drain_mutation_observers(vm, Some(&watchdog))?;
-                drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
-            }
-            if let Some(reason) = vm.take_unhandled_rejections().into_iter().next() {
-                return Err(CoreEngineError::Script(format!(
-                    "UnhandledPromiseRejection: {reason}"
-                )));
-            }
-            Ok(())
-        })();
-        let pending_timers = pending_timer_count(vm);
-        let pending_raf = pending_raf_count(vm);
-        let next_due_ms = next_timer_due_ms(vm);
+        let (turn_res, pending_timers, pending_raf, next_due_ms) =
+            with_turn_stop(realm.vm_mut(), limits, |vm| {
+                let res = (|| -> Result<(), CoreEngineError> {
+                    if !realtime_events.is_empty() {
+                        crate::js::realtime::deliver_realtime_events(vm, realtime_events)
+                            .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+                    }
+                    let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
+                        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+                    let _ = crate::js::xhr_pending::resolve_pending_xhr_requests(vm)
+                        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+                    let _ = crate::js::worker::resolve_pending_worker_fetches(vm)
+                        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+                    drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+                    let _ = with_bridge(vm, |state| {
+                        state.advance_virtual_ms(advance_ms as f64);
+                    });
+                    drain_due_timers(vm, advance_ms, Some(&watchdog))?;
+                    let _ = crate::js::fetch_api::resolve_pending_fetch_promises(vm)
+                        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+                    let _ = crate::js::xhr_pending::resolve_pending_xhr_requests(vm)
+                        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+                    let _ = crate::js::worker::resolve_pending_worker_fetches(vm)
+                        .map_err(|e| CoreEngineError::Script(e.to_string()))?;
+                    drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+                    drain_mutation_observers(vm, Some(&watchdog))?;
+                    if run_raf {
+                        let ts_ms = with_bridge(vm, |state| state.elapsed_ms()).unwrap_or(0.0);
+                        drain_one_raf_wave(vm, ts_ms, Some(&watchdog))?;
+                        drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+                        drain_mutation_observers(vm, Some(&watchdog))?;
+                        drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+                    }
+                    if let Some(reason) = vm.take_unhandled_rejections().into_iter().next() {
+                        return Err(CoreEngineError::Script(format!(
+                            "UnhandledPromiseRejection: {reason}"
+                        )));
+                    }
+                    Ok(())
+                })();
+                (
+                    res,
+                    pending_timer_count(vm),
+                    pending_raf_count(vm),
+                    next_timer_due_ms(vm),
+                )
+            });
         match self.take_turn_outcome_no_canvas(dom, &mut storage, 0, false) {
             Ok(outcome) => (
                 TickOutcome {
@@ -238,36 +247,16 @@ impl FrameJsRealm {
                 )),
             );
         };
-        let vm = realm.vm_mut();
-
-        let mut error: Option<CoreEngineError> =
-            onclick_src.and_then(|src| run_onclick_handler(&src, shared, vm, &watchdog));
-        let prevented = match dispatch_event_with_key(handle, "click", true, true, None, vm) {
-            Ok(p) => p,
-            Err(err) => {
-                if error.is_none() {
-                    error = Some(CoreEngineError::Script(err.to_string()));
-                }
-                false
-            }
-        };
-        if !prevented
-            && let Some(href_src) = js_href_src
-            && let Some(href_err) = run_onclick_handler(&href_src, shared, vm, &watchdog)
-            && error.is_none()
-        {
-            error = Some(href_err);
-        }
-        if let Err(err) = drain_all_microtasks_watched(shared, vm, Some(&watchdog))
-            && error.is_none()
-        {
-            error = Some(err);
-        }
-        if let Err(err) = drain_mutation_observers(vm, Some(&watchdog))
-            && error.is_none()
-        {
-            error = Some(err);
-        }
+        let (prevented, error) = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            run_click_turn(
+                handle,
+                onclick_src.as_deref(),
+                js_href_src.as_deref(),
+                shared,
+                vm,
+                &watchdog,
+            )
+        });
         let outcome = match self.take_turn_outcome(dom, &mut storage, 0, prevented) {
             Ok(o) => o,
             Err(err) => {
@@ -315,14 +304,16 @@ impl FrameJsRealm {
             );
         };
         loader.register_sources_from_map(&self.module_sources);
-        let res = evaluate_module_source_with_loader(
-            source,
-            Some(entry_url),
-            Some(loader),
-            shared,
-            realm.vm_mut(),
-            Some(&watchdog),
-        );
+        let res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            evaluate_module_source_with_loader(
+                source,
+                Some(entry_url),
+                Some(loader),
+                shared,
+                vm,
+                Some(&watchdog),
+            )
+        });
         match self.take_turn_outcome(dom, &mut storage, usize::from(res.is_ok()), false) {
             Ok(outcome) => (outcome, res.err()),
             Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
@@ -357,8 +348,7 @@ impl FrameJsRealm {
                 )),
             );
         };
-        let vm = realm.vm_mut();
-        let res = (|| -> Result<(), CoreEngineError> {
+        let res = with_turn_stop(realm.vm_mut(), limits, |vm| {
             dispatch_lifecycle_event(vm, "DOMContentLoaded")
                 .map_err(|e| CoreEngineError::Script(e.to_string()))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
@@ -372,7 +362,7 @@ impl FrameJsRealm {
                 )));
             }
             Ok(())
-        })();
+        });
         match self.take_turn_outcome(dom, &mut storage, 0, false) {
             Ok(outcome) => (outcome, res.err()),
             Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
@@ -421,9 +411,8 @@ impl FrameJsRealm {
         {
             ldr.register_sources_from_map(&self.module_sources);
         }
-        let vm = realm.vm_mut();
         let mut scripts_executed = 0usize;
-        let res = (|| -> Result<(), CoreEngineError> {
+        let res = with_turn_stop(realm.vm_mut(), limits, |vm| {
             for src in classic_scripts {
                 watchdog.check()?;
                 eval_child_script_in_context(vm, iframe_slot, generation, src)
@@ -458,7 +447,7 @@ impl FrameJsRealm {
                 )));
             }
             Ok(())
-        })();
+        });
         match self.take_turn_outcome(dom, &mut storage, scripts_executed, false) {
             Ok(outcome) => (outcome, res.err()),
             Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
@@ -495,9 +484,8 @@ impl FrameJsRealm {
             self.restore_dom_and_storage(dom, &mut storage);
             return (JsRunOutcome::default(), None);
         };
-        let vm = realm.vm_mut();
-        crate::js::backend::configure_realm_limits(vm, limits);
-        let res = (|| -> Result<(), CoreEngineError> {
+        let res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            crate::js::backend::configure_realm_limits(vm, limits);
             crate::js::post_message::deliver_remote_message(
                 vm,
                 target_frame_id,
@@ -513,7 +501,7 @@ impl FrameJsRealm {
             drain_mutation_observers(vm, Some(&watchdog))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             Ok(())
-        })();
+        });
         match self.take_turn_outcome(dom, &mut storage, 0, false) {
             Ok(outcome) => (outcome, res.err()),
             Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
@@ -547,9 +535,8 @@ impl FrameJsRealm {
             self.restore_dom_and_storage(dom, &mut storage);
             return (JsRunOutcome::default(), None);
         };
-        let vm = realm.vm_mut();
-        crate::js::backend::configure_realm_limits(vm, limits);
-        let res = (|| -> Result<(), CoreEngineError> {
+        let res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            crate::js::backend::configure_realm_limits(vm, limits);
             crate::js::web_std::deliver_remote_port_message(
                 vm,
                 port_id,
@@ -562,7 +549,7 @@ impl FrameJsRealm {
             drain_mutation_observers(vm, Some(&watchdog))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             Ok(())
-        })();
+        });
         match self.take_turn_outcome(dom, &mut storage, 0, false) {
             Ok(outcome) => (outcome, res.err()),
             Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
@@ -594,9 +581,8 @@ impl FrameJsRealm {
             self.restore_dom_and_storage(dom, &mut storage);
             return (JsRunOutcome::default(), None);
         };
-        let vm = realm.vm_mut();
-        crate::js::backend::configure_realm_limits(vm, limits);
-        let res = (|| -> Result<(), CoreEngineError> {
+        let res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            crate::js::backend::configure_realm_limits(vm, limits);
             let doc_id = crate::js::dom_bridge::with_bridge(vm, |st| {
                 st.frame_tree
                     .doc_id_for_parent_slot(None, iframe_slot)
@@ -631,23 +617,32 @@ impl FrameJsRealm {
                     .copied()
                 && g == generation
                 && crate::js::iframe_lifecycle::is_callable(cb)
-            {
-                let _ = vm.call_value(
+                && let Err(js_err) = vm.call_value(
                     cb,
                     ecmar::JsValue::from_handle(el),
                     &[ecmar::JsValue::from_handle(ev)],
-                );
+                )
+            {
+                let core_err = CoreEngineError::Script(js_err.to_string());
+                if is_timeout_error(&core_err) {
+                    return Err(core_err);
+                }
             }
-            let _ = crate::js::events::element_dispatch_event(
+            if let Err(js_err) = crate::js::events::element_dispatch_event(
                 vm,
                 ecmar::JsValue::from_handle(el),
                 &[ecmar::JsValue::from_handle(ev)],
-            );
+            ) {
+                let core_err = CoreEngineError::Script(js_err.to_string());
+                if is_timeout_error(&core_err) {
+                    return Err(core_err);
+                }
+            }
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             drain_mutation_observers(vm, Some(&watchdog))?;
             drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
             Ok(())
-        })();
+        });
         match self.take_turn_outcome(dom, &mut storage, 0, false) {
             Ok(outcome) => (outcome, res.err()),
             Err(err) => (JsRunOutcome::default(), Some(res.err().unwrap_or(err))),
@@ -697,6 +692,53 @@ fn percent_decode_utf8(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn record_turn_error(slot: &mut Option<CoreEngineError>, err: CoreEngineError) -> bool {
+    let timed_out = is_timeout_error(&err);
+    if slot.is_none() || timed_out {
+        *slot = Some(err);
+    }
+    timed_out
+}
+
+fn run_click_turn(
+    handle: crate::js::element::ElementHandle,
+    onclick_src: Option<&str>,
+    js_href_src: Option<&str>,
+    shared: &Rc<RefCell<DomBridgeState>>,
+    vm: &mut Vm,
+    watchdog: &WatchdogTimer,
+) -> (bool, Option<CoreEngineError>) {
+    let mut error = onclick_src.and_then(|src| run_onclick_handler(src, shared, vm, watchdog));
+    if error.as_ref().is_some_and(is_timeout_error) {
+        return (false, error);
+    }
+    let prevented = match dispatch_event_with_key(handle, "click", true, true, None, vm) {
+        Ok(p) => p,
+        Err(err) => {
+            if record_turn_error(&mut error, CoreEngineError::Script(err.to_string())) {
+                return (false, error);
+            }
+            false
+        }
+    };
+    if !prevented
+        && let Some(href_src) = js_href_src
+        && let Some(href_err) = run_onclick_handler(href_src, shared, vm, watchdog)
+        && record_turn_error(&mut error, href_err)
+    {
+        return (prevented, error);
+    }
+    if let Err(err) = drain_all_microtasks_watched(shared, vm, Some(watchdog))
+        && record_turn_error(&mut error, err)
+    {
+        return (prevented, error);
+    }
+    if let Err(err) = drain_mutation_observers(vm, Some(watchdog)) {
+        let _ = record_turn_error(&mut error, err);
+    }
+    (prevented, error)
+}
+
 fn run_onclick_handler(
     src: &str,
     shared: &Rc<RefCell<DomBridgeState>>,
@@ -710,6 +752,9 @@ fn run_onclick_handler(
     {
         Ok(val) => Some(val),
         Err(err) => {
+            if is_timeout_error(&err) {
+                return Some(err);
+            }
             error = Some(err);
             None
         }

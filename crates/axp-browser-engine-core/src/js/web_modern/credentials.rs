@@ -26,10 +26,11 @@ pub(crate) fn install_credentials_api(vm: &mut Vm, window: Handle) -> EcmaResult
     define_method(vm, creds, "get", Box::new(credentials_get))?;
     define_readonly_prop(vm, navigator, "credentials", JsValue::from_handle(creds))?;
 
-    let (pk_ctor, _proto) = vm.create_constructor(Box::new(|vm, _, _| {
+    let (pk_ctor, pk_proto) = vm.create_constructor(Box::new(|vm, _, _| {
         let err = make_dom_exception_obj(vm, "TypeError", "Illegal constructor")?;
         Err(vm.throw_value(err))
     }))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, pk_proto, "PublicKeyCredential")?;
     define_method(
         vm,
         pk_ctor,

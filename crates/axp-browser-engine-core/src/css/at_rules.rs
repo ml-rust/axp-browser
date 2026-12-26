@@ -134,23 +134,117 @@ fn eval_media_atom(atom: &str, env: &MediaEnv) -> bool {
 }
 
 fn eval_media_feature(inner: &str, env: &MediaEnv) -> bool {
-    let Some((raw_name, raw_val)) = inner.split_once(':') else {
+    if let Some((raw_name, raw_val)) = inner.split_once(':') {
+        let name = raw_name.trim().to_ascii_lowercase();
+        let val = raw_val.trim().to_ascii_lowercase();
+        return match name.as_str() {
+            "min-width" => parse_media_px(&val).is_some_and(|px| env.viewport_width >= px),
+            "max-width" => parse_media_px(&val).is_some_and(|px| env.viewport_width <= px),
+            "min-height" => parse_media_px(&val).is_some_and(|px| env.viewport_height >= px),
+            "max-height" => parse_media_px(&val).is_some_and(|px| env.viewport_height <= px),
+            "prefers-color-scheme" => match val.as_str() {
+                "light" => env.color_scheme == ColorScheme::Light,
+                "dark" => env.color_scheme == ColorScheme::Dark,
+                _ => false,
+            },
+            _ => false,
+        };
+    }
+    eval_media_range_feature(inner, env)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeCmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl RangeCmp {
+    fn flip(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            Self::Eq => Self::Eq,
+        }
+    }
+
+    fn eval(self, lhs: f32, rhs: f32) -> bool {
+        match self {
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+            Self::Eq => (lhs - rhs).abs() <= f32::EPSILON,
+        }
+    }
+
+    fn is_asc(self) -> bool {
+        matches!(self, Self::Lt | Self::Le)
+    }
+
+    fn is_desc(self) -> bool {
+        matches!(self, Self::Gt | Self::Ge)
+    }
+}
+
+fn find_next_range_cmp(s: &str) -> Option<(usize, usize, RangeCmp)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        let next = bytes.get(i + 1).copied();
+        match (bytes[i], next) {
+            (b'<', Some(b'=')) => return Some((i, i + 2, RangeCmp::Le)),
+            (b'>', Some(b'=')) => return Some((i, i + 2, RangeCmp::Ge)),
+            (b'<', _) => return Some((i, i + 1, RangeCmp::Lt)),
+            (b'>', _) => return Some((i, i + 1, RangeCmp::Gt)),
+            (b'=', _) => return Some((i, i + 1, RangeCmp::Eq)),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn media_feature_length(name: &str, env: &MediaEnv) -> Option<f32> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "width" => Some(env.viewport_width),
+        "height" => Some(env.viewport_height),
+        _ => None,
+    }
+}
+
+fn eval_media_range_feature(inner: &str, env: &MediaEnv) -> bool {
+    let Some((pos1, end1, op1)) = find_next_range_cmp(inner) else {
         return false;
     };
-    let name = raw_name.trim().to_ascii_lowercase();
-    let val = raw_val.trim().to_ascii_lowercase();
-    match name.as_str() {
-        "min-width" => parse_media_px(&val).is_some_and(|px| env.viewport_width >= px),
-        "max-width" => parse_media_px(&val).is_some_and(|px| env.viewport_width <= px),
-        "min-height" => parse_media_px(&val).is_some_and(|px| env.viewport_height >= px),
-        "max-height" => parse_media_px(&val).is_some_and(|px| env.viewport_height <= px),
-        "prefers-color-scheme" => match val.as_str() {
-            "light" => env.color_scheme == ColorScheme::Light,
-            "dark" => env.color_scheme == ColorScheme::Dark,
-            _ => false,
-        },
-        _ => false,
+    let part1 = inner[..pos1].trim();
+    let rest = &inner[end1..];
+    if let Some((pos2, end2, op2)) = find_next_range_cmp(rest) {
+        if !((op1.is_asc() && op2.is_asc()) || (op1.is_desc() && op2.is_desc())) {
+            return false;
+        }
+        let mid = rest[..pos2].trim();
+        let part3 = rest[end2..].trim();
+        let (Some(lo), Some(actual), Some(hi)) = (
+            parse_media_px(part1),
+            media_feature_length(mid, env),
+            parse_media_px(part3),
+        ) else {
+            return false;
+        };
+        return op1.eval(lo, actual) && op2.eval(actual, hi);
     }
+    let part2 = rest.trim();
+    if let Some(actual) = media_feature_length(part1, env) {
+        return parse_media_px(part2).is_some_and(|val| op1.eval(actual, val));
+    }
+    if let Some(actual) = media_feature_length(part2, env) {
+        return parse_media_px(part1).is_some_and(|val| op1.flip().eval(actual, val));
+    }
+    false
 }
 
 fn parse_media_px(value: &str) -> Option<f32> {
@@ -273,5 +367,24 @@ mod tests {
         assert_eq!(reg.register_named("base"), 0);
         assert_eq!(reg.register_named("utilities"), 3);
         assert_eq!(reg.register_anon(), 4);
+    }
+
+    #[test]
+    fn evaluates_media_range_queries() {
+        let desktop = MediaEnv {
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            color_scheme: ColorScheme::Light,
+        };
+        assert!(media_query_matches("(width>=768px)", &desktop));
+        assert!(media_query_matches("(768px <= width)", &desktop));
+        assert!(media_query_matches("(width = 1280px)", &desktop));
+        assert!(!media_query_matches("(width < 768px)", &desktop));
+        assert!(media_query_matches("(400px <= width <= 1280px)", &desktop));
+        assert!(!media_query_matches("(400px < width < 1280px)", &desktop));
+        assert!(media_query_matches("(1280px >= width >= 400px)", &desktop));
+        assert!(!media_query_matches("(400px <= width >= 200px)", &desktop));
+        assert!(media_query_matches("(height >= 600px)", &desktop));
+        assert!(!media_query_matches("(height < 600px)", &desktop));
     }
 }

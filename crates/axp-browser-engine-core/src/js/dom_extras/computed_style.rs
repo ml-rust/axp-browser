@@ -10,8 +10,9 @@ use ecmar::heap::{HeapObject, JsProxy};
 use ecmar::{EcmaResult, HostData, JsValue, Vm};
 
 use crate::css::{
-    Color, ColorScheme, CompiledStylesheet, ComputedStyle, Display, FlexDirection, FlexWrap,
-    GridTrack, InteractionState, JustifyContent, Length, Position, Visibility,
+    Color, ColorScheme, CompiledStylesheet, ComputedStyle, CustomPropScope, Display, FlexDirection,
+    FlexWrap, GridTrack, GridTrackBound, InteractionState, JustifyContent, Length, Position,
+    Visibility,
 };
 use crate::dom::{NO_NODE, SlabDom};
 use crate::js::cssom_sheet::active_adopted_css_for_doc;
@@ -23,12 +24,12 @@ use crate::js::ecmar_rt::{
 use crate::js::element::{ElementHandle, read_handle_from_value};
 use crate::js::iframe::with_doc_dom;
 
-use super::media_query::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, current_media_env};
+use super::media_query::current_media_env;
 
 const MAX_TOPOLOGY_HOPS: usize = 256;
 
-struct ComputedStyleData {
-    props: HashMap<String, String>,
+pub(super) struct ComputedStyleData {
+    pub(super) props: HashMap<String, String>,
     ordered_keys: Vec<String>,
 }
 
@@ -44,7 +45,7 @@ impl HostData for ComputedStyleData {
 #[derive(Clone)]
 struct CachedElementStyle {
     style: ComputedStyle,
-    custom_props: Option<Arc<HashMap<String, String>>>,
+    custom_props: Option<Arc<CustomPropScope>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,7 +72,7 @@ enum CacheUpdate {
     InsertElement {
         mutation_epoch: u64,
         slot: u32,
-        entry: CachedElementStyle,
+        entry: Box<CachedElementStyle>,
     },
     ReplaceCache(ComputedStyleCache),
 }
@@ -119,6 +120,7 @@ pub(super) fn window_get_computed_style(
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
+        private_bag: None,
     }))?;
     Ok(JsValue::from_handle(proxy))
 }
@@ -223,13 +225,16 @@ fn hash_style_topology(dom: &SlabDom) -> u64 {
     hasher.finish()
 }
 
-fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedStyleData {
+pub(super) fn resolve_computed_style_data(
+    vm: &mut Vm,
+    handle: &ElementHandle,
+) -> ComputedStyleData {
     let env = current_media_env(vm);
     let adopted = active_adopted_css_for_doc(vm, handle.doc_id);
     let adopted_hash = hash_adopted_styles(&adopted);
     let resolved = with_doc_dom(vm, handle.doc_id, |state| {
         let dom = &state.dom;
-        let node = dom.get_checked(handle.slot, handle.generation)?;
+        let _node = dom.get_checked(handle.slot, handle.generation)?;
         let mutation_epoch = dom.mutation_epoch();
         let key = StylesheetCacheKey {
             doc_id: handle.doc_id,
@@ -248,33 +253,26 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             if c.mutation_epoch == mutation_epoch
                 && let Some(cached) = c.element_styles.get(&handle.slot)
             {
-                let data = serialize_for_node(
-                    &cached.style,
-                    node.attr("width"),
-                    node.attr("height"),
-                    cached.custom_props.as_deref(),
-                );
-                return Some((data, CacheUpdate::None));
+                let data = serialize_for_node(&cached.style, cached.custom_props.as_deref());
+                let layout_style = layout_style_if_needed(&cached.style);
+                return Some((data, CacheUpdate::None, layout_style));
             }
             let (style, custom_props) =
                 c.compiled
                     .resolve_element_with_custom_props(dom, handle.slot, &state_ref)?;
-            let data = serialize_for_node(
-                &style,
-                node.attr("width"),
-                node.attr("height"),
-                custom_props.as_deref(),
-            );
+            let data = serialize_for_node(&style, custom_props.as_deref());
+            let layout_style = layout_style_if_needed(&style);
             return Some((
                 data,
                 CacheUpdate::InsertElement {
                     mutation_epoch,
                     slot: handle.slot,
-                    entry: CachedElementStyle {
+                    entry: Box::new(CachedElementStyle {
                         style,
                         custom_props,
-                    },
+                    }),
                 },
+                layout_style,
             ));
         }
 
@@ -282,33 +280,25 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
         let compiled = CompiledStylesheet::compile(dom, &env, &extra);
         let (style, custom_props) =
             compiled.resolve_element_with_custom_props(dom, handle.slot, &state_ref)?;
-        let data = serialize_for_node(
-            &style,
-            node.attr("width"),
-            node.attr("height"),
-            custom_props.as_deref(),
-        );
-        let mut element_styles = HashMap::with_capacity(16);
-        element_styles.insert(
-            handle.slot,
-            CachedElementStyle {
-                style,
-                custom_props,
-            },
-        );
-        let cache = ComputedStyleCache {
-            valid: true,
+        let data = serialize_for_node(&style, custom_props.as_deref());
+        let layout_style = layout_style_if_needed(&style);
+        let cache = make_fresh_style_cache(
             key,
             compiled,
             mutation_epoch,
-            element_styles,
-        };
-        Some((data, CacheUpdate::ReplaceCache(cache)))
+            handle.slot,
+            style,
+            custom_props,
+        );
+        Some((data, CacheUpdate::ReplaceCache(cache), layout_style))
     });
 
     match resolved.ok().flatten() {
-        Some((data, update)) => {
+        Some((mut data, update, layout_style)) => {
             apply_cache_update(vm, update);
+            if let Some(style) = layout_style {
+                resolve_layout_values(vm, handle, &style, &env, &mut data);
+            }
             data
         }
         None => ComputedStyleData {
@@ -316,6 +306,166 @@ fn resolve_computed_style_data(vm: &mut Vm, handle: &ElementHandle) -> ComputedS
             ordered_keys: Vec::new(),
         },
     }
+}
+
+fn make_fresh_style_cache(
+    key: StylesheetCacheKey,
+    compiled: CompiledStylesheet,
+    mutation_epoch: u64,
+    slot: u32,
+    style: ComputedStyle,
+    custom_props: Option<Arc<CustomPropScope>>,
+) -> ComputedStyleCache {
+    let mut element_styles = HashMap::with_capacity(16);
+    element_styles.insert(
+        slot,
+        CachedElementStyle {
+            style,
+            custom_props,
+        },
+    );
+    ComputedStyleCache {
+        valid: true,
+        key,
+        compiled,
+        mutation_epoch,
+        element_styles,
+    }
+}
+
+fn layout_style_if_needed(style: &ComputedStyle) -> Option<ComputedStyle> {
+    let needs_layout = style.display != Display::None
+        && (style.position != Position::Static
+            || style.width == Length::Auto
+            || style.height == Length::Auto);
+    needs_layout.then(|| style.clone())
+}
+
+fn resolve_layout_values(
+    vm: &mut Vm,
+    handle: &ElementHandle,
+    style: &ComputedStyle,
+    env: &crate::css::MediaEnv,
+    data: &mut ComputedStyleData,
+) {
+    let resolved =
+        crate::js::doc_layout_cache::compute_doc_layout(vm, handle.doc_id, |dom, tree| {
+            let b = tree.get(handle.slot)?;
+            let bw = style.border_width.max(0.0);
+            let width = (style.width == Length::Auto).then(|| {
+                let pad_x = style.padding.left.max(0.0) + style.padding.right.max(0.0);
+                format_px((b.bounds.width - pad_x - 2.0 * bw).max(0.0))
+            });
+            let height = (style.height == Length::Auto).then(|| {
+                let pad_y = style.padding.top.max(0.0) + style.padding.bottom.max(0.0);
+                format_px((b.bounds.height - pad_y - 2.0 * bw).max(0.0))
+            });
+            let insets = (style.position != Position::Static).then(|| {
+                let is_rel_or_sticky =
+                    matches!(style.position, Position::Relative | Position::Sticky);
+                let (cb_x, cb_y, cb_w, cb_h) = if style.position == Position::Fixed {
+                    (0.0, 0.0, env.viewport_width, env.viewport_height)
+                } else if is_rel_or_sticky
+                    && let Some(parent_slot) = dom
+                        .get(handle.slot)
+                        .map(|n| n.parent)
+                        .filter(|&p| p != NO_NODE)
+                    && let Some(parent_box) = tree.get(parent_slot)
+                {
+                    let p_bw = parent_box.border_width.max(0.0);
+                    (
+                        parent_box.bounds.x + p_bw,
+                        parent_box.bounds.y + p_bw,
+                        (parent_box.bounds.width - 2.0 * p_bw).max(0.0),
+                        (parent_box.bounds.height - 2.0 * p_bw).max(0.0),
+                    )
+                } else if let Some(op_slot) = b.offset_parent_slot
+                    && let Some(op) = tree.get(op_slot)
+                {
+                    let op_bw = op.border_width.max(0.0);
+                    (
+                        op.bounds.x + op_bw,
+                        op.bounds.y + op_bw,
+                        (op.bounds.width - 2.0 * op_bw).max(0.0),
+                        (op.bounds.height - 2.0 * op_bw).max(0.0),
+                    )
+                } else {
+                    (0.0, 0.0, env.viewport_width, env.viewport_height)
+                };
+                if is_rel_or_sticky {
+                    let (top, bottom) =
+                        resolve_relative_inset_pair(style.top, style.bottom, cb_h, env);
+                    let (left, right) =
+                        resolve_relative_inset_pair(style.left, style.right, cb_w, env);
+                    [top, right, bottom, left]
+                } else {
+                    [
+                        resolve_inset_side(style.top, cb_h, b.bounds.y - cb_y, env),
+                        resolve_inset_side(
+                            style.right,
+                            cb_w,
+                            (cb_x + cb_w) - (b.bounds.x + b.bounds.width),
+                            env,
+                        ),
+                        resolve_inset_side(
+                            style.bottom,
+                            cb_h,
+                            (cb_y + cb_h) - (b.bounds.y + b.bounds.height),
+                            env,
+                        ),
+                        resolve_inset_side(style.left, cb_w, b.bounds.x - cb_x, env),
+                    ]
+                }
+            });
+            Some((width, height, insets))
+        });
+    if let Ok(Some((width, height, insets))) = resolved {
+        if let Some(w) = width {
+            data.props.insert("width".to_owned(), w);
+        }
+        if let Some(h) = height {
+            data.props.insert("height".to_owned(), h);
+        }
+        if let Some([top, right, bottom, left]) = insets {
+            data.props.insert("top".to_owned(), top);
+            data.props.insert("right".to_owned(), right);
+            data.props.insert("bottom".to_owned(), bottom);
+            data.props.insert("left".to_owned(), left);
+        }
+    }
+}
+
+fn eval_inset_length(len: Length, basis: f32, env: &crate::css::MediaEnv) -> Option<f32> {
+    if let Some(vp_px) = len.resolve_viewport_px(env.viewport_width, env.viewport_height) {
+        return Some(vp_px);
+    }
+    match len {
+        Length::Px(px) => Some(px),
+        Length::Percent(pct) => Some(basis * pct / 100.0),
+        Length::Calc { px, pct } => Some(basis * pct / 100.0 + px),
+        Length::Auto | Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => None,
+    }
+}
+
+fn resolve_relative_inset_pair(
+    first: Length,
+    second: Length,
+    basis: f32,
+    env: &crate::css::MediaEnv,
+) -> (String, String) {
+    match (
+        eval_inset_length(first, basis, env),
+        eval_inset_length(second, basis, env),
+    ) {
+        (None, None) => ("0px".to_owned(), "0px".to_owned()),
+        (Some(a), None) => (format_px(a), format_px(-a)),
+        (None, Some(b)) => (format_px(-b), format_px(b)),
+        (Some(a), Some(_b)) => (format_px(a), format_px(-a)),
+    }
+}
+
+fn resolve_inset_side(len: Length, basis: f32, auto_px: f32, env: &crate::css::MediaEnv) -> String {
+    format_px(eval_inset_length(len, basis, env).unwrap_or(auto_px))
 }
 
 fn apply_cache_update(vm: &mut Vm, update: CacheUpdate) {
@@ -331,7 +481,7 @@ fn apply_cache_update(vm: &mut Vm, update: CacheUpdate) {
                     cache.element_styles.clear();
                     cache.mutation_epoch = mutation_epoch;
                 }
-                cache.element_styles.insert(slot, entry);
+                cache.element_styles.insert(slot, *entry);
             }
         }
         CacheUpdate::ReplaceCache(cache) => set_vm_data(vm, cache),
@@ -340,20 +490,21 @@ fn apply_cache_update(vm: &mut Vm, update: CacheUpdate) {
 
 fn serialize_for_node(
     style: &ComputedStyle,
-    width_attr: Option<&str>,
-    height_attr: Option<&str>,
-    custom_props: Option<&HashMap<String, String>>,
+    custom_props: Option<&CustomPropScope>,
 ) -> ComputedStyleData {
-    let rw = resolve_axis_length(style.width, width_attr, DEFAULT_VIEWPORT_WIDTH);
-    let rh = resolve_axis_length(style.height, height_attr, DEFAULT_VIEWPORT_HEIGHT);
-    serialize_computed_style(style, rw, rh, custom_props)
+    serialize_computed_style(
+        style,
+        format_length(style.width),
+        format_length(style.height),
+        custom_props,
+    )
 }
 
 fn serialize_computed_style(
     s: &ComputedStyle,
     resolved_width: String,
     resolved_height: String,
-    custom_props: Option<&HashMap<String, String>>,
+    custom_props: Option<&CustomPropScope>,
 ) -> ComputedStyleData {
     let mut props = HashMap::new();
     let mut ordered_keys = Vec::new();
@@ -385,8 +536,8 @@ fn serialize_computed_style(
     }
     lookup_flex_grid_style_prop(s, &mut push);
     if let Some(custom) = custom_props {
-        for (k, v) in custom {
-            push(k, v.clone());
+        for (k, v) in custom.to_entries() {
+            push(k, v.to_owned());
         }
     }
     ComputedStyleData {
@@ -457,6 +608,8 @@ fn lookup_box_style_prop(
     push("max-height", format_max_length(s.max_height));
     push("box-sizing", "content-box".to_owned());
     push("top", format_length(s.top));
+    push("right", format_length(s.right));
+    push("bottom", format_length(s.bottom));
     push("left", format_length(s.left));
     push("font-size", format_px(s.font_size));
     push("font-family", s.font_family.clone().unwrap_or_default());
@@ -550,19 +703,6 @@ fn format_color(c: Color) -> String {
     }
 }
 
-fn resolve_axis_length(len: Length, attr_val: Option<&str>, default_px: f64) -> String {
-    match len {
-        Length::Auto => {
-            let px = attr_val
-                .and_then(|raw| raw.trim().trim_end_matches("px").trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(default_px as f32);
-            format_px(px)
-        }
-        other => format_length(other),
-    }
-}
-
 fn format_max_length(l: Length) -> String {
     match l {
         Length::Auto => "none".to_owned(),
@@ -575,6 +715,10 @@ fn format_length(l: Length) -> String {
         Length::Auto => "auto".to_owned(),
         Length::Px(px) => format_px(px),
         Length::Percent(pct) => format!("{}%", format_num(pct)),
+        Length::Vw(v) => format!("{}vw", format_num(v)),
+        Length::Vh(v) => format!("{}vh", format_num(v)),
+        Length::Vmin(v) => format!("{}vmin", format_num(v)),
+        Length::Vmax(v) => format!("{}vmax", format_num(v)),
         Length::Calc { px, pct } => format!("calc({}% + {}px)", format_num(pct), format_num(px)),
     }
 }
@@ -598,6 +742,15 @@ fn format_num(n: f32) -> String {
     }
 }
 
+fn format_grid_track_bound(bound: GridTrackBound) -> String {
+    match bound {
+        GridTrackBound::Px(px) => format_px(px),
+        GridTrackBound::Percent(pct) => format!("{}%", format_num(pct)),
+        GridTrackBound::Fr(fr) => format!("{}fr", format_num(fr)),
+        GridTrackBound::Auto => "auto".to_owned(),
+    }
+}
+
 fn format_grid_tracks(tracks: &[GridTrack]) -> String {
     if tracks.is_empty() {
         return "none".to_owned();
@@ -608,6 +761,13 @@ fn format_grid_tracks(tracks: &[GridTrack]) -> String {
             GridTrack::Px(px) => format_px(px),
             GridTrack::Fr(fr) => format!("{}fr", format_num(fr)),
             GridTrack::Auto => "auto".to_owned(),
+            GridTrack::MinMax { min, max } => {
+                format!(
+                    "minmax({}, {})",
+                    format_grid_track_bound(min),
+                    format_grid_track_bound(max)
+                )
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -652,7 +812,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         )));
-        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default())).unwrap();
         let vm = realm.vm_mut();
         let window = install_dom_globals(vm, Rc::clone(&state)).unwrap();
         let doc = vm
@@ -772,5 +932,63 @@ mod tests {
             realm.format_value(out),
             "pre-wrap|pre-wrap|pre-wrap|right|right|right|none|uppercase|uppercase|uppercase|pointer|pointer|auto|auto"
         );
+    }
+
+    #[test]
+    fn get_computed_style_resolves_insets_for_static_none_and_absolute() {
+        let html = r#"<!doctype html><html><head><style>
+            #st { position: static; top: 50%; right: 3px; }
+            #hid { display: none; position: absolute; top: 50%; left: 10px; }
+            #cb { position: relative; width: 200px; height: 100px; }
+            #abs { position: absolute; top: 10px; left: 25%; width: 50px; height: 20px; }
+        </style></head><body>
+            <div id="st"></div>
+            <div id="hid"></div>
+            <div id="cb"><div id="abs"></div></div>
+        </body></html>"#;
+        let (mut realm, _state) = setup_realm(html);
+        let out = realm
+            .eval(
+                r#"
+                var st = window.getComputedStyle(document.getElementById("st"));
+                var hid = window.getComputedStyle(document.getElementById("hid"));
+                var abs = window.getComputedStyle(document.getElementById("abs"));
+                [
+                    st.top, st.right, st.bottom, st.left,
+                    hid.top, hid.right, hid.bottom, hid.left,
+                    abs.top, abs.left, abs.right !== "", abs.bottom !== "",
+                ].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            realm.format_value(out),
+            "50%|3px|auto|auto|50%|auto|auto|10px|10px|50px|true|true"
+        );
+    }
+
+    #[test]
+    fn get_computed_style_width_auto_flex_item_uses_laid_out_width() {
+        let html = r#"<!doctype html><html><head><style>
+            #nav { display: flex; width: 400px; }
+            #a { flex: 0 0 60px; padding: 0 5px; }
+            #b { flex: 1; }
+            #hidden { display: none; }
+        </style></head><body>
+            <div id="nav"><div id="a">one</div><div id="b">two</div></div>
+            <div id="hidden"></div>
+        </body></html>"#;
+        let (mut realm, _state) = setup_realm(html);
+        let out = realm
+            .eval(
+                r#"
+                var a = window.getComputedStyle(document.getElementById("a"));
+                var b = window.getComputedStyle(document.getElementById("b"));
+                var h = window.getComputedStyle(document.getElementById("hidden"));
+                [a.width, b.width, h.width, h.height].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(realm.format_value(out), "50px|340px|auto|auto");
     }
 }

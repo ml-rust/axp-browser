@@ -325,6 +325,7 @@ pub(crate) fn make_cross_origin_location_proxy(
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
+        private_bag: None,
     }))?;
     Ok(JsValue::from_handle(proxy))
 }

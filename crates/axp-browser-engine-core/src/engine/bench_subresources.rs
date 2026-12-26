@@ -114,9 +114,13 @@ pub(super) fn append_missing_module_hints(
             break;
         }
         let resolved = resolve_url_against_base(&frame.url, raw_url);
-        if frame.module_sources.contains_key(&resolved)
-            || !frame.seen_subresource_urls.insert(resolved.clone())
-        {
+        if frame.module_sources.contains_key(&resolved) {
+            continue;
+        }
+        if frame.failed_script_urls.remove(&resolved) {
+            frame.seen_subresource_urls.remove(&resolved);
+        }
+        if !frame.seen_subresource_urls.insert(resolved.clone()) {
             continue;
         }
         frame.module_script_urls.insert(resolved.clone());
@@ -129,7 +133,7 @@ pub(super) fn append_missing_module_hints(
     }
 }
 
-fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
+pub(super) fn should_skip_subresource_src(src: &str, is_iframe: bool) -> bool {
     let is_data = src
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
@@ -210,30 +214,8 @@ fn prune_stale_iframe_seen_urls(frame: &mut FrameState) {
     });
 }
 
-fn queue_dynamic_modulepreload_hint(
-    frame: &mut FrameState,
-    href: &str,
-    newly_found: &mut Vec<WireSubresourceHint>,
-) {
-    if should_skip_subresource_src(href, false)
-        || frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS
-    {
-        return;
-    }
-    let resolved = resolve_url_against_base(&frame.url, href);
-    if !frame.module_sources.contains_key(&resolved)
-        && frame.seen_subresource_urls.insert(resolved.clone())
-    {
-        frame.module_script_urls.insert(resolved.clone());
-        newly_found.push(WireSubresourceHint::get(
-            WireSubresourceKind::Script,
-            resolved,
-        ));
-    }
-}
-
 /// Scan the live DOM tree (skipping inert `<template>` subtrees and `<script nomodule>`)
-/// for any newly added `<script src>`, `<link rel="modulepreload">`, `<img src>`, or `<iframe>` elements.
+/// for any newly added `<script src>`, `<link rel="stylesheet">`, `<link rel="modulepreload">`, `<img src>`, or `<iframe>` elements.
 /// Returns any newly discovered `<iframe srcdoc>` elements inside cross-origin agent docs.
 pub(super) fn discover_dynamic_dom_subresources(
     frame: &mut FrameState,
@@ -307,11 +289,13 @@ fn scan_dom_node_for_subresources(
     let Some(tag) = slot.tag() else {
         return;
     };
-    if tag.eq_ignore_ascii_case("link") && is_modulepreload_rel(slot.attr("rel")) {
-        if let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
-            let href_owned = href.to_owned();
-            queue_dynamic_modulepreload_hint(frame, &href_owned, newly_found);
-        }
+    if tag.eq_ignore_ascii_case("link") {
+        let slot_copy = slot.clone();
+        super::bench_subresources_dynamic::scan_dynamic_link_subresource(
+            frame,
+            &slot_copy,
+            newly_found,
+        );
         return;
     }
     let is_script = tag.eq_ignore_ascii_case("script");
@@ -631,8 +615,9 @@ pub(super) fn find_selector_text(
 ) -> (bool, Option<String>) {
     let mut stack = vec![dom.document_slot()];
     let mut visited = 0usize;
+    let max_visits = dom.len().max(65_536);
     while let Some(idx) = stack.pop() {
-        if visited >= 65_536 {
+        if visited >= max_visits {
             break;
         }
         let Some(slot) = dom.get(idx) else {
@@ -957,5 +942,152 @@ mod tests {
             other => panic!("expected QuerySelectorTextResult, got {other:?}"),
         };
         assert_eq!(text.as_deref(), Some("one,two,three,four,five's|onload"));
+    }
+
+    #[test]
+    fn external_module_awaits_literal_dynamic_import_before_evaluating() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <script type="module" src="/assets/app.js"></script>
+        </head><body><div id="out">pending</div></body></html>"#;
+        let reply = renderer
+            .open_url(1, "https://example.test/index.html", Some(html), Vec::new())
+            .expect("open page");
+        let frame_id = match reply {
+            RendererToHost::Navigated { frame_id, .. } => frame_id,
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        let app_js = r#"
+            import("./roundRect.js").then(
+                (mod) => { document.getElementById("out").textContent = "ok:" + mod.value; },
+                (err) => { document.getElementById("out").textContent = "err:" + err; }
+            );
+        "#;
+        let dep_js = "export const value = 42;";
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/assets/app.js".to_owned(),
+                ),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: app_js.as_bytes().to_vec(),
+        });
+        let before = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query before dep");
+        let before_text = match before {
+            RendererToHost::QuerySelectorTextResult { text, .. } => text,
+            other => panic!("expected QuerySelectorTextResult, got {other:?}"),
+        };
+        assert_eq!(before_text.as_deref(), Some("pending"));
+
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/assets/roundRect.js".to_owned(),
+                ),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: dep_js.as_bytes().to_vec(),
+        });
+        let _ = renderer.tick_frame(frame_id, 16).expect("tick frame");
+        let after = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query after dep");
+        let after_text = match after {
+            RendererToHost::QuerySelectorTextResult { text, .. } => text,
+            other => panic!("expected QuerySelectorTextResult, got {other:?}"),
+        };
+        assert_eq!(after_text.as_deref(), Some("ok:42"));
+    }
+
+    #[test]
+    fn external_module_awaits_single_quoted_dynamic_import_chunk() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <script type="module" src="/assets/main.js"></script>
+        </head><body><div id="out">pending</div></body></html>"#;
+        let reply = renderer
+            .open_url(1, "https://example.test/index.html", Some(html), Vec::new())
+            .expect("open page");
+        let frame_id = match reply {
+            RendererToHost::Navigated { frame_id, .. } => frame_id,
+            other => panic!("expected Navigated, got {other:?}"),
+        };
+        let main_js = r#"
+            import(/* lazy */ './chunk-abc.js').then(
+                (mod) => { document.getElementById("out").textContent = "chunk:" + mod.label; },
+                (err) => { document.getElementById("out").textContent = "err:" + err; }
+            );
+        "#;
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/assets/main.js".to_owned(),
+                ),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: main_js.as_bytes().to_vec(),
+        });
+        assert!(
+            renderer
+                .frames
+                .get(&frame_id)
+                .expect("frame")
+                .pending_script_urls
+                .contains("https://example.test/assets/chunk-abc.js"),
+            "single-quoted dynamic import must be queued in pending_script_urls"
+        );
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://example.test/assets/chunk-abc.js".to_owned(),
+                ),
+                (
+                    "content-type".to_owned(),
+                    "application/javascript".to_owned(),
+                ),
+            ],
+            body: br#"export const label = "loaded";"#.to_vec(),
+        });
+        let _ = renderer.tick_frame(frame_id, 16).expect("tick frame");
+        let after = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query after chunk");
+        let after_text = match after {
+            RendererToHost::QuerySelectorTextResult { text, .. } => text,
+            other => panic!("expected QuerySelectorTextResult, got {other:?}"),
+        };
+        assert_eq!(after_text.as_deref(), Some("chunk:loaded"));
     }
 }

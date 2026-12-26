@@ -286,7 +286,7 @@ pub fn find_nodes(dom: &SlabDom, query: &FindQuery) -> FindPage {
         }
         if let Some(ref want_text) = text_needle {
             let haystack = match &slot.kind {
-                NodeKind::Text(t) => t.to_ascii_lowercase(),
+                NodeKind::Text(t) | NodeKind::CDataSection(t) => t.to_ascii_lowercase(),
                 _ => visible_text_content(dom, slot.slot_index).to_ascii_lowercase(),
             };
             if !haystack.contains(want_text) && !label.to_ascii_lowercase().contains(want_text) {
@@ -428,7 +428,9 @@ fn matches_wire_query(dom: &SlabDom, slot: &NodeSlot, needle: &str) -> bool {
         return true;
     }
     match &slot.kind {
-        NodeKind::Text(text) => text.to_ascii_lowercase().contains(needle),
+        NodeKind::Text(text) | NodeKind::CDataSection(text) => {
+            text.to_ascii_lowercase().contains(needle)
+        }
         NodeKind::Element { tag } => {
             if tag.to_ascii_lowercase().contains(needle) {
                 return true;
@@ -508,7 +510,7 @@ fn shadow_root_has_slot(dom: &SlabDom, root_idx: u32) -> bool {
 }
 
 fn is_inert_subtree(slot: &NodeSlot) -> bool {
-    matches!(&slot.kind, NodeKind::Element { tag } if matches!(tag.as_str(), "script" | "style" | "meta"))
+    matches!(&slot.kind, NodeKind::Element { tag } if tag.starts_with('#') || matches!(tag.as_str(), "script" | "style" | "meta"))
         || matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed))
 }
 
@@ -519,10 +521,12 @@ fn visible_text_content(dom: &SlabDom, slot_index: u32) -> String {
 fn should_emit_slot(slot: &NodeSlot) -> bool {
     match &slot.kind {
         NodeKind::Document => true,
-        NodeKind::Element { tag } => !matches!(tag.as_str(), "script" | "style" | "meta"),
+        NodeKind::Element { tag } => {
+            !tag.starts_with('#') && !matches!(tag.as_str(), "script" | "style" | "meta")
+        }
         NodeKind::ShadowRoot(_) => false,
-        NodeKind::Text(text) => !text.trim().is_empty(),
-        NodeKind::Comment(_) => false,
+        NodeKind::Text(text) | NodeKind::CDataSection(text) => !text.trim().is_empty(),
+        NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => false,
     }
 }
 
@@ -530,8 +534,9 @@ pub(super) fn semantic_role(slot: &NodeSlot) -> &'static str {
     match &slot.kind {
         NodeKind::Document => "document",
         NodeKind::ShadowRoot(_) => "shadow-root",
-        NodeKind::Text(_) => "text",
+        NodeKind::Text(_) | NodeKind::CDataSection(_) => "text",
         NodeKind::Comment(_) => "comment",
+        NodeKind::ProcessingInstruction { .. } => "processing-instruction",
         NodeKind::Element { tag } => match tag.as_str() {
             "button" => "button",
             t if t.eq_ignore_ascii_case("input") => {
@@ -692,8 +697,8 @@ pub(super) fn accessible_label(
     match &slot.kind {
         NodeKind::Document => document_title(dom).unwrap_or_else(|| "document".to_owned()),
         NodeKind::ShadowRoot(_) => String::new(),
-        NodeKind::Text(text) => truncate_label(text.trim()),
-        NodeKind::Comment(_) => String::new(),
+        NodeKind::Text(text) | NodeKind::CDataSection(text) => truncate_label(text.trim()),
+        NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => String::new(),
         NodeKind::Element { tag } => {
             if matches!(tag.as_str(), "input" | "textarea" | "select" | "button")
                 && let Some(id) = slot.attr("id")

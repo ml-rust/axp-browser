@@ -36,6 +36,18 @@ impl HostData for TransformSinkData {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.ctrl));
+        if let Some(v) = self.transform_fn {
+            visitor(v);
+        }
+        if let Some(v) = self.flush_fn {
+            visitor(v);
+        }
+        if let Ok(inner) = self.readable.try_borrow() {
+            inner.trace(visitor);
+        }
+    }
 }
 
 pub(super) fn transform_stream_ctor(
@@ -123,7 +135,8 @@ pub(super) fn transform_stream_ctor(
             &[JsValue::from_handle(ctrl)],
         )?;
     }
-    let obj = alloc_object(vm)?;
+    let proto = super::helpers::transform_stream_proto(vm);
+    let obj = vm.heap.alloc_object(proto)?;
     define_readonly_prop(vm, obj, "readable", JsValue::from_handle(readable))?;
     define_readonly_prop(vm, obj, "writable", JsValue::from_handle(writable))?;
     Ok(JsValue::from_handle(obj))
@@ -160,6 +173,11 @@ impl HostData for CodecSinkData {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Ok(inner) = self.readable.try_borrow() {
+            inner.trace(visitor);
+        }
     }
 }
 
@@ -422,6 +440,26 @@ mod tests {
         let _ = realm.drain_microtasks();
         let out = realm.eval("got").unwrap();
         assert_eq!(realm.format_value(out), "20,30");
+    }
+
+    #[test]
+    fn writable_and_transform_stream_instanceof() {
+        let mut realm = setup();
+        let out = realm
+            .eval(
+                r#"
+                const ws = new WritableStream();
+                const ts = new TransformStream();
+                [
+                    ws instanceof WritableStream,
+                    ts instanceof TransformStream,
+                    ts.readable instanceof ReadableStream,
+                    ts.writable instanceof WritableStream,
+                ].join(',');
+                "#,
+            )
+            .unwrap();
+        assert_eq!(realm.format_value(out), "true,true,true,true");
     }
 
     #[test]

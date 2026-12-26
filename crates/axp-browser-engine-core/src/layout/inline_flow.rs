@@ -301,7 +301,7 @@ fn flatten_recursive(
                     text: norm,
                     background: inherited_bg,
                     color: style.color,
-                    font_size: finite_or(style.font_size, 16.0).max(6.0),
+                    font_size: finite_or(style.font_size, 16.0).max(0.0),
                     font_weight: style.font_weight,
                     font_italic: style.font_italic,
                     font_stretch: style.font_stretch,
@@ -311,7 +311,7 @@ fn flatten_recursive(
             }
             NodeKind::Element { tag } => {
                 if tag.eq_ignore_ascii_case("br") {
-                    let font_px = finite_or(style.font_size, 16.0).max(6.0);
+                    let font_px = finite_or(style.font_size, 16.0).max(0.0);
                     let axes = VariableAxisConfig::from_css(style.font_weight, style.font_stretch)
                         .with_italic(style.font_italic)
                         .with_optical_size(font_px);

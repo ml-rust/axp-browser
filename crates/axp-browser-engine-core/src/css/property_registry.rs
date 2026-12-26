@@ -1,6 +1,8 @@
 //! CSS `@property` custom property registration, syntax validation, and inheritance control.
 
-use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::style_map::FxHashMap;
 
 /// Supported CSS `@property` `syntax` descriptors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -36,7 +38,9 @@ pub struct RegisteredProperty {
 /// Registry of `@property --name` rules parsed within a stylesheet cascade.
 #[derive(Debug, Default, Clone)]
 pub struct PropertyRegistry {
-    props: HashMap<String, RegisteredProperty>,
+    props: FxHashMap<String, RegisteredProperty>,
+    non_inherited: Vec<(Arc<str>, Option<Arc<str>>)>,
+    with_initial: Vec<(Arc<str>, Arc<str>)>,
 }
 
 impl PropertyRegistry {
@@ -44,7 +48,9 @@ impl PropertyRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            props: HashMap::new(),
+            props: FxHashMap::default(),
+            non_inherited: Vec::new(),
+            with_initial: Vec::new(),
         }
     }
 
@@ -106,6 +112,7 @@ impl PropertyRegistry {
                 initial_value,
             },
         );
+        self.rebuild_indices();
         true
     }
 
@@ -128,8 +135,36 @@ impl PropertyRegistry {
 
     /// Merge all definitions from `other` into `self`, overwriting matching names.
     pub(crate) fn merge_from(&mut self, other: &Self) {
+        if other.props.is_empty() {
+            return;
+        }
         for (name, def) in &other.props {
             self.props.insert(name.clone(), def.clone());
+        }
+        self.rebuild_indices();
+    }
+
+    pub(super) fn non_inherited(&self) -> &[(Arc<str>, Option<Arc<str>>)] {
+        &self.non_inherited
+    }
+
+    pub(super) fn with_initial(&self) -> &[(Arc<str>, Arc<str>)] {
+        &self.with_initial
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.non_inherited.clear();
+        self.with_initial.clear();
+        for (name, def) in &self.props {
+            let arc_name: Arc<str> = Arc::from(name.as_str());
+            let arc_init = def.initial_value.as_deref().map(Arc::from);
+            if !def.inherits {
+                self.non_inherited
+                    .push((Arc::clone(&arc_name), arc_init.clone()));
+            }
+            if let Some(init) = arc_init {
+                self.with_initial.push((arc_name, init));
+            }
         }
     }
 }

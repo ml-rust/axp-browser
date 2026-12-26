@@ -3,12 +3,78 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use axp_browser_ipc::{WireSubresourceHint, WireSubresourceKind};
+
+use crate::dom::NodeSlot;
 use crate::js::{FetchCacheMap, JsLimits, JsRunOutcome};
 
 use super::bench_subresources::{
-    find_matching_dynamic_tag_slots, restore_turn_state, take_turn_state,
+    find_matching_dynamic_tag_slots, is_modulepreload_rel, is_stylesheet_rel, restore_turn_state,
+    should_skip_subresource_src, take_turn_state,
 };
 use super::frame_state::{FrameState, append_pending_fetch_hints, apply_turn_side_effects};
+use super::script_manifest::MAX_MODULE_GRAPH_SCRIPTS;
+use super::subresource_ingest::resolve_url_against_base;
+
+pub(super) fn scan_dynamic_link_subresource(
+    frame: &mut FrameState,
+    slot: &NodeSlot,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    let rel = slot.attr("rel");
+    let Some(href) = slot.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if is_modulepreload_rel(rel) {
+        queue_dynamic_modulepreload_hint(frame, href, newly_found);
+    } else if is_stylesheet_rel(rel) {
+        queue_dynamic_stylesheet_hint(frame, slot.slot_index, slot.generation, href, newly_found);
+    }
+}
+
+fn queue_dynamic_modulepreload_hint(
+    frame: &mut FrameState,
+    href: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    if should_skip_subresource_src(href, false)
+        || frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS
+    {
+        return;
+    }
+    let resolved = resolve_url_against_base(&frame.url, href);
+    if !frame.module_sources.contains_key(&resolved)
+        && frame.seen_subresource_urls.insert(resolved.clone())
+    {
+        frame.module_script_urls.insert(resolved.clone());
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Script,
+            resolved,
+        ));
+    }
+}
+
+fn queue_dynamic_stylesheet_hint(
+    frame: &mut FrameState,
+    slot_index: u32,
+    generation: u32,
+    href: &str,
+    newly_found: &mut Vec<WireSubresourceHint>,
+) {
+    if should_skip_subresource_src(href, false) {
+        return;
+    }
+    let resolved = resolve_url_against_base(&frame.url, href);
+    if frame
+        .seen_subresource_urls
+        .insert(format!("stylesheet:{slot_index}:{generation}:{resolved}"))
+    {
+        newly_found.push(WireSubresourceHint::get(
+            WireSubresourceKind::Stylesheet,
+            resolved,
+        ));
+    }
+}
 
 pub(super) type PendingFetchMetaMap =
     HashMap<u64, (crate::js::FetchCacheMode, Vec<(String, String)>, String)>;
@@ -62,6 +128,60 @@ pub(super) fn dispatch_dynamic_image_event_on_frame(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_dynamic_stylesheet_event_on_frame(
+    frame: &mut FrameState,
+    raw_url: &str,
+    event_type: &str,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+    origin: &str,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) {
+    let link_slots = find_matching_stylesheet_link_slots(frame, raw_url);
+    dispatch_slots_event_on_frame(
+        frame,
+        link_slots,
+        event_type,
+        limits,
+        fetch_cache,
+        local_storage,
+        origin,
+        pending_fetch_meta,
+    );
+}
+
+fn find_matching_stylesheet_link_slots(frame: &FrameState, raw_url: &str) -> Vec<(u32, u32)> {
+    let resolved = super::subresource_ingest::resolve_url_against_base(&frame.url, raw_url);
+    frame
+        .dom
+        .iter_slots()
+        .filter_map(|slot| {
+            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("link"))
+                || !frame.dom.is_connected(slot.slot_index)
+                || frame
+                    .completed_script_slots
+                    .contains(&(slot.slot_index, slot.generation))
+            {
+                return None;
+            }
+            let is_sheet = slot.attr("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("stylesheet"))
+            });
+            if !is_sheet {
+                return None;
+            }
+            let href = slot.attr("href")?.trim();
+            let slot_resolved =
+                super::subresource_ingest::resolve_url_against_base(&frame.url, href);
+            (slot_resolved == resolved || href == raw_url)
+                .then_some((slot.slot_index, slot.generation))
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_dynamic_element_event_on_frame(
     frame: &mut FrameState,
     tag_name: &str,
@@ -74,6 +194,29 @@ fn dispatch_dynamic_element_event_on_frame(
     pending_fetch_meta: &mut PendingFetchMetaMap,
 ) {
     let script_slots = find_matching_dynamic_tag_slots(frame, tag_name, raw_url);
+    dispatch_slots_event_on_frame(
+        frame,
+        script_slots,
+        event_type,
+        limits,
+        fetch_cache,
+        local_storage,
+        origin,
+        pending_fetch_meta,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_slots_event_on_frame(
+    frame: &mut FrameState,
+    script_slots: Vec<(u32, u32)>,
+    event_type: &str,
+    limits: JsLimits,
+    fetch_cache: &Arc<FetchCacheMap>,
+    local_storage: &mut HashMap<String, String>,
+    origin: &str,
+    pending_fetch_meta: &mut PendingFetchMetaMap,
+) {
     if script_slots.is_empty() || frame.js_actor.is_none() {
         return;
     }

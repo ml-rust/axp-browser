@@ -9,6 +9,7 @@ mod agent_routing;
 mod agent_routing_dispatch;
 mod bench;
 mod bench_agent_tick;
+mod bench_scripts;
 mod bench_subresources;
 mod bench_subresources_dynamic;
 mod cosmetic;
@@ -31,12 +32,15 @@ mod navigation;
 mod oopif_grandchild;
 mod oopif_routing;
 mod oopif_wire;
+#[cfg(test)]
+mod plan19_async_modules_tests;
 mod port_table;
 mod renderer;
 mod renderer_ops;
 mod repl;
 mod script_manifest;
 mod subresource_ingest;
+mod subresource_ingest_doc;
 mod subresource_ingest_helpers;
 
 #[allow(unused_imports)]

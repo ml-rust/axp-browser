@@ -131,8 +131,8 @@ pub(crate) fn is_iframe_tag(tag: &str) -> bool {
 
 /// Attach `iframe` accessors (`contentWindow`, `contentDocument`, `onload`, `onerror`, `src`, `srcdoc`).
 pub(crate) fn attach_iframe_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    type Getter = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
-    type Setter = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
+    type Getter = Box<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
+    type Setter = Box<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
     let ro: [(&str, Getter); 2] = [
         ("contentWindow", Box::new(element_get_content_window)),
         ("contentDocument", Box::new(element_get_content_document)),
@@ -210,6 +210,8 @@ const SHARED_WINDOW_PROPS: &str = "\
     ResizeObserver DOMException EventTarget Window Node Document DocumentFragment \
     ShadowRoot Text Comment Element HTMLElement SVGElement NodeList HTMLCollection \
     DOMTokenList CSSStyleDeclaration NamedNodeMap DOMParser localStorage sessionStorage \
+    Range StaticRange AbstractRange Selection NodeIterator TreeWalker NodeFilter \
+    CharacterData CDATASection ProcessingInstruction DocumentType XMLSerializer \
     crypto URL URLSearchParams AbortController AbortSignal Headers Request Response Blob \
     Event CustomEvent KeyboardEvent MouseEvent InputEvent WheelEvent MessageChannel \
     WebAssembly navigator screen screenX screenY innerWidth innerHeight devicePixelRatio \
@@ -363,6 +365,7 @@ fn install_child_window_members(
         Some(child_window_get_location),
         Some(child_window_set_location),
     )?;
+    define_stateless_accessor(vm, win_obj, "origin", Some(child_window_get_origin), None)?;
     define_stateless_accessor(
         vm,
         win_obj,
@@ -370,6 +373,12 @@ fn install_child_window_members(
         Some(child_window_get_frame_element),
         None,
     )
+}
+
+fn child_window_get_origin(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let h = require_same_origin_child_win(vm, this, "origin")?;
+    let origin = with_bridge(vm, |st| st.document_origin_for(Some(h.doc_id)))?;
+    js_str(vm, &origin)
 }
 
 fn require_same_origin_child_win(
@@ -545,7 +554,11 @@ pub(crate) fn element_get_iframe_src(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    get_iframe_attr(vm, this, "src")
+    let handle = require_live_handle(vm, this)?;
+    let out = with_doc_dom(vm, handle.doc_id, |state| {
+        crate::js::focus_forms::resolve_url_attr(state, &handle, "src", false)
+    })?;
+    js_str(vm, &out)
 }
 
 fn set_iframe_attr(vm: &mut Vm, h: &ElementHandle, attr: &str, value: &str) -> EcmaResult<()> {

@@ -70,7 +70,12 @@ pub(super) fn collapsed_range(handle: ElementHandle, offset: usize) -> RangeInne
 
 pub(super) fn node_max_offset(dom: &SlabDom, slot: u32) -> usize {
     match dom.get(slot).map(|n| &n.kind) {
-        Some(NodeKind::Text(t) | NodeKind::Comment(t)) => t.encode_utf16().count(),
+        Some(
+            NodeKind::Text(t)
+            | NodeKind::Comment(t)
+            | NodeKind::CDataSection(t)
+            | NodeKind::ProcessingInstruction { data: t, .. },
+        ) => t.encode_utf16().count(),
         Some(NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_)) => {
             dom.get(slot).map_or(0, |n| n.children.len())
         }

@@ -16,7 +16,13 @@ const BENCH_URL_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_PKG_VERSION
 const RENDERER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const BENCH_TAB_ID: u64 = 1;
 const TICK_ADVANCE_MS: u64 = 16;
+const SETTLE_MAX_PAGE_MS: u64 = 2000;
+const SETTLE_IDLE_QUIESCE_TICKS: u32 = 2;
 const MAX_SCRIPT_NAVIGATIONS: usize = 20;
+
+use crate::bench_url_diag::{
+    FrameTimeoutDiagnostic, collect_timeout_diagnostics, print_timeout_diagnostics,
+};
 
 /// JSON report emitted by `axp-browser bench-url`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -34,7 +40,6 @@ pub struct BenchUrlReport {
     /// Most recent JavaScript error reported by the renderer, if any.
     pub last_script_error: Option<String>,
     /// First JavaScript error reported by the renderer, if any.
-    #[cfg(feature = "site-replay")]
     pub first_script_error: Option<String>,
     /// Visible body text of the top document when `--replay-har` is active.
     #[cfg(feature = "site-replay")]
@@ -46,6 +51,9 @@ pub struct BenchUrlReport {
     pub pending_timers: u32,
     /// Number of pending `requestAnimationFrame` callbacks after the final tick.
     pub pending_raf: u32,
+    /// Per-frame diagnostics captured when `status == "timeout"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_diagnostics: Option<Vec<FrameTimeoutDiagnostic>>,
 }
 
 /// Options for [`bench_url_async`].
@@ -112,6 +120,11 @@ pub fn run_bench_url(opts: BenchUrlOptions) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if report.status == "timeout"
+        && let Some(ref diags) = report.timeout_diagnostics
+    {
+        print_timeout_diagnostics(diags);
+    }
     match serde_json::to_string_pretty(&report) {
         Ok(json) => println!("{json}"),
         Err(err) => {
@@ -279,7 +292,6 @@ struct BenchState {
     deadline: Instant,
     ticks: u64,
     last_script_error: Option<String>,
-    #[cfg(feature = "site-replay")]
     first_script_error: Option<String>,
     pending_timers: u32,
     pending_raf: u32,
@@ -293,7 +305,6 @@ impl BenchState {
             deadline,
             ticks: 0,
             last_script_error: None,
-            #[cfg(feature = "site-replay")]
             first_script_error: None,
             pending_timers: 0,
             pending_raf: 0,
@@ -303,17 +314,10 @@ impl BenchState {
 
     fn record_script_error(&mut self, err: Option<String>) {
         if let Some(msg) = err {
-            #[cfg(feature = "site-replay")]
-            {
-                if self.first_script_error.is_none() {
-                    self.first_script_error = Some(msg.clone());
-                }
-                self.last_script_error = Some(msg);
+            if self.first_script_error.is_none() {
+                self.first_script_error = Some(msg.clone());
             }
-            #[cfg(not(feature = "site-replay"))]
-            if self.last_script_error.is_none() {
-                self.last_script_error = Some(msg);
-            }
+            self.last_script_error = Some(msg);
         }
     }
 
@@ -322,6 +326,7 @@ impl BenchState {
         url: &str,
         status: &str,
         result: Option<String>,
+        timeout_diagnostics: Option<Vec<FrameTimeoutDiagnostic>>,
         #[cfg(feature = "site-replay")] visible_text: Option<String>,
         #[cfg(feature = "site-replay")] unrecorded_requests: Vec<String>,
     ) -> BenchUrlReport {
@@ -332,7 +337,6 @@ impl BenchState {
             elapsed_s: self.started.elapsed().as_secs_f64(),
             ticks: self.ticks,
             last_script_error: self.last_script_error.clone(),
-            #[cfg(feature = "site-replay")]
             first_script_error: self.first_script_error.clone(),
             #[cfg(feature = "site-replay")]
             visible_text,
@@ -340,6 +344,7 @@ impl BenchState {
             unrecorded_requests,
             pending_timers: self.pending_timers,
             pending_raf: self.pending_raf,
+            timeout_diagnostics,
         }
     }
 }
@@ -422,7 +427,7 @@ async fn step_tick(
     frame_id: &mut u64,
     current_url: &mut String,
     st: &mut BenchState,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let tick = adapter
         .tick_frame(*frame_id, TICK_ADVANCE_MS)
         .await
@@ -437,7 +442,7 @@ async fn step_tick(
     if let Some(target_url) = tick.navigate_url
         && follow_script_navigation(adapter, frame_id, current_url, &target_url, st).await?
     {
-        return Ok(());
+        return Ok(true);
     }
     if !tick.pending_subresources.is_empty() {
         let _ = drain_all_subresources(
@@ -448,8 +453,9 @@ async fn step_tick(
             st,
         )
         .await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn drive_bench_session(
@@ -479,7 +485,7 @@ async fn drive_bench_session(
     )
     .await?;
 
-    step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
+    let _ = step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
     if let Some(ref click_sel) = opts.click
         && !wait_and_click(adapter, &mut frame_id, &mut current_url, click_sel, &mut st).await?
     {
@@ -498,7 +504,7 @@ async fn drive_bench_session(
     }
 
     let Some(ref wait_sel) = opts.wait_for else {
-        step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
+        settle_idle(adapter, &mut frame_id, &mut current_url, &mut st).await?;
         return finalize_report(
             adapter,
             frame_id,
@@ -513,42 +519,102 @@ async fn drive_bench_session(
         .await;
     };
 
+    let (status, result) = wait_for_selector_loop(
+        adapter,
+        &mut frame_id,
+        &mut current_url,
+        wait_sel,
+        opts.numeric,
+        &mut st,
+    )
+    .await?;
+    finalize_report(
+        adapter,
+        frame_id,
+        &current_url,
+        status,
+        result,
+        &st,
+        opts,
+        #[cfg(feature = "site-replay")]
+        har_store,
+    )
+    .await
+}
+
+async fn wait_for_selector_loop(
+    adapter: &SocketPairAdapter,
+    frame_id: &mut u64,
+    current_url: &mut String,
+    wait_sel: &str,
+    numeric: bool,
+    st: &mut BenchState,
+) -> Result<(&'static str, Option<String>), String> {
+    let mut idle_error_ticks: u32 = 0;
     loop {
-        if let Some(text) = check_wait_selector(adapter, frame_id, wait_sel, opts.numeric).await? {
-            return finalize_report(
-                adapter,
-                frame_id,
-                &current_url,
-                "ok",
-                Some(text),
-                &st,
-                opts,
-                #[cfg(feature = "site-replay")]
-                har_store,
-            )
-            .await;
+        if let Some(text) = check_wait_selector(adapter, *frame_id, wait_sel, numeric).await? {
+            return Ok(("ok", Some(text)));
         }
         if Instant::now() >= st.deadline {
-            return finalize_report(
-                adapter,
-                frame_id,
-                &current_url,
-                "timeout",
-                None,
-                &st,
-                opts,
-                #[cfg(feature = "site-replay")]
-                har_store,
-            )
-            .await;
+            return Ok(("timeout", None));
         }
-        step_tick(adapter, &mut frame_id, &mut current_url, &mut st).await?;
-        if adapter.in_flight_fetch_count(frame_id) > 0 {
+        let had_subresources = step_tick(adapter, frame_id, current_url, st).await?;
+        let in_flight = adapter.in_flight_fetch_count(*frame_id);
+        let page_idle =
+            st.pending_timers == 0 && st.pending_raf == 0 && in_flight == 0 && !had_subresources;
+        if page_idle && st.last_script_error.is_some() {
+            idle_error_ticks = idle_error_ticks.saturating_add(1);
+            if idle_error_ticks >= 2 {
+                if let Some(text) =
+                    check_wait_selector(adapter, *frame_id, wait_sel, numeric).await?
+                {
+                    return Ok(("ok", Some(text)));
+                }
+                return Ok(("error", None));
+            }
+        } else {
+            idle_error_ticks = 0;
+        }
+        if in_flight > 0 {
             tokio::time::sleep(Duration::from_millis(TICK_ADVANCE_MS)).await;
         } else {
             tokio::task::yield_now().await;
         }
     }
+}
+
+async fn settle_idle(
+    adapter: &SocketPairAdapter,
+    frame_id: &mut u64,
+    current_url: &mut String,
+    st: &mut BenchState,
+) -> Result<(), String> {
+    let mut advanced_ms: u64 = 0;
+    let mut quiesced_ticks: u32 = 0;
+    loop {
+        let had_subresources = step_tick(adapter, frame_id, current_url, st).await?;
+        advanced_ms = advanced_ms.saturating_add(TICK_ADVANCE_MS);
+        let in_flight = adapter.in_flight_fetch_count(*frame_id);
+        let idle =
+            !had_subresources && st.pending_timers == 0 && st.pending_raf == 0 && in_flight == 0;
+        if idle {
+            quiesced_ticks = quiesced_ticks.saturating_add(1);
+        } else {
+            quiesced_ticks = 0;
+        }
+        if quiesced_ticks >= SETTLE_IDLE_QUIESCE_TICKS
+            || advanced_ms >= SETTLE_MAX_PAGE_MS
+            || Instant::now() >= st.deadline
+        {
+            break;
+        }
+        if in_flight > 0 {
+            tokio::time::sleep(Duration::from_millis(TICK_ADVANCE_MS)).await;
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -580,12 +646,26 @@ async fn finalize_report(
     let unrecorded_requests = har_store
         .map(axp_browser_net::HarReplayStore::unrecorded_requests)
         .unwrap_or_default();
+    let timeout_diagnostics = if status == "timeout" {
+        Some(
+            collect_timeout_diagnostics(
+                adapter,
+                frame_id,
+                st.first_script_error.as_deref(),
+                st.last_script_error.as_deref(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     #[cfg(not(feature = "site-replay"))]
-    let _ = (adapter, frame_id, opts);
+    let _ = opts;
     Ok(st.report(
         current_url,
         status,
         result,
+        timeout_diagnostics,
         #[cfg(feature = "site-replay")]
         visible_text,
         #[cfg(feature = "site-replay")]
@@ -658,7 +738,7 @@ async fn wait_and_click(
         if Instant::now() >= st.deadline {
             return Ok(false);
         }
-        step_tick(adapter, frame_id, current_url, st).await?;
+        let _ = step_tick(adapter, frame_id, current_url, st).await?;
         tokio::task::yield_now().await;
     }
 }
@@ -841,6 +921,203 @@ mod tests {
         assert!(
             total_hits <= MAX_SCRIPT_NAVIGATIONS + 2,
             "redirect loop must be capped at {MAX_SCRIPT_NAVIGATIONS}, got {total_hits} hits"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bench_url_fails_fast_on_script_error_when_page_stops() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let routes = Arc::new(vec![(
+            "/boom",
+            r#"<!doctype html><html><body><script>throw new TypeError("boom-stop");</script></body></html>"#,
+        )]);
+        let (base, server) = serve_routes(routes, Arc::clone(&hits)).await;
+        let report = bench_url_async(BenchUrlOptions {
+            url: format!("{base}/boom"),
+            click: None,
+            wait_for: Some("#done".to_owned()),
+            numeric: false,
+            timeout_secs: 30,
+            allow_loopback: true,
+            allow_degraded_sandbox: false,
+            proxy: None,
+            browser_headers: false,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock: false,
+            #[cfg(feature = "site-replay")]
+            replay_har: None,
+            #[cfg(feature = "site-replay")]
+            screenshot_out: None,
+            #[cfg(feature = "site-replay")]
+            user_agent: None,
+            #[cfg(feature = "site-replay")]
+            clock_start_ms: None,
+            #[cfg(feature = "site-replay")]
+            random_seed: None,
+        })
+        .await
+        .expect("bench_url boom");
+        assert_eq!(report.status, "error");
+        assert!(
+            report.elapsed_s < 5.0,
+            "expected fast fail, got {}s",
+            report.elapsed_s
+        );
+        assert!(
+            report
+                .last_script_error
+                .as_deref()
+                .is_some_and(|e| e.contains("boom-stop")),
+            "expected script error in report: {:?}",
+            report.last_script_error
+        );
+        server.abort();
+    }
+
+    async fn serve_timeout_diag_fixture() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/hang" {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        return;
+                    }
+                    let body = match path {
+                        "/top" => {
+                            r#"<!doctype html><html><body>
+<iframe src="/child"></iframe>
+<script>
+console.error("top-console-err");
+Promise.reject(new Error("top-rej-err"));
+fetch("/hang");
+</script>
+<script>
+throw new TypeError("top-script-err");
+</script>
+</body></html>"#
+                        }
+                        "/child" => {
+                            r#"<!doctype html><html><body>child<script>
+console.error("child-console-err");
+Promise.reject(new Error("child-rej-err"));
+</script></body></html>"#
+                        }
+                        _ => "<html><body>404</body></html>",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), server)
+    }
+
+    #[tokio::test]
+    async fn bench_url_timeout_reports_per_frame_diagnostics() {
+        let (base, server) = serve_timeout_diag_fixture().await;
+        let report = bench_url_async(BenchUrlOptions {
+            url: format!("{base}/top"),
+            click: None,
+            wait_for: Some("#never".to_owned()),
+            numeric: false,
+            timeout_secs: 2,
+            allow_loopback: true,
+            allow_degraded_sandbox: false,
+            proxy: None,
+            browser_headers: false,
+            #[cfg(feature = "bench-cpu-clock")]
+            cpu_clock: false,
+            #[cfg(feature = "site-replay")]
+            replay_har: None,
+            #[cfg(feature = "site-replay")]
+            screenshot_out: None,
+            #[cfg(feature = "site-replay")]
+            user_agent: None,
+            #[cfg(feature = "site-replay")]
+            clock_start_ms: None,
+            #[cfg(feature = "site-replay")]
+            random_seed: None,
+        })
+        .await
+        .expect("bench_url timeout");
+
+        assert_eq!(report.status, "timeout");
+        let diags = report
+            .timeout_diagnostics
+            .as_ref()
+            .expect("timeout_diagnostics must be present on timeout");
+        assert!(
+            diags.len() >= 2,
+            "expected top + child frame diagnostics, got: {diags:?}"
+        );
+        let top = &diags[0];
+        assert!(top.url.ends_with("/top"), "unexpected top url: {}", top.url);
+        assert!(!top.ready_state.is_empty(), "top readyState must be set");
+        assert!(
+            top.last_script_error
+                .as_deref()
+                .is_some_and(|e| e.contains("top-script-err")),
+            "expected top script error, got: {top:?}"
+        );
+        assert!(
+            top.first_script_error.is_some(),
+            "expected first_script_error, got: {top:?}"
+        );
+        assert!(
+            top.console_errors
+                .iter()
+                .any(|e| e.contains("top-console-err")),
+            "expected top console error, got: {top:?}"
+        );
+        assert!(
+            top.unhandled_rejections
+                .iter()
+                .any(|e| e.contains("top-rej-err")),
+            "expected top unhandled rejection, got: {top:?}"
+        );
+        assert!(
+            top.open_requests.iter().any(|r| r.contains("/hang")),
+            "expected open /hang request, got: {top:?}"
+        );
+        let child = diags
+            .iter()
+            .find(|f| f.url.ends_with("/child"))
+            .expect("child iframe must be in timeout_diagnostics");
+        assert!(
+            !child.ready_state.is_empty(),
+            "child readyState must be set"
+        );
+        assert!(
+            child
+                .console_errors
+                .iter()
+                .any(|e| e.contains("child-console-err")),
+            "expected child console error, got: {child:?}"
+        );
+        assert!(
+            child
+                .unhandled_rejections
+                .iter()
+                .any(|e| e.contains("child-rej-err")),
+            "expected child unhandled rejection, got: {child:?}"
         );
         server.abort();
     }

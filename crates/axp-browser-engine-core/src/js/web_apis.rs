@@ -158,6 +158,32 @@ pub(crate) fn push_host_timer(
     Ok(true)
 }
 
+/// Schedule a zero-delay macrotask callback in the host timer queue.
+pub(crate) fn push_zero_delay_task(
+    vm: &mut Vm,
+    callback: JsValue,
+    doc_id: Option<u32>,
+) -> EcmaResult<()> {
+    let (id, max_timers) = with_bridge(vm, |state| {
+        let next = state.next_timer_id;
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (next, state.limits.max_timers)
+    })?;
+    let _ = push_host_timer(
+        vm,
+        TimerEntry {
+            id,
+            delay_ms: 0,
+            interval_ms: None,
+            nesting_level: 0,
+            callback,
+            doc_id,
+        },
+        max_timers,
+    )?;
+    Ok(())
+}
+
 fn is_callable(vm: &Vm, val: JsValue) -> bool {
     val.as_handle().is_some_and(|handle| {
         matches!(
@@ -273,7 +299,7 @@ pub(crate) fn find_all_matching(
         if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
             continue;
         }
-        if matches!(slot.kind, NodeKind::Element { .. }) && predicate(slot) {
+        if slot.is_real_element() && predicate(slot) {
             results.push(ElementHandle {
                 slot: slot.slot_index,
                 generation: slot.generation,
@@ -358,7 +384,7 @@ pub(crate) fn document_query_selector_all(
         elements.push(JsValue::from_handle(make_element_object(handle, vm)?));
     }
     Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, elements)?,
+        crate::js::live_collections::alloc_static_node_list(vm, elements)?,
     ))
 }
 
@@ -385,6 +411,9 @@ pub(crate) fn element_remove_attribute(
             && let Some(node) = state.dom.get_mut(handle.slot)
             && node.remove_attr(&name)
         {
+            state
+                .dom
+                .note_index_attr_change(handle.slot, &name, Some(prev.clone()), None);
             state.dom_mutated = true;
             return Ok(Some((name.into_owned(), prev)));
         }
@@ -450,6 +479,28 @@ fn schedule_timer(
         callback,
     });
     Ok(js_num(id as f64))
+}
+
+/// Queue a zero-delay macrotask callback on the realm timer queue.
+pub(crate) fn queue_timer_task(vm: &mut Vm, callback: JsValue) -> EcmaResult<()> {
+    let (id, max_timers, doc_id) = with_bridge(vm, |state| {
+        let next = state.next_timer_id;
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (next, state.limits.max_timers, state.active_doc)
+    })?;
+    let store = timer_store_mut(vm)?;
+    if store.entries.len() >= max_timers {
+        return Err(range_error("maximum pending timers exceeded"));
+    }
+    store.entries.push(TimerEntry {
+        id,
+        delay_ms: 0,
+        interval_ms: None,
+        nesting_level: 0,
+        doc_id,
+        callback,
+    });
+    Ok(())
 }
 
 fn global_set_timeout(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -593,7 +644,9 @@ fn invoke_timer_callback(
         report_timer_error(vm, entry.doc_id, &err.to_string());
     }
     drain_unhandled_rejections(vm, entry.doc_id);
+    let _ = vm.drain_microtasks();
     let call_res = drain_mutation_observers(vm, watchdog);
+    let _ = vm.drain_microtasks();
     restore_gc_roots(vm, mark);
     call_res
 }
@@ -751,7 +804,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         )));
-        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default())).unwrap();
         let _ = install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
         realm
             .eval(

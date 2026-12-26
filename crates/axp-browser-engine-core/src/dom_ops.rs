@@ -6,6 +6,92 @@ use html5ever::tendril::TendrilSink;
 use markup5ever::{LocalName, Namespace, QualName};
 
 use crate::dom::{DomHandle, NO_NODE, NodeKind, NodeSlot, ShadowMode, SlabDom, SlabDomSink};
+use crate::dom_simple_fragment::{is_safe_fragment_context, try_parse_simple_html_fragment};
+
+impl NodeSlot {
+    /// Return `true` when this node is a real DOM `Element` (`nodeType === 1`),
+    /// excluding internal pseudo-element slots such as `#doctype` and `#fragment`.
+    #[must_use]
+    #[inline]
+    pub fn is_real_element(&self) -> bool {
+        matches!(&self.kind, NodeKind::Element { tag } if !tag.starts_with('#'))
+    }
+
+    /// Return the element tag name if this node is a real DOM `Element`
+    /// (`nodeType === 1`), excluding `#doctype` and `#fragment`.
+    #[must_use]
+    #[inline]
+    pub fn element_tag(&self) -> Option<&str> {
+        match &self.kind {
+            NodeKind::Element { tag } if !tag.starts_with('#') => Some(tag.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Return `true` when `slot` is a form-named element tag or has children that may contain one.
+#[inline]
+fn is_form_named_tag_or_has_children(slot: &NodeSlot) -> bool {
+    if !slot.children.is_empty() {
+        return true;
+    }
+    match &slot.kind {
+        NodeKind::Element { tag } => {
+            if tag.len() < 3 {
+                return false;
+            }
+            tag.contains('-')
+                || tag.eq_ignore_ascii_case("input")
+                || tag.eq_ignore_ascii_case("button")
+                || tag.eq_ignore_ascii_case("fieldset")
+                || tag.eq_ignore_ascii_case("object")
+                || tag.eq_ignore_ascii_case("output")
+                || tag.eq_ignore_ascii_case("select")
+                || tag.eq_ignore_ascii_case("textarea")
+                || tag.eq_ignore_ascii_case("img")
+        }
+        _ => false,
+    }
+}
+
+/// Maximum queued incremental index events before falling back to a full rebuild.
+pub(crate) const MAX_INDEX_EVENTS: usize = 256;
+
+/// One incremental mutation affecting `DomLookupIndex`.
+#[derive(Debug, Clone)]
+pub(crate) enum DomIndexEvent {
+    /// Element subtree rooted at the given slot was inserted into the connected document.
+    SubtreeInserted(u32),
+    /// Connected element with its former `(tag, id, class)` was removed from the document.
+    ElementRemoved {
+        slot: u32,
+        tag: String,
+        id: Option<String>,
+        class: Option<String>,
+    },
+    /// Connected element changed its `id` attribute from `old`.
+    IdChanged { slot: u32, old: Option<String> },
+    /// Connected element changed its `class` attribute from `old`.
+    ClassChanged { slot: u32, old: Option<String> },
+}
+
+/// Per-`SlabDom` changelog tracking incremental updates for `DomLookupIndex`.
+#[derive(Debug, Clone)]
+pub(crate) struct DomIndexTracker {
+    pub(crate) epoch: u64,
+    pub(crate) events: Vec<DomIndexEvent>,
+    pub(crate) full_dirty: bool,
+}
+
+impl Default for DomIndexTracker {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            events: Vec::new(),
+            full_dirty: true,
+        }
+    }
+}
 
 impl SlabDom {
     /// Return `true` when `slot` is live and reachable from [`Self::document_slot`]
@@ -45,6 +131,335 @@ impl SlabDom {
         self.style_epoch
     }
 
+    /// Add `(name, value)` attributes to `slot` when missing, tracking index changes.
+    pub(crate) fn add_attrs_if_missing_slot(&mut self, slot: u32, attrs: Vec<(String, String)>) {
+        for (name, value) in attrs {
+            let missing = self.get(slot).is_some_and(|s| s.attr(&name).is_none());
+            if missing && let Some(s) = self.get_mut(slot) {
+                s.set_attr(&name, value.clone());
+                self.note_index_attr_change(slot, &name, None, Some(value));
+            }
+        }
+    }
+
+    /// Return the monotonic DOM lookup index epoch incremented only when connected
+    /// element structure or `id`/`class` attributes change.
+    #[must_use]
+    pub fn index_epoch(&self) -> u64 {
+        self.index_tracker.epoch
+    }
+
+    /// Return `true` when the incremental index tracker already fell back to full rebuild.
+    #[must_use]
+    pub(crate) fn is_index_full_dirty(&self) -> bool {
+        self.index_tracker.full_dirty
+    }
+}
+
+impl NodeSlot {
+    /// Insert or replace an attribute value from a borrowed `&str`, reusing the
+    /// existing `String` buffer when the attribute is already present.
+    pub fn set_attr_str(&mut self, name: &str, value: &str) {
+        if name.eq_ignore_ascii_case("disabled") {
+            self.disabled = true;
+        }
+        if name.eq_ignore_ascii_case("value") && self.value.is_none() {
+            self.value = Some(value.to_owned());
+        }
+        if let Some((_, existing)) = self
+            .attrs
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            existing.clear();
+            existing.push_str(value);
+        } else {
+            let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            self.attrs.push((key, value.to_owned()));
+        }
+    }
+}
+
+impl SlabDom {
+    /// Return `true` when `slot` is reachable from `document_slot()` via direct
+    /// parent links without crossing a closed shadow root.
+    pub(crate) fn is_index_connected(&self, slot: u32) -> bool {
+        let doc_slot = self.document_slot();
+        let mut cur = slot;
+        let max_hops = self.slot_capacity().max(1);
+        for _ in 0..max_hops {
+            if cur == doc_slot {
+                return true;
+            }
+            let Some(node) = self.get(cur) else {
+                return false;
+            };
+            if matches!(node.kind, NodeKind::ShadowRoot(ShadowMode::Closed))
+                || node.parent == NO_NODE
+            {
+                return false;
+            }
+            cur = node.parent;
+        }
+        false
+    }
+
+    /// Return `true` when `root` is an element or has any light-DOM element descendant
+    /// (stopping at closed shadow roots).
+    fn subtree_has_element(&self, root: u32) -> bool {
+        let Some(node) = self.get(root) else {
+            return false;
+        };
+        if node.is_real_element() {
+            return true;
+        }
+        if matches!(
+            node.kind,
+            NodeKind::Text(_)
+                | NodeKind::CDataSection(_)
+                | NodeKind::Comment(_)
+                | NodeKind::ProcessingInstruction { .. }
+                | NodeKind::ShadowRoot(ShadowMode::Closed)
+        ) || node.children.is_empty()
+        {
+            return false;
+        }
+        let mut stack: Vec<u32> = node.children.clone();
+        while let Some(idx) = stack.pop() {
+            let Some(n) = self.get(idx) else {
+                continue;
+            };
+            if n.is_real_element() {
+                return true;
+            }
+            if !matches!(n.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// Record insertion of `child` under `parent` for incremental `DomLookupIndex` updates.
+    pub(crate) fn note_subtree_inserted_for_index(&mut self, parent: u32, child: u32) {
+        if self.index_tracker.full_dirty {
+            return;
+        }
+        if !self.is_index_connected(parent) || !self.subtree_has_element(child) {
+            return;
+        }
+        self.index_tracker.epoch = self.index_tracker.epoch.wrapping_add(1);
+        if self.index_tracker.events.len() >= MAX_INDEX_EVENTS {
+            self.index_tracker.full_dirty = true;
+            self.index_tracker.events.clear();
+            return;
+        }
+        self.index_tracker
+            .events
+            .push(DomIndexEvent::SubtreeInserted(child));
+    }
+
+    /// Record removal of `child` (and its element descendants) from connected `parent`.
+    pub(crate) fn note_subtree_removed_for_index(&mut self, parent: u32, child: u32) {
+        if self.index_tracker.full_dirty || parent == NO_NODE {
+            return;
+        }
+        if !self.is_index_connected(parent) {
+            return;
+        }
+        let Some(root_node) = self.get(child) else {
+            return;
+        };
+        if matches!(
+            root_node.kind,
+            NodeKind::Text(_)
+                | NodeKind::CDataSection(_)
+                | NodeKind::Comment(_)
+                | NodeKind::ProcessingInstruction { .. }
+                | NodeKind::ShadowRoot(ShadowMode::Closed)
+        ) {
+            return;
+        }
+        let mut stack = vec![child];
+        let mut logged_any = false;
+        while let Some(idx) = stack.pop() {
+            let Some(slot) = self.get(idx) else {
+                continue;
+            };
+            if matches!(slot.kind, NodeKind::ShadowRoot(ShadowMode::Closed)) {
+                continue;
+            }
+            let event = slot.element_tag().map(|tag| DomIndexEvent::ElementRemoved {
+                slot: idx,
+                tag: tag.to_owned(),
+                id: slot.attr("id").map(str::to_owned),
+                class: slot.attr("class").map(str::to_owned),
+            });
+            stack.extend(slot.children.iter().copied());
+            if let Some(ev) = event {
+                if self.index_tracker.events.len() >= MAX_INDEX_EVENTS {
+                    self.index_tracker.full_dirty = true;
+                    self.index_tracker.events.clear();
+                    self.index_tracker.epoch = self.index_tracker.epoch.wrapping_add(1);
+                    return;
+                }
+                self.index_tracker.events.push(ev);
+                logged_any = true;
+            }
+        }
+        if logged_any {
+            self.index_tracker.epoch = self.index_tracker.epoch.wrapping_add(1);
+        }
+    }
+
+    /// Record removal of all direct children of `parent` before `clear_children` detaches them.
+    pub(crate) fn note_children_cleared_for_index(&mut self, parent: u32) {
+        if self.index_tracker.full_dirty || !self.is_index_connected(parent) {
+            return;
+        }
+        let Some(children) = self.get(parent).map(|p| p.children.clone()) else {
+            return;
+        };
+        for child in children {
+            self.note_subtree_removed_for_index(parent, child);
+            if self.index_tracker.full_dirty {
+                break;
+            }
+        }
+    }
+
+    /// Record an attribute change on `slot` for incremental `DomLookupIndex` updates.
+    ///
+    /// Ignores attributes other than `id` and `class`, no-op writes, and detached or
+    /// non-element slots.
+    pub(crate) fn note_index_attr_change(
+        &mut self,
+        slot: u32,
+        name: &str,
+        old_val: Option<String>,
+        new_val: Option<String>,
+    ) {
+        if old_val == new_val {
+            return;
+        }
+        let is_id = name.eq_ignore_ascii_case("id");
+        let is_class = !is_id && name.eq_ignore_ascii_case("class");
+        if is_id || name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("form") {
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            self.form_named_epoch = self.form_named_epoch.wrapping_add(1);
+        }
+        if !is_id && !is_class {
+            return;
+        }
+        if self.index_tracker.full_dirty {
+            return;
+        }
+        if !self.is_index_connected(slot) || !self.get(slot).is_some_and(NodeSlot::is_real_element)
+        {
+            return;
+        }
+        self.index_tracker.epoch = self.index_tracker.epoch.wrapping_add(1);
+        if self.index_tracker.events.len() >= MAX_INDEX_EVENTS {
+            self.index_tracker.full_dirty = true;
+            self.index_tracker.events.clear();
+            return;
+        }
+        let event = if is_id {
+            DomIndexEvent::IdChanged { slot, old: old_val }
+        } else {
+            DomIndexEvent::ClassChanged { slot, old: old_val }
+        };
+        self.index_tracker.events.push(event);
+    }
+
+    /// Mark `slot_index` as needing an incremental style restyle.
+    ///
+    /// Switches to full restyle when deduplicated dirty roots reach `2048`.
+    pub fn mark_style_dirty(&mut self, slot_index: u32) {
+        const MAX_DIRTY_ROOTS: usize = 2048;
+        let roots = &mut self.style_dirty_roots;
+        if self.style_full_dirty || roots.last() == Some(&slot_index) {
+            return;
+        }
+        if roots.len() <= 32 && roots.contains(&slot_index) {
+            return;
+        }
+        if roots.len() >= MAX_DIRTY_ROOTS {
+            roots.sort_unstable();
+            roots.dedup();
+            if roots.binary_search(&slot_index).is_ok() {
+                return;
+            }
+            if roots.len() >= MAX_DIRTY_ROOTS {
+                self.style_full_dirty = true;
+                roots.clear();
+                return;
+            }
+        }
+        roots.push(slot_index);
+    }
+
+    /// Force the next style pass to recompute styles for the full document.
+    pub fn mark_full_style_dirty(&mut self) {
+        self.style_full_dirty = true;
+        self.style_dirty_roots.clear();
+    }
+
+    /// Clear all pending incremental and full style dirty flags.
+    pub fn clear_style_dirty(&mut self) {
+        self.style_full_dirty = false;
+        self.style_dirty_roots.clear();
+    }
+
+    /// Take `(full_dirty, dirty_roots)` and clear the pending dirty state.
+    pub fn take_style_dirty(&mut self) -> (bool, Vec<u32>) {
+        let full = self.style_full_dirty;
+        self.style_full_dirty = false;
+        let mut roots = std::mem::take(&mut self.style_dirty_roots);
+        if roots.len() > 1 {
+            roots.sort_unstable();
+            roots.dedup();
+        }
+        (full, roots)
+    }
+
+    /// Return `true` when the next style pass must perform a full restyle.
+    #[must_use]
+    pub fn is_style_full_dirty(&self) -> bool {
+        self.style_full_dirty
+    }
+
+    /// Return the currently queued incremental style dirty roots.
+    #[must_use]
+    pub fn style_dirty_roots(&self) -> &[u32] {
+        &self.style_dirty_roots
+    }
+
+    pub(crate) fn set_links(&mut self, slot: u32, parent: u32, prev: u32, next: u32) {
+        if let Some(s) = self.slots.get_mut(slot as usize).and_then(Option::as_mut) {
+            (s.parent, s.prev_sibling, s.next_sibling) = (parent, prev, next);
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn unlink_siblings(&mut self, prev: u32, next: u32) {
+        if prev != NO_NODE
+            && let Some(s) = self.slots.get_mut(prev as usize).and_then(Option::as_mut)
+        {
+            s.next_sibling = next;
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        }
+        if next != NO_NODE
+            && let Some(s) = self.slots.get_mut(next as usize).and_then(Option::as_mut)
+        {
+            s.prev_sibling = prev;
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn slot_affects_style(&self, slot_index: u32) -> bool {
         let Some(slot) = self.get(slot_index) else {
             return false;
@@ -82,24 +497,48 @@ impl SlabDom {
     pub(crate) fn register_style_slot(&mut self, slot_index: u32) {
         self.style_slots.push(slot_index);
         self.style_epoch = self.style_epoch.wrapping_add(1);
+        self.mark_full_style_dirty();
+    }
+
+    pub(crate) fn note_child_form_named_change(&mut self, child: u32) {
+        if self
+            .get(child)
+            .is_some_and(is_form_named_tag_or_has_children)
+        {
+            self.form_named_epoch = self.form_named_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn note_children_cleared_for_form_named(&mut self, parent: u32) {
+        let any = self.get(parent).is_some_and(|p| {
+            p.children.iter().any(|&child| {
+                self.get(child)
+                    .is_some_and(is_form_named_tag_or_has_children)
+            })
+        });
+        if any {
+            self.form_named_epoch = self.form_named_epoch.wrapping_add(1);
+        }
     }
 
     pub(crate) fn note_child_inserted_for_style(&mut self, parent: u32, child: u32) {
+        self.note_subtree_inserted_for_index(parent, child);
         if !self.style_slots.is_empty()
             && self
                 .get(parent)
                 .is_some_and(|p| p.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
-            && self
-                .get(child)
-                .is_some_and(|c| matches!(c.kind, NodeKind::Element { .. }))
+            && self.get(child).is_some_and(NodeSlot::is_real_element)
         {
             self.has_element_in_style = true;
+            self.style_epoch = self.style_epoch.wrapping_add(1);
+            self.mark_full_style_dirty();
         }
     }
 
     pub(crate) fn note_children_cleared_for_style(&mut self, parent: u32) {
         if !self.style_slots.is_empty() && self.slot_affects_style(parent) {
             self.style_epoch = self.style_epoch.wrapping_add(1);
+            self.mark_full_style_dirty();
         }
     }
 
@@ -107,6 +546,7 @@ impl SlabDom {
         if slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")) {
             self.style_slots.retain(|&s| s != slot_index);
             self.style_epoch = self.style_epoch.wrapping_add(1);
+            self.mark_full_style_dirty();
         }
     }
 
@@ -166,7 +606,7 @@ impl SlabDom {
             return None;
         }
         let host = self.get(host_slot)?;
-        if !matches!(host.kind, NodeKind::Element { .. }) || host.shadow_root.is_some() {
+        if !host.is_real_element() || host.shadow_root.is_some() {
             return None;
         }
         let root_slot = self.alloc_slot(NodeKind::ShadowRoot(mode), Vec::new());
@@ -273,14 +713,18 @@ impl SlabDom {
             return String::new();
         };
         match &root.kind {
-            NodeKind::Text(text) => return text.clone(),
-            NodeKind::Comment(_) => return String::new(),
+            NodeKind::Text(text)
+            | NodeKind::CDataSection(text)
+            | NodeKind::Comment(text)
+            | NodeKind::ProcessingInstruction { data: text, .. } => {
+                return text.clone();
+            }
             NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
                 match root.children.as_slice() {
                     [] => return String::new(),
                     [only] => {
                         if let Some(child) = self.get(*only)
-                            && let NodeKind::Text(text) = &child.kind
+                            && let NodeKind::Text(text) | NodeKind::CDataSection(text) = &child.kind
                         {
                             return text.clone();
                         }
@@ -301,417 +745,35 @@ impl SlabDom {
             };
             visited = visited.saturating_add(1);
             match &slot.kind {
-                NodeKind::Text(text) => out.push_str(text),
+                NodeKind::Text(text) | NodeKind::CDataSection(text) => out.push_str(text),
                 NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_) => {
                     for &child in slot.children.iter().rev() {
                         stack.push(child);
                     }
                 }
-                NodeKind::Comment(_) => {}
+                NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => {}
             }
         }
         out
     }
-}
 
-const MAX_SIMPLE_HTML_BYTES: usize = 65_536;
-const MAX_SIMPLE_HTML_DEPTH: usize = 128;
-
-enum SimpleNode<'a> {
-    Element {
-        tag: &'static str,
-        attrs: Vec<(String, &'a str)>,
-        children: Vec<usize>,
-    },
-    Text(&'a str),
-}
-
-fn classify_safe_tag(raw: &str) -> Option<(&'static str, bool)> {
-    const VOID_TAGS: &[&str] = &["input", "br", "hr", "img"];
-    const CONTAINER_TAGS: &[&str] = &[
-        "div", "span", "li", "ul", "ol", "label", "button", "a", "p", "header", "footer",
-        "section", "main", "nav", "article", "aside", "h1", "h2", "h3", "h4", "h5", "h6", "strong",
-        "em", "b", "i", "small", "code", "pre",
-    ];
-    for &tag in VOID_TAGS {
-        if raw.eq_ignore_ascii_case(tag) {
-            return Some((tag, true));
-        }
+    /// Append a parsed `#doctype` node to the document root.
+    pub(crate) fn append_doctype(&mut self, name: &str, public_id: &str, system_id: &str) {
+        let doc_slot = self.document_slot();
+        let attrs = vec![
+            ("name".to_owned(), name.to_owned()),
+            ("publicId".to_owned(), public_id.to_owned()),
+            ("systemId".to_owned(), system_id.to_owned()),
+        ];
+        let slot = self.alloc_slot(
+            NodeKind::Element {
+                tag: "#doctype".to_owned(),
+            },
+            attrs,
+        );
+        self.append_child(doc_slot, slot);
+        self.bump_mutation_epoch();
     }
-    for &tag in CONTAINER_TAGS {
-        if raw.eq_ignore_ascii_case(tag) {
-            return Some((tag, false));
-        }
-    }
-    None
-}
-
-fn is_safe_fragment_context(context_tag: &str) -> bool {
-    if context_tag.eq_ignore_ascii_case("body") || context_tag.eq_ignore_ascii_case("form") {
-        return true;
-    }
-    matches!(classify_safe_tag(context_tag), Some((_, false)))
-}
-
-fn is_block_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "div"
-            | "p"
-            | "ul"
-            | "ol"
-            | "li"
-            | "header"
-            | "footer"
-            | "section"
-            | "main"
-            | "nav"
-            | "article"
-            | "aside"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "pre"
-            | "hr"
-    )
-}
-
-fn is_heading_tag(tag: &str) -> bool {
-    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-}
-
-fn node_tag<'a>(nodes: &'a [SimpleNode<'_>], idx: usize) -> Option<&'a str> {
-    match nodes.get(idx)? {
-        SimpleNode::Element { tag, .. } => Some(tag),
-        SimpleNode::Text(_) => None,
-    }
-}
-
-fn would_auto_close(open_stack: &[usize], nodes: &[SimpleNode<'_>], new_tag: &str) -> bool {
-    if matches!(new_tag, "a" | "button") {
-        return open_stack
-            .iter()
-            .any(|&idx| node_tag(nodes, idx) == Some(new_tag));
-    }
-    if new_tag == "li" {
-        for &idx in open_stack.iter().rev() {
-            match node_tag(nodes, idx) {
-                Some("li") => return true,
-                Some("ul" | "ol") => return false,
-                _ => {}
-            }
-        }
-        return false;
-    }
-    let Some(&top) = open_stack.last() else {
-        return false;
-    };
-    let top_tag = node_tag(nodes, top);
-    if top_tag == Some("p") && is_block_tag(new_tag) {
-        return true;
-    }
-    is_heading_tag(new_tag) && top_tag.is_some_and(is_heading_tag)
-}
-
-fn skip_ascii_ws(bytes: &[u8], pos: &mut usize) {
-    while let Some(&b) = bytes.get(*pos) {
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\x0c') {
-            *pos = pos.saturating_add(1);
-        } else {
-            break;
-        }
-    }
-}
-
-fn parse_attr_name(bytes: &[u8], html: &str, pos: &mut usize) -> Option<String> {
-    let start = *pos;
-    let first = *bytes.get(start)?;
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b':') {
-        return None;
-    }
-    *pos = pos.saturating_add(1);
-    while let Some(&b) = bytes.get(*pos) {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.') {
-            *pos = pos.saturating_add(1);
-        } else {
-            break;
-        }
-    }
-    let raw = html.get(start..*pos)?;
-    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
-        Some(raw.to_ascii_lowercase())
-    } else {
-        Some(raw.to_owned())
-    }
-}
-
-fn parse_simple_attrs<'a>(
-    bytes: &[u8],
-    html: &'a str,
-    pos: &mut usize,
-) -> Option<(Vec<(String, &'a str)>, bool)> {
-    let mut attrs: Vec<(String, &'a str)> = Vec::new();
-    loop {
-        skip_ascii_ws(bytes, pos);
-        let b = *bytes.get(*pos)?;
-        if b == b'>' {
-            *pos = pos.saturating_add(1);
-            return Some((attrs, false));
-        }
-        if b == b'/' {
-            if bytes.get(pos.saturating_add(1)) == Some(&b'>') {
-                *pos = pos.saturating_add(2);
-                return Some((attrs, true));
-            }
-            return None;
-        }
-        let name = parse_attr_name(bytes, html, pos)?;
-        if attrs.iter().any(|(k, _)| k == &name) {
-            return None;
-        }
-        skip_ascii_ws(bytes, pos);
-        let value = if bytes.get(*pos) == Some(&b'=') {
-            *pos = pos.saturating_add(1);
-            skip_ascii_ws(bytes, pos);
-            let quote = *bytes.get(*pos)?;
-            if quote != b'"' && quote != b'\'' {
-                return None;
-            }
-            *pos = pos.saturating_add(1);
-            let val_start = *pos;
-            while let Some(&vb) = bytes.get(*pos) {
-                if vb == quote {
-                    break;
-                }
-                *pos = pos.saturating_add(1);
-            }
-            let val = html.get(val_start..*pos)?;
-            if bytes.get(*pos) != Some(&quote) {
-                return None;
-            }
-            *pos = pos.saturating_add(1);
-            if !matches!(
-                bytes.get(*pos),
-                Some(b' ' | b'\t' | b'\n' | b'\x0c' | b'>' | b'/')
-            ) {
-                return None;
-            }
-            val
-        } else {
-            ""
-        };
-        attrs.push((name, value));
-    }
-}
-
-fn push_simple_child(
-    nodes: &mut [SimpleNode<'_>],
-    open_stack: &[usize],
-    roots: &mut Vec<usize>,
-    child_idx: usize,
-) {
-    if let Some(&parent_idx) = open_stack.last()
-        && let Some(SimpleNode::Element { children, .. }) = nodes.get_mut(parent_idx)
-    {
-        children.push(child_idx);
-    } else {
-        roots.push(child_idx);
-    }
-}
-
-fn parse_tag_name_end(bytes: &[u8], start: usize) -> usize {
-    let mut end = start;
-    while let Some(&b) = bytes.get(end) {
-        if b.is_ascii_alphanumeric() {
-            end = end.saturating_add(1);
-        } else {
-            break;
-        }
-    }
-    end
-}
-
-fn parse_simple_close_tag(
-    bytes: &[u8],
-    html: &str,
-    pos: &mut usize,
-    nodes: &[SimpleNode<'_>],
-    open_stack: &mut Vec<usize>,
-) -> Option<()> {
-    *pos = pos.saturating_add(2);
-    let name_start = *pos;
-    let name_end = parse_tag_name_end(bytes, name_start);
-    if name_end == name_start {
-        return None;
-    }
-    let raw_name = html.get(name_start..name_end)?;
-    *pos = name_end;
-    skip_ascii_ws(bytes, pos);
-    if bytes.get(*pos) != Some(&b'>') {
-        return None;
-    }
-    *pos = pos.saturating_add(1);
-    let top_idx = open_stack.pop()?;
-    let top_tag = node_tag(nodes, top_idx)?;
-    if !raw_name.eq_ignore_ascii_case(top_tag) {
-        return None;
-    }
-    Some(())
-}
-
-fn parse_simple_open_tag<'a>(
-    bytes: &[u8],
-    html: &'a str,
-    pos: &mut usize,
-    nodes: &mut Vec<SimpleNode<'a>>,
-    open_stack: &mut Vec<usize>,
-    roots: &mut Vec<usize>,
-) -> Option<()> {
-    let name_start = pos.saturating_add(1);
-    let name_end = parse_tag_name_end(bytes, name_start);
-    if name_end == name_start {
-        return None;
-    }
-    let raw_name = html.get(name_start..name_end)?;
-    let (tag, is_void) = classify_safe_tag(raw_name)?;
-    *pos = name_end;
-    let next_b = *bytes.get(*pos)?;
-    if !(matches!(next_b, b' ' | b'\t' | b'\n' | b'\x0c' | b'>' | b'/')) {
-        return None;
-    }
-    if would_auto_close(open_stack, nodes, tag) {
-        return None;
-    }
-    let (attrs, self_closing) = parse_simple_attrs(bytes, html, pos)?;
-    if self_closing && !is_void {
-        return None;
-    }
-    if tag == "pre" && bytes.get(*pos) == Some(&b'\n') {
-        return None;
-    }
-    if !is_void && open_stack.len() >= MAX_SIMPLE_HTML_DEPTH {
-        return None;
-    }
-    let node_idx = nodes.len();
-    nodes.push(SimpleNode::Element {
-        tag,
-        attrs,
-        children: Vec::new(),
-    });
-    push_simple_child(nodes, open_stack, roots, node_idx);
-    if !is_void {
-        open_stack.push(node_idx);
-    }
-    Some(())
-}
-
-fn materialize_simple_nodes(
-    dom: &mut SlabDom,
-    nodes: &[SimpleNode<'_>],
-    roots: &[usize],
-    parent_slot: u32,
-) -> Vec<u32> {
-    let mut slot_map = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        let slot = match node {
-            SimpleNode::Element { tag, attrs, .. } => {
-                let owned_attrs = attrs
-                    .iter()
-                    .map(|(k, v)| (k.clone(), (*v).to_owned()))
-                    .collect();
-                dom.alloc_slot(
-                    NodeKind::Element {
-                        tag: (*tag).to_owned(),
-                    },
-                    owned_attrs,
-                )
-            }
-            SimpleNode::Text(text) => {
-                dom.alloc_slot(NodeKind::Text((*text).to_owned()), Vec::new())
-            }
-        };
-        slot_map.push(slot);
-    }
-    for (idx, node) in nodes.iter().enumerate() {
-        if let SimpleNode::Element { children, .. } = node
-            && let Some(&parent) = slot_map.get(idx)
-        {
-            for &child_idx in children {
-                if let Some(&child_slot) = slot_map.get(child_idx) {
-                    dom.append_child(parent, child_slot);
-                }
-            }
-        }
-    }
-    let mut top_slots = Vec::with_capacity(roots.len());
-    for &root_idx in roots {
-        if let Some(&root_slot) = slot_map.get(root_idx) {
-            if parent_slot != NO_NODE {
-                dom.append_child(parent_slot, root_slot);
-            }
-            top_slots.push(root_slot);
-        }
-    }
-    top_slots
-}
-
-/// Fast path for balanced ASCII HTML fragments without entities, comments, or
-/// processing instructions.
-///
-/// Validates the entire fragment into a temporary arena before mutating `dom`.
-/// Returns `None` on any bailout so the caller falls through to `html5ever`.
-fn try_parse_simple_html_fragment(
-    dom: &mut SlabDom,
-    parent_slot: u32,
-    html: &str,
-) -> Option<Vec<u32>> {
-    if html.len() > MAX_SIMPLE_HTML_BYTES
-        || html.contains('&')
-        || html.contains("<!")
-        || html.contains("<?")
-        || html.bytes().any(|b| b == b'\0' || b == b'\r')
-    {
-        return None;
-    }
-    let bytes = html.as_bytes();
-    let mut nodes: Vec<SimpleNode<'_>> = Vec::new();
-    let mut open_stack: Vec<usize> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        if bytes.get(pos) == Some(&b'<') {
-            if bytes.get(pos.saturating_add(1)) == Some(&b'/') {
-                parse_simple_close_tag(bytes, html, &mut pos, &nodes, &mut open_stack)?;
-            } else {
-                parse_simple_open_tag(
-                    bytes,
-                    html,
-                    &mut pos,
-                    &mut nodes,
-                    &mut open_stack,
-                    &mut roots,
-                )?;
-            }
-        } else {
-            let text_start = pos;
-            while pos < bytes.len() && bytes.get(pos) != Some(&b'<') {
-                pos = pos.saturating_add(1);
-            }
-            let text = html.get(text_start..pos)?;
-            let idx = nodes.len();
-            nodes.push(SimpleNode::Text(text));
-            push_simple_child(&mut nodes, &open_stack, &mut roots, idx);
-        }
-    }
-
-    if !open_stack.is_empty() {
-        return None;
-    }
-    Some(materialize_simple_nodes(dom, &nodes, &roots, parent_slot))
 }
 
 #[cfg(test)]
@@ -804,5 +866,25 @@ mod tests {
                 "epoch changed on bailout: {html}"
             );
         }
+    }
+
+    #[test]
+    fn comment_text_content_returns_data_while_element_excludes_comments() {
+        let mut dom = SlabDom::new();
+        let div = dom.alloc_slot(
+            NodeKind::Element {
+                tag: "div".to_owned(),
+            },
+            Vec::new(),
+        );
+        let before = dom.alloc_slot(NodeKind::Text("hello ".to_owned()), Vec::new());
+        let comment = dom.alloc_slot(NodeKind::Comment("nghm".to_owned()), Vec::new());
+        let after = dom.alloc_slot(NodeKind::Text("world".to_owned()), Vec::new());
+        dom.append_child(div, before);
+        dom.append_child(div, comment);
+        dom.append_child(div, after);
+
+        assert_eq!(dom.text_content(comment), "nghm");
+        assert_eq!(dom.text_content(div), "hello world");
     }
 }

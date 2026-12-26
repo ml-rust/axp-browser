@@ -446,7 +446,9 @@ pub(super) fn window_match_media(
     };
 
     let media_val = js_str(vm, &media)?;
-    let mql = install_host_data_object(vm, vm.object_proto(), MqlHandle { id })?;
+    let mql_proto = crate::js::idl_core_ctors::core_iface_proto(vm, "MediaQueryList")
+        .or_else(|| vm.object_proto());
+    let mql = install_host_data_object(vm, mql_proto, MqlHandle { id })?;
     define_readonly_prop(vm, mql, "media", media_val)?;
     define_accessor(vm, mql, "matches", Some(Box::new(mql_get_matches)), None)?;
     set_prop(vm, mql, "onchange", js_null())?;

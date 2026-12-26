@@ -3,18 +3,12 @@
 use std::sync::OnceLock;
 
 use skrifa::FontRef;
-use taffy::style_helpers::{
-    auto as taffy_auto, fr as taffy_fr, length as taffy_length, line as taffy_line,
-    span as taffy_span,
-};
-use taffy::{
-    Dimension, GridTemplateComponent, LengthPercentage, LengthPercentageAuto, Size,
-    TrackSizingFunction,
-};
+use taffy::style_helpers::{line as taffy_line, span as taffy_span};
+use taffy::{Dimension, LengthPercentage, LengthPercentageAuto, Size};
 
 use crate::css::{
     AlignItems, ComputedStyle, Display, FlexDirection, FlexWrap, GridLine, GridPlacement,
-    GridTrack, JustifyContent, Length, Position,
+    JustifyContent, Length, Position,
 };
 use crate::dom::{NodeKind, NodeSlot};
 use crate::fonts::{BUNDLED_ORLO_FONTS, resolve_bundled_orlo_font};
@@ -135,10 +129,10 @@ pub(super) fn translate_style(
     };
     let inset = if style.position == Position::Absolute {
         taffy::Rect {
-            left: to_lpa(style.left),
-            right: taffy_auto(),
-            top: to_lpa(style.top),
-            bottom: taffy_auto(),
+            left: to_lpa(style.left, viewport),
+            right: to_lpa(style.right, viewport),
+            top: to_lpa(style.top, viewport),
+            bottom: to_lpa(style.bottom, viewport),
         }
     } else {
         taffy::Rect::auto()
@@ -147,7 +141,7 @@ pub(super) fn translate_style(
     let min_height = if is_open_dialog_slot(slot) && style.position == Position::Static {
         LengthPercentageAuto::length(finite_or(viewport.height, 0.0).max(0.0))
     } else {
-        to_lpa(style.min_height)
+        to_lpa(style.min_height, viewport)
     };
 
     let mut out = taffy::Style {
@@ -156,32 +150,40 @@ pub(super) fn translate_style(
         inset,
         size: Size {
             width: resolve_taffy_width(slot, style, viewport, images, base_url),
-            height: resolve_taffy_height(slot, style, images, base_url),
+            height: resolve_taffy_height(slot, style, viewport, images, base_url),
         },
         min_size: Size {
-            width: to_lpa(style.min_width),
+            width: to_lpa(style.min_width, viewport),
             height: min_height,
         },
         max_size: Size {
-            width: to_lpa(style.max_width),
-            height: to_lpa(style.max_height),
+            width: to_lpa(style.max_width, viewport),
+            height: to_lpa(style.max_height, viewport),
         },
         grid_column: map_grid_placement(style.grid_column),
         grid_row: map_grid_placement(style.grid_row),
         ..Default::default()
     };
     apply_box_edges(&mut out, style);
-    apply_flex_grid_style(&mut out, style, parent_display);
+    apply_flex_grid_style(&mut out, style, parent_display, viewport);
     out
+}
+
+fn margin_edge_to_lpa(px: f32, is_auto: bool) -> LengthPercentageAuto {
+    if is_auto {
+        LengthPercentageAuto::auto()
+    } else {
+        LengthPercentageAuto::length(finite_or(px, 0.0))
+    }
 }
 
 fn apply_box_edges(out: &mut taffy::Style, style: &ComputedStyle) {
     let bw = finite_or(style.border_width, 0.0).max(0.0);
     out.margin = taffy::Rect {
-        left: LengthPercentageAuto::length(finite_or(style.margin.left, 0.0)),
-        right: LengthPercentageAuto::length(finite_or(style.margin.right, 0.0)),
-        top: LengthPercentageAuto::length(finite_or(style.margin.top, 0.0)),
-        bottom: LengthPercentageAuto::length(finite_or(style.margin.bottom, 0.0)),
+        left: margin_edge_to_lpa(style.margin.left, style.margin_auto.left),
+        right: margin_edge_to_lpa(style.margin.right, style.margin_auto.right),
+        top: margin_edge_to_lpa(style.margin.top, style.margin_auto.top),
+        bottom: margin_edge_to_lpa(style.margin.bottom, style.margin_auto.bottom),
     };
     out.padding = taffy::Rect {
         left: LengthPercentage::length(finite_or(style.padding.left, 0.0).max(0.0)),
@@ -201,6 +203,7 @@ fn apply_flex_grid_style(
     out: &mut taffy::Style,
     style: &ComputedStyle,
     parent_display: Option<Display>,
+    viewport: Viewport,
 ) {
     out.flex_direction = if style.display == Display::TableRow {
         taffy::FlexDirection::Row
@@ -224,6 +227,18 @@ fn apply_flex_grid_style(
         finite_or(style.flex_grow, 0.0).max(0.0)
     };
     out.flex_shrink = finite_or(style.flex_shrink, 1.0).max(0.0);
+    out.flex_basis = match style.flex_basis {
+        Length::Auto => Dimension::auto(),
+        Length::Px(px) => Dimension::length(px.max(0.0)),
+        Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
+        Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
+        other => Dimension::length(
+            other
+                .resolve_viewport_px(viewport.width, viewport.height)
+                .unwrap_or(0.0)
+                .max(0.0),
+        ),
+    };
 
     let col_gap = if style.column_gap > 0.0 {
         style.column_gap
@@ -239,25 +254,9 @@ fn apply_flex_grid_style(
         width: LengthPercentage::length(finite_or(col_gap, 0.0).max(0.0)),
         height: LengthPercentage::length(finite_or(row_gap, 0.0).max(0.0)),
     };
-    out.grid_template_columns = translate_tracks(style.grid_template_columns());
-    out.grid_template_rows = translate_tracks(style.grid_template_rows());
-}
-
-fn translate_tracks(tracks: &[GridTrack]) -> Vec<GridTemplateComponent<String>> {
-    if tracks.is_empty() {
-        return Vec::new();
-    }
-    tracks
-        .iter()
-        .map(|track| {
-            let sizing: TrackSizingFunction = match *track {
-                GridTrack::Px(px) => taffy_length(px.max(0.0)),
-                GridTrack::Fr(fr) => taffy_fr(fr.max(0.0)),
-                GridTrack::Auto => taffy_auto(),
-            };
-            GridTemplateComponent::Single(sizing)
-        })
-        .collect()
+    out.grid_template_columns =
+        super::taffy_tracks::translate_tracks(style.grid_template_columns());
+    out.grid_template_rows = super::taffy_tracks::translate_tracks(style.grid_template_rows());
 }
 
 fn map_justify_content(value: JustifyContent) -> taffy::JustifyContent {
@@ -302,21 +301,29 @@ fn resolve_taffy_width(
                 Dimension::auto()
             }
         }
+        other => other
+            .resolve_viewport_px(viewport.width, viewport.height)
+            .map_or_else(Dimension::auto, |vp| Dimension::length(vp.max(0.0))),
     }
 }
 
 fn resolve_taffy_height(
     slot: &NodeSlot,
     style: &ComputedStyle,
+    viewport: Viewport,
     images: Option<&DecodedImageCache>,
     base_url: Option<&str>,
 ) -> Dimension {
     match style.height {
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
-        Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
+        Length::Calc { px, pct: 0.0 } => Dimension::length(px.max(0.0)),
+        Length::Calc { px, pct } => {
+            Dimension::length((viewport.height * pct / 100.0 + px).max(0.0))
+        }
         Length::Auto => match &slot.kind {
-            NodeKind::Text(_) => Dimension::auto(),
+            NodeKind::Document => Dimension::length(viewport.height.max(1.0)),
+            NodeKind::Text(_) | NodeKind::CDataSection(_) => Dimension::auto(),
             NodeKind::Element { .. } if intrinsic_media_size(slot, images, base_url).is_some() => {
                 Dimension::length(
                     intrinsic_media_size(slot, images, base_url).map_or(0.0, |(_, h)| h),
@@ -335,6 +342,9 @@ fn resolve_taffy_height(
             }
             _ => Dimension::auto(),
         },
+        other => other
+            .resolve_viewport_px(viewport.width, viewport.height)
+            .map_or_else(Dimension::auto, |vp| Dimension::length(vp.max(0.0))),
     }
 }
 
@@ -353,11 +363,14 @@ fn map_grid_line(gl: GridLine) -> taffy::GridPlacement {
     }
 }
 
-fn to_lpa(len: Length) -> LengthPercentageAuto {
+fn to_lpa(len: Length, viewport: Viewport) -> LengthPercentageAuto {
     match len {
         Length::Auto => LengthPercentageAuto::auto(),
         Length::Px(px) => LengthPercentageAuto::length(px),
         Length::Percent(pct) => LengthPercentageAuto::percent(pct / 100.0),
         Length::Calc { px, .. } => LengthPercentageAuto::length(px),
+        other => other
+            .resolve_viewport_px(viewport.width, viewport.height)
+            .map_or_else(LengthPercentageAuto::auto, LengthPercentageAuto::length),
     }
 }

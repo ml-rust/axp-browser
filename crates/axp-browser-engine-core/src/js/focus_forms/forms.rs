@@ -19,13 +19,59 @@ use crate::js::iframe::with_doc_dom;
 struct FormControlState {
     custom_validity: HashMap<(Option<u32>, u32, u32), String>,
     template_fragments: HashMap<(Option<u32>, u32, u32), ElementHandle>,
+    fragment_to_template: HashMap<(Option<u32>, u32, u32), ElementHandle>,
 }
 
 /// Evict cached `<template>` fragments and custom validity messages for child iframe `doc_id`.
 pub(crate) fn evict_doc_form_control_state(vm: &mut Vm, doc_id: u32) {
     if let Some(st) = get_vm_data_mut::<FormControlState>(vm) {
         st.template_fragments.retain(|k, _| k.0 != Some(doc_id));
+        st.fragment_to_template.retain(|k, _| k.0 != Some(doc_id));
         st.custom_validity.retain(|k, _| k.0 != Some(doc_id));
+    }
+    super::image_data::evict_doc_image_data_state(vm, doc_id);
+}
+
+/// Return the `(slot, generation)` of a `<template>` element's `.content` fragment, if created.
+#[must_use]
+pub(crate) fn template_content_slot(
+    vm: &Vm,
+    doc_id: Option<u32>,
+    tpl_slot: u32,
+    tpl_gen: u32,
+) -> Option<(u32, u32)> {
+    let frag = get_vm_data::<FormControlState>(vm)?
+        .template_fragments
+        .get(&(doc_id, tpl_slot, tpl_gen))?;
+    Some((frag.slot, frag.generation))
+}
+
+/// Return the owning `<template>` element's `(slot, generation)` for a `.content` fragment.
+#[must_use]
+pub(crate) fn template_owner_slot(
+    vm: &Vm,
+    doc_id: Option<u32>,
+    frag_slot: u32,
+    frag_gen: u32,
+) -> Option<(u32, u32)> {
+    let tpl = get_vm_data::<FormControlState>(vm)?
+        .fragment_to_template
+        .get(&(doc_id, frag_slot, frag_gen))?;
+    Some((tpl.slot, tpl.generation))
+}
+
+/// Remove `<template>` <-> `.content` entries for reclaimed `(doc_id, slot, generation)` keys.
+pub(crate) fn evict_template_fragment_keys(vm: &mut Vm, keys: &[(Option<u32>, u32, u32)]) {
+    let Some(st) = get_vm_data_mut::<FormControlState>(vm) else {
+        return;
+    };
+    for key in keys {
+        if let Some(frag) = st.template_fragments.remove(key) {
+            st.fragment_to_template.remove(&key_of(&frag));
+        }
+        if let Some(tpl) = st.fragment_to_template.remove(key) {
+            st.template_fragments.remove(&key_of(&tpl));
+        }
     }
 }
 
@@ -36,92 +82,134 @@ pub(crate) fn form_control_state_counts(vm: &Vm) -> (usize, usize) {
     })
 }
 
-/// Install template, form validation, image, and table APIs on `el_proto`.
-pub(crate) fn install_forms_media_table_apis(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
+/// Install template, form validation, image, and table APIs on their owning interface prototypes.
+pub(crate) fn install_forms_media_table_apis(vm: &mut Vm, _el_proto: Handle) -> EcmaResult<()> {
     set_vm_data(vm, FormControlState::default());
+    install_template_and_form_validation_apis(vm)?;
+    install_image_and_table_apis(vm)?;
+    Ok(())
+}
 
-    define_accessor(
-        vm,
-        el_proto,
-        "content",
-        Some(Box::new(template_get_content)),
-        Some(Box::new(element_set_content)),
-    )?;
+fn install_template_and_form_validation_apis(vm: &mut Vm) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
 
-    define_accessor(
-        vm,
-        el_proto,
-        "elements",
-        Some(Box::new(form_get_elements)),
-        None,
-    )?;
-    define_method(vm, el_proto, "reset", Box::new(form_reset))?;
-    define_method(
-        vm,
-        el_proto,
-        "checkValidity",
-        Box::new(element_check_validity),
-    )?;
-    define_method(
-        vm,
-        el_proto,
-        "reportValidity",
-        Box::new(element_report_validity),
-    )?;
-    define_method(
-        vm,
-        el_proto,
-        "setCustomValidity",
-        Box::new(element_set_custom_validity),
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "validationMessage",
-        Some(Box::new(element_get_validation_message)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "willValidate",
-        Some(Box::new(element_get_will_validate)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "validity",
-        Some(Box::new(element_get_validity)),
-        None,
-    )?;
+    for ctor in ["HTMLTemplateElement", "HTMLMetaElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_accessor(
+                vm,
+                proto,
+                "content",
+                Some(Box::new(template_get_content)),
+                Some(Box::new(element_set_content)),
+            )?;
+        }
+    }
+    for ctor in ["HTMLFormElement", "HTMLFieldSetElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_accessor(
+                vm,
+                proto,
+                "elements",
+                Some(Box::new(form_get_elements)),
+                None,
+            )?;
+        }
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLFormElement") {
+        define_method(vm, proto, "reset", Box::new(form_reset))?;
+    }
+    for ctor in [
+        "HTMLFormElement",
+        "HTMLFieldSetElement",
+        "HTMLInputElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+        "HTMLButtonElement",
+        "HTMLOutputElement",
+    ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_method(vm, proto, "checkValidity", Box::new(element_check_validity))?;
+            define_method(
+                vm,
+                proto,
+                "reportValidity",
+                Box::new(element_report_validity),
+            )?;
+        }
+    }
+    for ctor in [
+        "HTMLFieldSetElement",
+        "HTMLInputElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+        "HTMLButtonElement",
+        "HTMLOutputElement",
+    ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_method(
+                vm,
+                proto,
+                "setCustomValidity",
+                Box::new(element_set_custom_validity),
+            )?;
+            define_accessor(
+                vm,
+                proto,
+                "validationMessage",
+                Some(Box::new(element_get_validation_message)),
+                None,
+            )?;
+            define_accessor(
+                vm,
+                proto,
+                "willValidate",
+                Some(Box::new(element_get_will_validate)),
+                None,
+            )?;
+            define_accessor(
+                vm,
+                proto,
+                "validity",
+                Some(Box::new(element_get_validity)),
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
 
-    define_accessor(
-        vm,
-        el_proto,
-        "naturalWidth",
-        Some(Box::new(img_get_natural_width)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "naturalHeight",
-        Some(Box::new(img_get_natural_height)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "complete",
-        Some(Box::new(img_get_complete)),
-        None,
-    )?;
-    define_method(vm, el_proto, "decode", Box::new(img_decode))?;
+fn install_image_and_table_apis(vm: &mut Vm) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
 
-    define_accessor(vm, el_proto, "rows", Some(Box::new(table_get_rows)), None)?;
-    define_method(vm, el_proto, "insertRow", Box::new(table_insert_row))?;
-    define_method(vm, el_proto, "deleteRow", Box::new(table_delete_row))?;
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLImageElement") {
+        define_accessor(
+            vm,
+            proto,
+            "naturalWidth",
+            Some(Box::new(img_get_natural_width)),
+            None,
+        )?;
+        define_accessor(
+            vm,
+            proto,
+            "naturalHeight",
+            Some(Box::new(img_get_natural_height)),
+            None,
+        )?;
+        define_accessor(
+            vm,
+            proto,
+            "complete",
+            Some(Box::new(img_get_complete)),
+            None,
+        )?;
+        define_method(vm, proto, "decode", Box::new(img_decode))?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLTableElement") {
+        define_accessor(vm, proto, "rows", Some(Box::new(table_get_rows)), None)?;
+        define_method(vm, proto, "insertRow", Box::new(table_insert_row))?;
+        define_method(vm, proto, "deleteRow", Box::new(table_delete_row))?;
+    }
     Ok(())
 }
 
@@ -188,6 +276,8 @@ fn template_get_content(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         }
     })?;
     if let Some(st) = get_vm_data_mut::<FormControlState>(vm) {
+        st.fragment_to_template
+            .insert(key_of(&frag), handle.clone());
         st.template_fragments.insert(key, frag.clone());
     }
     Ok(JsValue::from_handle(make_element_object(frag, vm)?))
@@ -253,13 +343,12 @@ fn collect_descendants(
 }
 
 fn form_get_elements(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let controls = collect_descendants(vm, &handle, is_form_control_tag)?;
-    let mut vals = Vec::with_capacity(controls.len());
-    for h in controls {
-        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::FormElements,
+        crate::js::live_collections::LiveCollectionKind::FormElements,
+    )
 }
 
 fn form_reset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -574,16 +663,25 @@ fn read_img_dim(vm: &Vm, handle: &ElementHandle, attr: &str) -> EcmaResult<f64> 
 
 fn img_get_natural_width(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    if let Some((w, _)) = super::image_data::read_image_natural_dims(vm, &handle) {
+        return Ok(js_num(f64::from(w)));
+    }
     Ok(js_num(read_img_dim(vm, &handle, "width")?))
 }
 
 fn img_get_natural_height(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    if let Some((_, h)) = super::image_data::read_image_natural_dims(vm, &handle) {
+        return Ok(js_num(f64::from(h)));
+    }
     Ok(js_num(read_img_dim(vm, &handle, "height")?))
 }
 
 fn img_get_complete(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    if let Some(done) = super::image_data::read_image_load_complete(vm, &handle) {
+        return Ok(js_bool(done));
+    }
     let done = with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
@@ -698,43 +796,4 @@ fn table_delete_row(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         state.dom_mutated = true;
     })?;
     Ok(js_undef())
-}
-
-fn range_bounding_rect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(start) = crate::js::dom_ranges::read_range(vm, this)?.start_container
-        && let Ok(el) = make_element_object(start, vm)
-        && let Ok(bcr) = crate::js::ecmar_rt::get_prop(vm, el, "getBoundingClientRect")
-        && bcr.as_handle().is_some_and(|h| {
-            matches!(
-                h.kind(),
-                ecmar::HeapKind::Function | ecmar::HeapKind::NativeFn | ecmar::HeapKind::Proxy
-            )
-        })
-        && let Ok(rect) = vm.call_value(bcr, JsValue::from_handle(el), &[])
-        && rect.as_handle().is_some()
-    {
-        return Ok(rect);
-    }
-    Ok(JsValue::from_handle(crate::js::dom_ranges::build_dom_rect(
-        vm, 0.0, 0.0, 8.0, 16.0,
-    )?))
-}
-
-/// Attach `getBoundingClientRect` and `getClientRects` onto a DOM `Range` object.
-pub(super) fn attach_range_rect_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    define_method(
-        vm,
-        obj,
-        "getBoundingClientRect",
-        Box::new(range_bounding_rect),
-    )?;
-    define_method(
-        vm,
-        obj,
-        "getClientRects",
-        Box::new(|vm, this, args| {
-            let rect = range_bounding_rect(vm, this, args)?;
-            Ok(JsValue::from_handle(alloc_array(vm, vec![rect])?))
-        }),
-    )
 }

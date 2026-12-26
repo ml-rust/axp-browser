@@ -382,6 +382,11 @@ pub enum RendererToHost {
         /// Trimmed `textContent` of the matched element when found.
         text: Option<String>,
     },
+    /// Result of `QueryFrameDiagnostics`.
+    FrameDiagnosticsResult {
+        /// Diagnostic snapshots for the top frame and all child frames hosted in this process.
+        frames: Vec<WireFrameDiagnostics>,
+    },
     /// Renderer request asking the host to resolve a geolocation fix.
     GeolocationRequest {
         /// Renderer-assigned request identifier.
@@ -409,6 +414,28 @@ pub enum RendererToHost {
         origin: String,
     },
 }
+/// Per-frame diagnostic snapshot captured on benchmark timeout.
+// SAFETY: `rkyv` derives emit internal unsafe code for archived byte layout;
+// all untrusted buffers are checked with `bytecheck` via `rkyv::access`.
+#[allow(unsafe_code)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireFrameDiagnostics {
+    /// Frame URL (document URL or `about:blank`).
+    pub url: String,
+    /// Current `document.readyState` value (`"loading"`, `"interactive"`, or `"complete"`).
+    pub ready_state: String,
+    /// First JavaScript error recorded on this frame, if any.
+    pub first_script_error: Option<String>,
+    /// Most recent JavaScript error recorded on this frame, if any.
+    pub last_script_error: Option<String>,
+    /// Unhandled promise rejection reasons recorded on this frame.
+    pub unhandled_rejections: Vec<String>,
+    /// `console.error(...)` messages recorded on this frame.
+    pub console_errors: Vec<String>,
+    /// Open/in-flight request URLs known to this frame.
+    pub open_requests: Vec<String>,
+}
+
 impl WireResponse {
     /// Encode this response with `rkyv` while enforcing frame, node, and depth limits.
     pub fn encode_checked(&self) -> Result<Vec<u8>, IpcError> {

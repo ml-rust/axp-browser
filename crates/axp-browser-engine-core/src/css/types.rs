@@ -1,6 +1,10 @@
 //! Core CSS style value types and `ComputedStyle` record.
 
+use std::sync::Arc;
+
 use super::at_rules_ext::{ContainerQuery, ScopeRule};
+use super::keyframes::AnimationSpec;
+pub use super::presentation::{Cursor, Float, TextTransform, WhiteSpace};
 use super::selector::Selector;
 
 /// CSS `display` keyword supported by the core layout engine.
@@ -48,258 +52,6 @@ pub enum Position {
     Sticky,
 }
 
-/// CSS `white-space` keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum WhiteSpace {
-    /// Collapse whitespace and wrap lines normally.
-    #[default]
-    Normal,
-    /// Collapse whitespace and suppress line wrapping.
-    NoWrap,
-    /// Preserve whitespace and newlines without wrapping.
-    Pre,
-    /// Preserve whitespace and newlines while wrapping.
-    PreWrap,
-    /// Collapse whitespace, preserve newlines, and wrap.
-    PreLine,
-    /// Preserve whitespace and allow breaking on trailing spaces.
-    BreakSpaces,
-}
-
-impl WhiteSpace {
-    /// Canonical CSS serialization string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::NoWrap => "nowrap",
-            Self::Pre => "pre",
-            Self::PreWrap => "pre-wrap",
-            Self::PreLine => "pre-line",
-            Self::BreakSpaces => "break-spaces",
-        }
-    }
-}
-
-/// CSS `float` keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Float {
-    /// Element does not float.
-    #[default]
-    None,
-    /// Float to the left side of the containing block.
-    Left,
-    /// Float to the right side of the containing block.
-    Right,
-    /// Float to the inline-start side of the containing block.
-    InlineStart,
-    /// Float to the inline-end side of the containing block.
-    InlineEnd,
-}
-
-impl Float {
-    /// Canonical CSS serialization string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::InlineStart => "inline-start",
-            Self::InlineEnd => "inline-end",
-        }
-    }
-}
-
-/// CSS `text-transform` keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum TextTransform {
-    /// Leave text casing unchanged.
-    #[default]
-    None,
-    /// Uppercase the first character of each word.
-    Capitalize,
-    /// Transform all characters to uppercase.
-    Uppercase,
-    /// Transform all characters to lowercase.
-    Lowercase,
-}
-
-impl TextTransform {
-    /// Canonical CSS serialization string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Capitalize => "capitalize",
-            Self::Uppercase => "uppercase",
-            Self::Lowercase => "lowercase",
-        }
-    }
-}
-
-/// CSS `cursor` keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Cursor {
-    /// User agent chooses cursor based on context.
-    #[default]
-    Auto,
-    /// Platform default arrow cursor.
-    Default,
-    /// Hide the cursor.
-    None,
-    /// Context menu indicator cursor.
-    ContextMenu,
-    /// Help indicator cursor.
-    Help,
-    /// Link/interactive pointer cursor.
-    Pointer,
-    /// Busy-in-background progress cursor.
-    Progress,
-    /// Busy wait cursor.
-    Wait,
-    /// Spreadsheet cell selection cursor.
-    Cell,
-    /// Crosshair precision cursor.
-    Crosshair,
-    /// Horizontal text I-beam cursor.
-    Text,
-    /// Vertical text I-beam cursor.
-    VerticalText,
-    /// Alias/shortcut creation cursor.
-    Alias,
-    /// Copy drag cursor.
-    Copy,
-    /// Move drag cursor.
-    Move,
-    /// Drop disallowed cursor.
-    NoDrop,
-    /// Action disallowed cursor.
-    NotAllowed,
-    /// Open-hand grab cursor.
-    Grab,
-    /// Closed-hand grabbing cursor.
-    Grabbing,
-    /// Omnidirectional scroll cursor.
-    AllScroll,
-    /// Column resize cursor.
-    ColResize,
-    /// Row resize cursor.
-    RowResize,
-    /// North resize cursor.
-    NResize,
-    /// East resize cursor.
-    EResize,
-    /// South resize cursor.
-    SResize,
-    /// West resize cursor.
-    WResize,
-    /// North-east resize cursor.
-    NeResize,
-    /// North-west resize cursor.
-    NwResize,
-    /// South-east resize cursor.
-    SeResize,
-    /// South-west resize cursor.
-    SwResize,
-    /// East-west resize cursor.
-    EwResize,
-    /// North-south resize cursor.
-    NsResize,
-    /// North-east/south-west resize cursor.
-    NeswResize,
-    /// North-west/south-east resize cursor.
-    NwseResize,
-    /// Zoom-in cursor.
-    ZoomIn,
-    /// Zoom-out cursor.
-    ZoomOut,
-}
-
-impl Cursor {
-    /// Canonical CSS serialization string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Default => "default",
-            Self::None => "none",
-            Self::ContextMenu => "context-menu",
-            Self::Help => "help",
-            Self::Pointer => "pointer",
-            Self::Progress => "progress",
-            Self::Wait => "wait",
-            Self::Cell => "cell",
-            Self::Crosshair => "crosshair",
-            Self::Text => "text",
-            Self::VerticalText => "vertical-text",
-            Self::Alias => "alias",
-            Self::Copy => "copy",
-            Self::Move => "move",
-            Self::NoDrop => "no-drop",
-            Self::NotAllowed => "not-allowed",
-            Self::Grab => "grab",
-            Self::Grabbing => "grabbing",
-            Self::AllScroll => "all-scroll",
-            Self::ColResize => "col-resize",
-            Self::RowResize => "row-resize",
-            Self::NResize => "n-resize",
-            Self::EResize => "e-resize",
-            Self::SResize => "s-resize",
-            Self::WResize => "w-resize",
-            Self::NeResize => "ne-resize",
-            Self::NwResize => "nw-resize",
-            Self::SeResize => "se-resize",
-            Self::SwResize => "sw-resize",
-            Self::EwResize => "ew-resize",
-            Self::NsResize => "ns-resize",
-            Self::NeswResize => "nesw-resize",
-            Self::NwseResize => "nwse-resize",
-            Self::ZoomIn => "zoom-in",
-            Self::ZoomOut => "zoom-out",
-        }
-    }
-}
-
-impl WhiteSpace {
-    pub(super) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "normal" => Some(Self::Normal),
-            "nowrap" => Some(Self::NoWrap),
-            "pre" => Some(Self::Pre),
-            "pre-wrap" => Some(Self::PreWrap),
-            "pre-line" => Some(Self::PreLine),
-            "break-spaces" => Some(Self::BreakSpaces),
-            _ => None,
-        }
-    }
-}
-
-impl Float {
-    pub(super) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "none" => Some(Self::None),
-            "left" => Some(Self::Left),
-            "right" => Some(Self::Right),
-            "inline-start" => Some(Self::InlineStart),
-            "inline-end" => Some(Self::InlineEnd),
-            _ => None,
-        }
-    }
-}
-
-impl TextTransform {
-    pub(super) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "none" => Some(Self::None),
-            "capitalize" => Some(Self::Capitalize),
-            "uppercase" => Some(Self::Uppercase),
-            "lowercase" => Some(Self::Lowercase),
-            _ => None,
-        }
-    }
-}
-
 /// CSS length value for box dimensions and offsets.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Length {
@@ -309,6 +61,14 @@ pub enum Length {
     Px(f32),
     /// Percentage relative to the containing block dimension (`0.0..=100.0`).
     Percent(f32),
+    /// Percentage of the viewport width (`vw`, `svw`, `lvw`, `dvw`).
+    Vw(f32),
+    /// Percentage of the viewport height (`vh`, `svh`, `lvh`, `dvh`).
+    Vh(f32),
+    /// Percentage of the smaller viewport dimension (`vmin`, `svmin`, `lvmin`, `dvmin`).
+    Vmin(f32),
+    /// Percentage of the larger viewport dimension (`vmax`, `svmax`, `lvmax`, `dvmax`).
+    Vmax(f32),
     /// Linear `calc()` expression combining a pixel offset and a percentage basis.
     Calc {
         /// Constant CSS pixel term.
@@ -316,6 +76,20 @@ pub enum Length {
         /// Percentage term relative to the containing block (`0.0..=100.0`).
         pct: f32,
     },
+}
+
+impl Length {
+    /// Resolve viewport-relative length units (`vw`, `vh`, `vmin`, `vmax`) into CSS pixels.
+    #[must_use]
+    pub fn resolve_viewport_px(self, viewport_w: f32, viewport_h: f32) -> Option<f32> {
+        match self {
+            Self::Vw(v) => Some(viewport_w * v / 100.0),
+            Self::Vh(v) => Some(viewport_h * v / 100.0),
+            Self::Vmin(v) => Some(viewport_w.min(viewport_h) * v / 100.0),
+            Self::Vmax(v) => Some(viewport_w.max(viewport_h) * v / 100.0),
+            _ => None,
+        }
+    }
 }
 
 /// Four-corner border radii in CSS pixels (`top-left`, `top-right`, `bottom-right`, `bottom-left`).
@@ -451,6 +225,19 @@ pub struct BoxEdges {
     pub left: f32,
 }
 
+/// Flags indicating which margin edges are set to `auto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarginAuto {
+    /// Whether `margin-top` is `auto`.
+    pub top: bool,
+    /// Whether `margin-right` is `auto`.
+    pub right: bool,
+    /// Whether `margin-bottom` is `auto`.
+    pub bottom: bool,
+    /// Whether `margin-left` is `auto`.
+    pub left: bool,
+}
+
 /// Maximum number of explicit CSS Grid tracks retained per axis.
 pub const MAX_GRID_TRACKS: usize = 32;
 
@@ -518,6 +305,26 @@ pub enum GridTrack {
     /// Flexible fraction of remaining free space.
     Fr(f32),
     /// Content-based automatic track size.
+    Auto,
+    /// Range `minmax(min, max)` track sizing function.
+    MinMax {
+        /// Minimum track size bound.
+        min: GridTrackBound,
+        /// Maximum track size bound.
+        max: GridTrackBound,
+    },
+}
+
+/// Bound inside a CSS Grid `minmax(min, max)` track sizing function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrackBound {
+    /// Fixed track bound in CSS pixels.
+    Px(f32),
+    /// Percentage track bound (`0.0..=100.0`).
+    Percent(f32),
+    /// Flexible fraction bound (valid in the `max` slot of `minmax()`).
+    Fr(f32),
+    /// Content-based automatic track bound.
     Auto,
 }
 
@@ -597,10 +404,16 @@ pub struct ComputedStyle {
     pub max_height: Length,
     /// Top positioning offset.
     pub top: Length,
+    /// Right positioning offset.
+    pub right: Length,
+    /// Bottom positioning offset.
+    pub bottom: Length,
     /// Left positioning offset.
     pub left: Length,
     /// Outer margin edges.
     pub margin: BoxEdges,
+    /// Per-edge `auto` flags for outer margins.
+    pub margin_auto: MarginAuto,
     /// Inner padding edges.
     pub padding: BoxEdges,
     /// Optional background fill color.
@@ -641,6 +454,8 @@ pub struct ComputedStyle {
     pub cursor: Cursor,
     /// Inherited `-webkit-text-security` flag marking masked sensitive input text.
     pub webkit_text_security: bool,
+    /// Whether generated `::after` content ends with collapsible ASCII whitespace.
+    pub after_ends_with_space: bool,
     /// Whether `isolation: isolate` creates a stacking context.
     pub isolation_isolate: bool,
     /// Whether a non-`none` `transform` creates a stacking context.
@@ -665,6 +480,8 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     /// Flex item shrink factor (default `1.0`).
     pub flex_shrink: f32,
+    /// Flex item initial main size (default `auto`).
+    pub flex_basis: Length,
     /// Shorthand gap between flex/grid tracks in CSS pixels.
     pub gap: f32,
     /// Row gap between flex/grid rows in CSS pixels.
@@ -681,6 +498,8 @@ pub struct ComputedStyle {
     pub container_type: Option<String>,
     /// Optional CSS `container-name` identifier.
     pub container_name: Option<String>,
+    /// Optional CSS `animation` shorthand/longhand state for forwards-fill keyframes.
+    pub animation: Option<Box<AnimationSpec>>,
 }
 
 impl ComputedStyle {
@@ -719,8 +538,11 @@ impl Default for ComputedStyle {
             min_height: Length::Auto,
             max_height: Length::Auto,
             top: Length::Auto,
+            right: Length::Auto,
+            bottom: Length::Auto,
             left: Length::Auto,
             margin: BoxEdges::default(),
+            margin_auto: MarginAuto::default(),
             padding: BoxEdges::default(),
             background: None,
             background_gradient: None,
@@ -741,6 +563,7 @@ impl Default for ComputedStyle {
             text_transform: TextTransform::None,
             cursor: Cursor::Auto,
             webkit_text_security: false,
+            after_ends_with_space: false,
             isolation_isolate: false,
             has_transform: false,
             transform: Transform2D::default(),
@@ -753,6 +576,7 @@ impl Default for ComputedStyle {
             align_items: AlignItems::Stretch,
             flex_grow: 0.0,
             flex_shrink: 1.0,
+            flex_basis: Length::Auto,
             gap: 0.0,
             row_gap: 0.0,
             column_gap: 0.0,
@@ -761,6 +585,7 @@ impl Default for ComputedStyle {
             grid_row: GridPlacement::default(),
             container_type: None,
             container_name: None,
+            animation: None,
         }
     }
 }
@@ -780,17 +605,17 @@ pub(super) struct InheritedFlags {
 
 #[derive(Debug, Clone)]
 pub(super) struct Declaration {
-    pub(super) property: String,
-    pub(super) value: String,
-    pub(super) normalized_value: String,
+    pub(super) property: Arc<str>,
+    pub(super) value: Arc<str>,
+    pub(super) normalized_value: Arc<str>,
     pub(super) important: bool,
     pub(super) has_var: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct StyleRule {
-    pub(super) selector: Selector,
-    pub(super) declarations: Vec<Declaration>,
+    pub(super) selector: Arc<Selector>,
+    pub(super) declarations: Arc<[Declaration]>,
     pub(super) layer_rank: Option<usize>,
     pub(super) container_query: Option<ContainerQuery>,
     pub(super) scope: Option<ScopeRule>,

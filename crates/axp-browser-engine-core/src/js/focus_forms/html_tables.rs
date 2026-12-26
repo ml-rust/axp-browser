@@ -5,66 +5,74 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::ecmar_rt::{
-    alloc_array, arg, arg_f64, define_stateless_accessor, define_stateless_method, dom_exception,
-    js_null, js_num, js_undef,
+    arg, arg_f64, define_stateless_accessor, define_stateless_method, dom_exception, js_null,
+    js_num, js_undef,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::iframe::with_doc_dom;
 
-/// Install HTML table DOM APIs onto `el_proto`.
-///
-/// Overrides the simpler `rows`, `insertRow`, `deleteRow`, `tBodies`, and `insertCell`
-/// bindings installed earlier so HTML table ordering and `IndexSizeError` bounds checks
-/// match the standard DOM behavior.
-pub(crate) fn install_html_table_apis(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "caption",
-        Some(table_get_caption),
-        Some(table_set_caption),
-    )?;
-    define_stateless_method(vm, el_proto, "createCaption", table_create_caption)?;
-    define_stateless_method(vm, el_proto, "deleteCaption", table_delete_caption)?;
+/// Install HTML table DOM APIs onto `HTMLTableElement`, `HTMLTableSectionElement`,
+/// and `HTMLTableRowElement` prototypes.
+pub(crate) fn install_html_table_apis(vm: &mut Vm, _el_proto: Handle) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
 
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "tHead",
-        Some(table_get_thead),
-        Some(table_set_thead),
-    )?;
-    define_stateless_method(vm, el_proto, "createTHead", table_create_thead)?;
-    define_stateless_method(vm, el_proto, "deleteTHead", table_delete_thead)?;
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLTableElement") {
+        define_stateless_accessor(
+            vm,
+            proto,
+            "caption",
+            Some(table_get_caption),
+            Some(table_set_caption),
+        )?;
+        define_stateless_method(vm, proto, "createCaption", table_create_caption)?;
+        define_stateless_method(vm, proto, "deleteCaption", table_delete_caption)?;
 
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "tFoot",
-        Some(table_get_tfoot),
-        Some(table_set_tfoot),
-    )?;
-    define_stateless_method(vm, el_proto, "createTFoot", table_create_tfoot)?;
-    define_stateless_method(vm, el_proto, "deleteTFoot", table_delete_tfoot)?;
+        define_stateless_accessor(
+            vm,
+            proto,
+            "tHead",
+            Some(table_get_thead),
+            Some(table_set_thead),
+        )?;
+        define_stateless_method(vm, proto, "createTHead", table_create_thead)?;
+        define_stateless_method(vm, proto, "deleteTHead", table_delete_thead)?;
 
-    define_stateless_accessor(vm, el_proto, "tBodies", Some(table_get_tbodies), None)?;
-    define_stateless_accessor(vm, el_proto, "rows", Some(table_get_rows), None)?;
-    define_stateless_method(vm, el_proto, "insertRow", table_insert_row)?;
-    define_stateless_method(vm, el_proto, "deleteRow", table_delete_row)?;
+        define_stateless_accessor(
+            vm,
+            proto,
+            "tFoot",
+            Some(table_get_tfoot),
+            Some(table_set_tfoot),
+        )?;
+        define_stateless_method(vm, proto, "createTFoot", table_create_tfoot)?;
+        define_stateless_method(vm, proto, "deleteTFoot", table_delete_tfoot)?;
 
-    define_stateless_accessor(vm, el_proto, "rowIndex", Some(tr_get_row_index), None)?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "sectionRowIndex",
-        Some(tr_get_section_row_index),
-        None,
-    )?;
-    define_stateless_accessor(vm, el_proto, "cells", Some(tr_get_cells), None)?;
-    define_stateless_method(vm, el_proto, "insertCell", tr_insert_cell)?;
-    define_stateless_method(vm, el_proto, "deleteCell", tr_delete_cell)?;
+        define_stateless_accessor(vm, proto, "tBodies", Some(table_get_tbodies), None)?;
+    }
+
+    for ctor in ["HTMLTableElement", "HTMLTableSectionElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(vm, proto, "rows", Some(table_get_rows), None)?;
+            define_stateless_method(vm, proto, "insertRow", table_insert_row)?;
+            define_stateless_method(vm, proto, "deleteRow", table_delete_row)?;
+        }
+    }
+
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLTableRowElement") {
+        define_stateless_accessor(vm, proto, "rowIndex", Some(tr_get_row_index), None)?;
+        define_stateless_accessor(
+            vm,
+            proto,
+            "sectionRowIndex",
+            Some(tr_get_section_row_index),
+            None,
+        )?;
+        define_stateless_accessor(vm, proto, "cells", Some(tr_get_cells), None)?;
+        define_stateless_method(vm, proto, "insertCell", tr_insert_cell)?;
+        define_stateless_method(vm, proto, "deleteCell", tr_delete_cell)?;
+    }
     Ok(())
 }
 
@@ -285,13 +293,12 @@ fn table_delete_tfoot(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 }
 
 fn table_get_tbodies(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let bodies = with_doc_dom(vm, handle.doc_id, |state| {
-        direct_children_by_pred(&state.dom, handle.slot, handle.doc_id, |t| {
-            t.eq_ignore_ascii_case("tbody")
-        })
-    })?;
-    handles_to_js_array(vm, bodies)
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::TableTBodies,
+        crate::js::live_collections::LiveCollectionKind::TableTBodies,
+    )
 }
 
 fn collect_ordered_table_rows(
@@ -338,12 +345,24 @@ fn collect_rows_for_target(dom: &SlabDom, slot: u32, doc_id: Option<u32>) -> Vec
     }
 }
 
-fn table_get_rows(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn table_get_rows(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let rows = with_doc_dom(vm, handle.doc_id, |state| {
-        collect_rows_for_target(&state.dom, handle.slot, handle.doc_id)
+    let is_table_or_section = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("table") || is_table_section_tag(t))
     })?;
-    handles_to_js_array(vm, rows)
+    if !is_table_or_section {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    }
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::TableRows,
+        crate::js::live_collections::LiveCollectionKind::TableRows,
+    )
 }
 
 fn parse_index_arg(vm: &Vm, args: &[JsValue]) -> isize {
@@ -358,6 +377,16 @@ fn parse_index_arg(vm: &Vm, args: &[JsValue]) -> isize {
 
 fn table_insert_row(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let is_valid = with_doc_dom(vm, handle.doc_id, |state| {
+        state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("table") || is_table_section_tag(t))
+    })?;
+    if !is_valid {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    }
     let idx = parse_index_arg(vm, args);
     let outcome = with_doc_dom(vm, handle.doc_id, |state| {
         let is_table = has_tag(&state.dom, handle.slot, "table");
@@ -508,21 +537,22 @@ fn collect_tr_cells(dom: &SlabDom, tr_slot: u32, doc_id: Option<u32>) -> Vec<Ele
 }
 
 fn tr_get_cells(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let cells = with_doc_dom(vm, handle.doc_id, |state| {
-        if !has_tag(&state.dom, handle.slot, "tr") {
-            return None;
-        }
-        Some(collect_tr_cells(&state.dom, handle.slot, handle.doc_id))
-    })?;
-    match cells {
-        None => Ok(js_undef()),
-        Some(list) => handles_to_js_array(vm, list),
-    }
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::TrCells,
+        crate::js::live_collections::LiveCollectionKind::TrCells,
+    )
 }
 
 fn tr_insert_cell(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let is_tr = with_doc_dom(vm, handle.doc_id, |state| {
+        has_tag(&state.dom, handle.slot, "tr")
+    })?;
+    if !is_tr {
+        return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
+    }
     let idx = parse_index_arg(vm, args);
     let outcome = with_doc_dom(vm, handle.doc_id, |state| {
         let cells = collect_tr_cells(&state.dom, handle.slot, handle.doc_id);
@@ -564,14 +594,6 @@ fn tr_delete_cell(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         return Err(dom_exception("IndexSizeError", "cell index out of bounds"));
     }
     Ok(js_undef())
-}
-
-fn handles_to_js_array(vm: &mut Vm, handles: Vec<ElementHandle>) -> EcmaResult<JsValue> {
-    let mut vals = Vec::with_capacity(handles.len());
-    for h in handles {
-        vals.push(JsValue::from_handle(make_element_object(h, vm)?));
-    }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
 #[cfg(test)]

@@ -405,6 +405,11 @@ pub enum HostToRenderer {
         /// CSS selector matching the target element.
         selector: String,
     },
+    /// Query per-frame diagnostics (URL, `readyState`, script/console/promise errors, open requests).
+    QueryFrameDiagnostics {
+        /// Target top-level frame identifier.
+        frame_id: u64,
+    },
     /// Deliver the host's response to a renderer `GeolocationRequest`.
     GeolocationResponse {
         /// Correlation identifier from the originating request.

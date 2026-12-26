@@ -8,9 +8,7 @@ use super::types::{MAX_CANVAS_BYTES, MAX_CANVAS_DIM, MAX_PATH_ELEMENTS};
 
 pub(crate) fn checked_canvas_bytes(width: u32, height: u32) -> Result<usize, CoreEngineError> {
     if width == 0 || height == 0 {
-        return Err(CoreEngineError::Paint(format!(
-            "canvas dimension is zero ({width}x{height})"
-        )));
+        return Ok(0);
     }
     if width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
         return Err(CoreEngineError::Paint(format!(
@@ -84,6 +82,41 @@ pub(crate) fn copy_region_rgba(
             d_row.copy_from_slice(s_row);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blit_region_rgba(
+    src: &[u8],
+    img_w: u32,
+    img_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    dx: i32,
+    dy: i32,
+) -> bool {
+    let dst_x0 = i64::from(dx).max(0);
+    let dst_y0 = i64::from(dy).max(0);
+    let dst_x1 = (i64::from(dx) + i64::from(img_w)).min(i64::from(dst_w));
+    let dst_y1 = (i64::from(dy) + i64::from(img_h)).min(i64::from(dst_h));
+    if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+        return false;
+    }
+    let row_bytes = ((dst_x1 - dst_x0) as usize) * 4;
+    let src_x0 = (dst_x0 - i64::from(dx)) as usize;
+    let src_y0 = (dst_y0 - i64::from(dy)) as usize;
+    let rows = (dst_y1 - dst_y0) as usize;
+    for row in 0..rows {
+        let s_idx = ((src_y0 + row) * (img_w as usize) + src_x0) * 4;
+        let d_idx = ((dst_y0 as usize + row) * (dst_w as usize) + (dst_x0 as usize)) * 4;
+        if let (Some(s_row), Some(d_row)) = (
+            src.get(s_idx..s_idx + row_bytes),
+            dst.get_mut(d_idx..d_idx + row_bytes),
+        ) {
+            d_row.copy_from_slice(s_row);
+        }
+    }
+    true
 }
 
 pub(crate) fn append_arc_subpath(

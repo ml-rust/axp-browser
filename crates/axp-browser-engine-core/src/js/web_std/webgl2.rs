@@ -235,6 +235,8 @@ fn ensure_webgl_globals(vm: &mut Vm) -> EcmaResult<Handle> {
     }
     let (gl1_ctor, gl1_proto) = vm.create_constructor(Box::new(webgl_illegal_ctor))?;
     let (gl2_ctor, gl2_proto) = vm.create_constructor(Box::new(webgl_illegal_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, gl1_proto, "WebGLRenderingContext")?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, gl2_proto, "WebGL2RenderingContext")?;
     attach_gl_constants(vm, gl1_proto)?;
     attach_gl_constants(vm, gl1_ctor)?;
     attach_gl_constants(vm, gl2_ctor)?;

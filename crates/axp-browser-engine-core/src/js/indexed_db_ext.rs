@@ -11,15 +11,16 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use super::{
     DatabaseState, IndexedDbStore, MAX_DATABASES, MAX_RECORDS_PER_STORE, MAX_STORES_PER_DB,
-    MAX_TOTAL_IDB_BYTES, ObjectStoreState, build_request_object, entry_bytes, invoke_handler,
+    MAX_TOTAL_IDB_BYTES, ObjectStoreState, build_request_object, dispatch_idb_event, entry_bytes,
     parse_value, require_db, require_store, resolve_put_key, schedule_request_resolution,
     stringify_value, subtract_total_bytes,
 };
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_array, arg, arg_bool, arg_str, define_method, define_readonly_prop, dom_exception,
-    get_prop, get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object, js_bool,
-    js_null, js_num, js_str, js_undef, range_error, set_prop, type_error,
+    alloc_array, arg, arg_bool, arg_str, define_accessor, define_ctor_meta, define_method,
+    define_readonly_prop, define_to_string_tag, dom_exception, get_prop, get_this_data,
+    get_vm_data, get_vm_data_mut, install_host_data_object, js_bool, js_null, js_num, js_str,
+    js_undef, pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::iframe_lifecycle::active_doc_id;
 
@@ -209,36 +210,95 @@ pub(crate) fn take_pending_idb_ops(vm: &mut Vm) -> Vec<WireIdbOp> {
     store.pending_ops.drain(..count).collect()
 }
 
-/// Install the global `IDBKeyRange` constructor/namespace object.
+#[derive(Clone, Copy)]
+struct KeyRangeProto(Handle);
+
+impl HostData for KeyRangeProto {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn require_key_range_data(vm: &Vm, this: JsValue) -> EcmaResult<KeyRangeData> {
+    get_this_data::<KeyRangeData>(vm, this)
+        .cloned()
+        .ok_or_else(|| type_error("invalid IDBKeyRange receiver"))
+}
+
+fn kr_get_lower(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let data = require_key_range_data(vm, this)?;
+    match &data.lower {
+        Some(s) => js_str(vm, s),
+        None => Ok(js_undef()),
+    }
+}
+
+fn kr_get_upper(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let data = require_key_range_data(vm, this)?;
+    match &data.upper {
+        Some(s) => js_str(vm, s),
+        None => Ok(js_undef()),
+    }
+}
+
+fn kr_get_lower_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_bool(require_key_range_data(vm, this)?.lower_open))
+}
+
+fn kr_get_upper_open(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(js_bool(require_key_range_data(vm, this)?.upper_open))
+}
+
+/// Install the global `IDBKeyRange` constructor interface.
 pub(super) fn install_idb_key_range(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let obj = crate::js::ecmar_rt::alloc_object(vm)?;
-    define_method(vm, obj, "only", Box::new(kr_only))?;
-    define_method(vm, obj, "lowerBound", Box::new(kr_lower_bound))?;
-    define_method(vm, obj, "upperBound", Box::new(kr_upper_bound))?;
-    define_method(vm, obj, "bound", Box::new(kr_bound))?;
-    let val = JsValue::from_handle(obj);
+    let (ctor_h, proto_h) = vm.create_constructor(Box::new(super::ctors::illegal_idb_ctor))?;
+    define_method(vm, ctor_h, "only", Box::new(kr_only))?;
+    define_method(vm, ctor_h, "lowerBound", Box::new(kr_lower_bound))?;
+    define_method(vm, ctor_h, "upperBound", Box::new(kr_upper_bound))?;
+    define_method(vm, ctor_h, "bound", Box::new(kr_bound))?;
+    define_accessor(vm, proto_h, "lower", Some(Box::new(kr_get_lower)), None)?;
+    define_accessor(vm, proto_h, "upper", Some(Box::new(kr_get_upper)), None)?;
+    define_accessor(
+        vm,
+        proto_h,
+        "lowerOpen",
+        Some(Box::new(kr_get_lower_open)),
+        None,
+    )?;
+    define_accessor(
+        vm,
+        proto_h,
+        "upperOpen",
+        Some(Box::new(kr_get_upper_open)),
+        None,
+    )?;
+    define_method(vm, proto_h, "includes", Box::new(kr_includes))?;
+    let val = JsValue::from_handle(ctor_h);
+    define_ctor_meta(vm, ctor_h, "IDBKeyRange", 0)?;
+    define_to_string_tag(vm, proto_h, "IDBKeyRange")?;
+    let _ = vm.define_property(
+        proto_h,
+        "constructor",
+        val,
+        ecmar::PropertyAttributes::new(true, false, true),
+    );
+    let _ = vm.set_property(val, "prototype", JsValue::from_handle(proto_h));
     set_prop(vm, window_obj, "IDBKeyRange", val)?;
     vm.set_global("IDBKeyRange", val);
+    pin_internal_gc_root(vm, proto_h);
+    set_vm_data(vm, KeyRangeProto(proto_h));
     Ok(())
 }
 
 fn build_key_range(vm: &mut Vm, data: KeyRangeData) -> EcmaResult<JsValue> {
-    let lower_val = match &data.lower {
-        Some(s) => js_str(vm, s)?,
-        None => js_undef(),
-    };
-    let upper_val = match &data.upper {
-        Some(s) => js_str(vm, s)?,
-        None => js_undef(),
-    };
-    let lo = data.lower_open;
-    let uo = data.upper_open;
-    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
-    define_readonly_prop(vm, obj, "lower", lower_val)?;
-    define_readonly_prop(vm, obj, "upper", upper_val)?;
-    define_readonly_prop(vm, obj, "lowerOpen", js_bool(lo))?;
-    define_readonly_prop(vm, obj, "upperOpen", js_bool(uo))?;
-    define_method(vm, obj, "includes", Box::new(kr_includes))?;
+    let proto = get_vm_data::<KeyRangeProto>(vm)
+        .map(|p| p.0)
+        .or_else(|| vm.object_proto());
+    let obj = install_host_data_object(vm, proto, data)?;
     Ok(JsValue::from_handle(obj))
 }
 
@@ -700,11 +760,11 @@ pub(super) fn tx_abort(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         .ok_or_else(|| type_error("invalid IDBTransaction receiver"))?;
     set_prop(vm, this_h, "__aborted", js_bool(true))?;
     let doc_id = active_doc_id(vm);
-    let _ = invoke_handler(vm, doc_id, this_h, "onabort", "abort");
+    let _ = dispatch_idb_event(vm, doc_id, this_h, "onabort", "abort", None);
     Ok(js_undef())
 }
 
-/// Schedule an `oncomplete` (or skipped if aborted) event on `tx_obj` as a microtask.
+/// Schedule an `oncomplete` (or skipped if aborted) event on `tx_obj` as a macrotask.
 pub(super) fn schedule_tx_complete(vm: &mut Vm, tx_obj: Handle) -> EcmaResult<()> {
     let doc_id = active_doc_id(vm);
     let cb = vm.alloc_host_method(Box::new(move |vm: &mut Vm, _this, _args| {
@@ -712,11 +772,11 @@ pub(super) fn schedule_tx_complete(vm: &mut Vm, tx_obj: Handle) -> EcmaResult<()
             .ok()
             .is_some_and(|v| v.as_bool() == Some(true));
         if !aborted {
-            let _ = invoke_handler(vm, doc_id, tx_obj, "oncomplete", "complete");
+            let _ = dispatch_idb_event(vm, doc_id, tx_obj, "oncomplete", "complete", None);
         }
         Ok(js_undef())
     }))?;
-    vm.enqueue_microtask(cb);
+    crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
     Ok(())
 }
 

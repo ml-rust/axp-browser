@@ -176,6 +176,11 @@ impl FontFaceRegistry {
         &self.faces
     }
 
+    /// Return a mutable slice of registered `@font-face` rules.
+    pub fn faces_mut(&mut self) -> &mut [FontFaceRule] {
+        &mut self.faces
+    }
+
     /// Mark the first matching face for `(family, weight, italic)` as loaded with `bytes`.
     pub fn mark_loaded(&mut self, family: &str, weight: u16, italic: bool, bytes: Vec<u8>) -> bool {
         for face in &mut self.faces {
@@ -236,11 +241,6 @@ impl FontFaceRegistry {
             }
         }
         best.map(|(_, face)| face)
-    }
-
-    /// Return mutable access to all registered faces in insertion order.
-    pub fn faces_mut(&mut self) -> &mut [FontFaceRule] {
-        &mut self.faces
     }
 
     /// Return `true` when an identical `(family, weight_min, weight_max, italic, preferred_url)`

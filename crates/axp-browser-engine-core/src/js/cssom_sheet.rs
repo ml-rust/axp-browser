@@ -4,35 +4,34 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use crate::css::{ColorScheme, MediaEnv, compute_styles_with_media_and_extra};
 use crate::dom::SlabDom;
+use crate::js::doc_layout_cache::{compute_doc_layout, invalidate_doc_layout_cache};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
-use crate::js::dom_extras::current_media_env;
 use crate::js::ecmar_rt::{
     alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
-    dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data, get_vm_data_mut,
+    dom_exception, get_prop, get_this_data, get_this_data_mut, get_vm_data,
     install_host_data_object, js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise,
     pin_internal_gc_root, range_error, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
-use crate::js::iframe::{read_doc_id, with_doc_dom};
-use crate::layout::{LayoutTree, Viewport, compute_layout};
+use crate::js::iframe::read_doc_id;
+
+use super::cssom_owner_sheet::{
+    doc_get_stylesheets, el_get_sheet, sheet_get_owner_node, sync_owner_style_element,
+};
 
 const MAX_CSS_RULES: usize = 4_096;
 const MAX_ADOPTED_SHEETS: usize = 64;
-const MAX_LAYOUT_CACHE_DOCS: usize = 16;
 
 /// Host data attached to each `CSSStyleSheet` JS object.
 #[derive(Debug, Default)]
-struct CssStyleSheetData {
-    rules: Vec<String>,
+pub(super) struct CssStyleSheetData {
+    pub(super) rules: Vec<String>,
     disabled: bool,
+    pub(super) owner: Option<ElementHandle>,
 }
 
 impl HostData for CssStyleSheetData {
@@ -45,8 +44,9 @@ impl HostData for CssStyleSheetData {
 }
 
 #[derive(Default)]
-struct AdoptedSheetsGcRoot {
+pub(super) struct AdoptedSheetsGcRoot {
     sheets: HashMap<Option<u32>, Vec<Handle>>,
+    pub(super) owner_sheets: HashMap<(Option<u32>, u32, u32), Handle>,
 }
 
 impl HostData for AdoptedSheetsGcRoot {
@@ -58,6 +58,9 @@ impl HostData for AdoptedSheetsGcRoot {
     }
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         for h in self.sheets.values().flatten() {
+            visitor(JsValue::from_handle(*h));
+        }
+        for h in self.owner_sheets.values() {
             visitor(JsValue::from_handle(*h));
         }
     }
@@ -77,13 +80,21 @@ pub(crate) fn install_cssom_and_geometry_apis(
     el_proto: Handle,
 ) -> EcmaResult<()> {
     ensure_adopted_gc_root(vm)?;
-    let (ctor, _) = vm.create_constructor(Box::new(|vm, _, _| {
-        build_css_stylesheet(vm, Vec::new()).map(JsValue::from_handle)
+    let (ctor, proto) = vm.create_constructor(Box::new(|vm, _, _| {
+        build_css_stylesheet(vm, Vec::new(), None).map(JsValue::from_handle)
     }))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "CSSStyleSheet")?;
+    pin_internal_gc_root(vm, proto);
+    set_vm_data(vm, CssStyleSheetProto(proto));
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "CSSStyleSheet", val)?;
     vm.set_global("CSSStyleSheet", val);
     install_adopted_stylesheets_accessor(vm, doc)?;
+    for ctor in ["HTMLLinkElement", "HTMLStyleElement"] {
+        if let Some(proto) = crate::js::dom_constructors::html_proto_for_ctor(vm, ctor) {
+            define_accessor(vm, proto, "sheet", Some(Box::new(el_get_sheet)), None)?;
+        }
+    }
     install_geometry_apis(vm, doc, el_proto)?;
     super::cssom_fonts::install_font_apis(vm, window, doc)
 }
@@ -122,13 +133,12 @@ pub(crate) fn cleanup_doc_cssom(vm: &mut Vm, doc_id: u32) {
         && let Some(gc) = vm.host_data_mut::<AdoptedSheetsGcRoot>(root)
     {
         gc.sheets.remove(&Some(doc_id));
+        gc.owner_sheets.retain(|(d, _, _), _| *d != Some(doc_id));
     }
-    if let Some(cache) = get_vm_data_mut::<DocLayoutCache>(vm) {
-        cache.entries.remove(&Some(doc_id));
-    }
+    invalidate_doc_layout_cache(vm, doc_id);
 }
 
-fn ensure_adopted_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
+pub(super) fn ensure_adopted_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(root) = get_vm_data::<AdoptedSheetsState>(vm).and_then(|s| s.gc_root) {
         return Ok(root);
     }
@@ -144,17 +154,38 @@ fn ensure_adopted_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
-fn build_css_stylesheet(vm: &mut Vm, rules: Vec<String>) -> EcmaResult<Handle> {
-    let data = CssStyleSheetData {
-        rules,
-        disabled: false,
-    };
-    let obj = install_host_data_object(vm, vm.object_proto(), data)?;
+#[derive(Clone, Copy)]
+struct CssStyleSheetProto(Handle);
+
+pub(super) fn build_css_stylesheet(
+    vm: &mut Vm,
+    rules: Vec<String>,
+    owner: Option<ElementHandle>,
+) -> EcmaResult<Handle> {
+    let proto = get_vm_data::<CssStyleSheetProto>(vm)
+        .map(|p| p.0)
+        .or_else(|| vm.object_proto());
+    let obj = install_host_data_object(
+        vm,
+        proto,
+        CssStyleSheetData {
+            rules,
+            disabled: false,
+            owner,
+        },
+    )?;
     define_method(vm, obj, "replaceSync", Box::new(sheet_replace_sync))?;
     define_method(vm, obj, "replace", Box::new(sheet_replace))?;
     define_method(vm, obj, "insertRule", Box::new(sheet_insert_rule))?;
     define_method(vm, obj, "deleteRule", Box::new(sheet_delete_rule))?;
     define_accessor(vm, obj, "cssRules", Some(Box::new(sheet_get_rules)), None)?;
+    define_accessor(
+        vm,
+        obj,
+        "ownerNode",
+        Some(Box::new(sheet_get_owner_node)),
+        None,
+    )?;
     define_accessor(
         vm,
         obj,
@@ -165,7 +196,7 @@ fn build_css_stylesheet(vm: &mut Vm, rules: Vec<String>) -> EcmaResult<Handle> {
     Ok(obj)
 }
 
-fn split_top_level_rules(css: &str) -> Vec<String> {
+pub(super) fn split_top_level_rules(css: &str) -> Vec<String> {
     let mut rules = Vec::new();
     let mut push = |raw: &str| {
         let s = raw.trim();
@@ -204,10 +235,17 @@ fn sheet_replace_sync(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     let max_bytes = with_bridge(vm, |s| s.limits.max_string_bytes).unwrap_or(65_536);
     check_string_limit(&css, max_bytes, "CSSStyleSheet.replaceSync")?;
     let parsed = split_top_level_rules(&css);
-    let Some(data) = get_this_data_mut::<CssStyleSheetData>(vm, this) else {
-        return Err(type_error("invalid CSSStyleSheet instance"));
+    let (owner, joined) = {
+        let Some(data) = get_this_data_mut::<CssStyleSheetData>(vm, this) else {
+            return Err(type_error("invalid CSSStyleSheet instance"));
+        };
+        data.rules = parsed;
+        let joined = data.owner.is_some().then(|| data.rules.join("\n"));
+        (data.owner.clone(), joined)
     };
-    data.rules = parsed;
+    if let Some(css) = joined {
+        sync_owner_style_element(vm, owner, &css)?;
+    }
     Ok(js_undef())
 }
 
@@ -222,34 +260,48 @@ fn sheet_insert_rule(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         Some(v) if !v.is_undefined() => Some(vm.to_number(v)),
         _ => None,
     };
-    let Some(data) = get_this_data_mut::<CssStyleSheetData>(vm, this) else {
-        return Err(type_error("invalid CSSStyleSheet instance"));
-    };
-    if data.rules.len() >= MAX_CSS_RULES {
-        return Err(range_error("CSSStyleSheet rule limit exceeded"));
-    }
-    let idx = match parsed_idx {
-        Some(n) => {
-            if !n.is_finite() || n < 0.0 || (n as usize) > data.rules.len() {
-                return Err(dom_exception("IndexSizeError", "rule index out of range"));
-            }
-            n as usize
+    let (idx, owner, joined) = {
+        let Some(data) = get_this_data_mut::<CssStyleSheetData>(vm, this) else {
+            return Err(type_error("invalid CSSStyleSheet instance"));
+        };
+        if data.rules.len() >= MAX_CSS_RULES {
+            return Err(range_error("CSSStyleSheet rule limit exceeded"));
         }
-        None => 0,
+        let idx = match parsed_idx {
+            Some(n) => {
+                if !n.is_finite() || n < 0.0 || (n as usize) > data.rules.len() {
+                    return Err(dom_exception("IndexSizeError", "rule index out of range"));
+                }
+                n as usize
+            }
+            None => 0,
+        };
+        data.rules.insert(idx, rule);
+        let joined = data.owner.is_some().then(|| data.rules.join("\n"));
+        (idx, data.owner.clone(), joined)
     };
-    data.rules.insert(idx, rule);
+    if let Some(css) = joined {
+        sync_owner_style_element(vm, owner, &css)?;
+    }
     Ok(js_num(idx as f64))
 }
 
 fn sheet_delete_rule(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let n = vm.to_number(arg(args, 0));
-    let Some(data) = get_this_data_mut::<CssStyleSheetData>(vm, this) else {
-        return Err(type_error("invalid CSSStyleSheet instance"));
+    let (owner, joined) = {
+        let Some(data) = get_this_data_mut::<CssStyleSheetData>(vm, this) else {
+            return Err(type_error("invalid CSSStyleSheet instance"));
+        };
+        if !n.is_finite() || n < 0.0 || (n as usize) >= data.rules.len() {
+            return Err(dom_exception("IndexSizeError", "rule index out of range"));
+        }
+        data.rules.remove(n as usize);
+        let joined = data.owner.is_some().then(|| data.rules.join("\n"));
+        (data.owner.clone(), joined)
     };
-    if !n.is_finite() || n < 0.0 || (n as usize) >= data.rules.len() {
-        return Err(dom_exception("IndexSizeError", "rule index out of range"));
+    if let Some(css) = joined {
+        sync_owner_style_element(vm, owner, &css)?;
     }
-    data.rules.remove(n as usize);
     Ok(js_undef())
 }
 
@@ -261,13 +313,19 @@ fn sheet_get_rules(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
     for css_text in rules {
         let obj = alloc_object(vm)?;
         let sel = extract_selector_text(&css_text).to_owned();
+        let rule_iface = if !sel.is_empty() && !sel.starts_with('@') {
+            "CSSStyleRule"
+        } else {
+            "CSSRule"
+        };
+        crate::js::idl_core_ctors::set_instance_proto(vm, obj, rule_iface);
         let css_val = js_str(vm, &css_text)?;
         let sel_val = js_str(vm, &sel)?;
         define_readonly_prop(vm, obj, "cssText", css_val)?;
         define_readonly_prop(vm, obj, "selectorText", sel_val)?;
         items.push(JsValue::from_handle(obj));
     }
-    let arr = crate::js::class_list::alloc_dom_collection(vm, items)?;
+    let arr = crate::js::idl_core_ctors::alloc_dom_list(vm, items, "CSSRuleList")?;
     Ok(JsValue::from_handle(arr))
 }
 
@@ -299,27 +357,6 @@ fn install_adopted_stylesheets_accessor(vm: &mut Vm, doc: Handle) -> EcmaResult<
         Some(Box::new(doc_get_stylesheets)),
         None,
     )
-}
-
-fn doc_get_stylesheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let texts = with_doc_dom(vm, doc_id, |st| {
-        st.dom
-            .iter_slots()
-            .filter(|s| s.tag().is_some_and(|t| t.eq_ignore_ascii_case("style")))
-            .map(|s| st.dom.text_content(s.slot_index))
-            .collect::<Vec<_>>()
-    })?;
-    let mut vals = Vec::with_capacity(texts.len());
-    for css in texts {
-        vals.push(JsValue::from_handle(build_css_stylesheet(
-            vm,
-            split_top_level_rules(&css),
-        )?));
-    }
-    Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, vals)?,
-    ))
 }
 
 fn doc_get_adopted_sheets(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -368,93 +405,6 @@ fn doc_set_adopted_sheets(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-#[derive(PartialEq, Eq)]
-struct LayoutCacheKey {
-    epoch: u64,
-    vw: u32,
-    vh: u32,
-    media: u64,
-    adopted: u64,
-}
-
-#[derive(Default)]
-struct DocLayoutCache {
-    entries: HashMap<Option<u32>, (LayoutCacheKey, Arc<LayoutTree>)>,
-}
-
-fn layout_cache_key(env: &MediaEnv, adopted: &[String], epoch: u64) -> LayoutCacheKey {
-    let mut mh = DefaultHasher::new();
-    env.viewport_width.to_bits().hash(&mut mh);
-    env.viewport_height.to_bits().hash(&mut mh);
-    u8::from(matches!(env.color_scheme, ColorScheme::Dark)).hash(&mut mh);
-    let mut ah = DefaultHasher::new();
-    adopted.hash(&mut ah);
-    LayoutCacheKey {
-        epoch,
-        vw: env.viewport_width.to_bits(),
-        vh: env.viewport_height.to_bits(),
-        media: mh.finish(),
-        adopted: ah.finish(),
-    }
-}
-
-fn store_doc_layout_cache(
-    vm: &mut Vm,
-    doc_id: Option<u32>,
-    key: LayoutCacheKey,
-    layout: Arc<LayoutTree>,
-) {
-    if let Some(cache) = get_vm_data_mut::<DocLayoutCache>(vm) {
-        if cache.entries.len() >= MAX_LAYOUT_CACHE_DOCS
-            && !cache.entries.contains_key(&doc_id)
-            && let Some(evict) = cache.entries.keys().next().copied()
-        {
-            cache.entries.remove(&evict);
-        }
-        cache.entries.insert(doc_id, (key, layout));
-        return;
-    }
-    let mut cache = DocLayoutCache::default();
-    cache.entries.insert(doc_id, (key, layout));
-    set_vm_data(vm, cache);
-}
-
-fn compute_doc_layout<R>(
-    vm: &mut Vm,
-    doc_id: Option<u32>,
-    f: impl FnOnce(&SlabDom, &LayoutTree) -> R,
-) -> EcmaResult<R> {
-    let env = current_media_env(vm);
-    let adopted = active_adopted_css_for_doc(vm, doc_id);
-    let hit_or_miss = with_doc_dom(vm, doc_id, |state| {
-        let key = layout_cache_key(&env, &adopted, state.dom.mutation_epoch());
-        if let Some((_, tree)) = get_vm_data::<DocLayoutCache>(vm)
-            .and_then(|c| c.entries.get(&doc_id))
-            .filter(|(k, _)| *k == key)
-        {
-            return Ok(f(&state.dom, tree));
-        }
-        let vp = Viewport {
-            width: env.viewport_width,
-            height: env.viewport_height,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-        };
-        let extra: Vec<&str> = adopted.iter().map(String::as_str).collect();
-        let styles = compute_styles_with_media_and_extra(&state.dom, &env, &extra);
-        let tree = Arc::new(compute_layout(&state.dom, &styles, vp));
-        let out = f(&state.dom, &tree);
-        Err((key, tree, out))
-    })?;
-    match hit_or_miss {
-        Ok(out) => Ok(out),
-        Err((key, tree, out)) => {
-            store_doc_layout_cache(vm, doc_id, key, tree);
-            Ok(out)
-        }
-    }
-}
-
 fn install_geometry_apis(vm: &mut Vm, doc: Handle, el_proto: Handle) -> EcmaResult<()> {
     define_method(vm, el_proto, "getBoundingClientRect", Box::new(el_get_bcr))?;
     define_accessor(
@@ -501,60 +451,21 @@ fn install_geometry_apis(vm: &mut Vm, doc: Handle, el_proto: Handle) -> EcmaResu
 
 fn el_get_bcr(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let env = current_media_env(vm);
     let (sx, sy) = with_bridge(vm, |s| s.scroll_to.unwrap_or((0.0, 0.0))).unwrap_or((0.0, 0.0));
-    let (x, y, w, h) = compute_doc_layout(vm, handle.doc_id, |dom, tree| {
-        let (rx, ry, mut rw, mut rh) = tree
+    let (x, y, w, h) = compute_doc_layout(vm, handle.doc_id, |_dom, tree| {
+        let (rx, ry, rw, rh) = tree
             .bounding_client_rect(handle.slot, sx, sy)
             .map_or((0.0, 0.0, 0.0, 0.0), |r| (r.x, r.y, r.width, r.height));
-        if let Some(node) = dom.get(handle.slot) {
-            rw = rw.max(fallback_dim(node, true, &env));
-            rh = rh.max(fallback_dim(node, false, &env));
-        }
         (f64::from(rx), f64::from(ry), f64::from(rw), f64::from(rh))
     })?;
-    let obj = alloc_object(vm)?;
-    for (k, v) in [
-        ("x", x),
-        ("y", y),
-        ("top", y),
-        ("left", x),
-        ("right", x + w),
-        ("bottom", y + h),
-        ("width", w),
-        ("height", h),
-    ] {
-        define_readonly_prop(vm, obj, k, js_num(v))?;
-    }
+    let obj = crate::js::dom_ranges::build_dom_rect(vm, x, y, w, h)?;
     Ok(JsValue::from_handle(obj))
-}
-
-fn fallback_dim(node: &crate::dom::NodeSlot, is_width: bool, env: &MediaEnv) -> f32 {
-    let attr = if is_width { "width" } else { "height" };
-    if let Some(px) = node
-        .attr(attr)
-        .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
-        .filter(|&v| v > 0.0)
-    {
-        return px;
-    }
-    let root = node
-        .tag()
-        .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"));
-    if !root {
-        0.0
-    } else if is_width {
-        env.viewport_width
-    } else {
-        env.viewport_height
-    }
 }
 
 fn el_metric(vm: &mut Vm, this: JsValue, kind: u8) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let env = current_media_env(vm);
-    let val = compute_doc_layout(vm, handle.doc_id, |dom, tree| {
-        let raw = match kind {
+    let val = compute_doc_layout(vm, handle.doc_id, |_dom, tree| {
+        match kind {
             0 => tree.offset_metrics(handle.slot).map(|m| m.offset_top),
             1 => tree.offset_metrics(handle.slot).map(|m| m.offset_left),
             2 => tree.offset_metrics(handle.slot).map(|m| m.offset_width),
@@ -566,18 +477,12 @@ fn el_metric(vm: &mut Vm, this: JsValue, kind: u8) -> EcmaResult<JsValue> {
             8 => tree.scroll_metrics(handle.slot).map(|m| m.scroll_width),
             _ => tree.scroll_metrics(handle.slot).map(|m| m.scroll_height),
         }
-        .unwrap_or(0.0);
-        if !matches!(kind, 2 | 3 | 6 | 7 | 8 | 9) {
-            return raw;
-        }
-        let is_width = matches!(kind, 2 | 6 | 8);
-        dom.get(handle.slot)
-            .map_or(raw, |node| raw.max(fallback_dim(node, is_width, &env)))
+        .unwrap_or(0.0)
     })?;
     Ok(js_num(f64::from(val)))
 }
 
-fn opt_handle_to_js(vm: &mut Vm, hit: Option<ElementHandle>) -> EcmaResult<JsValue> {
+pub(super) fn opt_handle_to_js(vm: &mut Vm, hit: Option<ElementHandle>) -> EcmaResult<JsValue> {
     match hit {
         Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
         None => Ok(js_null()),
@@ -654,7 +559,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         )));
-        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default())).unwrap();
         let vm = realm.vm_mut();
         let window = install_dom_globals(vm, Rc::clone(&state)).unwrap();
         let doc = vm
@@ -761,6 +666,34 @@ mod tests {
     }
 
     #[test]
+    fn flex_column_full_height_map_client_height() {
+        let (mut realm, _state) = setup_realm(
+            r#"<!doctype html><html><head><style>
+                html, body { height: 100%; margin: 0; }
+                body { display: flex; flex-direction: column; }
+                #header { height: 55px; }
+                #map { flex-grow: 1; }
+            </style></head><body>
+                <div id="header"></div>
+                <div id="map"></div>
+            </body></html>"#,
+        );
+        let out = realm
+            .eval(
+                r#"
+                var map = document.getElementById("map");
+                var detached = document.createElement("div");
+                detached.setAttribute("width", "500");
+                detached.setAttribute("height", "400");
+                var dr = detached.getBoundingClientRect();
+                [map.clientHeight > 600, dr.width, dr.height].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(realm.format_value(out), "true|0|0");
+    }
+
+    #[test]
     fn document_fonts_registers_and_checks_faces() {
         let (mut realm, _state) = setup_realm("<!doctype html><html><body></body></html>");
         let out = realm
@@ -792,6 +725,38 @@ mod tests {
     }
 
     #[test]
+    fn document_fonts_load_returns_promise_resolving_to_array() {
+        let (mut realm, _state) = setup_realm("<!doctype html><html><body></body></html>");
+        realm
+            .eval(
+                r#"
+                var loadedResult = "pending";
+                var emptyResult = "pending";
+                var ff = new FontFace("Material Symbols Outlined", "url(/icons.woff2)");
+                document.fonts.add(ff);
+                var p1 = document.fonts.load('normal 1px "Material Symbols Outlined"');
+                var p2 = document.fonts.load('16px "NonExistentFont"');
+                var isPromise = typeof p1.then === "function";
+                p1.then(function(list) {
+                    loadedResult = Array.isArray(list) + ":" + list.length + ":" + (list[0] && list[0].family);
+                });
+                p2.then(function(list) {
+                    emptyResult = Array.isArray(list) + ":" + list.length;
+                });
+                "#,
+            )
+            .unwrap();
+        let _ = realm.drain_microtasks();
+        let out = realm
+            .eval("[isPromise, loadedResult, emptyResult].join('|')")
+            .unwrap();
+        assert_eq!(
+            realm.format_value(out),
+            "true|true:1:Material Symbols Outlined|true:0"
+        );
+    }
+
+    #[test]
     fn document_stylesheets_exposes_style_elements() {
         let (mut realm, _state) = setup_realm(
             r#"<!doctype html><html><head><style>.a { color: red; }</style></head><body></body></html>"#,
@@ -800,5 +765,39 @@ mod tests {
             .eval("document.styleSheets.length + '|' + document.styleSheets[0].cssRules[0].cssText")
             .unwrap();
         assert_eq!(realm.format_value(out), "1|.a { color: red; }");
+    }
+
+    #[test]
+    fn style_element_sheet_insert_and_delete_updates_text_content() {
+        let (mut realm, _state) = setup_realm(
+            r#"<!doctype html><html><head><style id="s"></style></head><body><div id="t"></div></body></html>"#,
+        );
+        let out = realm
+            .eval(
+                r##"
+                var s = document.getElementById("s");
+                var detached = document.createElement("style");
+                var div = document.getElementById("t");
+                var idx = s.sheet.insertRule("#t { color: red; }", 0);
+                var afterInsert = s.textContent + "|" + s.sheet.cssRules.length + "|" + s.sheet.cssRules[0].selectorText;
+                var csColor = window.getComputedStyle(div).color;
+                s.sheet.deleteRule(0);
+                [
+                    idx,
+                    s.sheet === s.sheet,
+                    detached.sheet === null,
+                    div.sheet === undefined,
+                    afterInsert,
+                    csColor,
+                    s.sheet.cssRules.length,
+                    s.textContent
+                ].join("|");
+                "##,
+            )
+            .unwrap();
+        assert_eq!(
+            realm.format_value(out),
+            "0|true|true|true|#t { color: red; }|1|#t|rgb(255, 0, 0)|0|"
+        );
     }
 }

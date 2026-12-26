@@ -50,6 +50,9 @@ pub(crate) fn install_replay_env(vm: &mut Vm, window: Handle) -> EcmaResult<()> 
         install_user_agent_override(vm, window, &ua)?;
     }
     if let Some(start_ms) = cfg.clock_start_ms {
+        let _ = crate::js::dom_bridge::with_bridge(vm, |state| {
+            state.set_virtual_elapsed_ms(Some(0.0));
+        });
         install_deterministic_date(vm, start_ms)?;
     }
     if let Some(seed) = cfg.random_seed {

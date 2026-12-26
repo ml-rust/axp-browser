@@ -14,7 +14,6 @@ use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::get_or_create_child_document;
 use crate::js::observer::record_attribute_mutation;
 
-const MAX_CHILDREN_RESULTS: usize = 4_096;
 const MAX_SUBMITTED_FORMS: usize = 64;
 
 /// Return a static uppercase tag name for common HTML/SVG tags to avoid allocating.
@@ -30,6 +29,19 @@ pub(crate) fn static_upper_tag(tag: &str) -> Option<&'static str> {
         "button" => Some("BUTTON"),
         "label" => Some("LABEL"),
         "a" => Some("A"),
+        "b" => Some("B"),
+        "i" => Some("I"),
+        "em" => Some("EM"),
+        "strong" => Some("STRONG"),
+        "img" => Some("IMG"),
+        "br" => Some("BR"),
+        "hr" => Some("HR"),
+        "h1" => Some("H1"),
+        "h2" => Some("H2"),
+        "h3" => Some("H3"),
+        "h4" => Some("H4"),
+        "h5" => Some("H5"),
+        "h6" => Some("H6"),
         "p" => Some("P"),
         "section" => Some("SECTION"),
         "header" => Some("HEADER"),
@@ -101,33 +113,18 @@ pub(crate) fn element_get_parent_node(
     }
 }
 
-/// Getter for `el.children` returning direct element children capped at `4_096`.
+/// Getter for `el.children` returning a cached live `HTMLCollection`.
 pub(crate) fn element_get_children(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let handles = with_live_handle(vm, this, |state, handle, node| {
-        node.children
-            .iter()
-            .filter_map(|&idx| {
-                let child = state.dom.get(idx)?;
-                matches!(child.kind, NodeKind::Element { .. }).then_some(ElementHandle {
-                    slot: child.slot_index,
-                    generation: child.generation,
-                    doc_id: handle.doc_id,
-                })
-            })
-            .take(MAX_CHILDREN_RESULTS)
-            .collect::<Vec<_>>()
-    })?;
-    let mut vals = Vec::with_capacity(handles.len());
-    for child in handles {
-        vals.push(JsValue::from_handle(make_element_object(child, vm)?));
-    }
-    Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, vals)?,
-    ))
+    crate::js::live_collections::get_element_collection_cached(
+        vm,
+        this,
+        crate::js::live_collections::LiveCollectionSlot::Children,
+        crate::js::live_collections::LiveCollectionKind::Children,
+    )
 }
 
 /// Getter for `el.firstElementChild`.
@@ -152,18 +149,22 @@ pub(crate) fn element_get_first_element_child(
     }
 }
 
-/// Getter for `el.tagName` returning uppercase ASCII tag for elements, `""` otherwise.
+/// Getter for `el.tagName` returning uppercase ASCII tag for HTML elements,
+/// exact tag for XML or namespaced elements, and `""` otherwise.
 pub(crate) fn element_get_tag_name(
     vm: &mut Vm,
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let tag_name = with_live_handle(vm, this, |_state, _handle, node| match node.tag() {
-        Some(tag) if tag.contains(':') => Cow::Owned(tag.to_owned()),
-        Some(tag) => static_upper_tag(tag)
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),
-        None => Cow::Borrowed(""),
+    let tag_name = with_live_handle(vm, this, |state, handle, node| {
+        let is_xml = state.xml_docs.contains(&handle.doc_id);
+        match node.tag() {
+            Some(tag) if is_xml || tag.contains(':') => Cow::Owned(tag.to_owned()),
+            Some(tag) => static_upper_tag(tag)
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(tag.to_ascii_uppercase())),
+            None => Cow::Borrowed(""),
+        }
     })?;
     js_str(vm, &tag_name)
 }
@@ -189,7 +190,11 @@ pub(crate) fn element_set_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
         {
-            node.set_attr("id", value);
+            let old_val = node.attr("id").map(str::to_owned);
+            node.set_attr("id", value.clone());
+            state
+                .dom
+                .note_index_attr_change(handle.slot, "id", old_val, Some(value));
             state.dom_mutated = true;
             return Ok(Some(handle));
         }
@@ -204,13 +209,17 @@ pub(crate) fn element_set_id(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
 /// Implementation of `form.submit()`.
 pub(crate) fn element_submit(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (handle, form_key) = with_live_handle(vm, this, |_state, handle, slot| {
+        if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("form")) {
+            return None;
+        }
         let id = slot
             .attr("id")
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("slot:{}", handle.slot));
-        (handle, id)
-    })?;
+        Some((handle, id))
+    })?
+    .ok_or_else(|| crate::js::ecmar_rt::type_error("Illegal invocation"))?;
     let _ = dispatch_event_on_handle(handle, "submit", vm)?;
     with_bridge(vm, |state| {
         if state.submitted_forms.len() < MAX_SUBMITTED_FORMS {

@@ -173,7 +173,7 @@ impl<'a> FastLayouter<'a, '_> {
                 slot,
                 style,
                 ctx.container_w,
-                self.viewport.width,
+                self.viewport,
                 self.images,
                 self.base_url,
             )
@@ -436,6 +436,12 @@ impl<'a> FastLayouter<'a, '_> {
                 Length::Calc { px, pct } => {
                     fixed_used += (container_w * pct / 100.0 + px).max(0.0) + mar_x;
                 }
+                other => {
+                    let vp = other
+                        .resolve_viewport_px(self.viewport.width, self.viewport.height)
+                        .unwrap_or(0.0);
+                    fixed_used += vp.max(0.0) + mar_x;
+                }
             }
         }
         (auto_count, fixed_used)
@@ -446,17 +452,24 @@ fn resolve_fast_width(
     slot: &NodeSlot,
     style: &ComputedStyle,
     container_w: f32,
-    viewport_w: f32,
+    viewport: Viewport,
     images: Option<&DecodedImageCache>,
     base_url: Option<&str>,
 ) -> f32 {
+    if let Some(vp_px) = style
+        .width
+        .resolve_viewport_px(viewport.width, viewport.height)
+    {
+        return finite_or(vp_px, 0.0).max(0.0);
+    }
     match style.width {
         Length::Px(px) => finite_or(px, 0.0).max(0.0),
         Length::Percent(pct) => finite_or(container_w * pct / 100.0, 0.0).max(0.0),
         Length::Calc { px, pct } => finite_or(container_w * pct / 100.0 + px, 0.0).max(0.0),
+        Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => 0.0,
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
-                viewport_w.max(1.0)
+                viewport.width.max(1.0)
             } else if let Some((w, _)) = intrinsic_media_size(slot, images, base_url) {
                 w
             } else if style.display == Display::Inline && is_form_control(slot) {
@@ -477,15 +490,22 @@ impl FastLayouter<'_, '_> {
         container_h: f32,
         avail_w: f32,
     ) -> Option<f32> {
+        if let Some(vp_px) = style
+            .height
+            .resolve_viewport_px(self.viewport.width, self.viewport.height)
+        {
+            return Some(finite_or(vp_px, 0.0).max(0.0));
+        }
         match style.height {
             Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
             Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
             Length::Calc { px, pct } => {
                 Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0))
             }
+            Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => None,
             Length::Auto => match &slot.kind {
-                NodeKind::Text(t) if !t.trim().is_empty() => {
-                    let font_px = finite_or(style.font_size, 16.0).max(6.0);
+                NodeKind::Text(t) | NodeKind::CDataSection(t) if !t.trim().is_empty() => {
+                    let font_px = finite_or(style.font_size, 16.0).max(0.0);
                     let max_w = (avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
                     let axes = VariableAxisConfig::from_css(style.font_weight, style.font_stretch)
                         .with_italic(style.font_italic)

@@ -319,7 +319,7 @@ impl CoreRenderer {
     }
 
     #[cfg(test)]
-    pub(super) fn open_url(
+    pub(crate) fn open_url(
         &mut self,
         tab_id: u64,
         url: &str,
@@ -338,7 +338,7 @@ impl CoreRenderer {
         idb_seed: Vec<axp_browser_ipc::WireIdbDbSeed>,
     ) -> Result<RendererToHost, CoreEngineError> {
         let mut session_storage = HashMap::new();
-        let prep = self.prepare_navigation(
+        let mut prep = self.prepare_navigation(
             url,
             html,
             1,
@@ -352,77 +352,18 @@ impl CoreRenderer {
         self.next_origin_id = self.next_origin_id.saturating_add(1);
         let frame_id = self.next_frame_id;
         let origin_id = self.next_origin_id;
-        let frame = FrameState {
+        let idb_ops = std::mem::take(&mut prep.built.pending_idb_ops);
+        let subresources = std::mem::take(&mut prep.subresources);
+        let local_storage_writes = std::mem::take(&mut prep.local_storage_writes);
+        let frame = build_initial_frame_state(
             tab_id,
             frame_id,
             origin_id,
-            document_epoch: 1,
-            url: url.to_owned(),
-            mutation_seq: 1,
-            cursor: 1,
-            dom: prep.built.dom,
-            styles: prep.built.styles,
-            layout: prep.built.layout,
-            styles_dirty: false,
-            layout_dirty: false,
-            layout_partial: false,
-            viewport: prep.built.viewport,
-            ime_events: Vec::new(),
-            ime_seq: 0,
-            ime_cancelled: false,
-            focused_slot: None,
-            focused_frame_id: None,
-            last_pointer_xy: None,
-            hovered_slot: None,
-            pointer_down_slot: None,
-            video_frames: HashMap::new(),
-            canvas_frames: prep.built.canvas_frames,
-            last_script_error: prep.built.last_script_error,
-            console_logs: prep.built.console_logs,
-            layout_us: prep.built.layout_us,
-            paint_us: 0,
-            script_us: prep.built.script_us,
-            last_frame_bytes: 0,
-            pending_fetch_urls: prep.pending_fetch_urls,
-            module_sources: Arc::new(HashMap::new()),
-            module_script_urls: prep.manifest.module_urls,
-            pending_script_urls: prep.manifest.external_urls,
-            failed_script_urls: std::collections::HashSet::new(),
-            pending_script_order: prep.pending_script_order,
-            script_sources: HashMap::new(),
-            import_map: Arc::new(prep.manifest.import_map),
-            lifecycle_dispatched: !prep.manifest.has_external,
-            seen_subresource_urls: prep.seen_subresource_urls,
-            completed_script_slots: std::collections::HashSet::new(),
-            executed_script_slots: std::collections::HashSet::new(),
-            pending_tick_subresources: prep.overflow_subresources,
-            pending_cancelled_fetch_ids: Vec::new(),
-            pending_cookie_writes: Vec::new(),
-            pending_child_storage_writes: Vec::new(),
-            pending_cross_process_messages: Vec::new(),
-            pending_idb_ops: Vec::new(),
-            pending_realtime_commands: prep.built.pending_realtime_commands,
-            pending_realtime_events: Vec::new(),
-            pending_cookie_sync: None,
-            child_frames: prep.built.child_frames,
-            frame_tree: prep.built.frame_tree,
-            agent_pool: super::agent_pool::AgentPool::new(),
-            port_table: super::port_table::MessagePortTable::new(),
-            pending_iframes: HashMap::new(),
-            initial_html: prep.initial_html,
-            replay_local_storage: prep.replay_local_storage,
-            replay_session_storage: prep.replay_session_storage,
+            url,
+            prep,
             session_storage,
-            js_raf_mode: RafMode::default(),
-            js_farbling_seed: None,
-            js_epoch: 1,
-            js_actor: prep.built.js_actor,
-            allow_jit: self.allow_jit,
-            pending_dialogs: Vec::new(),
-            pending_navigation: prep.built.pending_navigation,
-            cosmetic_selectors: Vec::new(),
-            font_faces: crate::font_face::FontFaceRegistry::new(),
-        };
+            self.allow_jit,
+        );
         self.frames.insert(frame_id, frame);
         self.last_active_frame_id = Some(frame_id);
         Ok(RendererToHost::Navigated {
@@ -431,10 +372,10 @@ impl CoreRenderer {
             origin_id,
             document_epoch: 1,
             url: url.to_owned(),
-            subresources: prep.subresources,
-            local_storage_writes: prep.local_storage_writes,
+            subresources,
+            local_storage_writes,
             outbound_cross_process_messages: Vec::new(),
-            idb_ops: prep.built.pending_idb_ops,
+            idb_ops,
         })
     }
 
@@ -673,6 +614,91 @@ struct PreparedNavigation {
     initial_html: Option<String>,
     replay_local_storage: Option<HashMap<String, String>>,
     replay_session_storage: Option<HashMap<String, String>>,
+}
+
+fn build_initial_frame_state(
+    tab_id: u64,
+    frame_id: u64,
+    origin_id: u64,
+    url: &str,
+    prep: PreparedNavigation,
+    session_storage: HashMap<String, String>,
+    allow_jit: bool,
+) -> FrameState {
+    FrameState {
+        tab_id,
+        frame_id,
+        origin_id,
+        document_epoch: 1,
+        url: url.to_owned(),
+        mutation_seq: 1,
+        cursor: 1,
+        dom: prep.built.dom,
+        styles: prep.built.styles,
+        layout: prep.built.layout,
+        styles_dirty: false,
+        layout_dirty: false,
+        layout_partial: false,
+        viewport: prep.built.viewport,
+        ime_events: Vec::new(),
+        ime_seq: 0,
+        ime_cancelled: false,
+        focused_slot: None,
+        focused_frame_id: None,
+        last_pointer_xy: None,
+        hovered_slot: None,
+        pointer_down_slot: None,
+        video_frames: HashMap::new(),
+        canvas_frames: prep.built.canvas_frames,
+        first_script_error: prep.built.last_script_error.clone(),
+        last_script_error: prep.built.last_script_error,
+        console_logs: prep.built.console_logs,
+        console_errors: prep.built.console_errors,
+        unhandled_rejections: prep.built.unhandled_rejections,
+        layout_us: prep.built.layout_us,
+        paint_us: 0,
+        script_us: prep.built.script_us,
+        last_frame_bytes: 0,
+        pending_fetch_urls: prep.pending_fetch_urls,
+        module_sources: Arc::new(HashMap::new()),
+        module_script_urls: prep.manifest.module_urls,
+        pending_script_urls: prep.manifest.external_urls,
+        failed_script_urls: std::collections::HashSet::new(),
+        pending_script_order: prep.pending_script_order,
+        script_sources: HashMap::new(),
+        import_map: Arc::new(prep.manifest.import_map),
+        lifecycle_dispatched: !prep.manifest.has_external,
+        seen_subresource_urls: prep.seen_subresource_urls,
+        completed_script_slots: std::collections::HashSet::new(),
+        executed_script_slots: std::collections::HashSet::new(),
+        pending_tick_subresources: prep.overflow_subresources,
+        pending_cancelled_fetch_ids: Vec::new(),
+        pending_cookie_writes: Vec::new(),
+        pending_child_storage_writes: Vec::new(),
+        pending_cross_process_messages: Vec::new(),
+        pending_idb_ops: Vec::new(),
+        pending_realtime_commands: prep.built.pending_realtime_commands,
+        pending_realtime_events: Vec::new(),
+        pending_cookie_sync: None,
+        child_frames: prep.built.child_frames,
+        frame_tree: prep.built.frame_tree,
+        agent_pool: super::agent_pool::AgentPool::new(),
+        port_table: super::port_table::MessagePortTable::new(),
+        pending_iframes: HashMap::new(),
+        initial_html: prep.initial_html,
+        replay_local_storage: prep.replay_local_storage,
+        replay_session_storage: prep.replay_session_storage,
+        session_storage,
+        js_raf_mode: RafMode::default(),
+        js_farbling_seed: None,
+        js_epoch: 1,
+        js_actor: prep.built.js_actor,
+        allow_jit,
+        pending_dialogs: Vec::new(),
+        pending_navigation: prep.built.pending_navigation,
+        cosmetic_selectors: Vec::new(),
+        font_faces: crate::font_face::FontFaceRegistry::new(),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1089,6 +1115,9 @@ mod tests {
             eof: true,
         });
 
+        if let Some(frame) = renderer.frames.get_mut(&frame_id) {
+            frame.ensure_layout_fresh();
+        }
         assert_eq!(
             renderer
                 .styles(frame_id)

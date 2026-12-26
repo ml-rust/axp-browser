@@ -308,6 +308,9 @@ fn execute_bench_command(
     cmd: RealmCommand,
 ) -> TurnReply {
     match cmd {
+        cmd @ RealmCommand::FinishModuleLoad { .. } => {
+            super::actor::execute_finish_module_load(realm, *epoch, cmd)
+        }
         RealmCommand::EvalModuleGraph {
             state,
             entry_url,

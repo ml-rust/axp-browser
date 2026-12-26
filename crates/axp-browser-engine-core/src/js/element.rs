@@ -4,41 +4,31 @@ use std::any::Any;
 
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
-use super::element_select::{
-    element_get_options, element_get_selected_index, element_set_selected_index, get_bool_attr,
-    set_bool_attr,
+pub(crate) use super::element_proto::{
+    STANDARD_EVENT_HANDLER_PROPS, dom_prototypes, install_dom_prototypes,
+    install_specific_element_proto_members,
 };
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::backend::JsLimits;
 use crate::js::dom_bridge::{
-    DomBridgeState, cache_element_wrapper, check_string_limit, get_cached_element_wrapper,
+    DomBridgeState, cache_detached_element_wrapper, cache_element_wrapper, check_string_limit,
+    get_cached_element_wrapper, is_node_connected,
 };
-use crate::js::dom_extras::{attach_extra_element_apis, attach_extra_node_apis, node_normalize};
 pub(crate) use crate::js::dom_ranges::element_append_child_impl as element_append_child;
-use crate::js::dom_ranges::element_insert_before_impl;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object_with_proto, arg_bool, arg_str, define_accessor,
-    define_stateless_accessor, define_stateless_method, get_this_data, get_vm_data, js_bool,
-    js_str, pin_internal_gc_root, set_prop, set_vm_data, throw_dom_exception, type_error,
+    alloc_array, alloc_object_with_proto, arg_bool, arg_str, get_this_data, js_bool, js_str,
+    throw_dom_exception, type_error,
 };
-use crate::js::events::{
-    element_add_event_listener, element_dispatch_event, element_get_content_editable,
-    element_is_content_editable, element_remove_event_listener, element_set_content_editable,
-};
-use crate::js::iframe::{
-    attach_iframe_accessors, is_iframe_tag, with_doc_dom, with_target_dom, with_target_dom_mut,
-};
-use crate::js::media_api::{attach_media_element_api, is_media_tag};
+use crate::js::iframe::{with_doc_dom, with_target_dom, with_target_dom_mut};
 use crate::js::observer::{
-    element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
-    element_get_tag_name, element_set_id, element_submit, has_active_attribute_observer,
-    has_active_child_list_observer, record_attribute_mutation, record_child_list_mutation,
+    has_active_attribute_observer, has_active_child_list_observer, record_attribute_mutation,
+    record_child_list_mutation,
 };
-use crate::js::shadow::{element_attach_shadow, element_get_shadow_root};
-use crate::js::web_apis::{arg_str_cow, element_get_class_list, element_remove_attribute};
-use crate::js::web_std::{element_get_context, element_to_blob, element_to_data_url};
+use crate::js::web_apis::arg_str_cow;
 
 pub(super) const MAX_PARENT_HOPS: usize = 512;
+
+pub(crate) use crate::js::ecmar_tree_group_store::ElementWrapperData;
 
 /// Unforgeable generational reference stored as [`HostData`] on JS element handles.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,193 +48,44 @@ impl HostData for ElementHandle {
     }
 }
 
-/// Shared DOM prototype hierarchy (`EventTarget -> Node -> Element -> HTMLElement`).
+#[derive(Clone, Copy)]
+enum NodeProtoKind {
+    Shadow,
+    DocType,
+    Fragment,
+    CData,
+    Text,
+    ProcessingInstruction,
+    Comment,
+    Html(crate::js::dom_constructors::HtmlProtoId),
+    Svg(crate::js::dom_constructors::SvgProtoId),
+    Element,
+    DefaultHtml,
+}
+
+/// Fast-path wrapper builder for newly created disconnected HTML elements.
 ///
-/// Every handle is rooted in `vm.globals` so mark-sweep GC never reclaims it.
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-pub(crate) struct DomPrototypes {
-    pub(crate) event_target_ctor: Handle,
-    pub(crate) node_ctor: Handle,
-    pub(crate) element_ctor: Handle,
-    pub(crate) html_element_ctor: Handle,
-    pub(crate) event_target_proto: Handle,
-    pub(crate) node_proto: Handle,
-    pub(crate) element_proto: Handle,
-    pub(crate) html_element_proto: Handle,
-}
-
-/// Return the shared DOM prototype chain installed on `vm`.
-#[must_use]
-pub(crate) fn dom_prototypes(vm: &Vm) -> Option<DomPrototypes> {
-    get_vm_data::<DomPrototypes>(vm).copied()
-}
-
-/// Allocate and populate the shared `EventTarget -> Node -> Element -> HTMLElement`
-/// prototype chain on `vm`.
-pub(crate) fn install_dom_prototypes(vm: &mut Vm) -> EcmaResult<DomPrototypes> {
-    use crate::js::dom_constructors::{event_target_ctor, html_element_ctor, illegal_dom_ctor};
-    let (event_target_ctor, event_target_proto) =
-        vm.create_constructor(Box::new(event_target_ctor))?;
-    let (node_ctor, node_proto) = vm.create_constructor(Box::new(illegal_dom_ctor))?;
-    let (element_ctor, element_proto) = vm.create_constructor(Box::new(illegal_dom_ctor))?;
-    let (html_element_ctor, html_element_proto) =
-        vm.create_constructor(Box::new(html_element_ctor))?;
-    for (child, parent) in [
-        (node_proto, event_target_proto),
-        (element_proto, node_proto),
-        (html_element_proto, element_proto),
-    ] {
-        if let Some(mut obj) = vm.heap.obj_mut(child) {
-            obj.set_proto(Some(parent));
-        }
-    }
-    for proto in [
-        event_target_proto,
-        node_proto,
-        element_proto,
-        html_element_proto,
-    ] {
-        pin_internal_gc_root(vm, proto);
-    }
-    type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    for (name, f) in [
-        ("addEventListener", element_add_event_listener as MethodFn),
-        ("removeEventListener", element_remove_event_listener),
-        ("dispatchEvent", element_dispatch_event),
-    ] {
-        define_stateless_method(vm, event_target_proto, name, f)?;
-    }
-    for (name, f) in [
-        ("appendChild", element_append_child as MethodFn),
-        ("insertBefore", element_insert_before_impl),
-        ("hasChildNodes", crate::js::dom_extras::node_has_child_nodes),
-        ("normalize", node_normalize),
-    ] {
-        define_stateless_method(vm, node_proto, name, f)?;
-    }
-    define_stateless_accessor(
-        vm,
-        node_proto,
-        "parentNode",
-        Some(element_get_parent_node),
-        None,
-    )?;
-    define_stateless_accessor(
-        vm,
-        node_proto,
-        "textContent",
-        Some(element_get_text),
-        Some(element_set_text),
-    )?;
-    define_stateless_accessor(
-        vm,
-        html_element_proto,
-        "innerText",
-        Some(element_get_inner_text),
-        Some(element_set_inner_text),
-    )?;
-    attach_extra_node_apis(vm, node_proto)?;
-    attach_element_proto_methods(vm, element_proto)?;
-    attach_element_proto_accessors(vm, element_proto)?;
-    attach_extra_element_apis(vm, element_proto)?;
-    for name in STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
-        set_prop(vm, html_element_proto, name, JsValue::null())?;
-    }
-    let protos = DomPrototypes {
-        event_target_ctor,
-        node_ctor,
-        element_ctor,
-        html_element_ctor,
-        event_target_proto,
-        node_proto,
-        element_proto,
-        html_element_proto,
+/// Skips wrapper cache lookup and second DOM borrow because the node was just allocated.
+pub(crate) fn wrap_new_html_element(
+    handle: ElementHandle,
+    tag: &str,
+    vm: &mut Vm,
+) -> EcmaResult<Handle> {
+    let cache_key = (handle.doc_id, handle.slot, handle.generation);
+    let proto = crate::js::dom_constructors::html_proto_for_tag(vm, tag)
+        .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
+        .or_else(|| vm.object_proto());
+    let obj = alloc_object_with_proto(vm, proto)?;
+    vm.set_host_data(obj, Box::new(ElementWrapperData::new(handle)))?;
+    let wrapped = if tag.eq_ignore_ascii_case("form") {
+        super::element_proto::wrap_form_proxy(vm, obj)?
+    } else if tag.eq_ignore_ascii_case("select") {
+        super::select_proxy::wrap_select_proxy(vm, obj)?
+    } else {
+        obj
     };
-    set_vm_data(vm, protos);
-    Ok(protos)
-}
-
-pub(crate) const STANDARD_EVENT_HANDLER_PROPS: &str = "\
-    onclick ondblclick onmousedown onmouseup onmousemove onmouseover onmouseout \
-    onmouseenter onmouseleave onkeydown onkeyup onkeypress oninput onchange onsubmit \
-    onreset onfocus onblur onfocusin onfocusout onscroll onwheel onload onerror onresize \
-    oncontextmenu onpointerdown onpointerup onpointermove ontouchstart ontouchmove \
-    ontouchend onanimationend ontransitionend onhashchange onpopstate onselectionchange \
-    oncopy oncut onpaste";
-
-fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    type MethodFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: &[(&str, MethodFn)] = &[
-        ("getAttribute", element_get_attribute),
-        ("getAttributeNames", element_get_attribute_names),
-        ("hasAttributes", element_has_attributes),
-        ("setAttribute", element_set_attribute),
-        ("removeAttribute", element_remove_attribute),
-        ("toggleAttribute", element_toggle_attribute),
-        ("getText", element_get_text),
-        ("setText", element_set_text),
-        ("getValue", element_get_value),
-        ("setValue", element_set_value),
-        ("isDisabled", element_is_disabled),
-        ("setDisabled", element_set_disabled),
-        ("remove", element_remove),
-        ("click", element_click),
-        ("submit", element_submit),
-        ("attachShadow", element_attach_shadow),
-        ("getContext", element_get_context),
-        ("toDataURL", element_to_data_url),
-        ("toBlob", element_to_blob),
-        ("matches", element_matches),
-        ("closest", element_closest),
-    ];
-    for &(name, func) in methods {
-        define_stateless_method(vm, proto, name, func)?;
-    }
-    Ok(())
-}
-
-fn attach_element_proto_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
-    type AccFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let accessors: &[(&str, AccFn, Option<AccFn>)] = &[
-        ("value", element_get_value, Some(element_set_value)),
-        ("disabled", element_is_disabled, Some(element_set_disabled)),
-        ("classList", element_get_class_list, None),
-        ("children", element_get_children, None),
-        ("firstElementChild", element_get_first_element_child, None),
-        ("tagName", element_get_tag_name, None),
-        ("id", element_get_id, Some(element_set_id)),
-        ("shadowRoot", element_get_shadow_root, None),
-        (
-            "contentEditable",
-            element_get_content_editable,
-            Some(element_set_content_editable),
-        ),
-        ("isContentEditable", element_is_content_editable, None),
-        ("options", element_get_options, None),
-        (
-            "selectedIndex",
-            element_get_selected_index,
-            Some(element_set_selected_index),
-        ),
-    ];
-    for &(name, get, set) in accessors {
-        define_stateless_accessor(vm, proto, name, Some(get), set)?;
-    }
-    for (name, tag, attr) in [
-        ("multiple", "select", "multiple"),
-        ("selected", "option", "selected"),
-        ("defaultSelected", "option", "selected"),
-    ] {
-        define_accessor(
-            vm,
-            proto,
-            name,
-            Some(Box::new(move |vm, t, _| get_bool_attr(vm, t, tag, attr))),
-            Some(Box::new(move |vm, t, a| set_bool_attr(vm, t, a, tag, attr))),
-        )?;
-    }
-    Ok(())
+    cache_detached_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
+    Ok(wrapped)
 }
 
 /// Construct or reuse a cached JS element wrapper backed by [`ElementHandle`] data.
@@ -258,64 +99,98 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         return Ok(cached);
     }
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
-    let (
-        is_shadow,
-        is_media,
-        is_iframe,
-        is_dialog,
-        is_anchor,
-        is_link_or_base,
-        is_text,
-        is_comment,
-    ) = with_target_dom(vm, handle.doc_id, |dom, _, _| {
-        dom.get_checked(handle.slot, handle.generation).map(|n| {
-            let t = n.tag();
-            (
-                matches!(n.kind, NodeKind::ShadowRoot(_)),
-                t.is_some_and(is_media_tag),
-                t.is_some_and(is_iframe_tag),
-                t.is_some_and(|tag| tag.eq_ignore_ascii_case("dialog")),
-                t.is_some_and(crate::js::anchor_url::is_anchor_tag),
-                t.is_some_and(crate::js::anchor_url::is_link_or_base_tag),
-                matches!(n.kind, NodeKind::Text(_)),
-                matches!(n.kind, NodeKind::Comment(_)),
-            )
-        })
+    let (kind, connected) = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(n) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return (NodeProtoKind::DefaultHtml, true);
+        };
+        let connected = is_node_connected(&state.dom, handle.slot);
+        let kind = match &n.kind {
+            NodeKind::ShadowRoot(_) => NodeProtoKind::Shadow,
+            NodeKind::Text(_) => NodeProtoKind::Text,
+            NodeKind::CDataSection(_) => NodeProtoKind::CData,
+            NodeKind::ProcessingInstruction { .. } => NodeProtoKind::ProcessingInstruction,
+            NodeKind::Comment(_) => NodeProtoKind::Comment,
+            NodeKind::Element { tag } if tag == "#doctype" => NodeProtoKind::DocType,
+            NodeKind::Element { tag } if tag == "#fragment" => NodeProtoKind::Fragment,
+            NodeKind::Element { tag } => {
+                match crate::js::dom_extras::inferred_element_ns_kind(
+                    &state.dom,
+                    &state.element_namespaces,
+                    handle.doc_id,
+                    handle.slot,
+                ) {
+                    crate::js::dom_extras::ElementNsKind::Html => {
+                        NodeProtoKind::Html(crate::js::dom_constructors::html_proto_id_for_tag(tag))
+                    }
+                    crate::js::dom_extras::ElementNsKind::Svg => {
+                        NodeProtoKind::Svg(crate::js::dom_constructors::svg_proto_id_for_tag(tag))
+                    }
+                    crate::js::dom_extras::ElementNsKind::Other => NodeProtoKind::Element,
+                }
+            }
+            _ => NodeProtoKind::DefaultHtml,
+        };
+        (kind, connected)
     })
-    .unwrap_or(None)
-    .unwrap_or((false, false, false, false, false, false, false, false));
-    if is_shadow {
+    .unwrap_or((NodeProtoKind::DefaultHtml, true));
+    if matches!(kind, NodeProtoKind::Shadow) {
         return crate::js::shadow::make_shadow_root_object(handle, vm);
     }
 
     let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
-    let proto = if is_text {
-        iface_protos.and_then(|p| p.text_proto)
-    } else if is_comment {
-        iface_protos.and_then(|p| p.comment_proto)
-    } else if is_dialog {
-        iface_protos.and_then(|p| p.dialog_proto)
-    } else {
-        None
+    let proto = match kind {
+        NodeProtoKind::Shadow => None,
+        NodeProtoKind::DocType => iface_protos.and_then(|p| p.doc_type_proto),
+        NodeProtoKind::Fragment => iface_protos.and_then(|p| p.doc_fragment_proto),
+        NodeProtoKind::CData => iface_protos.and_then(|p| p.cdata_section_proto.or(p.text_proto)),
+        NodeProtoKind::Text => iface_protos.and_then(|p| p.text_proto),
+        NodeProtoKind::ProcessingInstruction => {
+            iface_protos.and_then(|p| p.processing_instruction_proto)
+        }
+        NodeProtoKind::Comment => iface_protos.and_then(|p| p.comment_proto),
+        NodeProtoKind::Html(id) => crate::js::dom_constructors::html_proto_for_id(vm, id),
+        NodeProtoKind::Svg(id) => crate::js::dom_constructors::svg_proto_for_id(vm, id)
+            .or_else(|| crate::js::dom_constructors::html_proto_for_ctor(vm, "SVGElement")),
+        NodeProtoKind::Element => dom_prototypes(vm).map(|p| p.element_proto),
+        NodeProtoKind::DefaultHtml => None,
     }
     .or_else(|| dom_prototypes(vm).map(|p| p.html_element_proto))
     .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
-    vm.set_host_data(obj, Box::new(handle))?;
+    vm.set_host_data(obj, Box::new(ElementWrapperData::new(handle)))?;
+    let wrapped = match kind {
+        NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Form) => {
+            super::element_proto::wrap_form_proxy(vm, obj)?
+        }
+        NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Select) => {
+            super::select_proxy::wrap_select_proxy(vm, obj)?
+        }
+        _ => obj,
+    };
 
-    if is_iframe {
-        attach_iframe_accessors(vm, obj)?;
+    if connected {
+        cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
+    } else {
+        cache_detached_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
+        crate::js::ecmar_rt::register_detached_tree_member(vm, cache_key.0, cache_key.1, wrapped);
     }
-    if is_media {
-        attach_media_element_api(vm, obj)?;
+    Ok(wrapped)
+}
+
+/// Unwrap nested non-revoked `Proxy` handles to reach the backing target object.
+#[must_use]
+pub(crate) fn unwrap_proxy_target(vm: &Vm, mut obj: Handle) -> Handle {
+    for _ in 0..8 {
+        if let Some(p) = vm.heap.proxy(obj)
+            && !p.revoked
+            && let Some(next) = p.target.as_handle()
+        {
+            obj = next;
+        } else {
+            break;
+        }
     }
-    if is_anchor {
-        crate::js::anchor_url::attach_anchor_url_accessors(vm, obj)?;
-    } else if is_link_or_base {
-        crate::js::anchor_url::attach_href_accessor(vm, obj)?;
-    }
-    cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
-    Ok(obj)
+    obj
 }
 
 /// Read an [`ElementHandle`] (or `DocumentHandle`) attached to `this` via [`HostData`].
@@ -323,12 +198,17 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
 pub(crate) fn read_element_handle(vm: &Vm, this: JsValue) -> Option<ElementHandle> {
     if let Some(h) = this.as_handle()
         && h.kind() == HeapKind::Object
-        && let Some(eh) = vm.host_data::<ElementHandle>(h)
     {
-        return Some(eh.clone());
+        if let Some(d) = vm.host_data::<ElementWrapperData>(h) {
+            return Some(d.handle.clone());
+        }
+        if let Some(eh) = vm.host_data::<ElementHandle>(h) {
+            return Some(eh.clone());
+        }
     }
-    get_this_data::<ElementHandle>(vm, this)
-        .cloned()
+    get_this_data::<ElementWrapperData>(vm, this)
+        .map(|d| d.handle.clone())
+        .or_else(|| get_this_data::<ElementHandle>(vm, this).cloned())
         .or_else(|| crate::js::iframe::document_element_handle(vm, this))
 }
 
@@ -403,40 +283,8 @@ pub(crate) fn with_live_handle_mut<R>(
     .ok_or_else(|| type_error("stale or removed DOM element handle"))
 }
 
+pub(crate) use crate::js::element_proto::{set_text_content, set_text_content_detached};
 pub(crate) use crate::js::observer_proto::reclaim_unwrapped_subtrees;
-
-/// Replace all children of an element node with a single text node.
-///
-/// Rejects the document root, stale handles, and non-element targets.
-pub(crate) fn set_text_content(dom: &mut SlabDom, handle: ElementHandle, text: String) -> bool {
-    set_text_content_detached(dom, handle, text).is_some()
-}
-
-fn set_text_content_detached(
-    dom: &mut SlabDom,
-    handle: ElementHandle,
-    text: String,
-) -> Option<Vec<u32>> {
-    if handle.slot == dom.document_slot() {
-        return None;
-    }
-    let node = dom.get_checked(handle.slot, handle.generation)?;
-    if matches!(node.kind, NodeKind::Text(_)) {
-        return dom.get_mut(handle.slot).map(|slot| {
-            slot.kind = NodeKind::Text(text);
-            Vec::new()
-        });
-    }
-    if !matches!(node.kind, NodeKind::Element { .. }) {
-        return None;
-    }
-    let detached = dom.clear_children(handle.slot);
-    if !text.is_empty() {
-        let text_slot = dom.alloc_slot(NodeKind::Text(text), Vec::new());
-        dom.append_child(handle.slot, text_slot);
-    }
-    Some(detached)
-}
 
 pub(crate) fn is_ancestor_or_too_deep(dom: &SlabDom, candidate: u32, node: u32) -> bool {
     let mut current = node;
@@ -467,7 +315,11 @@ pub(crate) fn collect_subtree_handles(dom: &SlabDom, root: u32) -> Vec<(u32, u32
     nodes
 }
 
-fn element_get_attribute_names(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_get_attribute_names(
+    vm: &mut Vm,
+    this: JsValue,
+    _: &[JsValue],
+) -> EcmaResult<JsValue> {
     let names = with_live_node(vm, this, |_, _, n| {
         n.attrs.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()
     })?;
@@ -478,7 +330,11 @@ fn element_get_attribute_names(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> Ecm
     Ok(JsValue::from_handle(alloc_array(vm, vals)?))
 }
 
-fn element_has_attributes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_has_attributes(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let Some(h) = read_element_handle(vm, this) else {
         return Ok(js_bool(false));
     };
@@ -489,21 +345,30 @@ fn element_has_attributes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
     Ok(js_bool(has))
 }
 
-fn element_get_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_get_attribute(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let name = arg_str_cow(vm, args, 0);
     with_live_node(vm, this, |_, _, n| n.attr(&name).map(str::to_owned))?
         .map_or_else(|| Ok(JsValue::null()), |v| js_str(vm, &v))
 }
 
-fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_attribute(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let name = crate::js::ecmar_rt::to_dom_string(vm, crate::js::ecmar_rt::arg(args, 0))?;
+    let value = crate::js::ecmar_rt::to_dom_string(vm, crate::js::ecmar_rt::arg(args, 1))?;
     let changed = {
-        let (name, value) = (arg_str_cow(vm, args, 0), arg_str_cow(vm, args, 1));
         let h = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
             check_string_limit(&name, limits.max_string_bytes, "attribute name")?;
             check_string_limit(&value, limits.max_string_bytes, "attribute value")?;
             if dom
                 .get(handle.slot)
-                .is_none_or(|n| n.attr(&name) == Some(value.as_ref()))
+                .is_none_or(|n| n.attr(&name) == Some(value.as_str()))
             {
                 return EcmaResult::Ok(None);
             }
@@ -511,12 +376,12 @@ fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
                 return EcmaResult::Ok(None);
             };
             let old_val = node.attr(&name).map(str::to_owned);
-            let new_val = value.into_owned();
-            node.set_attr(&name, new_val.clone());
+            node.set_attr(&name, value.clone());
+            dom.note_index_attr_change(handle.slot, &name, old_val.clone(), Some(value.clone()));
             *mutated = true;
-            EcmaResult::Ok(Some((handle, old_val, new_val)))
+            EcmaResult::Ok(Some((handle, old_val, value.clone())))
         })??;
-        h.map(|(h, old_val, new_val)| (h, name.into_owned(), old_val, new_val))
+        h.map(|(h, old_val, new_val)| (h, name, old_val, new_val))
     };
     if let Some((handle, attr_name, old_val, new_val)) = changed {
         if has_active_attribute_observer(vm) {
@@ -533,7 +398,7 @@ fn element_set_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(JsValue::undefined())
 }
 
-pub(super) fn set_presence_attr(node: &mut NodeSlot, attr: &str, on: bool) -> bool {
+pub(crate) fn set_presence_attr(node: &mut NodeSlot, attr: &str, on: bool) -> bool {
     if on && node.attr(attr).is_none() {
         node.set_attr(attr, String::new());
         true
@@ -544,7 +409,11 @@ pub(super) fn set_presence_attr(node: &mut NodeSlot, attr: &str, on: bool) -> bo
     }
 }
 
-fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_toggle_attribute(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let name = arg_str(vm, args, 0);
     let force = args
         .get(1)
@@ -572,17 +441,36 @@ fn element_toggle_attribute(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     Ok(js_bool(present))
 }
 
-fn element_get_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let text = with_live_node(vm, this, |dom, h, _| dom.text_content(h.slot))?;
-    js_str(vm, &text)
+pub(super) fn element_get_text(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let text = with_live_node(vm, this, |dom, h, n| match &n.kind {
+        NodeKind::Document => None,
+        NodeKind::Element { tag } if tag == "#doctype" => None,
+        _ => Some(dom.text_content(h.slot)),
+    })?;
+    match text {
+        Some(t) => js_str(vm, &t),
+        None => Ok(JsValue::null()),
+    }
 }
 
-fn element_get_inner_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_get_inner_text(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let text = with_live_node(vm, this, |dom, h, _| dom.inner_text(h.slot))?;
     js_str(vm, &text)
 }
 
-fn element_set_inner_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_inner_text(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let text = arg_str(vm, args, 0);
     let (handle, has_frames) =
         with_live_node_mut(vm, this, |_, _, limits, has_frames, handle| {
@@ -593,10 +481,23 @@ fn element_set_inner_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
         crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
     }
     let doc_id = handle.doc_id;
+    let mut detached_for_gc: Vec<u32> = Vec::new();
+    let mut parent_connected = false;
     with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        parent_connected = crate::js::dom_bridge::is_node_connected(dom, handle.slot);
         if text.contains('\n') || text.contains('\r') {
+            if let Some(children) = dom.get(handle.slot).map(|n| n.children.clone()) {
+                crate::js::focus_forms::notify_ranges_remove_children(
+                    vm,
+                    dom,
+                    doc_id,
+                    handle.slot,
+                    &children,
+                );
+            }
             let detached = dom.clear_children(handle.slot);
             reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            detached_for_gc = detached;
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             let mut parts = normalized.split('\n').peekable();
             while let Some(part) = parts.next() {
@@ -615,16 +516,46 @@ fn element_set_inner_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
                 }
             }
             *mutated = true;
-        } else if let Some(detached) = set_text_content_detached(dom, handle, text) {
-            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
-            *mutated = true;
+        } else {
+            if let Some(children) = dom
+                .get_checked(handle.slot, handle.generation)
+                .filter(|n| matches!(&n.kind, NodeKind::Element { tag } if tag != "#doctype"))
+                .map(|n| n.children.clone())
+            {
+                crate::js::focus_forms::notify_ranges_remove_children(
+                    vm,
+                    dom,
+                    doc_id,
+                    handle.slot,
+                    &children,
+                );
+            }
+            if let Some((detached, _)) = set_text_content_detached(dom, handle.clone(), text) {
+                reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+                detached_for_gc = detached;
+                *mutated = true;
+            }
         }
     })?;
+    if !detached_for_gc.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(
+            vm,
+            doc_id,
+            handle.slot,
+            parent_connected,
+            &detached_for_gc,
+        );
+    }
     Ok(JsValue::undefined())
 }
 
-fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_text(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let text = arg_str(vm, args, 0);
+    let new_len = text.encode_utf16().count();
     let (handle, has_frames) =
         with_live_node_mut(vm, this, |_, _, limits, has_frames, handle| {
             check_string_limit(&text, limits.max_string_bytes, "textContent")?;
@@ -634,52 +565,175 @@ fn element_set_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         crate::js::iframe_globals::cleanup_iframes_in_children(vm, handle.doc_id, handle.slot);
     }
     let doc_id = handle.doc_id;
-    with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
-        if let Some(detached) = set_text_content_detached(dom, handle, text) {
-            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
-            *mutated = true;
+    let mut detached_for_gc: Vec<u32> = Vec::new();
+    let mut parent_connected = false;
+    let char_data_old_len = with_target_dom_mut(vm, doc_id, |dom, mutated, _, _| {
+        parent_connected = crate::js::dom_bridge::is_node_connected(dom, handle.slot);
+        if let Some(children) = dom
+            .get_checked(handle.slot, handle.generation)
+            .filter(|n| matches!(&n.kind, NodeKind::Element { tag } if tag != "#doctype"))
+            .map(|n| n.children.clone())
+        {
+            crate::js::focus_forms::notify_ranges_remove_children(
+                vm,
+                dom,
+                doc_id,
+                handle.slot,
+                &children,
+            );
         }
+        if let Some((detached, old_len)) = set_text_content_detached(dom, handle.clone(), text) {
+            reclaim_unwrapped_subtrees(vm, dom, doc_id, &detached);
+            detached_for_gc = detached;
+            *mutated = true;
+            return old_len;
+        }
+        None
     })?;
+    if !detached_for_gc.is_empty() {
+        crate::js::ecmar_rt::detach_subtrees_tree_group(
+            vm,
+            doc_id,
+            handle.slot,
+            parent_connected,
+            &detached_for_gc,
+        );
+    }
+    if let Some(old_len) = char_data_old_len {
+        crate::js::focus_forms::notify_ranges_replace_data(
+            vm,
+            doc_id,
+            handle.slot,
+            0,
+            old_len,
+            new_len,
+        );
+    }
     Ok(JsValue::undefined())
 }
 
-fn element_get_value(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let val = with_live_node(vm, this, |_, _, n| {
-        n.value
-            .as_deref()
-            .or_else(|| n.attr("value"))
-            .unwrap_or_default()
-            .to_owned()
-    })?;
+use super::element_select::{is_disabled_element, is_value_element, is_value_tag};
+
+pub(super) fn element_get_value(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let val = with_live_node(vm, this, |dom, h, n| {
+        let tag = n.tag()?;
+        let raw = || {
+            n.value
+                .as_deref()
+                .or_else(|| n.attr("value"))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if tag == "input" || tag.eq_ignore_ascii_case("input") {
+            return Some(raw());
+        }
+        if tag.eq_ignore_ascii_case("option") {
+            return Some(crate::js::element_select::option_value_string(
+                dom, h.slot, n,
+            ));
+        }
+        if tag.eq_ignore_ascii_case("select") {
+            let chosen = crate::js::select_proxy::resolve_select_selected_option(vm, dom, &h);
+            let out = chosen
+                .and_then(|oh| {
+                    let n = dom.get_checked(oh.slot, oh.generation)?;
+                    Some(crate::js::element_select::option_value_string(
+                        dom, oh.slot, n,
+                    ))
+                })
+                .unwrap_or_default();
+            return Some(out);
+        }
+        is_value_tag(tag).then(raw)
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
     js_str(vm, &val)
 }
 
-fn element_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_value(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let value = arg_str(vm, args, 0);
-    with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
+    let (ok, select_update) = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
         check_string_limit(&value, limits.max_string_bytes, "value")?;
+        let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
+            return EcmaResult::Ok((false, None));
+        };
+        if !is_value_element(node) {
+            return EcmaResult::Ok((false, None));
+        }
+        if has_tag(node, "select") {
+            if super::element_select::set_select_value(dom, handle.slot, &value) {
+                *mutated = true;
+            }
+            let matched = collect_select_options(dom, handle.slot, handle.doc_id)
+                .into_iter()
+                .find(|oh| {
+                    dom.get_checked(oh.slot, oh.generation)
+                        .is_some_and(|n| n.attr("selected").is_some())
+                });
+            return EcmaResult::Ok((true, Some((handle, matched))));
+        }
         if dom.set_value(handle.slot, value) {
             *mutated = true;
         }
-        EcmaResult::Ok(())
+        EcmaResult::Ok((true, None))
     })??;
+    if let Some((sel_h, matched_opt)) = select_update {
+        crate::js::select_proxy::set_select_selected_option(vm, &sel_h, matched_opt);
+    }
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(JsValue::undefined())
 }
 
-fn element_is_disabled(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(js_bool(with_live_node(vm, this, |_, _, n| n.disabled)?))
+pub(super) fn element_is_disabled(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let val = with_live_node(vm, this, |_, _, n| {
+        if !is_disabled_element(n) {
+            return None;
+        }
+        Some(n.disabled || n.attr("disabled").is_some())
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
+    Ok(js_bool(val))
 }
 
-fn element_set_disabled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn element_set_disabled(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let disabled = arg_bool(vm, args, 0);
-    with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
-        if dom.get(handle.slot).is_some_and(|n| n.disabled != disabled)
-            && let Some(node) = dom.get_mut(handle.slot)
+    let ok = with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
+        if let Some(node) = dom.get_mut(handle.slot)
+            && node.generation == handle.generation
         {
-            node.disabled = disabled;
-            *mutated = true;
+            if !is_disabled_element(node) {
+                return false;
+            }
+            let attr_changed = set_presence_attr(node, "disabled", disabled);
+            if node.disabled != disabled || attr_changed {
+                node.disabled = disabled;
+                *mutated = true;
+            }
+            return true;
         }
+        false
     })?;
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(JsValue::undefined())
 }
 
@@ -697,13 +751,22 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
                 generation: p.generation,
                 doc_id: handle.doc_id,
             });
+        let parent_connected = parent_handle
+            .as_ref()
+            .is_some_and(|p| crate::js::dom_bridge::is_node_connected(dom, p.slot));
         if parent_handle.is_some() {
+            crate::js::focus_forms::notify_ranges_remove_from_current_parent(
+                vm,
+                dom,
+                handle.doc_id,
+                handle.slot,
+            );
             dom.detach(handle.slot);
             *mutated = true;
         }
-        Ok((handle, parent_handle, has_frames))
+        Ok((handle, parent_handle, parent_connected, has_frames))
     })?;
-    let (handle, parent_handle, has_child_frames) =
+    let (handle, parent_handle, parent_connected, has_child_frames) =
         outcome.map_err(|msg| throw_dom_exception(vm, "HierarchyRequestError", msg))?;
     if let Some(parent) = parent_handle {
         if has_child_frames {
@@ -713,6 +776,13 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
                 &[handle.slot],
             );
         }
+        crate::js::ecmar_rt::detach_subtree_tree_group(
+            vm,
+            handle.doc_id,
+            parent.slot,
+            parent_connected,
+            handle.slot,
+        );
         if has_active_child_list_observer(vm) {
             record_child_list_mutation(vm, parent, Vec::new(), vec![handle]);
         }
@@ -720,5 +790,6 @@ pub(crate) fn element_remove(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     Ok(JsValue::undefined())
 }
 
-pub(super) use super::element_match::{collect_select_options, has_tag};
-use super::element_match::{element_click, element_closest, element_matches};
+pub(super) use super::element_match::{
+    collect_select_options, element_click, element_closest, element_matches, has_tag,
+};

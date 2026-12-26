@@ -2,22 +2,22 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::{NodeSlot, SlabDom};
+use crate::dom::{NodeKind, NodeSlot, SlabDom};
 use crate::js::dom_constructors::{
-    NODE_TYPE_CONSTANTS, document_add_event_listener, document_dispatch_event,
-    document_remove_event_listener, node_prepend,
+    DOCUMENT_POSITION_CONSTANTS, NODE_TYPE_CONSTANTS, document_add_event_listener,
+    document_dispatch_event, document_remove_event_listener, node_prepend,
 };
 use crate::js::dom_extras::{
     document_close, document_create_document, document_create_document_type,
     document_create_element_ns, document_create_html_document, document_element_from_point,
     document_get_document_element, document_get_elements_by_class_name,
-    document_get_elements_by_tag_name, document_get_head, document_get_title, document_open,
-    document_set_title, document_write, document_writeln,
+    document_get_elements_by_name, document_get_elements_by_tag_name, document_get_head,
+    document_get_title, document_open, document_set_title, document_write, document_writeln,
 };
 use crate::js::ecmar_rt::{
-    alloc_object, arg_str, define_accessor, define_method, define_readonly_prop,
-    define_stateless_method, get_prop, install_host_data_object, js_num, js_str, js_undef,
-    set_prop, throw_dom_exception,
+    alloc_object, define_accessor, define_method, define_readonly_prop, define_stateless_method,
+    get_prop, get_vm_data, install_host_data_object, js_null, js_num, js_str, js_undef, set_prop,
+    throw_dom_exception, type_error,
 };
 use crate::js::element::{ElementHandle, STANDARD_EVENT_HANDLER_PROPS};
 use crate::js::events::document_create_event;
@@ -32,35 +32,17 @@ use crate::js::observer::{
 use crate::js::web_apis::{document_query_selector_all, find_first_matching, slot_to_handle};
 
 use super::dom_bridge::{
-    check_string_limit, document_get_element_by_id, document_query_selector, with_bridge,
-    wrap_opt_element,
+    alloc_dom_node, check_string_limit, document_get_element_by_id, document_query_selector,
+    read_str_arg, with_bridge, wrap_opt_element,
 };
+pub(crate) use super::dom_bridge_cookie::{
+    COOKIE_IN_PREFIX, COOKIE_SYNC_KEY, DocCookie, sync_cookies_from_local_storage_map,
+};
+use super::dom_bridge_cookie::{document_get_cookie, document_set_cookie};
 pub(crate) use super::dom_bridge_doc_create::node_get_root_node;
 use super::dom_bridge_doc_create::{create_data_node, document_create_element};
-
-const MAX_COOKIES_PER_HOST: usize = 180;
-const MAX_COOKIE_BYTES: usize = 4_096;
-pub(crate) const COOKIE_SYNC_KEY: &str = "\0axp_cookie_sync";
-pub(crate) const COOKIE_IN_PREFIX: &str = "\0axp_cookie_in:";
-const PUBLIC_SUFFIXES: &str = concat!(
-    "com org net io gov edu mil int dev app ai co uk au jp nz br cn de fr nl my sg xyz info me ",
-    "co.uk org.uk ac.uk gov.uk net.uk com.au net.au org.au edu.au gov.au ",
-    "co.jp or.jp ne.jp ac.jp go.jp co.nz net.nz org.nz com.br net.br org.br ",
-    "com.cn net.cn org.cn com.my net.my org.my gov.my edu.my ",
-    "com.sg net.sg org.sg gov.sg edu.sg co.in co.za co.kr com.hk com.tw ",
-    "github.io pages.dev vercel.app amazonaws.com",
-);
-
-/// Non-`HttpOnly` cookie entry synced with the host `CookieJar`, keyed by `(scheme, host)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DocCookie {
-    pub(crate) name: String,
-    pub(crate) value: String,
-    pub(crate) domain: Option<String>,
-    pub(crate) path: String,
-    pub(crate) secure: bool,
-    pub(crate) expires_at_unix: Option<i64>,
-}
+use super::dom_html_insert::attach_doc_fragment_html_methods;
+pub(crate) use super::dom_html_insert::{node_append_html, node_prepend_html};
 
 /// Rooted handle to the main frame's `document` JS object.
 #[derive(Clone, Copy)]
@@ -83,9 +65,12 @@ pub(crate) fn origin_from_url_str(url: Option<&str>) -> String {
     )
 }
 
-/// Construct a JS `document` object bound to `doc_id` (`None` = main document, `Some(slot)` = iframe).
-pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<Handle> {
+#[derive(Clone, Copy)]
+struct DocumentProtoInstalled;
+
+fn doc_get_implementation(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let impl_obj = alloc_object(vm)?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, impl_obj, "DOMImplementation");
     define_method(
         vm,
         impl_obj,
@@ -104,79 +89,119 @@ pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
         "createDocumentType",
         Box::new(document_create_document_type),
     )?;
-    let doc_obj = install_host_data_object(vm, vm.object_proto(), DocumentHandle { doc_id })?;
-    attach_document_methods(vm, doc_obj)?;
+    Ok(JsValue::from_handle(impl_obj))
+}
+
+fn install_document_proto_once(vm: &mut Vm, doc_proto: Handle) -> EcmaResult<()> {
+    if get_vm_data::<DocumentProtoInstalled>(vm).is_some() {
+        return Ok(());
+    }
+    attach_document_methods(vm, doc_proto)?;
     let doc_name = js_str(vm, "#document")?;
     let compat = js_str(vm, "CSS1Compat")?;
-    define_readonly_prop(vm, doc_obj, "nodeType", js_num(9.0))?;
-    define_readonly_prop(vm, doc_obj, "nodeName", doc_name)?;
-    define_readonly_prop(vm, doc_obj, "compatMode", compat)?;
-    define_readonly_prop(
-        vm,
-        doc_obj,
-        "implementation",
-        JsValue::from_handle(impl_obj),
-    )?;
+    define_readonly_prop(vm, doc_proto, "nodeType", js_num(9.0))?;
+    define_readonly_prop(vm, doc_proto, "nodeName", doc_name)?;
+    define_readonly_prop(vm, doc_proto, "compatMode", compat)?;
+    define_readonly_prop(vm, doc_proto, "parentNode", js_null())?;
+    define_readonly_prop(vm, doc_proto, "parentElement", js_null())?;
+    define_readonly_prop(vm, doc_proto, "ownerDocument", js_null())?;
     for &(k, v) in NODE_TYPE_CONSTANTS {
-        define_readonly_prop(vm, doc_obj, k, js_num(v))?;
+        define_readonly_prop(vm, doc_proto, k, js_num(v))?;
+    }
+    for &(k, v) in DOCUMENT_POSITION_CONSTANTS {
+        define_readonly_prop(vm, doc_proto, k, js_num(v))?;
     }
     for name in STANDARD_EVENT_HANDLER_PROPS.split_ascii_whitespace() {
-        set_prop(vm, doc_obj, name, JsValue::null())?;
+        set_prop(vm, doc_proto, name, JsValue::null())?;
     }
 
     type DocGetter = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     for (name, getter) in [
-        ("head", document_get_head as DocGetter),
+        ("implementation", doc_get_implementation as DocGetter),
+        ("head", document_get_head),
         ("body", document_get_body),
         ("activeElement", document_get_body),
         ("documentElement", document_get_document_element),
+        ("scrollingElement", document_get_document_element),
+        ("firstElementChild", document_get_document_element),
+        ("lastElementChild", document_get_document_element),
+        ("childElementCount", document_get_child_element_count),
+        ("children", document_get_children),
         ("readyState", document_get_ready_state),
         ("baseURI", document_get_base_uri),
         ("URL", document_get_base_uri),
         ("documentURI", document_get_base_uri),
         ("defaultView", document_get_default_view),
-        ("domain", document_get_domain),
         ("referrer", document_get_referrer),
         ("currentScript", document_get_current_script),
+        (
+            "fullscreenElement",
+            crate::js::focus_forms::doc_get_fullscreen_element,
+        ),
     ] {
-        define_accessor(vm, doc_obj, name, Some(Box::new(getter)), None)?;
+        define_accessor(vm, doc_proto, name, Some(Box::new(getter)), None)?;
     }
     for (name, getter, setter) in [
         (
-            "location",
-            document_get_location as DocGetter,
-            document_set_location as DocGetter,
+            "title",
+            document_get_title as DocGetter,
+            document_set_title as DocGetter,
         ),
-        ("title", document_get_title, document_set_title),
         ("cookie", document_get_cookie, document_set_cookie),
+        ("domain", document_get_domain, document_set_domain),
     ] {
         define_accessor(
             vm,
-            doc_obj,
+            doc_proto,
             name,
             Some(Box::new(getter)),
             Some(Box::new(setter)),
         )?;
     }
+    crate::js::ecmar_rt::set_vm_data(vm, DocumentProtoInstalled);
+    Ok(())
+}
+
+/// Construct a JS `document` object bound to `doc_id` (`None` = main document, `Some(slot)` = iframe).
+pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<Handle> {
+    let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
+    if let Some(proto) = iface_protos.and_then(|p| p.document_proto) {
+        install_document_proto_once(vm, proto)?;
+    }
+    let doc_proto = iface_protos
+        .and_then(|p| p.html_document_proto.or(p.document_proto))
+        .or_else(|| vm.object_proto());
+    let doc_obj = install_host_data_object(vm, doc_proto, DocumentHandle { doc_id })?;
+    define_accessor(
+        vm,
+        doc_obj,
+        "location",
+        Some(Box::new(document_get_location)),
+        Some(Box::new(document_set_location)),
+    )?;
+    attach_doc_fragment_html_methods(vm);
+    crate::js::focus_forms::install_document_named_access(vm, doc_obj, doc_id)?;
     Ok(doc_obj)
 }
 
 fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
     use crate::js::{dom_extras as ex, dom_ranges as dr, focus_forms as ff};
     type DocMethod = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
-    let methods: [(&str, DocMethod); 38] = [
+    let methods: &[(&str, DocMethod)] = &[
         ("appendChild", crate::js::element::element_append_child),
         ("insertBefore", dr::element_insert_before_impl),
         ("removeChild", ex::element_remove_child),
         ("replaceChild", ex::el_replace_child),
         ("hasChildNodes", ex::node_has_child_nodes),
         ("getRootNode", node_get_root_node),
+        ("compareDocumentPosition", ex::el_compare_document_position),
         ("getElementById", document_get_element_by_id),
         ("getElementsByTagName", document_get_elements_by_tag_name),
         (
             "getElementsByClassName",
             document_get_elements_by_class_name,
         ),
+        ("getElementsByName", document_get_elements_by_name),
         ("querySelector", document_query_selector),
         ("querySelectorAll", document_query_selector_all),
         ("createElement", document_create_element),
@@ -185,6 +210,11 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
             create_data_node(vm, t, a, false)
         }),
         ("createComment", |vm, t, a| create_data_node(vm, t, a, true)),
+        ("createCDATASection", document_create_cdata_section),
+        (
+            "createProcessingInstruction",
+            document_create_processing_instruction,
+        ),
         ("createEvent", document_create_event),
         ("createDocumentFragment", document_create_document_fragment),
         ("importNode", dr::document_import_node),
@@ -192,6 +222,9 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("createTreeWalker", document_create_tree_walker),
         ("createNodeIterator", ff::document_create_node_iterator),
         ("getSelection", document_get_selection),
+        ("exitFullscreen", ff::doc_exit_fullscreen),
+        ("caretRangeFromPoint", ff::doc_caret_range_from_point),
+        ("caretPositionFromPoint", ff::doc_caret_position_from_point),
         ("hasFocus", |_, _, _| Ok(JsValue::from_bool(true))),
         ("elementFromPoint", document_element_from_point),
         ("addEventListener", document_add_event_listener),
@@ -199,6 +232,10 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ("dispatchEvent", document_dispatch_event),
         ("prepend", node_prepend),
         ("append", crate::js::dom_extras::element_append),
+        ("appendHTML", node_append_html),
+        ("appendHTMLUnsafe", node_append_html),
+        ("prependHTML", node_prepend_html),
+        ("prependHTMLUnsafe", node_prepend_html),
         ("write", document_write),
         ("writeln", document_writeln),
         ("open", document_open),
@@ -225,7 +262,7 @@ fn attach_document_methods(vm: &mut Vm, doc_obj: Handle) -> EcmaResult<()> {
         ),
     ];
     for (name, f) in methods {
-        define_stateless_method(vm, doc_obj, name, f)?;
+        define_stateless_method(vm, doc_obj, name, *f)?;
     }
     Ok(())
 }
@@ -274,11 +311,27 @@ fn document_get_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     wrap_opt_element(vm, found)
 }
 
+fn document_get_child_element_count(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let doc_el = document_get_document_element(vm, this, args)?;
+    Ok(js_num(if doc_el.is_nullish() { 0.0 } else { 1.0 }))
+}
+
+fn document_get_children(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    crate::js::live_collections::get_doc_children_cached(vm, this)
+}
+
 fn document_get_domain(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let doc_id = read_doc_id(vm, this);
     let domain = with_bridge(vm, |state| {
         if doc_is_opaque(state, doc_id) {
             return String::new();
+        }
+        if let Some(override_domain) = state.effective_domains.get(&doc_id) {
+            return override_domain.clone();
         }
         let Some(url) = state.document_base_url_for(doc_id) else {
             return String::new();
@@ -292,6 +345,77 @@ fn document_get_domain(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         parsed.host_str().unwrap_or("").to_ascii_lowercase()
     })?;
     js_str(vm, &domain)
+}
+
+fn is_ip_host(host: &str) -> bool {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn is_valid_domain_relaxation(current: &str, candidate: &str) -> bool {
+    if candidate.is_empty()
+        || candidate.starts_with('.')
+        || candidate.ends_with('.')
+        || candidate.contains('/')
+        || candidate.contains(':')
+        || candidate.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if candidate == current {
+        return true;
+    }
+    if is_ip_host(current) || is_ip_host(candidate) {
+        return false;
+    }
+    current.ends_with(&format!(".{candidate}"))
+}
+
+fn document_set_domain(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let doc_id = read_doc_id(vm, this);
+    let raw = read_str_arg(vm, args, 0);
+    let candidate = raw.to_ascii_lowercase();
+    let allowed = with_bridge(vm, |state| {
+        if doc_is_opaque(state, doc_id) {
+            return false;
+        }
+        let Some(url) = state.document_base_url_for(doc_id) else {
+            return false;
+        };
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss" | "ftp") {
+            return false;
+        }
+        let Some(origin_host) = parsed.host_str() else {
+            return false;
+        };
+        if origin_host.is_empty() {
+            return false;
+        }
+        let current = state
+            .effective_domains
+            .get(&doc_id)
+            .cloned()
+            .unwrap_or_else(|| origin_host.to_ascii_lowercase());
+        if !is_valid_domain_relaxation(&current, &candidate) {
+            return false;
+        }
+        state.effective_domains.insert(doc_id, candidate);
+        true
+    })?;
+    if !allowed {
+        return Err(throw_dom_exception(
+            vm,
+            "SecurityError",
+            "Failed to set the 'domain' property on 'Document'",
+        ));
+    }
+    Ok(js_undef())
 }
 
 fn document_get_current_script(
@@ -319,326 +443,13 @@ fn document_get_current_script(
     wrap_opt_element(vm, found)
 }
 
-fn doc_is_opaque(state: &crate::js::dom_bridge::DomBridgeState, doc_id: Option<u32>) -> bool {
+pub(super) fn doc_is_opaque(
+    state: &crate::js::dom_bridge::DomBridgeState,
+    doc_id: Option<u32>,
+) -> bool {
     doc_id
         .and_then(|id| state.child_frames.get(&id))
         .is_some_and(|c| c.opaque_origin)
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0)
-}
-
-fn cookie_url_parts(raw_url: &str) -> Option<(String, String, String, bool)> {
-    let parsed = url::Url::parse(raw_url).ok()?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https") {
-        return None;
-    }
-    let host = parsed
-        .host_str()?
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let is_https = scheme == "https";
-    Some((scheme, host, parsed.path().to_owned(), is_https))
-}
-
-fn normalize_domain(domain: &str) -> String {
-    domain.trim().trim_matches('.').to_ascii_lowercase()
-}
-
-fn is_public_suffix(domain: &str) -> bool {
-    let norm = normalize_domain(domain);
-    !norm.is_empty() && PUBLIC_SUFFIXES.split(' ').any(|s| s == norm)
-}
-
-fn domain_matches_host(origin_host: &str, raw_domain: &str) -> bool {
-    let domain = normalize_domain(raw_domain);
-    if domain.is_empty() || is_public_suffix(&domain) {
-        return false;
-    }
-    let is_ip = origin_host.parse::<std::net::IpAddr>().is_ok();
-    origin_host == domain || (!is_ip && origin_host.ends_with(&format!(".{domain}")))
-}
-
-fn path_matches(cookie_path: &str, request_path: &str) -> bool {
-    !cookie_path.is_empty()
-        && (request_path == cookie_path
-            || (request_path.starts_with(cookie_path)
-                && (cookie_path.ends_with('/')
-                    || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/'))))
-}
-
-fn default_cookie_path(request_path: &str) -> String {
-    if !request_path.starts_with('/') {
-        return "/".to_owned();
-    }
-    match request_path.rfind('/') {
-        Some(0) | None => "/".to_owned(),
-        Some(idx) => request_path[..idx].to_owned(),
-    }
-}
-
-fn parse_imf_year_expired(val: &str) -> Option<i64> {
-    let (_, rest) = val.trim().split_once(',')?;
-    let mut parts = rest.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let m_str = parts.next()?;
-    let year: i64 = parts.next()?.parse().ok()?;
-    let hms = parts.next()?;
-    let tz = parts.next()?;
-    if !tz.eq_ignore_ascii_case("GMT") || !(1..=9999).contains(&year) || day == 0 {
-        return None;
-    }
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ];
-    let month = MONTHS
-        .iter()
-        .position(|m| m.eq_ignore_ascii_case(m_str))
-        .map(|i| i64::try_from(i + 1).unwrap_or(1))?;
-    let mut hp = hms.split(':');
-    let h: i64 = hp.next()?.parse().ok()?;
-    let m: i64 = hp.next()?.parse().ok()?;
-    let s: i64 = hp.next()?.parse().ok()?;
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    days.checked_mul(86_400)?
-        .checked_add(h * 3_600 + m * 60 + s)
-}
-
-fn parse_doc_cookie(
-    raw: &str,
-    host: &str,
-    req_path: &str,
-    is_https: bool,
-    from_script: bool,
-) -> Option<(DocCookie, bool)> {
-    if raw.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-        return None;
-    }
-    let mut parts = raw.split(';');
-    let pair = parts.next()?.trim();
-    let (name, value) = match pair.split_once('=') {
-        Some((k, v)) => (k.trim().to_owned(), v.trim().to_owned()),
-        None => (String::new(), pair.to_owned()),
-    };
-    if (name.is_empty() && value.is_empty())
-        || name
-            .bytes()
-            .any(|b| b == b';' || b == b'=' || b.is_ascii_whitespace())
-        || name.len().saturating_add(value.len()) > MAX_COOKIE_BYTES
-    {
-        return None;
-    }
-    let mut domain = None;
-    let mut path = default_cookie_path(req_path);
-    let mut secure = false;
-    let mut max_age: Option<i64> = None;
-    let mut expires: Option<i64> = None;
-    let mut same_site_none = false;
-    for raw_attr in parts {
-        let attr = raw_attr.trim();
-        if attr.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = attr.split_once('=') {
-            let val = v.trim();
-            if k.trim().eq_ignore_ascii_case("path") && val.starts_with('/') {
-                path = val.to_owned();
-            } else if k.trim().eq_ignore_ascii_case("domain") && !val.is_empty() {
-                if !domain_matches_host(host, val) {
-                    return None;
-                }
-                domain = Some(normalize_domain(val));
-            } else if k.trim().eq_ignore_ascii_case("max-age") && !val.starts_with('+') {
-                if let Ok(secs) = val.parse::<i64>() {
-                    max_age = Some(secs);
-                }
-            } else if k.trim().eq_ignore_ascii_case("expires") {
-                expires = parse_imf_year_expired(val);
-            } else if k.trim().eq_ignore_ascii_case("expiresunix") && !from_script {
-                expires = val.parse::<i64>().ok();
-            } else if k.trim().eq_ignore_ascii_case("samesite") {
-                same_site_none = val.eq_ignore_ascii_case("none");
-            }
-        } else if attr.eq_ignore_ascii_case("httponly") {
-            return None;
-        } else if attr.eq_ignore_ascii_case("secure") {
-            secure = true;
-        }
-    }
-    if (secure || name.starts_with("__Secure-") || name.starts_with("__Host-")) && !is_https {
-        return None;
-    }
-    if same_site_none && !secure {
-        return None;
-    }
-    if name.starts_with("__Host-") && (path != "/" || domain.is_some()) {
-        return None;
-    }
-    let now = now_unix();
-    let (delete, expires_at_unix) = match max_age {
-        Some(secs) if secs <= 0 => (true, Some(0)),
-        Some(secs) => (false, Some(now.saturating_add(secs))),
-        None => match expires {
-            Some(ts) if ts <= now => (true, Some(ts)),
-            Some(ts) => (false, Some(ts)),
-            None => (false, None),
-        },
-    };
-    Some((
-        DocCookie {
-            name,
-            value,
-            domain,
-            path,
-            secure,
-            expires_at_unix,
-        },
-        delete,
-    ))
-}
-
-fn upsert_doc_cookie(
-    cookies_by_host: &mut std::collections::HashMap<(String, String), Vec<DocCookie>>,
-    key: (String, String),
-    cookie: DocCookie,
-    delete: bool,
-) {
-    let bucket = cookies_by_host.entry(key.clone()).or_default();
-    let pos = bucket
-        .iter()
-        .position(|c| c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path);
-    if delete {
-        if let Some(i) = pos {
-            bucket.remove(i);
-        }
-        if bucket.is_empty() {
-            cookies_by_host.remove(&key);
-        }
-    } else if let Some(i) = pos {
-        bucket[i] = cookie;
-    } else if bucket.len() < MAX_COOKIES_PER_HOST {
-        bucket.push(cookie);
-    }
-}
-
-/// Strip internal cookie-sync entries from `local` before seeding `localStorage`,
-/// updating `cookies_by_host` when the host sent an authoritative snapshot.
-pub(crate) fn sync_cookies_from_local_storage_map(
-    base_url: Option<&str>,
-    cookies_by_host: &mut std::collections::HashMap<(String, String), Vec<DocCookie>>,
-    local: &mut std::collections::HashMap<String, String>,
-) {
-    let has_sync = local.remove(COOKIE_SYNC_KEY).is_some();
-    let mut lines = Vec::new();
-    local.retain(|k, v| {
-        if k.starts_with(COOKIE_IN_PREFIX) {
-            lines.push(v.clone());
-            false
-        } else {
-            true
-        }
-    });
-    if !has_sync {
-        return;
-    }
-    let Some(url) = base_url else {
-        return;
-    };
-    let Some((scheme, host, req_path, is_https)) = cookie_url_parts(url) else {
-        return;
-    };
-    let key = (scheme, host.clone());
-    cookies_by_host.remove(&key);
-    for line in lines {
-        if let Some((cookie, delete)) = parse_doc_cookie(&line, &host, &req_path, is_https, false) {
-            upsert_doc_cookie(cookies_by_host, key.clone(), cookie, delete);
-        }
-    }
-}
-
-fn document_get_cookie(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let result = with_bridge(vm, |state| {
-        if doc_is_opaque(state, doc_id) {
-            return Err("Access is denied for this document.");
-        }
-        let Some(url) = state.document_base_url_for(doc_id) else {
-            return Ok(String::new());
-        };
-        let Some((scheme, host, req_path, is_https)) = cookie_url_parts(url) else {
-            return Ok(String::new());
-        };
-        let Some(jar) = state.cookies_by_host.get(&(scheme, host)) else {
-            return Ok(String::new());
-        };
-        let now = now_unix();
-        let mut matching: Vec<&DocCookie> = jar
-            .iter()
-            .filter(|c| {
-                c.expires_at_unix.is_none_or(|ts| ts > now)
-                    && (!c.secure || is_https)
-                    && path_matches(&c.path, &req_path)
-            })
-            .collect();
-        // RFC 6265 §5.4: cookies with longer paths come first.
-        matching.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
-        let pairs: Vec<String> = matching
-            .into_iter()
-            .map(|c| {
-                if c.name.is_empty() {
-                    c.value.clone()
-                } else {
-                    format!("{}={}", c.name, c.value)
-                }
-            })
-            .collect();
-        Ok(pairs.join("; "))
-    })?;
-    match result {
-        Ok(s) => js_str(vm, &s),
-        Err(msg) => Err(throw_dom_exception(vm, "SecurityError", msg)),
-    }
-}
-
-fn document_set_cookie(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let doc_id = read_doc_id(vm, this);
-    let raw = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&raw, max_bytes, "cookie")?;
-    let result = with_bridge(vm, |state| {
-        if doc_is_opaque(state, doc_id) {
-            return Err("Access is denied for this document.");
-        }
-        let Some(url) = state.document_base_url_for(doc_id).map(str::to_owned) else {
-            return Ok(());
-        };
-        let Some((scheme, host, req_path, is_https)) = cookie_url_parts(&url) else {
-            return Ok(());
-        };
-        let Some((cookie, delete)) = parse_doc_cookie(&raw, &host, &req_path, is_https, true)
-        else {
-            return Ok(());
-        };
-        upsert_doc_cookie(&mut state.cookies_by_host, (scheme, host), cookie, delete);
-        state.pending_cookie_writes.push((url, raw));
-        Ok(())
-    })?;
-    match result {
-        Ok(()) => Ok(js_undef()),
-        Err(msg) => Err(throw_dom_exception(vm, "SecurityError", msg)),
-    }
 }
 
 pub(crate) fn extract_meta_referrer_policy(dom: &SlabDom) -> &str {
@@ -732,4 +543,480 @@ fn document_get_referrer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
         apply_referrer_policy(policy, parent_url, target_url)
     })?;
     js_str(vm, &referrer)
+}
+fn document_create_cdata_section(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'createCDATASection' on 'Document': 1 argument required",
+        ));
+    }
+    let doc_id = read_doc_id(vm, this);
+    let is_xml = with_bridge(vm, |state| state.xml_docs.contains(&doc_id))?;
+    if !is_xml {
+        return Err(throw_dom_exception(
+            vm,
+            "NotSupportedError",
+            "The operation is not supported on HTML documents.",
+        ));
+    }
+    let data = read_str_arg(vm, args, 0);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&data, max_bytes, "CDATA section")?;
+    if data.contains("]]>") {
+        return Err(throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "CDATA section data must not contain ']]>'.",
+        ));
+    }
+    alloc_dom_node(
+        vm,
+        doc_id,
+        NodeKind::CDataSection(data),
+        "createCDATASection limit exceeded",
+    )
+}
+
+fn document_create_processing_instruction(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    if args.len() < 2 {
+        return Err(type_error(
+            "Failed to execute 'createProcessingInstruction' on 'Document': 2 arguments required",
+        ));
+    }
+    let doc_id = read_doc_id(vm, this);
+    let target = read_str_arg(vm, args, 0);
+    let data = read_str_arg(vm, args, 1);
+    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
+    check_string_limit(&target, max_bytes, "processing instruction target")?;
+    check_string_limit(&data, max_bytes, "processing instruction data")?;
+    if !crate::js::dom_extras::is_valid_xml_name(&target) {
+        return Err(throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "The target provided is not a valid XML Name.",
+        ));
+    }
+    if data.contains("?>") {
+        return Err(throw_dom_exception(
+            vm,
+            "InvalidCharacterError",
+            "Processing instruction data must not contain '?>'.",
+        ));
+    }
+    alloc_dom_node(
+        vm,
+        doc_id,
+        NodeKind::ProcessingInstruction { target, data },
+        "createProcessingInstruction limit exceeded",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn document_first_element_child_and_children() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html class="dark-theme"><body><div id="out"></div></body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var first = document.firstElementChild;
+                var last = document.lastElementChild;
+                document.getElementById("out").textContent = [
+                    first === document.documentElement,
+                    last === document.documentElement,
+                    first.classList.contains("dark-theme"),
+                    document.childElementCount,
+                    document.children.length,
+                    document.children[0] === document.documentElement,
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval document parentNode getters");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "true|true|true|1|1|true"
+        );
+    }
+
+    #[test]
+    fn document_create_cdata_section_behavior() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [];
+                try {
+                    document.createCDATASection("foo");
+                    out.push("html:no-throw");
+                } catch (e) {
+                    out.push("html:" + e.name);
+                }
+                var htmlDoc = document.implementation.createHTMLDocument("t");
+                try {
+                    htmlDoc.createCDATASection("foo");
+                    out.push("implHtml:no-throw");
+                } catch (e) {
+                    out.push("implHtml:" + e.name);
+                }
+                var xmlDoc = document.implementation.createDocument(null, "root", null);
+                try {
+                    xmlDoc.createCDATASection();
+                    out.push("missing:no-throw");
+                } catch (e) {
+                    out.push("missing:" + e.name);
+                }
+                try {
+                    xmlDoc.createCDATASection("a]]>b");
+                    out.push("bad:no-throw");
+                } catch (e) {
+                    out.push("bad:" + e.name);
+                }
+                var c = xmlDoc.createCDATASection("hello");
+                out.push(c.nodeType);
+                out.push(c.nodeName);
+                out.push(c.data);
+                out.push(c.nodeValue);
+                out.push(c.textContent);
+                out.push(c instanceof CDATASection);
+                out.push(c instanceof Text);
+                xmlDoc.documentElement.appendChild(c);
+                var r = xmlDoc.createRange();
+                r.setStart(c, 1);
+                r.setEnd(c, 4);
+                out.push(r.toString());
+                var parsedXml = new DOMParser().parseFromString("<r/>", "text/xml");
+                var pc = parsedXml.createCDATASection("x");
+                out.push(pc.nodeType + ":" + pc.data);
+                try {
+                    new CDATASection();
+                    out.push("ctor:no-throw");
+                } catch (e) {
+                    out.push("ctor:" + e.name);
+                }
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval createCDATASection");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "html:NotSupportedError|implHtml:NotSupportedError|missing:TypeError|bad:InvalidCharacterError|4|#cdata-section|hello|hello|hello|true|true|ell|4:x|ctor:TypeError"
+        );
+    }
+
+    #[test]
+    fn create_processing_instruction_spec_semantics() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [];
+                try {
+                    document.createProcessingInstruction("foo");
+                    out.push("missing:no-throw");
+                } catch (e) {
+                    out.push("missing:" + e.name);
+                }
+                try {
+                    document.createProcessingInstruction("1bad", "data");
+                    out.push("badtarget:no-throw");
+                } catch (e) {
+                    out.push("badtarget:" + e.name);
+                }
+                try {
+                    document.createProcessingInstruction("ok", "a?>b");
+                    out.push("baddata:no-throw");
+                } catch (e) {
+                    out.push("baddata:" + e.name);
+                }
+                var pi = document.createProcessingInstruction("my-target", "hello");
+                out.push(pi.nodeType);
+                out.push(pi.nodeName);
+                out.push(pi.target);
+                out.push(pi.data);
+                out.push(pi.nodeValue);
+                out.push(pi.textContent);
+                out.push(pi instanceof ProcessingInstruction);
+                out.push(pi instanceof CharacterData);
+                out.push(pi instanceof Node);
+                out.push(pi.substringData(1, 3));
+                pi.appendData("!");
+                pi.insertData(5, " world");
+                pi.deleteData(0, 1);
+                pi.replaceData(0, 4, "H");
+                out.push(pi.data);
+                var xmlDoc = document.implementation.createDocument(null, "root", null);
+                var xmlPi = xmlDoc.createProcessingInstruction("somePI", "abc def");
+                xmlDoc.appendChild(xmlPi);
+                var s = new XMLSerializer().serializeToString(xmlPi);
+                out.push(s);
+                var r = xmlDoc.createRange();
+                r.setStart(xmlPi, 1);
+                r.setEnd(xmlPi, 4);
+                out.push(r.startOffset + ":" + r.endOffset);
+                var w = xmlDoc.createTreeWalker(xmlDoc, NodeFilter.SHOW_PROCESSING_INSTRUCTION);
+                var found = w.nextNode();
+                out.push(found === xmlPi);
+                try {
+                    new ProcessingInstruction();
+                    out.push("ctor:no-throw");
+                } catch (e) {
+                    out.push("ctor:" + e.name);
+                }
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval createProcessingInstruction");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "missing:TypeError|badtarget:InvalidCharacterError|baddata:InvalidCharacterError|7|my-target|my-target|hello|hello|hello|true|true|true|ell|H world!|<?somePI abc def?>|1:4|true|ctor:TypeError"
+        );
+    }
+
+    #[test]
+    fn document_domain_setter_validation() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [document.domain];
+                document.domain = "SUB.EXAMPLE.TEST";
+                out.push(document.domain);
+                document.domain = "example.test";
+                out.push(document.domain);
+                for (var bad of ["other.test", "sub.example.test", "mple.test", "", "127.0.0.1"]) {
+                    try {
+                        document.domain = bad;
+                        out.push("ok:" + bad);
+                    } catch (e) {
+                        out.push("err:" + e.name);
+                    }
+                }
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://sub.example.test/page"),
+                None,
+                &cache,
+            )
+            .expect("eval document.domain");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "sub.example.test|sub.example.test|example.test|err:SecurityError|err:SecurityError|err:SecurityError|err:SecurityError|err:SecurityError"
+        );
+    }
+
+    #[test]
+    fn document_domain_setter_rejects_ip_and_opaque() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [document.domain];
+                document.domain = "127.0.0.1";
+                out.push(document.domain);
+                try {
+                    document.domain = "0.0.1";
+                    out.push("ip-suffix-ok");
+                } catch (e) {
+                    out.push("ip:" + e.name);
+                }
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("http://127.0.0.1:8080/"),
+                None,
+                &cache,
+            )
+            .expect("eval ip document.domain");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "127.0.0.1|127.0.0.1|ip:SecurityError"
+        );
+
+        let mut opaque_dom =
+            parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut opaque_realm = FrameJsRealm::new(2);
+        opaque_realm
+            .eval_script(
+                &mut opaque_dom,
+                r#"
+                var res;
+                try {
+                    document.domain = "example.test";
+                    res = "no-throw";
+                } catch (e) {
+                    res = e.name;
+                }
+                document.getElementById("out").textContent = res;
+                "#,
+                JsLimits::default(),
+                Some("about:blank"),
+                None,
+                &cache,
+            )
+            .expect("eval opaque document.domain");
+        let out_slot = opaque_dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            opaque_dom.text_content(out_slot.slot_index),
+            "SecurityError"
+        );
+    }
+
+    #[test]
+    fn create_element_local_name_validation_and_webkit_matches() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var out = [];
+                for (var name of ["f<oo", "f}oo", "foo}", "\u0300", "FOO", ":"]) {
+                    var el = document.createElement(name);
+                    out.push(el.localName + ":" + (el.prefix === null));
+                }
+                for (var bad of ["", "1foo", "1:foo", "fo o", "}foo", "<foo", "foo>", "-foo", ".foo"]) {
+                    try {
+                        document.createElement(bad);
+                        out.push("ok:" + bad);
+                    } catch (e) {
+                        out.push(e.name);
+                    }
+                }
+                var d = document.createElement("div");
+                d.className = "alpha";
+                out.push(d.webkitMatchesSelector("div.alpha"));
+                out.push(d.webkitMatchesSelector(".beta"));
+                document.getElementById("out").textContent = out.join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval createElement and webkitMatchesSelector");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "f<oo:true|f}oo:true|foo}:true|\u{0300}:true|foo:true|::true|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|true|false"
+        );
+    }
+
+    #[test]
+    fn document_named_form_and_form_named_control_access() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+                <form name="frm">
+                    <input name="next2" value="ok"/>
+                    <input name="dup" value="1"/>
+                    <input name="dup" value="2"/>
+                </form>
+                <form name="title"><input name="x"/></form>
+                <iframe id="frame1"></iframe>
+                <div id="out"></div>
+            </body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var f = document.frm;
+                var ctrl = document.frm.next2;
+                var dups = document.frm.dup;
+                document.getElementById("out").textContent = [
+                    f.tagName,
+                    ctrl.tagName,
+                    ctrl.getAttribute("value"),
+                    dups.length,
+                    dups[0].getAttribute("value"),
+                    dups[1].getAttribute("value"),
+                    typeof document.title,
+                    document.frame1.tagName
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval document named form access");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "FORM|INPUT|ok|2|1|2|string|IFRAME"
+        );
+    }
 }

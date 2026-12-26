@@ -8,17 +8,14 @@ use std::sync::Arc;
 
 use ecmar::Realm;
 
+use super::realm_turn::{drain_queues, run_turn_no_timers, run_turn_with_watchdog};
 use crate::dom::SlabDom;
 use crate::engine::EngineFrameTree;
 use crate::error::CoreEngineError;
 use crate::js::backend::{
-    FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogDeadline, WatchdogTimer,
-    configure_realm_limits,
+    FarblingSeed, JsLimits, JsRunOutcome, RafMode, StoragePair, WatchdogTimer,
 };
-use crate::js::dom_bridge::{
-    DomBridgeState, FetchCacheMap, dispatch_lifecycle_event, install_dom_globals,
-};
-use crate::js::ecmar_rt::make_vm_config;
+use crate::js::dom_bridge::{DomBridgeState, FetchCacheMap, dispatch_lifecycle_event};
 use crate::js::element::ElementHandle;
 use crate::js::events::dispatch_event_with_key;
 use crate::js::iframe::ChildFrameDoc;
@@ -26,8 +23,8 @@ use crate::js::modules::{ImportMap, ImportMapModuleLoader, ModuleFetchResponse, 
 use crate::js::runtime::{
     collect_script_items, drain_all_microtasks_watched, execute_script_items,
 };
+use crate::js::stop_timer::with_turn_stop;
 use crate::js::web_apis::{dispatch_document_load_event, has_body_onload_attr};
-use crate::js::web_std::snapshot_canvas_frames;
 
 /// Lazy persistent JavaScript realm bound to a single frame `document_epoch`.
 ///
@@ -47,15 +44,13 @@ pub struct FrameJsRealm {
     /// Deterministic `(profile_id, eTLD+1)` noise seed ready for canvas/audio/font farbling consumers.
     farbling_seed: Option<FarblingSeed>,
     /// Committed document URL at realm creation, used to enforce same-origin updates.
-    origin_url: Option<String>,
+    pub(super) origin_url: Option<String>,
     /// URL updated by same-document `history.pushState` / `replaceState` / hash changes within this epoch.
-    pushed_url: Option<String>,
+    pub(super) pushed_url: Option<String>,
     /// Deferred IndexedDB seed snapshot applied before the first script runs in this epoch.
     pub(super) pending_idb_seed: Option<Vec<axp_browser_ipc::WireIdbDbSeed>>,
     /// Inbound WebSocket/realtime events queued to deliver on the next `tick_frame_with_raf`.
     pub(super) pending_realtime_events: Vec<crate::js::realtime::RealtimeEvent>,
-    /// Shared deadline polled by `ecmar`'s VM watchdog callback during active turns.
-    watchdog_deadline: WatchdogDeadline,
 }
 
 impl fmt::Debug for FrameJsRealm {
@@ -97,7 +92,6 @@ impl FrameJsRealm {
             pushed_url: None,
             pending_idb_seed: None,
             pending_realtime_events: Vec::new(),
-            watchdog_deadline: WatchdogDeadline::new(),
         }
     }
 
@@ -156,7 +150,6 @@ impl FrameJsRealm {
         self.pending_frame_tree = None;
         self.origin_url = None;
         self.pushed_url = None;
-        self.watchdog_deadline.disarm();
         self.document_epoch = new_epoch;
     }
 
@@ -214,8 +207,6 @@ impl FrameJsRealm {
         if let Err(err) = watchdog.check() {
             return (JsRunOutcome::default(), Some(err));
         }
-        let wd = self.watchdog_deadline.clone();
-        let _wd_guard = wd.arm_guard(limits);
 
         let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
@@ -247,31 +238,32 @@ impl FrameJsRealm {
                 self.raf_mode
             };
         let mut scripts_executed = 0usize;
-        let vm = realm.vm_mut();
-        let turn_res = execute_script_items(
-            &items,
-            loader,
-            base_url,
-            shared,
-            vm,
-            &watchdog,
-            &mut scripts_executed,
-        )
-        .and_then(|()| {
-            watchdog.check()?;
-            dispatch_lifecycle_event(vm, "DOMContentLoaded")
-                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
-            drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
-            watchdog.check()?;
-            dispatch_document_load_event(vm)
-                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
-            drain_queues(
+        let turn_res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            execute_script_items(
+                &items,
+                loader,
+                base_url,
                 shared,
                 vm,
-                effective_raf_mode,
-                max_timer_delay_ms,
                 &watchdog,
+                &mut scripts_executed,
             )
+            .and_then(|()| {
+                watchdog.check()?;
+                dispatch_lifecycle_event(vm, "DOMContentLoaded")
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                drain_all_microtasks_watched(shared, vm, Some(&watchdog))?;
+                watchdog.check()?;
+                dispatch_document_load_event(vm)
+                    .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))?;
+                drain_queues(
+                    shared,
+                    vm,
+                    effective_raf_mode,
+                    max_timer_delay_ms,
+                    &watchdog,
+                )
+            })
         });
 
         match self.take_turn_outcome(dom, &mut storage, scripts_executed, false) {
@@ -294,8 +286,6 @@ impl FrameJsRealm {
         }
         let watchdog = WatchdogTimer::new(limits);
         watchdog.check()?;
-        let wd = self.watchdog_deadline.clone();
-        let _wd_guard = wd.arm_guard(limits);
         self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
 
         let (Some(shared), Some(realm)) = (self.bridge_state.as_ref(), self.realm.as_mut()) else {
@@ -311,10 +301,11 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
-        let vm = realm.vm_mut();
-        let turn_res = dispatch_document_load_event(vm)
-            .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
-            .and_then(|()| drain_queues(shared, vm, effective_raf_mode, None, &watchdog));
+        let turn_res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            dispatch_document_load_event(vm)
+                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
+                .and_then(|()| drain_queues(shared, vm, effective_raf_mode, None, &watchdog))
+        });
         let outcome = self.take_turn_outcome(dom, &mut storage, 0, false)?;
         turn_res?;
         Ok(outcome)
@@ -341,8 +332,6 @@ impl FrameJsRealm {
         }
         let watchdog = WatchdogTimer::new(limits);
         watchdog.check()?;
-        let wd = self.watchdog_deadline.clone();
-        let _wd_guard = wd.arm_guard(limits);
 
         self.swap_in_turn(dom, limits, base_url, &mut storage, fetch_cache)?;
 
@@ -364,13 +353,14 @@ impl FrameJsRealm {
             } else {
                 self.raf_mode
             };
-        let vm = realm.vm_mut();
-        let turn_res = dispatch_event_with_key(handle, event_type, bubbles, cancelable, key, vm)
-            .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
-            .and_then(|prevented| {
-                drain_queues(shared, vm, effective_raf_mode, Some(0), &watchdog)?;
-                Ok(prevented)
-            });
+        let turn_res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            dispatch_event_with_key(handle, event_type, bubbles, cancelable, key, vm)
+                .map_err(|js_err| CoreEngineError::Script(js_err.to_string()))
+                .and_then(|prevented| {
+                    drain_queues(shared, vm, effective_raf_mode, Some(0), &watchdog)?;
+                    Ok(prevented)
+                })
+        });
 
         let default_prevented = turn_res.as_ref().copied().unwrap_or(false);
         let outcome = self.take_turn_outcome(dom, &mut storage, 0, default_prevented)?;
@@ -449,8 +439,6 @@ impl FrameJsRealm {
         if let Err(err) = watchdog.check() {
             return (JsRunOutcome::default(), Err(err));
         }
-        let wd = self.watchdog_deadline.clone();
-        let _wd_guard = wd.arm_guard(limits);
 
         let init_res = if self.realm.is_none() {
             self.init_context(dom, limits, base_url, &mut storage, fetch_cache)
@@ -483,17 +471,13 @@ impl FrameJsRealm {
                 current_script.map(|(slot, generation)| (None, slot, generation));
             prev
         });
-        let turn_res = if drain_timers_and_raf {
-            run_turn_with_watchdog(
-                shared,
-                realm.vm_mut(),
-                script,
-                effective_raf_mode,
-                &watchdog,
-            )
-        } else {
-            run_turn_no_timers(shared, realm.vm_mut(), script, &watchdog)
-        };
+        let turn_res = with_turn_stop(realm.vm_mut(), limits, |vm| {
+            if drain_timers_and_raf {
+                run_turn_with_watchdog(shared, vm, script, effective_raf_mode, &watchdog)
+            } else {
+                run_turn_no_timers(shared, vm, script, &watchdog)
+            }
+        });
         if let Ok(mut guard) = shared.try_borrow_mut() {
             guard.current_script = prev_script;
         }
@@ -510,252 +494,4 @@ impl FrameJsRealm {
             };
         (outcome, turn_res)
     }
-
-    pub(super) fn init_context(
-        &mut self,
-        dom: &mut SlabDom,
-        limits: JsLimits,
-        base_url: Option<&str>,
-        storage: &mut Option<StoragePair<'_>>,
-        fetch_cache: &FetchCacheMap,
-    ) -> Result<(), CoreEngineError> {
-        let owned_dom = std::mem::take(dom);
-        let (owned_local, owned_session) = take_storage_pair(storage);
-        let mut bridge = DomBridgeState::new(
-            owned_dom,
-            limits,
-            base_url.map(str::to_owned),
-            fetch_cache.clone(),
-            owned_local,
-            owned_session,
-        );
-        if let Some(cf) = self.pending_child_frames.take() {
-            bridge.child_frames = cf;
-        }
-        if let Some(ft) = self.pending_frame_tree.take() {
-            bridge.frame_tree = ft;
-        }
-        let shared = Rc::new(RefCell::new(bridge));
-        let loader = ImportMapModuleLoader::new(base_url.map(str::to_owned));
-        if !self.import_map.is_empty() {
-            loader.merge_import_map(&self.import_map);
-        }
-        for (url, resp) in self.module_sources.iter() {
-            loader.register_source_with_cors(
-                url.clone(),
-                resp.source.clone(),
-                resp.allow_origin.clone(),
-            );
-        }
-        let loader = Rc::new(loader);
-        let mut realm = match Realm::with_config(make_vm_config(limits, None)) {
-            Ok(r) => r,
-            Err(js_err) => {
-                restore_from_bridge(&shared, dom, storage);
-                return Err(CoreEngineError::Script(js_err.to_string()));
-            }
-        };
-        let wd = self.watchdog_deadline.clone();
-        realm.set_watchdog(Some(Box::new(move || wd.is_expired())));
-        if !limits.allow_jit {
-            realm.set_jit_enabled(false);
-        }
-        realm.set_module_loader(Some(Box::new((*loader).clone())));
-        configure_realm_limits(realm.vm_mut(), limits);
-        if let Err(js_err) = install_dom_globals(realm.vm_mut(), Rc::clone(&shared)) {
-            drop(realm);
-            restore_from_bridge(&shared, dom, storage);
-            return Err(CoreEngineError::Script(js_err.to_string()));
-        }
-        let _ = crate::js::remote_window::sync_root_window_frame_bindings(realm.vm_mut());
-        self.origin_url = base_url.map(str::to_owned);
-        self.realm = Some(realm);
-        self.bridge_state = Some(shared);
-        self.module_loader = Some(loader);
-        Ok(())
-    }
-
-    pub(super) fn swap_in_turn(
-        &mut self,
-        dom: &mut SlabDom,
-        limits: JsLimits,
-        base_url: Option<&str>,
-        storage: &mut Option<StoragePair<'_>>,
-        fetch_cache: &FetchCacheMap,
-    ) -> Result<(), CoreEngineError> {
-        let Some(shared) = self.bridge_state.as_ref() else {
-            return Err(CoreEngineError::Script(
-                "JS realm bridge state missing".to_owned(),
-            ));
-        };
-        let mut guard = shared.try_borrow_mut().map_err(|_| {
-            CoreEngineError::Script("DOM bridge remained borrowed before turn".to_owned())
-        })?;
-        guard.dom = std::mem::take(dom);
-        guard.limits = limits;
-        guard.base_url = self
-            .pushed_url
-            .clone()
-            .or_else(|| base_url.map(str::to_owned));
-        guard.fetch_cache = fetch_cache.clone();
-        guard.dom_mutated = false;
-        guard.console_logs.clear();
-        guard.scroll_to = None;
-        guard.last_url = None;
-        guard.history_entries.clear();
-        guard.submitted_forms.clear();
-        guard.pending_fetches.clear();
-        if let Some((local, session)) = storage.as_mut() {
-            let (l, s) = (std::mem::take(*local), std::mem::take(*session));
-            guard.sync_top_storage_in(l, s);
-        }
-        if let Some(cf) = self.pending_child_frames.take() {
-            guard.child_frames = cf;
-        }
-        if let Some(ft) = self.pending_frame_tree.take() {
-            guard.frame_tree = ft;
-        }
-        guard.active_doc = None;
-        drop(guard);
-
-        if let Some(loader) = self.module_loader.as_ref() {
-            loader.register_sources_from_map(&self.module_sources);
-            if !self.import_map.is_empty() {
-                loader.merge_import_map(&self.import_map);
-            }
-        }
-        if let Some(realm) = self.realm.as_mut() {
-            configure_realm_limits(realm.vm_mut(), limits);
-            let _ = crate::js::remote_window::sync_root_window_frame_bindings(realm.vm_mut());
-            if let Some(seeds) = self.pending_idb_seed.take() {
-                Self::apply_pending_idb_seed(realm.vm_mut(), &seeds);
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn restore_dom_and_storage(
-        &self,
-        dom: &mut SlabDom,
-        storage: &mut Option<StoragePair<'_>>,
-    ) {
-        if let Some(shared) = self.bridge_state.as_ref() {
-            restore_from_bridge(shared, dom, storage);
-        }
-    }
-
-    pub(super) fn take_turn_outcome(
-        &mut self,
-        dom: &mut SlabDom,
-        storage: &mut Option<StoragePair<'_>>,
-        scripts_executed: usize,
-        default_prevented: bool,
-    ) -> Result<JsRunOutcome, CoreEngineError> {
-        self.take_turn_outcome_inner(dom, storage, scripts_executed, default_prevented, true)
-    }
-
-    pub(super) fn take_turn_outcome_no_canvas(
-        &mut self,
-        dom: &mut SlabDom,
-        storage: &mut Option<StoragePair<'_>>,
-        scripts_executed: usize,
-        default_prevented: bool,
-    ) -> Result<JsRunOutcome, CoreEngineError> {
-        self.take_turn_outcome_inner(dom, storage, scripts_executed, default_prevented, false)
-    }
-
-    fn take_turn_outcome_inner(
-        &mut self,
-        dom: &mut SlabDom,
-        storage: &mut Option<StoragePair<'_>>,
-        scripts_executed: usize,
-        default_prevented: bool,
-        snapshot_canvas: bool,
-    ) -> Result<JsRunOutcome, CoreEngineError> {
-        let canvas_frames = if snapshot_canvas {
-            self.realm
-                .as_mut()
-                .map(|r| snapshot_canvas_frames(r.vm_mut()))
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
-        let dialogs = self
-            .realm
-            .as_mut()
-            .map(|r| crate::js::focus_forms::drain_vm_dialogs(r.vm_mut()))
-            .unwrap_or_default();
-        let (idb_ops, realtime_commands) = self
-            .realm
-            .as_mut()
-            .map(|r| Self::drain_realm_ipc_outputs(r.vm_mut()))
-            .unwrap_or_default();
-        let pending_navigation = self
-            .realm
-            .as_mut()
-            .and_then(|r| crate::js::location::take_pending_navigation(r.vm_mut()));
-        let (pending_navigation_url, pending_navigation_replace) = match pending_navigation {
-            Some((url, replace)) => (Some(url), replace),
-            None => (None, false),
-        };
-        let missing_module_urls = self
-            .module_loader
-            .as_ref()
-            .map(|loader| loader.take_missing_module_urls())
-            .unwrap_or_default();
-        let Some(shared) = self.bridge_state.as_ref() else {
-            return Err(CoreEngineError::Script(
-                "JS realm bridge state missing after turn".to_owned(),
-            ));
-        };
-        let mut guard = shared.try_borrow_mut().map_err(|_| {
-            CoreEngineError::Script("DOM bridge remained borrowed after turn".to_owned())
-        })?;
-        *dom = std::mem::take(&mut guard.dom);
-        self.pending_child_frames = Some(std::mem::take(&mut guard.child_frames));
-        self.pending_frame_tree = Some(std::mem::take(&mut guard.frame_tree));
-        guard.active_doc = None;
-        if let Some((local, session)) = storage.as_mut() {
-            let (l, s) = guard.sync_top_storage_out();
-            **local = l;
-            **session = s;
-        }
-        let last_url = guard.last_url.take().filter(|url| {
-            self.origin_url
-                .as_deref()
-                .is_none_or(|orig| crate::js::location::is_same_origin_document_url(orig, url))
-        });
-        if let Some(ref url) = last_url {
-            self.pushed_url = Some(url.clone());
-        }
-        Ok(JsRunOutcome {
-            scripts_executed,
-            dom_mutated: guard.dom_mutated,
-            console_logs: std::mem::take(&mut guard.console_logs),
-            scroll_to: guard.scroll_to.take(),
-            last_url,
-            pending_navigation_url,
-            pending_navigation_replace,
-            history_entries: std::mem::take(&mut guard.history_entries),
-            submitted_forms: std::mem::take(&mut guard.submitted_forms),
-            pending_fetches: std::mem::take(&mut guard.pending_fetches),
-            settled_fetch_ids: std::mem::take(&mut guard.settled_fetch_ids),
-            cancelled_fetch_ids: std::mem::take(&mut guard.cancelled_fetch_ids),
-            cookie_writes: std::mem::take(&mut guard.pending_cookie_writes),
-            outbound_agent_messages: std::mem::take(&mut guard.outbound_agent_messages),
-            removed_frame_ids: std::mem::take(&mut guard.removed_frame_ids),
-            written_script_slots: std::mem::take(&mut guard.written_script_slots),
-            missing_module_urls,
-            default_prevented,
-            canvas_frames,
-            dialogs,
-            idb_ops,
-            realtime_commands,
-        })
-    }
 }
-
-use super::realm_drain::{
-    drain_queues, restore_from_bridge, run_turn_no_timers, run_turn_with_watchdog,
-    take_storage_pair,
-};

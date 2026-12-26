@@ -11,9 +11,11 @@ use crate::js::media_mse::install_media_source_api;
 use crate::js::realtime::install_realtime_apis;
 
 use super::abort_sched::install_abort_and_sched;
+use super::base64::install_base64_apis;
 use super::canvas::install_canvas_store;
 use super::collections::install_collections;
 use super::eme::install_eme_apis;
+use super::path2d::install_path2d_api;
 use super::url::install_url_apis;
 
 pub(super) const MAX_COLLECTION_ENTRIES: usize = 256;
@@ -21,12 +23,14 @@ pub(super) const MAX_COLLECTION_ENTRIES: usize = 256;
 /// Register all standard Web API globals and stores on `vm` and `window`.
 pub(crate) fn install_web_std_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     install_canvas_store(vm);
+    install_path2d_api(vm, window)?;
     install_media_store(vm);
     install_url_apis(vm, window)?;
     install_media_source_api(vm, window)?;
     install_eme_apis(vm, window)?;
     install_collections(vm, window)?;
     install_abort_and_sched(vm, window)?;
+    install_base64_apis(vm, window)?;
     install_indexed_db(vm, window)?;
     install_realtime_apis(vm, window)?;
     Ok(())
@@ -39,6 +43,7 @@ pub(super) fn register_ctor(
     ctor: HostMethodFn,
 ) -> EcmaResult<(Handle, Handle)> {
     let (ctor_handle, proto_handle) = vm.create_constructor(ctor)?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto_handle, name)?;
     let ctor_val = JsValue::from_handle(ctor_handle);
     set_prop(vm, window, name, ctor_val)?;
     vm.set_global(name, ctor_val);
@@ -54,6 +59,26 @@ pub(super) fn register_fn(
     define_method(vm, window, name, f)?;
     let val = get_prop(vm, window, name)?;
     vm.set_global(name, val);
+    Ok(())
+}
+
+pub(super) fn schedule_zero_delay_macrotask(vm: &mut Vm, cb: JsValue) -> EcmaResult<()> {
+    let (id, max_timers) = with_bridge(vm, |state| {
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (state.next_timer_id, state.limits.max_timers)
+    })?;
+    let _ = crate::js::web_apis::push_host_timer(
+        vm,
+        crate::js::web_apis::TimerEntry {
+            id,
+            delay_ms: 0,
+            interval_ms: None,
+            nesting_level: 0,
+            callback: cb,
+            doc_id: None,
+        },
+        max_timers,
+    );
     Ok(())
 }
 
@@ -114,7 +139,7 @@ pub(super) fn alloc_array_buffer(vm: &mut Vm, data: Vec<u8>) -> EcmaResult<Handl
         })))
 }
 
-pub(super) fn alloc_typed_array(
+pub(crate) fn alloc_typed_array(
     vm: &mut Vm,
     kind: TypedArrayKind,
     data: Vec<u8>,
@@ -146,7 +171,7 @@ pub(super) fn buffer_byte_len(vm: &Vm, val: JsValue) -> EcmaResult<usize> {
     }
 }
 
-pub(super) fn collect_pairs_from_object(
+pub(crate) fn collect_pairs_from_object(
     vm: &mut Vm,
     obj: Handle,
     out: &mut Vec<(String, String)>,

@@ -86,6 +86,16 @@ pub(crate) fn maybe_exec_inline_script(vm: &mut Vm, handle: &ElementHandle) {
         set.0.insert(key);
         set_vm_data(vm, set);
     }
+    let prev_script = if is_module {
+        None
+    } else {
+        crate::js::dom_bridge::with_bridge(vm, |state| {
+            let prev = state.current_script;
+            state.current_script = Some((handle.doc_id, handle.slot, handle.generation));
+            prev
+        })
+        .ok()
+    };
     let _ = with_child_frame_globals(vm, handle.doc_id, |vm| {
         if is_module {
             let entry_url = match handle.doc_id {
@@ -95,13 +105,18 @@ pub(crate) fn maybe_exec_inline_script(vm: &mut Vm, handle: &ElementHandle) {
                 ),
                 None => format!("inline://module-{}-{}.js", handle.slot, handle.generation),
             };
-            let res = vm.eval_module(&entry_url, &source).map(|_| ());
+            let res = vm.start_module(&entry_url, &source).map(|_| ());
             let _ = vm.drain_microtasks();
             res
         } else {
             vm.eval_source(&source).map(|_| ())
         }
     });
+    if let Some(prev) = prev_script {
+        let _ = crate::js::dom_bridge::with_bridge(vm, |state| {
+            state.current_script = prev;
+        });
+    }
 }
 
 /// Dispatch `"slotchange"` on any `<slot>` elements inside `parent`'s shadow root.
@@ -143,5 +158,54 @@ pub(crate) fn notify_slotchange(vm: &mut Vm, parent: &ElementHandle) {
     };
     for slot_handle in slots {
         let _ = dispatch_event_on_handle(slot_handle, "slotchange", vm);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::realm::FrameJsRealm;
+
+    #[test]
+    fn dynamic_inline_script_sets_and_restores_current_script() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var s = document.createElement("script");
+                s.mark = "scr";
+                s.textContent = "window.A = 1; window.B = document.currentScript === window.SS; window.M = document.currentScript && document.currentScript.mark;";
+                window.SS = s;
+                document.body.appendChild(s);
+                var afterNormal = document.currentScript === null;
+
+                var s2 = document.createElement("script");
+                s2.textContent = "window.S2_OK = document.currentScript === window.S2; window.S2.remove(); throw new Error('boom');";
+                window.S2 = s2;
+                document.body.appendChild(s2);
+                var afterThrow = document.currentScript === null;
+
+                document.getElementById("out").textContent =
+                    [window.A, window.B, window.M, afterNormal, window.S2_OK, afterThrow].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval dynamic inline script");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "1|true|scr|true|true|true"
+        );
     }
 }

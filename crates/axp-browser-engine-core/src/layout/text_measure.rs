@@ -8,7 +8,7 @@ use skrifa::raw::TableProvider;
 use crate::css::WhiteSpace;
 use crate::line_break::{WhiteSpaceMode, wrap_with_uax14};
 use crate::opentype_shaper::shape_run_opentype;
-use crate::shaping_metrics::{VariableAxisConfig, measure_shaped_width};
+use crate::shaping_metrics::{VariableAxisConfig, default_metrics_for, measure_shaped_width};
 use crate::text_shaping::{
     ScriptKind, ShapedRun, TextDirection, detect_base_direction, needs_shaping, shape_paragraph,
 };
@@ -128,6 +128,9 @@ pub(crate) fn char_advance(
         return 0.0;
     }
     let fallback = font_px * FALLBACK_ADVANCE_FACTOR;
+    if let Some(m) = default_metrics_for(font) {
+        return m.char_advance_or(ch, font_px, fallback);
+    }
     let Some(f) = font else {
         return fallback;
     };
@@ -153,6 +156,9 @@ pub(crate) fn line_height_px(
         return 0.0;
     }
     let fallback = font_px * FALLBACK_LINE_HEIGHT_FACTOR;
+    if let Some(m) = default_metrics_for(font) {
+        return m.line_height_px_or(font_px, fallback);
+    }
     let Some(f) = font else {
         return fallback;
     };
@@ -228,7 +234,6 @@ fn shaped_run_width(
     let Some(f) = font else {
         return run.advance_px;
     };
-    let charmap = f.charmap();
     let is_complex = matches!(
         run.script,
         ScriptKind::Arabic
@@ -237,6 +242,25 @@ fn shaped_run_width(
             | ScriptKind::Devanagari
             | ScriptKind::Emoji
     );
+    let fallback = font_px * FALLBACK_ADVANCE_FACTOR;
+    if let Some(m) = default_metrics_for(font) {
+        if is_complex {
+            let all_mapped = run
+                .text
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .all(|ch| m.is_mapped_nonzero(ch));
+            if !all_mapped {
+                return run.advance_px;
+            }
+        }
+        return run
+            .text
+            .chars()
+            .map(|ch| m.char_advance_or(ch, font_px, fallback))
+            .sum();
+    }
+    let charmap = f.charmap();
     if is_complex {
         let all_mapped = run
             .text
@@ -700,9 +724,30 @@ pub(crate) fn measure_text_block_with_axes(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::fonts::resolve_bundled_orlo_font;
 
-    use super::*;
+    fn uncached_char_advance(font: &FontRef<'_>, ch: char, font_px: f32) -> f32 {
+        let fallback = font_px * FALLBACK_ADVANCE_FACTOR;
+        let gid = font.charmap().map(ch).unwrap_or_default();
+        match font
+            .glyph_metrics(Size::new(font_px), LocationRef::default())
+            .advance_width(gid)
+        {
+            Some(w) if w.is_finite() && w >= 0.0 => w,
+            _ => fallback,
+        }
+    }
+
+    fn uncached_line_height(font: &FontRef<'_>, font_px: f32) -> f32 {
+        let m = font.metrics(Size::new(font_px), LocationRef::default());
+        let computed = m.ascent - m.descent + m.leading;
+        if computed.is_finite() && computed > 0.0 {
+            computed
+        } else {
+            font_px * FALLBACK_LINE_HEIGHT_FACTOR
+        }
+    }
 
     #[test]
     fn wrap_text_lines_does_not_split_images_word_at_measured_width() {
@@ -720,6 +765,60 @@ mod tests {
                 min_w >= measured_w - 1.0,
                 "min_content ({min_w}) must preserve full word width ({measured_w})"
             );
+        }
+    }
+
+    #[test]
+    fn cached_default_font_metrics_match_uncached_font_ref() {
+        let bytes = resolve_bundled_orlo_font(None, 400, false);
+        let font = FontRef::new(bytes).expect("default bundled font");
+        let metrics = default_metrics_for(Some(&font)).expect("cached default font metrics");
+        let axes = VariableAxisConfig::default();
+
+        for &font_px in &[12.0f32, 16.0, 24.5] {
+            let lh_cached = line_height_px(Some(&font), font_px, axes);
+            let lh_raw = uncached_line_height(&font, font_px);
+            assert!(
+                (lh_cached - lh_raw).abs() <= 1e-4,
+                "line_height mismatch at {font_px}: cached={lh_cached} raw={lh_raw}"
+            );
+
+            for b in 0x20u8..=0x7Eu8 {
+                let ch = b as char;
+                let cached = char_advance(Some(&font), ch, font_px, axes);
+                let raw = uncached_char_advance(&font, ch, font_px);
+                assert!(
+                    (cached - raw).abs() <= 1e-3,
+                    "ASCII {ch:?} mismatch at {font_px}: cached={cached} raw={raw}"
+                );
+            }
+
+            for ch in ['é', 'ñ', 'α', '—', '€', '你', 'م'] {
+                // First call populates the non-ASCII cache; second call hits the cache.
+                let first = char_advance(Some(&font), ch, font_px, axes);
+                let second = char_advance(Some(&font), ch, font_px, axes);
+                let raw = uncached_char_advance(&font, ch, font_px);
+                assert!(
+                    (first - raw).abs() <= 1e-4,
+                    "non-ASCII {ch:?} first mismatch at {font_px}: cached={first} raw={raw}"
+                );
+                assert!(
+                    (second - raw).abs() <= 1e-4,
+                    "non-ASCII {ch:?} second mismatch at {font_px}: cached={second} raw={raw}"
+                );
+            }
+        }
+
+        // Also check the cached measure_char_px path matches direct uncached FontRef widths.
+        for ch in ['A', 'g', ' ', 'é', '—'] {
+            if metrics.is_mapped_nonzero(ch) {
+                let expected = uncached_char_advance(&font, ch, 16.0);
+                let actual = metrics.measure_char_px(ch, 16.0);
+                assert!(
+                    (actual - expected).abs() <= 1e-4,
+                    "measure_char_px mismatch for {ch:?}: actual={actual} expected={expected}"
+                );
+            }
         }
     }
 

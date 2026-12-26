@@ -59,6 +59,7 @@ impl CoreRenderer {
                 expression.len()
             )));
         }
+        let max_hints = self.max_subresource_hints();
         let frame = self
             .frames
             .get_mut(&frame_id)
@@ -102,6 +103,7 @@ impl CoreRenderer {
         frame.frame_tree = returned.frame_tree;
 
         apply_turn_side_effects(frame, &outcome);
+        super::bench_subresources::record_turn_subresource_hints(frame, &outcome, max_hints);
 
         let mut console_entries: Vec<DevToolsConsoleEntry> = outcome
             .console_logs

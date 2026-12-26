@@ -174,8 +174,11 @@ pub(super) fn commit_navigation_frame(frame: &mut FrameState, commit: Navigation
     frame.pointer_down_slot = None;
     frame.video_frames.clear();
     frame.canvas_frames = commit.built.canvas_frames;
+    frame.first_script_error = commit.built.last_script_error.clone();
     frame.last_script_error = commit.built.last_script_error;
     frame.console_logs = commit.built.console_logs;
+    frame.console_errors = commit.built.console_errors;
+    frame.unhandled_rejections = commit.built.unhandled_rejections;
     frame.layout_us = commit.built.layout_us;
     frame.paint_us = 0;
     frame.script_us = commit.built.script_us;

@@ -33,6 +33,7 @@ struct DirectCloner {
     obj_proto: Option<Handle>,
     memo: HashMap<Handle, Handle>,
     transfer_ports: HashSet<Handle>,
+    transfer_streams: HashSet<Handle>,
     root: JsValue,
     work: Vec<CloneTask>,
     gc_pending: Vec<JsValue>,
@@ -294,6 +295,9 @@ impl DirectCloner {
             }
             return alloc_message_port(vm);
         }
+        if self.transfer_streams.contains(&h) {
+            return Ok(h);
+        }
         if is_non_cloneable_global(vm, h) {
             return Err(clone_err(vm, "Value could not be cloned."));
         }
@@ -452,11 +456,15 @@ pub(crate) fn structured_clone_with_ports(
     for &ph in &transfers.ports {
         push_gc_root(vm, JsValue::from_handle(ph));
     }
+    for &sh in &transfers.streams {
+        push_gc_root(vm, JsValue::from_handle(sh));
+    }
     let mut cloner = DirectCloner {
         helpers,
         obj_proto: vm.object_proto(),
         memo: HashMap::new(),
         transfer_ports: transfers.ports.iter().copied().collect(),
+        transfer_streams: transfers.streams.iter().copied().collect(),
         root: js_undef(),
         work: Vec::new(),
         gc_pending: Vec::new(),

@@ -48,6 +48,36 @@ impl LinearLength {
     }
 }
 
+/// Parse viewport-relative length units (`vw`, `vh`, `vmin`, `vmax` and `s`/`l`/`d` variants).
+pub(super) fn parse_viewport_length(trimmed: &str) -> Option<Length> {
+    for (suffix, ctor) in [
+        ("dvmin", Length::Vmin as fn(f32) -> Length),
+        ("svmin", Length::Vmin),
+        ("lvmin", Length::Vmin),
+        ("vmin", Length::Vmin),
+        ("dvmax", Length::Vmax),
+        ("svmax", Length::Vmax),
+        ("lvmax", Length::Vmax),
+        ("vmax", Length::Vmax),
+        ("dvw", Length::Vw),
+        ("svw", Length::Vw),
+        ("lvw", Length::Vw),
+        ("vw", Length::Vw),
+        ("dvh", Length::Vh),
+        ("svh", Length::Vh),
+        ("lvh", Length::Vh),
+        ("vh", Length::Vh),
+    ] {
+        if let Some(num) = trimmed.strip_suffix(suffix)
+            && let Ok(n) = num.trim().parse::<f32>()
+            && n.is_finite()
+        {
+            return Some(ctor(n));
+        }
+    }
+    None
+}
+
 /// Parse a CSS math length expression (`calc(...)`, `min(...)`, `max(...)`, `clamp(...)`).
 pub(super) fn parse_math_length(value: &str) -> Option<Length> {
     let trimmed = value.trim();

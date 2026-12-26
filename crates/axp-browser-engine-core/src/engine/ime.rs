@@ -184,7 +184,9 @@ pub(super) fn pop_char_from_contenteditable(dom: &mut SlabDom, slot_index: u32) 
             NodeKind::Element { .. }
             | NodeKind::Document
             | NodeKind::ShadowRoot { .. }
-            | NodeKind::Comment(_) => {}
+            | NodeKind::Comment(_)
+            | NodeKind::CDataSection(_)
+            | NodeKind::ProcessingInstruction { .. } => {}
         }
     }
     false

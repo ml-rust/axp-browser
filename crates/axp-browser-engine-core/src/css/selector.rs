@@ -56,6 +56,7 @@ pub(crate) enum PseudoClass {
     Not(Vec<Selector>),
     Has(Vec<RelativeSelector>),
     Root,
+    Scope,
     FirstChild,
     LastChild,
     OnlyChild,
@@ -75,6 +76,9 @@ pub(crate) enum PseudoClass {
     Focus,
     Active,
     Checked,
+    PlaceholderShown,
+    /// `:popover-open` — matches an element currently shown as a popover.
+    PopoverOpen,
 }
 
 /// Single compound selector matching one element.
@@ -86,6 +90,7 @@ pub(crate) struct CompoundSelector {
     pub(crate) attrs: Vec<AttrSelector>,
     pub(crate) pseudos: Vec<PseudoClass>,
     pub(crate) never_match: bool,
+    pub(crate) is_after_pseudo: bool,
 }
 
 /// Complex selector stored right-to-left for direct matching against a candidate element.
@@ -96,12 +101,14 @@ pub(crate) struct Selector {
     pub(crate) links: Vec<(Combinator, CompoundSelector)>,
     /// CSS specificity tuple `(id_count, class_attr_pseudo_count, tag_count)`.
     pub(crate) specificity: (u32, u32, u32),
+    /// True when the subject targets the `::after` / `:after` pseudo-element.
+    pub(crate) is_after_pseudo: bool,
 }
 
 /// Parse a comma-separated CSS selector list, skipping invalid entries.
 #[cfg(test)]
 use super::selector_match::matches_selector_str;
-pub(crate) use super::selector_match::{selector_list_matches, selector_matches_slot_with_state};
+pub(crate) use super::selector_match::{selector_list_matches, selector_list_matches_with_scope};
 
 pub(crate) fn parse_selector_list(src: &str) -> SelectorList {
     let mut selectors = Vec::new();
@@ -276,14 +283,19 @@ fn parse_selector(src: &str, depth: usize) -> Option<Selector> {
         parts.push((None, current));
     }
     let (_, subject) = parts.pop()?;
+    let is_after_pseudo = subject.is_after_pseudo;
     let mut links = Vec::with_capacity(parts.len());
-    for (comb_opt, compound) in parts.into_iter().rev() {
+    for (comb_opt, mut compound) in parts.into_iter().rev() {
+        if compound.is_after_pseudo {
+            compound.never_match = true;
+        }
         links.push((comb_opt.unwrap_or(Combinator::Descendant), compound));
     }
     Some(Selector {
         subject,
         links,
         specificity: spec,
+        is_after_pseudo,
     })
 }
 
@@ -379,13 +391,21 @@ fn parse_pseudo_selector(
     if let Some(name) = fn_name {
         return parse_functional_pseudo(&name, parser, current, depth);
     }
-    // Pseudo-element (e.g. ::before) does not match real DOM elements.
-    current.never_match = true;
-    if let Ok(Token::Function(_)) = parser.next_including_whitespace() {
-        let _ = parser.parse_nested_block(|nested| {
-            while nested.next().is_ok() {}
-            Ok::<_, ParseError<()>>(())
-        });
+    // Track `::after` for generated-content whitespace collapsing; other pseudo-elements never match.
+    match parser.next_including_whitespace() {
+        Ok(Token::Ident(name)) if name.eq_ignore_ascii_case("after") => {
+            current.is_after_pseudo = true;
+        }
+        Ok(Token::Function(_)) => {
+            current.never_match = true;
+            let _ = parser.parse_nested_block(|nested| {
+                while nested.next().is_ok() {}
+                Ok::<_, ParseError<()>>(())
+            });
+        }
+        _ => {
+            current.never_match = true;
+        }
     }
     Some((0, 0, 1))
 }
@@ -393,6 +413,7 @@ fn parse_pseudo_selector(
 fn parse_simple_pseudo(name: &str, current: &mut CompoundSelector) -> Option<(u32, u32, u32)> {
     let pseudo = match name {
         "root" => PseudoClass::Root,
+        "scope" => PseudoClass::Scope,
         "first-child" => PseudoClass::FirstChild,
         "last-child" => PseudoClass::LastChild,
         "only-child" => PseudoClass::OnlyChild,
@@ -407,6 +428,12 @@ fn parse_simple_pseudo(name: &str, current: &mut CompoundSelector) -> Option<(u3
         "focus" => PseudoClass::Focus,
         "active" => PseudoClass::Active,
         "checked" => PseudoClass::Checked,
+        "placeholder-shown" => PseudoClass::PlaceholderShown,
+        "popover-open" => PseudoClass::PopoverOpen,
+        "after" => {
+            current.is_after_pseudo = true;
+            return Some((0, 0, 1));
+        }
         _ => {
             current.never_match = true;
             return Some((0, 1, 0));
@@ -559,6 +586,54 @@ fn parse_an_plus_b(raw: &str) -> Option<(i32, i32)> {
         return Some((a, b));
     }
     Some((0, s.parse::<i32>().ok()?))
+}
+
+pub(super) fn is_placeholder_shown(dom: &crate::dom::SlabDom, slot: &crate::dom::NodeSlot) -> bool {
+    let Some(tag) = slot.tag() else {
+        return false;
+    };
+    if !slot.attr("placeholder").is_some_and(|p| !p.is_empty()) {
+        return false;
+    }
+    if tag.eq_ignore_ascii_case("input") {
+        let non_text = slot.attr("type").is_some_and(|t| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "hidden"
+                    | "checkbox"
+                    | "radio"
+                    | "button"
+                    | "submit"
+                    | "reset"
+                    | "file"
+                    | "image"
+                    | "range"
+                    | "color"
+            )
+        });
+        if non_text {
+            return false;
+        }
+        return slot
+            .value
+            .as_deref()
+            .or_else(|| slot.attr("value"))
+            .is_none_or(str::is_empty);
+    }
+    if tag.eq_ignore_ascii_case("textarea") {
+        if let Some(val) = slot.value.as_deref().or_else(|| slot.attr("value")) {
+            return val.is_empty();
+        }
+        return slot.children.iter().all(|&cid| {
+            dom.get(cid).is_none_or(|c| match &c.kind {
+                crate::dom::NodeKind::Text(t) | crate::dom::NodeKind::CDataSection(t) => {
+                    t.is_empty()
+                }
+                _ => true,
+            })
+        });
+    }
+    false
 }
 
 #[cfg(test)]

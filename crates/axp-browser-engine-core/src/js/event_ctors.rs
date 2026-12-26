@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_str, define_readonly_prop, define_stateless_accessor,
+    alloc_array, arg, arg_bool, arg_str, define_readonly_prop, define_stateless_accessor,
     define_stateless_method, get_prop, get_this_data, get_vm_data, install_host_data_object,
     js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
 };
@@ -49,6 +49,8 @@ const EVENT_INIT_FIELDS: &[&str] = &[
     "oldURL",
     "newURL",
     "state",
+    "oldVersion",
+    "newVersion",
     "dataTransfer",
 ];
 
@@ -63,6 +65,7 @@ const EVENT_PROTECTED_KEYS: &[&str] = &[
     "stopPropagation",
     "stopImmediatePropagation",
     "preventDefault",
+    "composedPath",
     "initEvent",
     "initCustomEvent",
     "initUIEvent",
@@ -81,6 +84,7 @@ const EVENT_CTORS: &[&str] = &[
     "SubmitEvent",
     "HashChangeEvent",
     "PopStateEvent",
+    "IDBVersionChangeEvent",
     "DragEvent",
 ];
 
@@ -106,6 +110,15 @@ impl HostData for EventProtos {
     }
 }
 
+/// One entry in an active DOM event propagation path.
+#[derive(Clone, Copy)]
+pub(crate) struct EventPathEntry {
+    /// JS target object returned by `Event.prototype.composedPath()`.
+    pub(crate) target: JsValue,
+    /// Number of enclosing `mode: "closed"` shadow roots containing `target`.
+    pub(crate) closed_depth: usize,
+}
+
 struct EventDispatchState {
     cancelable: Cell<bool>,
     stop_propagation: Cell<bool>,
@@ -113,6 +126,9 @@ struct EventDispatchState {
     default_prevented: Cell<bool>,
     event_phase: Cell<u8>,
     current_target: RefCell<JsValue>,
+    dispatching: Cell<bool>,
+    in_passive_listener: Cell<bool>,
+    composed_path: RefCell<Vec<EventPathEntry>>,
 }
 
 impl HostData for EventDispatchState {
@@ -127,6 +143,11 @@ impl HostData for EventDispatchState {
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         if let Ok(val) = self.current_target.try_borrow() {
             visitor(*val);
+        }
+        if let Ok(path) = self.composed_path.try_borrow() {
+            for entry in path.iter() {
+                visitor(entry.target);
+            }
         }
     }
 }
@@ -155,6 +176,7 @@ fn install_event_proto_members(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         event_stop_immediate_propagation,
     )?;
     define_stateless_method(vm, proto, "preventDefault", event_prevent_default)?;
+    define_stateless_method(vm, proto, "composedPath", event_composed_path)?;
     define_stateless_method(vm, proto, "initEvent", event_init_event)?;
     define_stateless_method(vm, proto, "initCustomEvent", event_init_custom_event)?;
     define_stateless_method(vm, proto, "initUIEvent", event_init_ui_event)?;
@@ -175,6 +197,8 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
             construct_event(vm, name, idx, proto_opt, args)
         }))?;
         let ctor_val = JsValue::from_handle(ctor_handle);
+        crate::js::ecmar_rt::define_ctor_meta(vm, ctor_handle, name, 1)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         let _ = set_prop(vm, proto, "constructor", ctor_val);
         let _ = set_prop(vm, ctor_handle, "prototype", JsValue::from_handle(proto));
         if let Some(base_proto) = event_proto {
@@ -193,6 +217,19 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
     pin_internal_gc_root(vm, holder);
     set_vm_data(vm, EventProtosRoot(holder));
     Ok(())
+}
+
+/// Return the cached `Event.prototype` handle, if installed.
+pub(crate) fn event_base_proto(vm: &Vm) -> Option<Handle> {
+    lookup_cached_proto(vm, 0)
+}
+
+/// Return the cached `IDBVersionChangeEvent.prototype` handle, if installed.
+pub(crate) fn version_change_event_proto(vm: &Vm) -> Option<Handle> {
+    let idx = EVENT_CTORS
+        .iter()
+        .position(|&n| n == "IDBVersionChangeEvent")?;
+    lookup_cached_proto(vm, idx)
 }
 
 fn lookup_cached_proto(vm: &Vm, idx: usize) -> Option<Handle> {
@@ -281,6 +318,10 @@ fn apply_subclass_defaults(vm: &mut Vm, ev: Handle, ctor_name: &str) -> EcmaResu
             set_prop(vm, ev, "newURL", empty)
         }
         "PopStateEvent" => set_prop(vm, ev, "state", js_null()),
+        "IDBVersionChangeEvent" => {
+            set_prop(vm, ev, "oldVersion", js_num(0.0))?;
+            set_prop(vm, ev, "newVersion", js_null())
+        }
         "DragEvent" => set_prop(vm, ev, "dataTransfer", js_null()),
         _ => Ok(()),
     }
@@ -310,11 +351,19 @@ pub(crate) fn document_create_event(
     Ok(JsValue::from_handle(ev))
 }
 
+fn event_is_dispatching(vm: &Vm, obj: Handle) -> bool {
+    vm.host_data::<EventDispatchState>(obj)
+        .is_some_and(|s| s.dispatching.get())
+}
+
 fn event_init_ui_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    event_init_event(vm, this, args)?;
     let Some(obj) = this.as_handle() else {
         return Ok(js_undef());
     };
+    if event_is_dispatching(vm, obj) {
+        return Ok(js_undef());
+    }
+    event_init_event(vm, this, args)?;
     let view = args.get(3).copied().unwrap_or_else(js_null);
     let detail = args
         .get(4)
@@ -332,6 +381,9 @@ fn event_init_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let Some(obj) = this.as_handle() else {
         return Ok(js_undef());
     };
+    if event_is_dispatching(vm, obj) {
+        return Ok(js_undef());
+    }
     let ev_type = arg_str(vm, args, 0);
     let bubbles = arg_bool(vm, args, 1);
     let cancelable = arg_bool(vm, args, 2);
@@ -347,10 +399,13 @@ fn event_init_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn event_init_custom_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    event_init_event(vm, this, args)?;
     let Some(obj) = this.as_handle() else {
         return Ok(js_undef());
     };
+    if event_is_dispatching(vm, obj) {
+        return Ok(js_undef());
+    }
+    event_init_event(vm, this, args)?;
     let detail = args.get(3).copied().unwrap_or_else(js_null);
     let ro = PropertyAttributes::new(false, true, true);
     let _ = vm.define_property(obj, "detail", detail, ro);
@@ -405,6 +460,7 @@ fn event_stop_immediate_propagation(
 fn event_prevent_default(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(state) = get_this_data::<EventDispatchState>(vm, this)
         && state.cancelable.get()
+        && !state.in_passive_listener.get()
     {
         state.default_prevented.set(true);
     }
@@ -425,6 +481,35 @@ fn event_get_phase(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
     let phase = get_this_data::<EventDispatchState>(vm, this)
         .map_or(EVENT_PHASE_NONE, |s| s.event_phase.get());
     Ok(js_num(f64::from(phase)))
+}
+
+fn event_composed_path(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let values = get_this_data::<EventDispatchState>(vm, this)
+        .map(|state| {
+            let Ok(path) = state.composed_path.try_borrow() else {
+                return Vec::new();
+            };
+            if path.is_empty() {
+                return Vec::new();
+            }
+            let current = state
+                .current_target
+                .try_borrow()
+                .ok()
+                .map(|v| *v)
+                .unwrap_or_else(js_null);
+            let max_depth = path
+                .iter()
+                .find(|entry| entry.target == current)
+                .map_or(0, |entry| entry.closed_depth);
+            path.iter()
+                .filter(|entry| entry.closed_depth <= max_depth)
+                .map(|entry| entry.target)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let arr = alloc_array(vm, values)?;
+    Ok(JsValue::from_handle(arr))
 }
 
 fn event_get_current_target(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -466,6 +551,9 @@ pub(crate) fn build_event_object_with_proto(
         default_prevented: Cell::new(false),
         event_phase: Cell::new(EVENT_PHASE_NONE),
         current_target: RefCell::new(js_null()),
+        dispatching: Cell::new(false),
+        in_passive_listener: Cell::new(false),
+        composed_path: RefCell::new(Vec::new()),
     };
     let ev = install_host_data_object(vm, proto, state)?;
     let type_val = js_str(vm, event_type)?;
@@ -498,8 +586,13 @@ pub(crate) fn prepare_in_place_event(
         state.stop_propagation.set(false);
         state.stop_immediate_propagation.set(false);
         state.event_phase.set(EVENT_PHASE_NONE);
+        state.dispatching.set(true);
+        state.in_passive_listener.set(false);
         if let Ok(mut slot) = state.current_target.try_borrow_mut() {
             *slot = js_null();
+        }
+        if let Ok(mut path) = state.composed_path.try_borrow_mut() {
+            path.clear();
         }
     }
     let ro = PropertyAttributes::new(false, true, true);
@@ -512,10 +605,50 @@ pub(crate) fn finalize_in_place_event(vm: &mut Vm, event_obj: Handle) {
         state.stop_propagation.set(false);
         state.stop_immediate_propagation.set(false);
         state.event_phase.set(EVENT_PHASE_NONE);
+        state.dispatching.set(false);
+        state.in_passive_listener.set(false);
         if let Ok(mut slot) = state.current_target.try_borrow_mut() {
             *slot = js_null();
         }
+        if let Ok(mut path) = state.composed_path.try_borrow_mut() {
+            path.clear();
+        }
     }
+}
+
+/// Replace the active `composedPath()` backing list on `event_obj`.
+pub(crate) fn set_event_composed_path(vm: &mut Vm, event_obj: Handle, path: Vec<EventPathEntry>) {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj)
+        && let Ok(mut slot) = state.composed_path.try_borrow_mut()
+    {
+        *slot = path;
+    }
+}
+
+/// Clear the active `composedPath()` backing list on `event_obj`.
+pub(crate) fn clear_event_composed_path(vm: &mut Vm, event_obj: Handle) {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj)
+        && let Ok(mut slot) = state.composed_path.try_borrow_mut()
+    {
+        slot.clear();
+    }
+}
+
+/// Set or clear the DOM dispatch flag on `event_obj`.
+pub(crate) fn set_event_dispatching(vm: &mut Vm, event_obj: Handle, active: bool) {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj) {
+        state.dispatching.set(active);
+    }
+}
+
+/// Set the DOM in-passive-listener flag on `event_obj`, returning the previous value.
+pub(crate) fn set_event_in_passive_listener(vm: &mut Vm, event_obj: Handle, active: bool) -> bool {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj) {
+        let prev = state.in_passive_listener.get();
+        state.in_passive_listener.set(active);
+        return prev;
+    }
+    false
 }
 
 /// Build a fresh dispatch event object (preserving non-Object custom prototype and own properties).

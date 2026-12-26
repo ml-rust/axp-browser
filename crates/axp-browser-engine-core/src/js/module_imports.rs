@@ -163,12 +163,16 @@ pub(crate) fn parse_dynamic_module_imports(source: &str) -> Vec<String> {
                 i += 1;
             }
             if &source[start..i] == "import" {
-                let open = skip_ws(bytes, i);
+                let open = skip_ws_and_comments(bytes, i);
                 if bytes.get(open) == Some(&b'(') {
-                    let arg = skip_ws(bytes, open + 1);
-                    if matches!(bytes.get(arg), Some(b'\'' | b'"')) {
-                        let (lit, after) = read_string_literal(bytes, arg);
-                        let close = skip_ws(bytes, after);
+                    let arg = skip_ws_and_comments(bytes, open + 1);
+                    let parsed = match bytes.get(arg) {
+                        Some(b'\'' | b'"') => Some(read_string_literal(bytes, arg)),
+                        Some(b'`') => read_no_sub_template_literal(bytes, arg),
+                        _ => None,
+                    };
+                    if let Some((lit, after)) = parsed {
+                        let close = skip_ws_and_comments(bytes, after);
                         if matches!(bytes.get(close), Some(b')' | b','))
                             && !lit.is_empty()
                             && !out.contains(&lit)
@@ -176,6 +180,8 @@ pub(crate) fn parse_dynamic_module_imports(source: &str) -> Vec<String> {
                             out.push(lit);
                         }
                         i = after;
+                    } else if bytes.get(arg) == Some(&b'`') {
+                        i = skip_template_literal(bytes, arg);
                     }
                 }
             }
@@ -228,6 +234,21 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_ws(bytes, i);
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment(bytes, i);
+            continue;
+        }
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        return i;
+    }
 }
 
 fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
@@ -301,6 +322,28 @@ fn read_string_literal(bytes: &[u8], start: usize) -> (String, usize) {
         i += 1;
     }
     (String::from_utf8_lossy(&value).into_owned(), i)
+}
+
+fn read_no_sub_template_literal(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut i = start + 1;
+    let mut value = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            value.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            return None;
+        }
+        if b == b'`' {
+            return Some((String::from_utf8_lossy(&value).into_owned(), i + 1));
+        }
+        value.push(b);
+        i += 1;
+    }
+    None
 }
 
 fn skip_template_literal(bytes: &[u8], start: usize) -> usize {
@@ -443,6 +486,18 @@ mod tests {
     }
 
     #[test]
+    fn extracts_single_quoted_dynamic_import_with_comment() {
+        let src = r#"
+            const a = () => import(/* webpackChunkName: "chunk" */ './chunk-B42_2Dpx.js');
+            const b = () => import('./chunk-other.js' /* note */);
+        "#;
+        assert_eq!(
+            parse_dynamic_module_imports(src),
+            vec!["./chunk-B42_2Dpx.js", "./chunk-other.js"]
+        );
+    }
+
+    #[test]
     fn skips_regex_literals_without_false_positives() {
         let src = r#"
             const re = /import fake from ".\/re.js"; import(".\/dyn-re.js")/gi;
@@ -465,5 +520,21 @@ mod tests {
         "#;
         assert_eq!(parse_static_module_imports(src), vec!["./after-tpl.js"]);
         assert_eq!(parse_dynamic_module_imports(src), vec!["./after-dyn.js"]);
+    }
+
+    #[test]
+    fn extracts_no_substitution_template_literal_dynamic_imports() {
+        let src = r#"
+            const a = () => import(`./route-CTntyAlj.js`);
+            const b = () => import(/* @vite-ignore */ `./chunk-2.js`, { with: {} });
+            const c = () => import(`./dynamic-${name}.js`);
+            const d = () => import(`./route-CTntyAlj.js`);
+            const e = () => import(`./after-${`nested`}.js`);
+            const f = () => import(`./tail.js`);
+        "#;
+        assert_eq!(
+            parse_dynamic_module_imports(src),
+            vec!["./route-CTntyAlj.js", "./chunk-2.js", "./tail.js"]
+        );
     }
 }

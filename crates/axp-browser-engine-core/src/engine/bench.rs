@@ -17,15 +17,15 @@ use crate::js::{
 };
 
 use super::bench_agent_tick::{finish_turn_outcome, run_top_agent_tick, take_pending_nav};
+use super::bench_scripts::run_ordered_script_phases;
 use super::bench_subresources::{
     discover_dynamic_dom_subresources, find_selector_text, restore_turn_state, take_turn_state,
 };
-use super::frame_state::{FetchCacheMap, FrameState, diff_local_storage, normalized_origin};
+use super::frame_state::{FrameState, diff_local_storage, normalized_origin};
 use super::renderer::CoreRenderer;
 pub(super) use super::script_manifest::{
-    ClassicScriptRun, MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest,
-    build_paused_script_entries, collect_inline_module_deps, collect_ordered_scripts,
-    collect_written_external_scripts, find_external_script_slot, find_inline_classic_script_slot,
+    MAX_MODULE_GRAPH_SCRIPTS, PendingScriptEntry, ScriptManifest, collect_inline_module_deps,
+    collect_ordered_scripts,
 };
 use super::subresource_ingest::resolve_url_against_base;
 
@@ -52,6 +52,9 @@ pub(super) fn is_tracked_script_url(frame: &FrameState, raw_or_resolved: &str) -
 /// Extract static and dynamic ES module imports from `source`, resolve against `module_url`,
 /// and queue any un-fetched URLs into `frame.pending_script_urls` and
 /// `frame.pending_tick_subresources`, bounded by [`MAX_MODULE_GRAPH_SCRIPTS`].
+///
+/// Dynamic `import()` string literals are also awaited in `pending_script_urls` because
+/// `ecmar` currently resolves `ModuleLoader::load` synchronously during `import()`.
 pub(super) fn queue_module_static_imports(
     frame: &mut FrameState,
     module_url: &str,
@@ -59,13 +62,12 @@ pub(super) fn queue_module_static_imports(
     max_hints: usize,
 ) {
     let mut specifiers = parse_static_module_imports(source);
-    let static_count = specifiers.len();
     for dyn_spec in parse_dynamic_module_imports(source) {
         if !specifiers.contains(&dyn_spec) {
             specifiers.push(dyn_spec);
         }
     }
-    for (idx, spec) in specifiers.into_iter().enumerate() {
+    for spec in specifiers {
         if frame.module_script_urls.len() >= MAX_MODULE_GRAPH_SCRIPTS {
             break;
         }
@@ -78,7 +80,7 @@ pub(super) fn queue_module_static_imports(
             continue;
         }
         if frame.seen_subresource_urls.contains(&resolved) {
-            if idx < static_count && !frame.failed_script_urls.contains(&resolved) {
+            if !frame.failed_script_urls.contains(&resolved) {
                 // Already queued/in-flight (e.g. via <link rel="modulepreload">):
                 // do not duplicate the network hint, but wait for it before evaluating.
                 frame.module_script_urls.insert(resolved.clone());
@@ -91,9 +93,7 @@ pub(super) fn queue_module_static_imports(
         }
         frame.seen_subresource_urls.insert(resolved.clone());
         frame.module_script_urls.insert(resolved.clone());
-        if idx < static_count {
-            frame.pending_script_urls.insert(resolved.clone());
-        }
+        frame.pending_script_urls.insert(resolved.clone());
         frame
             .pending_tick_subresources
             .push(WireSubresourceHint::get(
@@ -373,18 +373,20 @@ impl CoreRenderer {
 
     /// Query the trimmed `textContent` of the first element matching CSS `selector`.
     pub(super) fn query_selector_text(
-        &self,
+        &mut self,
         frame_id: u64,
         selector: &str,
     ) -> Result<RendererToHost, CoreEngineError> {
         let frame = self
             .frames
-            .get(&frame_id)
+            .get_mut(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
+        if frame.styles_dirty {
+            frame.recompute_styles();
+        }
         let frame_addr = std::ptr::from_ref(frame) as usize;
         let doc_epoch = frame.document_epoch;
         let root_epoch = frame.dom.mutation_epoch();
-        let styles_dirty = frame.styles_dirty;
         if let Some(hit) = QUERY_TEXT_CACHE.with(|cache| {
             cache
                 .borrow()
@@ -393,7 +395,6 @@ impl CoreRenderer {
                     entry.frame_addr == frame_addr
                         && entry.document_epoch == doc_epoch
                         && entry.root_epoch == root_epoch
-                        && entry.styles_dirty == styles_dirty
                         && entry.url == frame.url
                 })
                 .map(|entry| (entry.found, entry.text.clone()))
@@ -409,8 +410,7 @@ impl CoreRenderer {
                 text: None,
             });
         };
-        let styles = (!styles_dirty).then_some(&frame.styles);
-        let (found, text) = find_selector_text(&frame.dom, styles, &list);
+        let (found, text) = find_selector_text(&frame.dom, Some(&frame.styles), &list);
         QUERY_TEXT_CACHE.with(|cache| {
             let mut map = cache.borrow_mut();
             let key = (frame_id, selector.to_owned());
@@ -423,7 +423,6 @@ impl CoreRenderer {
                     frame_addr,
                     document_epoch: doc_epoch,
                     root_epoch,
-                    styles_dirty,
                     url: frame.url.clone(),
                     found,
                     text: text.clone(),
@@ -431,6 +430,84 @@ impl CoreRenderer {
             );
         });
         Ok(RendererToHost::QuerySelectorTextResult { found, text })
+    }
+
+    /// Return diagnostic snapshots for the top frame and all child frames hosted in `frame_id`.
+    pub fn query_frame_diagnostics(
+        &self,
+        frame_id: u64,
+    ) -> Result<RendererToHost, CoreEngineError> {
+        let Some(frame) = self.frames.get(&frame_id) else {
+            return Ok(RendererToHost::FrameDiagnosticsResult { frames: Vec::new() });
+        };
+        let mut frames = Vec::with_capacity(1 + frame.child_frames.len());
+        let top_ready =
+            if !frame.pending_script_urls.is_empty() || !frame.pending_iframes.is_empty() {
+                "loading"
+            } else if frame.lifecycle_dispatched {
+                "complete"
+            } else {
+                "interactive"
+            };
+        let mut open_requests: Vec<String> = frame
+            .pending_fetch_urls
+            .iter()
+            .map(|(method, url, _, _)| format!("{method} {url}"))
+            .collect();
+        for url in &frame.pending_script_urls {
+            open_requests.push(format!("SCRIPT {url}"));
+        }
+        open_requests.sort();
+        let top_console_errors = frame
+            .console_errors
+            .iter()
+            .filter(|(doc_id, _)| doc_id.is_none())
+            .map(|(_, msg)| msg.clone())
+            .collect();
+        let top_rejections = frame
+            .unhandled_rejections
+            .iter()
+            .filter(|(doc_id, _)| doc_id.is_none())
+            .map(|(_, msg)| msg.clone())
+            .collect();
+        frames.push(axp_browser_ipc::WireFrameDiagnostics {
+            url: frame.url.clone(),
+            ready_state: top_ready.to_owned(),
+            first_script_error: frame.first_script_error.clone(),
+            last_script_error: frame.last_script_error.clone(),
+            unhandled_rejections: top_rejections,
+            console_errors: top_console_errors,
+            open_requests,
+        });
+        let mut child_ids: Vec<u32> = frame.child_frames.keys().copied().collect();
+        child_ids.sort_unstable();
+        for doc_id in child_ids {
+            let Some(child) = frame.child_frames.get(&doc_id) else {
+                continue;
+            };
+            let child_console_errors = frame
+                .console_errors
+                .iter()
+                .filter(|(id, _)| *id == Some(doc_id))
+                .map(|(_, msg)| msg.clone())
+                .collect();
+            let child_rejections = frame
+                .unhandled_rejections
+                .iter()
+                .filter(|(id, _)| *id == Some(doc_id))
+                .map(|(_, msg)| msg.clone())
+                .collect();
+            frames.push(axp_browser_ipc::WireFrameDiagnostics {
+                url: child.url.clone(),
+                ready_state: if child.loaded { "complete" } else { "loading" }.to_owned(),
+                first_script_error: None,
+                last_script_error: None,
+                unhandled_rejections: child_rejections,
+                console_errors: child_console_errors,
+                open_requests: Vec::new(),
+            });
+        }
+        Ok(RendererToHost::FrameDiagnosticsResult { frames })
     }
 
     /// Execute all pending scripts in spec order once every external script and static
@@ -473,322 +550,11 @@ impl CoreRenderer {
     }
 }
 
-fn run_ordered_script_phases(
-    frame: &mut FrameState,
-    entries: &[PendingScriptEntry],
-    limits: JsLimits,
-    max_hints: usize,
-    fetch_cache: &Arc<FetchCacheMap>,
-    local_storage: &mut HashMap<String, String>,
-) {
-    let mut classic_items: Vec<(String, Option<(u32, u32)>)> = Vec::new();
-    let mut defer_items: Vec<(String, Option<(u32, u32)>)> = Vec::new();
-    let mut module_phase = Vec::new();
-
-    for entry in entries {
-        match entry {
-            PendingScriptEntry::ImportMap(_) => {}
-            PendingScriptEntry::InlineClassic(src) => {
-                let slot =
-                    find_inline_classic_script_slot(&frame.dom, src, &frame.executed_script_slots);
-                classic_items.push((src.clone(), slot));
-            }
-            PendingScriptEntry::ExternalClassic {
-                raw_url,
-                resolved_url,
-            }
-            | PendingScriptEntry::ExternalDefer {
-                raw_url,
-                resolved_url,
-            } => {
-                let src = frame
-                    .script_sources
-                    .get(resolved_url)
-                    .or_else(|| frame.script_sources.get(raw_url));
-                if let Some(code) = src {
-                    let slot = find_external_script_slot(
-                        &frame.dom,
-                        &frame.url,
-                        raw_url,
-                        resolved_url,
-                        &frame.executed_script_slots,
-                    );
-                    if slot.is_some()
-                        || find_external_script_slot(
-                            &frame.dom,
-                            &frame.url,
-                            raw_url,
-                            resolved_url,
-                            &std::collections::HashSet::new(),
-                        )
-                        .is_none()
-                    {
-                        if matches!(entry, PendingScriptEntry::ExternalClassic { .. }) {
-                            classic_items.push((code.clone(), slot));
-                        } else {
-                            defer_items.push((code.clone(), slot));
-                        }
-                    }
-                }
-            }
-            PendingScriptEntry::InlineModule(src) => {
-                module_phase.push((frame.url.clone(), src.clone()));
-            }
-            PendingScriptEntry::ExternalModule {
-                raw_url,
-                resolved_url,
-            } => {
-                let src = frame
-                    .module_sources
-                    .get(resolved_url)
-                    .or_else(|| frame.module_sources.get(raw_url))
-                    .map(|m| m.source.clone());
-                if let Some(source) = src {
-                    module_phase.push((resolved_url.clone(), source));
-                }
-            }
-        }
-    }
-
-    if run_classic_entries_with_write_pause(
-        frame,
-        classic_items,
-        defer_items,
-        &module_phase,
-        limits,
-        max_hints,
-        fetch_cache,
-        local_storage,
-    ) {
-        return;
-    }
-    for (entry_url, source) in module_phase {
-        eval_module_step(
-            frame,
-            &entry_url,
-            &source,
-            limits,
-            max_hints,
-            fetch_cache,
-            local_storage,
-        );
-    }
-    dispatch_lifecycle_step(frame, limits, max_hints, fetch_cache, local_storage);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_classic_entries_with_write_pause(
-    frame: &mut FrameState,
-    classic_items: Vec<(String, Option<(u32, u32)>)>,
-    defer_items: Vec<(String, Option<(u32, u32)>)>,
-    module_phase: &[(String, String)],
-    limits: JsLimits,
-    max_hints: usize,
-    fetch_cache: &Arc<FetchCacheMap>,
-    local_storage: &mut HashMap<String, String>,
-) -> bool {
-    let all_classic: Vec<ClassicScriptRun> = classic_items
-        .into_iter()
-        .map(|(s, slot)| (s, slot, false))
-        .chain(defer_items.into_iter().map(|(s, slot)| (s, slot, true)))
-        .collect();
-    for idx in 0..all_classic.len() {
-        let (ref src, slot, _) = all_classic[idx];
-        if let Some(pair) = slot
-            && !frame.executed_script_slots.insert(pair)
-        {
-            continue;
-        }
-        let written_slots = eval_classic_step(
-            frame,
-            src,
-            slot,
-            limits,
-            max_hints,
-            fetch_cache,
-            local_storage,
-        );
-        let added = collect_written_external_scripts(
-            &frame.dom,
-            &frame.url,
-            &written_slots,
-            &frame.executed_script_slots,
-        );
-        if added.is_empty() {
-            continue;
-        }
-        let mut paused_entries = Vec::new();
-        let mut queued_any = false;
-        for (raw_url, resolved_url) in added {
-            if frame.script_sources.contains_key(&resolved_url)
-                || frame.script_sources.contains_key(&raw_url)
-            {
-                paused_entries.push(PendingScriptEntry::ExternalClassic {
-                    raw_url,
-                    resolved_url,
-                });
-                continue;
-            }
-            if frame.pending_tick_subresources.len() >= max_hints {
-                break;
-            }
-            if frame.seen_subresource_urls.insert(resolved_url.clone())
-                || frame.pending_script_urls.contains(&resolved_url)
-            {
-                if !frame.pending_script_urls.contains(&resolved_url) {
-                    frame
-                        .pending_tick_subresources
-                        .push(WireSubresourceHint::get(
-                            WireSubresourceKind::Script,
-                            resolved_url.clone(),
-                        ));
-                }
-                frame.pending_script_urls.insert(resolved_url.clone());
-                paused_entries.push(PendingScriptEntry::ExternalClassic {
-                    raw_url,
-                    resolved_url,
-                });
-                queued_any = true;
-            }
-        }
-        if !paused_entries.is_empty() && queued_any {
-            frame.pending_script_order = build_paused_script_entries(
-                &frame.dom,
-                &frame.url,
-                paused_entries,
-                &all_classic[idx + 1..],
-                module_phase,
-                &frame.executed_script_slots,
-            );
-            frame.lifecycle_dispatched = false;
-            return true;
-        }
-    }
-    false
-}
-
-fn eval_classic_step(
-    frame: &mut FrameState,
-    source: &str,
-    current_script: Option<(u32, u32)>,
-    limits: JsLimits,
-    max_hints: usize,
-    fetch_cache: &Arc<FetchCacheMap>,
-    local_storage: &mut HashMap<String, String>,
-) -> Vec<(u32, u32)> {
-    let epoch = frame.document_epoch;
-    let url = frame.url.clone();
-    let raf_mode = frame.js_raf_mode;
-    let farbling_seed = frame.js_farbling_seed;
-    let module_sources = Arc::clone(&frame.module_sources);
-    let import_map = Arc::clone(&frame.import_map);
-    let turn_state = take_turn_state(frame, local_storage);
-    let actor = frame
-        .js_actor
-        .get_or_insert_with(|| JsRealmActor::new(epoch));
-    let (returned, result) = actor.eval_script_with_current(
-        turn_state,
-        source.to_owned(),
-        current_script,
-        limits,
-        Some(url),
-        Arc::clone(fetch_cache),
-        module_sources,
-        import_map,
-        raf_mode,
-        farbling_seed,
-    );
-    restore_turn_state(frame, local_storage, returned);
-    match result {
-        Ok(outcome) => {
-            finish_turn_outcome(frame, &outcome, max_hints);
-            outcome.written_script_slots
-        }
-        Err(err) => {
-            frame.last_script_error = Some(err.to_string());
-            Vec::new()
-        }
-    }
-}
-
-fn eval_module_step(
-    frame: &mut FrameState,
-    entry_url: &str,
-    source: &str,
-    limits: JsLimits,
-    max_hints: usize,
-    fetch_cache: &Arc<FetchCacheMap>,
-    local_storage: &mut HashMap<String, String>,
-) {
-    let epoch = frame.document_epoch;
-    let url = frame.url.clone();
-    let raf_mode = frame.js_raf_mode;
-    let farbling_seed = frame.js_farbling_seed;
-    let module_sources = Arc::clone(&frame.module_sources);
-    let import_map = Arc::clone(&frame.import_map);
-    let turn_state = take_turn_state(frame, local_storage);
-    let actor = frame
-        .js_actor
-        .get_or_insert_with(|| JsRealmActor::new(epoch));
-    let (returned, outcome, err) = actor.eval_module_graph(
-        turn_state,
-        entry_url.to_owned(),
-        source.to_owned(),
-        limits,
-        Some(url),
-        Arc::clone(fetch_cache),
-        module_sources,
-        import_map,
-        raf_mode,
-        farbling_seed,
-    );
-    restore_turn_state(frame, local_storage, returned);
-    if let Some(error) = err {
-        frame.last_script_error = Some(error.to_string());
-    }
-    finish_turn_outcome(frame, &outcome, max_hints);
-}
-
-fn dispatch_lifecycle_step(
-    frame: &mut FrameState,
-    limits: JsLimits,
-    max_hints: usize,
-    fetch_cache: &Arc<FetchCacheMap>,
-    local_storage: &mut HashMap<String, String>,
-) {
-    let url = frame.url.clone();
-    let raf_mode = frame.js_raf_mode;
-    let farbling_seed = frame.js_farbling_seed;
-    let module_sources = Arc::clone(&frame.module_sources);
-    if frame.js_actor.is_none() {
-        return;
-    }
-    let turn_state = take_turn_state(frame, local_storage);
-    let Some(actor) = frame.js_actor.as_mut() else {
-        return;
-    };
-    let (returned, outcome, err) = actor.dispatch_lifecycle(
-        turn_state,
-        limits,
-        Some(url),
-        Arc::clone(fetch_cache),
-        module_sources,
-        raf_mode,
-        farbling_seed,
-    );
-    restore_turn_state(frame, local_storage, returned);
-    if let Some(error) = err {
-        frame.last_script_error = Some(error.to_string());
-    }
-    finish_turn_outcome(frame, &outcome, max_hints);
-}
-
 const MAX_QUERY_TEXT_CACHE_ENTRIES: usize = 64;
 struct QueryTextCacheEntry {
     frame_addr: usize,
     document_epoch: u64,
     root_epoch: u64,
-    styles_dirty: bool,
     url: String,
     found: bool,
     text: Option<String>,

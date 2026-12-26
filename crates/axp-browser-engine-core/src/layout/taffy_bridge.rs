@@ -25,12 +25,12 @@ use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewpo
 pub(super) const MAX_LAYOUT_DEPTH: usize = 256;
 pub(super) const DEFAULT_CONTROL_WIDTH: f32 = 120.0;
 pub(super) const DEFAULT_CONTROL_HEIGHT: f32 = 24.0;
-pub(super) const DEFAULT_TEXT_HEIGHT: f32 = 20.0;
 pub(super) const DEFAULT_VIDEO_WIDTH: f32 = 300.0;
 pub(super) const DEFAULT_VIDEO_HEIGHT: f32 = 150.0;
 pub(super) const DEFAULT_IFRAME_WIDTH: f32 = 300.0;
 pub(super) const DEFAULT_IFRAME_HEIGHT: f32 = 150.0;
 pub(super) const DEFAULT_AUDIO_WIDTH: f32 = 300.0;
+pub(super) const DEFAULT_TEXT_HEIGHT: f32 = 20.0;
 pub(super) const DEFAULT_AUDIO_HEIGHT: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -272,7 +272,7 @@ fn measure_text_slot<'f>(
     }
     let default_style = ComputedStyle::default();
     let node_style = styles.get(&slot_idx).unwrap_or(&default_style);
-    let font_px = finite_or(node_style.font_size, 16.0).max(6.0);
+    let font_px = finite_or(node_style.font_size, 16.0).max(0.0);
     let axes = VariableAxisConfig::from_css(node_style.font_weight, node_style.font_stretch)
         .with_italic(node_style.font_italic)
         .with_optical_size(font_px);
@@ -344,6 +344,11 @@ impl<'a, 'f> Bridge<'a, 'f> {
     ) -> Option<NodeId> {
         let slot = self.dom.get(slot_idx)?;
         if should_skip_slot(slot, self.styles) {
+            return None;
+        }
+        if matches!(parent_display, Some(Display::Flex | Display::Grid))
+            && matches!(&slot.kind, NodeKind::Text(t) if t.trim().is_empty())
+        {
             return None;
         }
 
@@ -591,7 +596,9 @@ impl<'a, 'f> Bridge<'a, 'f> {
 pub(super) fn should_skip_slot(slot: &NodeSlot, styles: &StyleMap) -> bool {
     if matches!(
         slot.kind,
-        NodeKind::Comment(_) | NodeKind::ShadowRoot(ShadowMode::Closed)
+        NodeKind::Comment(_)
+            | NodeKind::ProcessingInstruction { .. }
+            | NodeKind::ShadowRoot(ShadowMode::Closed)
     ) {
         return true;
     }
@@ -643,6 +650,7 @@ pub(super) fn resolve_length_px(len: Length, basis: f32) -> Option<f32> {
         Length::Px(px) => px,
         Length::Percent(pct) => finite_or(basis, 0.0) * pct / 100.0,
         Length::Calc { px, pct } => finite_or(basis, 0.0) * pct / 100.0 + px,
+        other => other.resolve_viewport_px(finite_or(basis, 0.0), finite_or(basis, 0.0))?,
     };
     px.is_finite().then_some(px)
 }
@@ -787,6 +795,193 @@ mod tests {
                 .expect("a-controls box");
             assert_eq!((ac.bounds.width, ac.bounds.height), (300.0, 24.0));
         }
+    }
+
+    #[test]
+    fn flex_auto_height_with_background_grows_to_parent_height() {
+        let html = r#"<!doctype html><html><body>
+            <div id="outer" style="display: flex; flex-direction: column; width: 400px; height: 300px;">
+                <div id="grow" style="flex: 1; background: #1e1e1e;">
+                    <div id="inner" style="width: 100%; height: 100%;"></div>
+                </div>
+            </div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, Viewport::default());
+
+        let grow = layout.get(find_slot_by_id(&dom, "grow")).expect("grow box");
+        let inner = layout
+            .get(find_slot_by_id(&dom, "inner"))
+            .expect("inner box");
+        assert_eq!(grow.bounds.height, 300.0);
+        assert_eq!(inner.bounds.height, 300.0);
+    }
+
+    #[test]
+    fn flex_basis_inset_right_bottom_and_margin_auto_layout() {
+        let html = r#"<!doctype html><html><body>
+            <div id="row" style="display: flex; width: 400px; height: 100px;">
+                <div id="a" style="flex: 1; height: 20px;"></div>
+                <div id="b" style="flex: 0 0 120px; height: 20px;"></div>
+                <div id="c" style="width: 40px; height: 20px; margin-left: auto;"></div>
+            </div>
+            <div id="rel" style="position: relative; width: 300px; height: 200px;">
+                <div id="abs" style="position: absolute; right: 20px; bottom: 10px; width: 50px; height: 30px;"></div>
+            </div>
+            <div id="flex_auto_wrap" style="display: flex; flex-direction: column; width: 400px;">
+                <div id="centered" style="width: 100px; height: 20px; margin: 0 auto;"></div>
+            </div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(&dom, &styles, Viewport::default());
+
+        let a = layout.get(find_slot_by_id(&dom, "a")).expect("a box");
+        let b = layout.get(find_slot_by_id(&dom, "b")).expect("b box");
+        let c = layout.get(find_slot_by_id(&dom, "c")).expect("c box");
+        assert_eq!(a.bounds.width, 240.0);
+        assert_eq!(b.bounds.width, 120.0);
+        assert_eq!(c.bounds.x, 360.0);
+
+        let abs = layout.get(find_slot_by_id(&dom, "abs")).expect("abs box");
+        assert_eq!((abs.bounds.x, abs.bounds.y), (230.0, 260.0));
+
+        let centered = layout
+            .get(find_slot_by_id(&dom, "centered"))
+            .expect("centered box");
+        assert_eq!(centered.bounds.x, 150.0);
+    }
+
+    #[test]
+    fn flex_column_full_height_gives_map_viewport_height() {
+        let html = r#"<!doctype html><html style="height: 100%;"><head><style>
+            html, body { height: 100%; margin: 0; }
+            body { display: flex; flex-direction: column; }
+            #header { height: 55px; }
+            #map { flex-grow: 1; }
+        </style></head><body>
+            <div id="header"></div>
+            <div id="map"></div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let layout = compute_layout(
+            &dom,
+            &styles,
+            Viewport {
+                width: 1280.0,
+                height: 720.0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+            },
+        );
+        let map = layout.get(find_slot_by_id(&dom, "map")).expect("map box");
+        assert!(
+            map.bounds.height > 600.0,
+            "expected #map height > 600, got {}",
+            map.bounds.height
+        );
+    }
+
+    #[test]
+    fn small_font_size_text_not_clamped_to_6px_or_20px() {
+        for wrapper in ["", "display: flex; flex-direction: column;"] {
+            let html = format!(
+                r#"<!doctype html><html><body style="margin:0;">
+                    <div style="{wrapper}">
+                        <span id="tiny" style="font-size: 4px;">hi</span>
+                    </div>
+                </body></html>"#
+            );
+            let dom = parse_html_chunked(&html);
+            let styles = compute_styles(&dom);
+            let layout = compute_layout(&dom, &styles, Viewport::default());
+            let tiny_slot = find_slot_by_id(&dom, "tiny");
+            let text_slot = dom
+                .get(tiny_slot)
+                .expect("tiny slot")
+                .children
+                .first()
+                .copied()
+                .expect("text child");
+            let text_box = layout.get(text_slot).expect("text box");
+            assert!(
+                text_box.bounds.height > 0.0 && text_box.bounds.height < 6.0,
+                "expected 4px text height < 6px, got {} (wrapper: {wrapper:?})",
+                text_box.bounds.height
+            );
+        }
+    }
+
+    #[test]
+    fn vh_flex_column_and_minmax_grid_size_absolute_editor_layer() {
+        let html = r#"<!doctype html><html><head><style>
+            html, body { margin: 0; padding: 0; }
+            .shell { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+            .bar { height: 60px; }
+            .grid {
+                --min-track: 100px;
+                display: grid;
+                width: 100%;
+                height: 100%;
+                grid-template-columns: minmax(var(--min-track), 1fr);
+                grid-template-rows: minmax(var(--min-track), 1fr);
+            }
+            .cell { border: 4px solid #ccc; min-width: 0; min-height: 0; width: 100%; height: 100%; }
+            .rel { position: relative; width: 100%; height: 100%; }
+            .abs { position: absolute; width: 100%; height: 100%; }
+        </style></head><body>
+            <div id="shell" class="shell">
+                <div class="bar"></div>
+                <div id="grid" class="grid">
+                    <div id="cell" class="cell">
+                        <div class="rel">
+                            <div id="editor" class="abs"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let vp = Viewport {
+            width: 1280.0,
+            height: 720.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        let layout = compute_layout(&dom, &styles, vp);
+
+        let shell = layout.get(find_slot_by_id(&dom, "shell")).expect("shell");
+        assert!(
+            (shell.bounds.width - 1280.0).abs() < 1.0,
+            "expected shell width ~1280 from 100vw, got {}",
+            shell.bounds.width
+        );
+        assert!(
+            (shell.bounds.height - 720.0).abs() < 1.0,
+            "expected shell height ~720 from 100vh, got {}",
+            shell.bounds.height
+        );
+
+        let grid = layout.get(find_slot_by_id(&dom, "grid")).expect("grid");
+        let cell = layout.get(find_slot_by_id(&dom, "cell")).expect("cell");
+        let editor = layout.get(find_slot_by_id(&dom, "editor")).expect("editor");
+        assert!(
+            editor.bounds.width > 1200.0,
+            "expected editor width > 1200 from minmax(100px, 1fr), got {} (grid={:?}, cell={:?})",
+            editor.bounds.width,
+            grid.bounds,
+            cell.bounds
+        );
+        assert!(
+            editor.bounds.height > 600.0,
+            "expected editor height > 600 from 100vh + minmax(100px, 1fr), got {} (grid={:?}, cell={:?})",
+            editor.bounds.height,
+            grid.bounds,
+            cell.bounds
+        );
     }
 
     #[test]

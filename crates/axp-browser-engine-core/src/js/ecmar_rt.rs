@@ -3,192 +3,30 @@
 
 #![allow(dead_code)]
 
-use std::any::Any;
-use std::collections::HashMap;
-
 use ecmar::heap::PromiseState;
 use ecmar::{
     EcmaError, EcmaResult, Handle, HostData, HostFn, HostMethodFn, JsValue, PropertyAttributes, Vm,
     VmConfig,
 };
 
-use crate::js::backend::{JsLimits, WatchdogTimer};
-
-/// Key identifying a cached JS wrapper object: `(doc_id, slot_index, generation)`.
-pub type WrapperCacheKey = (Option<u32>, u32, u32);
-
-/// Maximum number of entries retained in [`EcmarWrapperCache`].
-pub const MAX_ELEMENT_WRAPPERS: usize = 65_536;
-
-/// Rooted handle pointing at the VM's [`EcmarWrapperCache`] object.
-#[derive(Debug, Clone, Copy)]
-struct WrapperCacheRoot(Handle);
-
-type SlotTable = Vec<Option<(u32, Handle)>>;
-
-/// GC-traced cache mapping DOM wrapper keys to live `ecmar` object handles.
-///
-/// Every cached [`Handle`] is visited during [`HostData::trace`] so mark-sweep GC
-/// keeps wrapper objects and their attached user properties alive.
-#[derive(Default)]
-pub struct EcmarWrapperCache {
-    main_slots: SlotTable,
-    child_docs: Vec<(u32, SlotTable)>,
-    overflow: HashMap<WrapperCacheKey, Handle>,
-    len: usize,
-}
-
-fn slot_evict(
-    slots: &mut [Option<(u32, Handle)>],
-    doc_id: Option<u32>,
-    pred: &mut dyn FnMut(&WrapperCacheKey) -> bool,
-) -> (usize, bool) {
-    let (mut removed, mut live) = (0usize, false);
-    for (idx, entry) in slots.iter_mut().enumerate() {
-        let Some((g, _)) = *entry else { continue };
-        if pred(&(doc_id, idx as u32, g)) {
-            *entry = None;
-            removed += 1;
-        } else {
-            live = true;
-        }
-    }
-    (removed, live)
-}
-
-impl EcmarWrapperCache {
-    /// Create an empty wrapper cache.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn doc_slots_mut(
-        &mut self,
-        doc_id: Option<u32>,
-        create: bool,
-    ) -> Option<&mut Vec<Option<(u32, Handle)>>> {
-        let Some(id) = doc_id else {
-            return Some(&mut self.main_slots);
-        };
-        if let Some(pos) = self.child_docs.iter().position(|(d, _)| *d == id) {
-            return Some(&mut self.child_docs[pos].1);
-        }
-        if !create {
-            return None;
-        }
-        self.child_docs.push((id, Vec::new()));
-        self.child_docs.last_mut().map(|(_, s)| s)
-    }
-
-    /// Look up a cached wrapper handle by key.
-    #[must_use]
-    pub fn get(&self, key: &WrapperCacheKey) -> Option<Handle> {
-        let &(doc_id, slot, generation) = key;
-        if (slot as usize) >= MAX_ELEMENT_WRAPPERS {
-            return self.overflow.get(key).copied();
-        }
-        let slots = match doc_id {
-            None => &self.main_slots,
-            Some(id) => &self.child_docs.iter().find(|(d, _)| *d == id)?.1,
-        };
-        let (g, h) = slots.get(slot as usize)?.as_ref()?;
-        (*g == generation).then_some(*h)
-    }
-
-    /// Store or overwrite a cached wrapper handle.
-    pub fn insert(&mut self, key: WrapperCacheKey, handle: Handle) {
-        let (doc_id, slot, generation) = key;
-        let idx = slot as usize;
-        if idx >= MAX_ELEMENT_WRAPPERS {
-            self.len += usize::from(self.overflow.insert(key, handle).is_none());
-            return;
-        }
-        let Some(slots) = self.doc_slots_mut(doc_id, true) else {
-            return;
-        };
-        if idx >= slots.len() {
-            slots.resize(idx + 1, None);
-        }
-        let added = if let Some(entry) = slots.get_mut(idx) {
-            let is_new = usize::from(entry.is_none());
-            *entry = Some((generation, handle));
-            is_new
-        } else {
-            0
-        };
-        self.len += added;
-    }
-
-    /// Remove a cached wrapper handle by exact key.
-    pub fn remove(&mut self, key: &WrapperCacheKey) -> Option<Handle> {
-        let &(doc_id, slot, generation) = key;
-        if (slot as usize) >= MAX_ELEMENT_WRAPPERS {
-            return self.overflow.remove(key).inspect(|_| self.len -= 1);
-        }
-        let entry = self.doc_slots_mut(doc_id, false)?.get_mut(slot as usize)?;
-        let (_, h) = entry.take_if(|(g, _)| *g == generation)?;
-        self.len -= 1;
-        Some(h)
-    }
-
-    /// Remove all cached wrappers whose key satisfies `predicate`.
-    pub fn evict<F>(&mut self, mut predicate: F)
-    where
-        F: FnMut(&WrapperCacheKey) -> bool,
-    {
-        self.len -= slot_evict(&mut self.main_slots, None, &mut predicate).0;
-        let len = &mut self.len;
-        self.child_docs.retain_mut(|(id, slots)| {
-            let (removed, live) = slot_evict(slots, Some(*id), &mut predicate);
-            *len -= removed;
-            live
-        });
-        self.overflow.retain(|k, _| {
-            let drop = predicate(k);
-            *len -= usize::from(drop);
-            !drop
-        });
-    }
-
-    /// Remove all entries from the cache.
-    pub fn clear(&mut self) {
-        self.main_slots.clear();
-        self.child_docs.clear();
-        self.overflow.clear();
-        self.len = 0;
-    }
-
-    /// Return the number of cached wrapper entries.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Return `true` when the cache contains no entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl HostData for EcmarWrapperCache {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        let child = self.child_docs.iter().flat_map(|(_, s)| s.iter().flatten());
-        for (_, h) in self.main_slots.iter().flatten().chain(child) {
-            visitor(JsValue::from_handle(*h));
-        }
-        for &h in self.overflow.values() {
-            visitor(JsValue::from_handle(h));
-        }
-    }
-}
+use crate::js::backend::JsLimits;
+pub use crate::js::ecmar_cache::{
+    EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, WrapperCacheKey, cache_wrapper, evict_wrappers,
+    evict_wrappers_where, get_cached_wrapper,
+};
+pub(crate) use crate::js::ecmar_cache::{
+    PromoteOutcome, cache_weak_wrapper, detached_reclaim_threshold, has_cached_wrapper,
+    mark_detached_full_gc_done, promote_cached_wrapper_in_place, promote_cached_wrappers,
+    record_detached_reclaim_and_needs_full_gc, should_trigger_detached_reclaim,
+    sweep_dead_weak_wrappers, update_detached_reclaim_threshold,
+};
+pub(crate) use crate::js::ecmar_tree_group::{
+    clear_root_tree_group, detach_subtree_tree_group, detach_subtrees_tree_group,
+    detach_wrapper_from_tree_group, detach_wrappers_from_tree_groups, has_live_tree_group,
+    merge_detached_tree_groups, register_detached_tree_member, remove_tree_group_entry,
+    sweep_dead_tree_groups,
+};
+pub(crate) use crate::js::internal_roots::pin_internal_gc_root;
 
 /// Insert or replace typed host state on `vm`.
 pub fn set_vm_data<T: 'static>(vm: &mut Vm, data: T) {
@@ -205,73 +43,6 @@ pub fn get_vm_data<T: 'static>(vm: &Vm) -> Option<&T> {
 #[must_use]
 pub fn get_vm_data_mut<T: 'static>(vm: &mut Vm) -> Option<&mut T> {
     vm.host_state_mut::<T>()
-}
-
-pub(crate) use crate::js::internal_roots::pin_internal_gc_root;
-
-/// Ensure the VM owns a GC-rooted [`EcmarWrapperCache`] handle and return it.
-pub fn ensure_wrapper_cache(vm: &mut Vm) -> EcmaResult<Handle> {
-    if let Some(root) = vm.host_state::<WrapperCacheRoot>() {
-        return Ok(root.0);
-    }
-    let holder = vm.heap.alloc_object(None)?;
-    vm.set_host_data(holder, Box::new(EcmarWrapperCache::new()))?;
-    pin_internal_gc_root(vm, holder);
-    vm.set_host_state(WrapperCacheRoot(holder));
-    Ok(holder)
-}
-
-/// Return a cached wrapper handle for `key`, if present.
-#[must_use]
-pub fn get_cached_wrapper(vm: &Vm, key: WrapperCacheKey) -> Option<Handle> {
-    let root = vm.host_state::<WrapperCacheRoot>()?;
-    vm.host_data::<EcmarWrapperCache>(root.0)?.get(&key)
-}
-
-/// Return `true` when `(doc_id, slot, generation)` has a cached JS wrapper.
-#[must_use]
-pub(crate) fn has_cached_wrapper(vm: &Vm, doc_id: Option<u32>, slot: u32, generation: u32) -> bool {
-    get_cached_wrapper(vm, (doc_id, slot, generation)).is_some()
-}
-
-/// Insert or overwrite a wrapper handle for `key` in the VM's wrapper cache.
-pub fn cache_wrapper(vm: &mut Vm, key: WrapperCacheKey, wrapper: Handle) -> EcmaResult<()> {
-    let root = ensure_wrapper_cache(vm)?;
-    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root) {
-        if cache.len() >= MAX_ELEMENT_WRAPPERS && cache.get(&key).is_none() {
-            return Ok(());
-        }
-        cache.insert(key, wrapper);
-        return Ok(());
-    }
-    let mut cache = EcmarWrapperCache::new();
-    cache.insert(key, wrapper);
-    vm.set_host_data(root, Box::new(cache))
-}
-
-/// Remove cached wrappers matching `predicate`.
-pub fn evict_wrappers_where<F>(vm: &mut Vm, predicate: F)
-where
-    F: FnMut(&WrapperCacheKey) -> bool,
-{
-    let Some(root) = vm.host_state::<WrapperCacheRoot>().copied() else {
-        return;
-    };
-    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0) {
-        cache.evict(predicate);
-    }
-}
-
-/// Remove cached wrappers for removed `(slot, generation)` pairs belonging to `doc_id`.
-pub fn evict_wrappers(vm: &mut Vm, doc_id: Option<u32>, nodes: &[(u32, u32)]) {
-    let Some(root) = vm.host_state::<WrapperCacheRoot>().copied() else {
-        return;
-    };
-    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0) {
-        for &(slot, generation) in nodes {
-            cache.remove(&(doc_id, slot, generation));
-        }
-    }
 }
 
 /// Allocate a new ordinary JS object inheriting from `Object.prototype`.
@@ -333,9 +104,104 @@ pub fn get_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<JsValue> {
     vm.get_property(JsValue::from_handle(obj), key)
 }
 
+/// Walk `target` and its prototype chain to look up `key` without invoking getters.
+pub(crate) fn find_property_in_chain(
+    vm: &Vm,
+    target: Handle,
+    key: &str,
+) -> Option<(JsValue, ecmar::PropertyDescriptor)> {
+    let mut cur = Some(target);
+    for _ in 0..64 {
+        let c = cur?;
+        if let Some(found) = vm.heap.get_property_descriptor(c, key, &vm.shapes) {
+            return Some(found);
+        }
+        cur = vm.heap.obj(c).and_then(|o| o.proto());
+    }
+    None
+}
+
+/// Walk `target` and its prototype chain to read `key`, invoking any accessor getter with `receiver`.
+pub(crate) fn get_property_with_receiver(
+    vm: &mut Vm,
+    target: Handle,
+    key: &str,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    let mut cur = Some(target);
+    for _ in 0..64 {
+        let Some(c) = cur else { break };
+        if let Some((val, desc)) = vm.heap.get_property_descriptor(c, key, &vm.shapes) {
+            return match desc.kind {
+                ecmar::PropertyKind::Data => Ok(val),
+                ecmar::PropertyKind::Accessor {
+                    getter: Some(g), ..
+                } => vm.call_value(g, receiver, &[]),
+                ecmar::PropertyKind::Accessor { getter: None, .. } => Ok(js_undef()),
+            };
+        }
+        cur = vm.heap.obj(c).and_then(|o| o.proto());
+    }
+    Ok(js_undef())
+}
+
+/// Read an own property from `target` (without walking its prototype), invoking any accessor getter with `receiver`.
+pub(crate) fn get_own_property_with_receiver(
+    vm: &mut Vm,
+    target: Handle,
+    key: &str,
+    receiver: JsValue,
+) -> EcmaResult<Option<JsValue>> {
+    if let Some((val, desc)) = vm.heap.get_property_descriptor(target, key, &vm.shapes) {
+        let res = match desc.kind {
+            ecmar::PropertyKind::Data => val,
+            ecmar::PropertyKind::Accessor {
+                getter: Some(g), ..
+            } => vm.call_value(g, receiver, &[])?,
+            ecmar::PropertyKind::Accessor { getter: None, .. } => js_undef(),
+        };
+        return Ok(Some(res));
+    }
+    Ok(None)
+}
+
 /// Define a read-only, enumerable, configurable data property on `obj`.
 pub fn define_readonly_prop(vm: &mut Vm, obj: Handle, name: &str, val: JsValue) -> EcmaResult<()> {
     vm.define_property(obj, name, val, PropertyAttributes::new(false, true, true))
+}
+
+/// Define WebIDL `name` and `length` properties (non-writable, non-enumerable, configurable)
+/// on a host constructor function.
+pub fn define_ctor_meta(vm: &mut Vm, ctor: Handle, name: &str, length: u32) -> EcmaResult<()> {
+    let attrs = PropertyAttributes::new(false, false, true);
+    let name_val = js_str(vm, name)?;
+    vm.define_property(ctor, "name", name_val, attrs)?;
+    vm.define_property(ctor, "length", js_num(f64::from(length)), attrs)
+}
+
+/// Define `[Symbol.toStringTag]` on `proto` with Web IDL attributes
+/// (non-writable, non-enumerable, configurable).
+pub fn define_to_string_tag(vm: &mut Vm, proto: Handle, tag: &str) -> EcmaResult<()> {
+    let key = crate::js::live_collections::collection_sym_to_string_tag_key(vm).or_else(|| {
+        let sym_ctor = vm.get_global("Symbol")?;
+        let sym_val = vm.get_property(sym_ctor, "toStringTag").ok()?;
+        let h = sym_val.as_handle()?;
+        if h.kind() != ecmar::HeapKind::Symbol {
+            return None;
+        }
+        let sym = vm.heap.symbol(h)?;
+        Some(format!("\u{0001}__sym_{}", sym.id))
+    });
+    if let Some(tag_key) = key {
+        let tag_val = js_str(vm, tag)?;
+        vm.define_property(
+            proto,
+            &tag_key,
+            tag_val,
+            PropertyAttributes::new(false, false, true),
+        )?;
+    }
+    Ok(())
 }
 
 /// Attach a `this`-receiving host method onto `obj`.
@@ -351,6 +217,19 @@ pub fn define_stateless_method(
     f: fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
 ) -> EcmaResult<()> {
     let val = vm.alloc_stateless_method(f)?;
+    set_prop(vm, obj, name, val)
+}
+
+/// Attach a re-entrancy-safe host method with GC-traced [`HostData`] onto `obj`.
+pub fn define_method_with_data(
+    vm: &mut Vm,
+    obj: Handle,
+    name: &str,
+    f: ecmar::HostDataFn,
+    data: Box<dyn HostData>,
+    length: usize,
+) -> EcmaResult<()> {
+    let val = vm.alloc_host_fn_with_data(f, data, name, length)?;
     set_prop(vm, obj, name, val)
 }
 
@@ -454,6 +333,60 @@ pub fn arg_str(vm: &Vm, args: &[JsValue], idx: usize) -> String {
     args.get(idx)
         .map(|&v| vm.format_value(v))
         .unwrap_or_default()
+}
+
+fn is_js_primitive(val: JsValue) -> bool {
+    val.as_handle()
+        .is_none_or(|h| matches!(h.kind(), ecmar::HeapKind::String | ecmar::HeapKind::Symbol))
+}
+
+fn is_js_symbol(val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
+}
+
+/// Convert a [`JsValue`] to a DOMString using ECMAScript `ToString` (`ToPrimitive(hint: "string")`).
+pub fn to_dom_string(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
+    if is_js_primitive(val) {
+        if is_js_symbol(val) {
+            return Err(type_error("Cannot convert a Symbol value to a string"));
+        }
+        return Ok(vm.format_value(val));
+    }
+    if let Some(sym_ctor) = vm.get_global("Symbol")
+        && let Ok(sym_tp) = vm.get_property(sym_ctor, "toPrimitive")
+        && !sym_tp.is_undefined()
+        && let Some(reflect) = vm.get_global("Reflect")
+        && let Ok(get_fn) = vm.get_property(reflect, "get")
+        && let Ok(tp_method) = vm.call_value(get_fn, reflect, &[val, sym_tp])
+        && !tp_method.is_nullish()
+    {
+        if !crate::js::iframe_lifecycle::is_callable(tp_method) {
+            return Err(type_error("Symbol.toPrimitive is not a function"));
+        }
+        let hint = js_str(vm, "string")?;
+        let res = vm.call_value(tp_method, val, &[hint])?;
+        if is_js_primitive(res) {
+            if is_js_symbol(res) {
+                return Err(type_error("Cannot convert a Symbol value to a string"));
+            }
+            return Ok(vm.format_value(res));
+        }
+        return Err(type_error("Cannot convert object to primitive value"));
+    }
+    for method_name in ["toString", "valueOf"] {
+        let method = vm.get_property(val, method_name)?;
+        if crate::js::iframe_lifecycle::is_callable(method) {
+            let res = vm.call_value(method, val, &[])?;
+            if is_js_primitive(res) {
+                if is_js_symbol(res) {
+                    return Err(type_error("Cannot convert a Symbol value to a string"));
+                }
+                return Ok(vm.format_value(res));
+            }
+        }
+    }
+    Err(type_error("Cannot convert object to primitive value"))
 }
 
 /// Convert argument `idx` to `Some(String)`, returning `None` for missing or nullish values.
@@ -604,10 +537,27 @@ pub fn make_pending_promise(vm: &mut Vm) -> EcmaResult<(Handle, JsValue, JsValue
 
 /// Return the formatted rejection reason if `val` is a rejected `Promise`.
 #[must_use]
-pub fn rejected_promise_reason(vm: &Vm, val: JsValue) -> Option<String> {
+pub fn rejected_promise_reason(vm: &mut Vm, val: JsValue) -> Option<String> {
     match vm.heap.promise(val.as_handle()?) {
         Some(p) => match p.state {
-            PromiseState::Rejected(reason) => Some(vm.format_value(reason)),
+            PromiseState::Rejected(reason) => {
+                if let Some(h) = reason.as_handle()
+                    && let Ok(msg_val) = get_prop(vm, h, "message")
+                    && !msg_val.is_undefined()
+                {
+                    let msg = vm.format_value(msg_val);
+                    let name = get_prop(vm, h, "name")
+                        .ok()
+                        .filter(|v| !v.is_undefined())
+                        .map(|v| vm.format_value(v));
+                    return Some(match name {
+                        Some(n) if !n.is_empty() && !msg.is_empty() => format!("{n}: {msg}"),
+                        Some(n) if !n.is_empty() => n,
+                        _ => msg,
+                    });
+                }
+                Some(vm.format_value(reason))
+            }
             PromiseState::Pending | PromiseState::Fulfilled(_) => None,
         },
         None => None,
@@ -624,11 +574,9 @@ fn vm_fuel_for_limits(limits: JsLimits) -> u64 {
     }
 }
 
-/// Construct an `ecmar` [`VmConfig`] from shared [`JsLimits`] and an optional [`WatchdogTimer`].
+/// Construct an `ecmar` [`VmConfig`] from shared [`JsLimits`].
 #[must_use]
-pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmConfig {
-    let watchdog_fn =
-        watchdog.map(|timer| -> Box<dyn Fn() -> bool> { Box::new(move || timer.check().is_err()) });
+pub fn make_vm_config(limits: JsLimits) -> VmConfig {
     let is_page_vm = limits.max_loop_iterations > JsLimits::default().max_loop_iterations;
     let max_heap_bytes = if is_page_vm {
         1024 * 1024 * 1024
@@ -650,7 +598,6 @@ pub fn make_vm_config(limits: JsLimits, watchdog: Option<WatchdogTimer>) -> VmCo
         sync_tier2_budget_ns_per_sec: 0,
         max_jit_code_bytes,
         max_script_cache_bytes,
-        watchdog: watchdog_fn,
         ..VmConfig::default()
     }
 }
@@ -677,6 +624,23 @@ pub fn define_symbol_iterator(vm: &mut Vm, obj: Handle, f: HostMethodFn) -> Ecma
 pub use super::ecmar_rt_iter::{
     PairIterKind, ValueIterKind, build_pair_iterator, build_value_iterator,
 };
+
+/// GC-traced [`HostData`] holding a single JS [`Handle`] for `alloc_host_fn_with_data`.
+pub(crate) struct HandleHostData(pub(crate) Handle);
+
+impl ecmar::HostData for HandleHostData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.0));
+    }
+}
 
 /// Update fuel and call-depth limits on an existing `ecmar` [`Vm`].
 pub fn configure_vm_limits(vm: &mut Vm, limits: JsLimits) {
@@ -780,8 +744,7 @@ mod tests {
     #[test]
     fn page_vm_completes_heavy_loop_beyond_default_fuel() {
         let limits = JsLimits::benchmark();
-        let watchdog = WatchdogTimer::new(limits);
-        let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog))).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(limits)).unwrap();
         assert!(realm.fuel() > JsLimits::benchmark().max_loop_iterations);
         let result = realm
             .eval("let sum = 0; for (let i = 0; i < 200000; i++) { sum += 1; } sum;")
@@ -795,20 +758,20 @@ mod tests {
             hard_turn_ceiling_ms: 100,
             ..JsLimits::benchmark()
         };
-        let watchdog = WatchdogTimer::new(limits);
-        let mut realm = Realm::with_config(make_vm_config(limits, Some(watchdog))).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(limits)).unwrap();
         assert!(realm.fuel() > JsLimits::benchmark().max_loop_iterations);
         let start = std::time::Instant::now();
-        let err = realm
-            .eval("while (true) {}")
-            .expect_err("watchdog must abort infinite loop");
+        let err = crate::js::stop_timer::with_turn_stop(realm.vm_mut(), limits, |vm| {
+            vm.eval_source("while (true) {}")
+        })
+        .expect_err("stop signal must abort infinite loop");
         assert!(
             matches!(err, ecmar::EcmaError::Timeout),
             "expected Timeout, got {err:?}"
         );
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
-            "watchdog took too long: {:?}",
+            "stop signal took too long: {:?}",
             start.elapsed()
         );
     }

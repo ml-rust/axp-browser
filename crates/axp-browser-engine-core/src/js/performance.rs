@@ -164,6 +164,12 @@ fn perf_now(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValu
 
 fn entry_to_js_object(entry: &PerfEntry, vm: &mut Vm) -> EcmaResult<JsValue> {
     let obj = alloc_object(vm)?;
+    let iface = match entry.entry_type {
+        "mark" => "PerformanceMark",
+        "measure" => "PerformanceMeasure",
+        _ => "PerformanceEntry",
+    };
+    crate::js::idl_core_ctors::set_instance_proto(vm, obj, iface);
     let name = js_str(vm, &entry.name)?;
     let entry_type = js_str(vm, entry.entry_type)?;
     define_readonly_prop(vm, obj, "name", name)?;

@@ -4,7 +4,7 @@ use std::any::Any;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use super::forms::attach_range_rect_methods;
+use super::dom_tools::attach_range_rect_methods;
 use super::range_ops::range_delete_contents;
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::{
@@ -156,7 +156,12 @@ fn compare_positions(dom: &SlabDom, a_slot: u32, a_off: usize, b_slot: u32, b_of
 
 fn node_max_offset_in_dom(dom: &SlabDom, slot: u32) -> usize {
     match dom.get(slot).map(|n| &n.kind) {
-        Some(NodeKind::Text(t) | NodeKind::Comment(t)) => t.encode_utf16().count(),
+        Some(
+            NodeKind::Text(t)
+            | NodeKind::Comment(t)
+            | NodeKind::CDataSection(t)
+            | NodeKind::ProcessingInstruction { data: t, .. },
+        ) => t.encode_utf16().count(),
         Some(NodeKind::Element { .. } | NodeKind::Document | NodeKind::ShadowRoot(_)) => {
             dom.get(slot).map_or(0, |n| n.children.len())
         }
@@ -534,6 +539,7 @@ fn sel_to_string(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<J
 pub(crate) fn get_selection(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = ensure_selection_root(vm)?;
     let obj = alloc_object(vm)?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, obj, "Selection");
     define_accessor(vm, obj, "rangeCount", Some(Box::new(sel_range_count)), None)?;
     define_accessor(
         vm,

@@ -2,7 +2,7 @@
 
 use ecmar::{EcmaResult, JsValue, Vm};
 
-use crate::css::selector_list_matches;
+use crate::css::selector_list_matches_with_scope;
 use crate::dom::{NO_NODE, NodeKind, NodeSlot, SlabDom};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{arg_str, js_bool, throw_dom_exception};
@@ -36,7 +36,7 @@ fn parse_element_selector(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<crate::cs
 pub(super) fn element_matches(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let list = parse_element_selector(vm, args)?;
     Ok(js_bool(with_live_node(vm, this, |dom, h, _| {
-        selector_list_matches(dom, h.slot, &list)
+        selector_list_matches_with_scope(dom, h.slot, &list, Some(h.slot))
     })?))
 }
 
@@ -49,7 +49,7 @@ pub(super) fn element_closest(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
             if !matches!(node.kind, NodeKind::Element { .. }) {
                 return None;
             }
-            if selector_list_matches(dom, cur, &list) {
+            if selector_list_matches_with_scope(dom, cur, &list, Some(handle.slot)) {
                 return Some(ElementHandle {
                     slot: node.slot_index,
                     generation: node.generation,

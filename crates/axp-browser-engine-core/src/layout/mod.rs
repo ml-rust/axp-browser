@@ -6,6 +6,7 @@ mod inline_flow;
 mod intrinsic;
 mod taffy_bridge;
 mod taffy_style;
+mod taffy_tracks;
 mod text_measure;
 mod tree;
 

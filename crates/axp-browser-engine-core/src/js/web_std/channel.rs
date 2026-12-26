@@ -11,15 +11,14 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 use crate::engine::CrossAgentMessage;
 use crate::js::dom_bridge::with_bridge;
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, define_accessor, define_method, define_readonly_prop,
-    get_this_data, get_this_data_mut, get_vm_data, install_host_data_object, js_null, js_str,
-    js_undef, pin_internal_gc_root, range_error, set_vm_data, type_error,
+    alloc_object, arg, define_accessor, define_method, define_readonly_prop, get_this_data,
+    get_this_data_mut, get_vm_data, install_host_data_object, js_null, js_undef,
+    pin_internal_gc_root, range_error, set_vm_data, type_error,
 };
-use crate::js::gc_roots::{push_gc_root, push_gc_roots, restore_gc_roots, save_gc_roots};
-use crate::js::iframe_lifecycle::with_child_frame_globals;
+use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 
-use super::abort_sched::enqueue_microtask;
-use super::helpers::{is_callable, read_str_arg, register_ctor};
+use super::channel_delivery::deliver_port_msg_inner;
+use super::helpers::{is_callable, read_str_arg, register_ctor, schedule_zero_delay_macrotask};
 use super::structured_clone::SerializedValue;
 use super::structured_clone_de::deserialize_value;
 pub(super) use super::structured_clone_direct::structured_clone_with_ports;
@@ -131,30 +130,30 @@ pub(super) fn root_clone_helpers(vm: &mut Vm, helpers: Handle) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct PortListener {
-    callback: JsValue,
-    doc_id: Option<u32>,
+pub(super) struct PortListener {
+    pub(super) callback: JsValue,
+    pub(super) doc_id: Option<u32>,
 }
 
 #[derive(Default)]
-struct MessagePortInner {
+pub(super) struct MessagePortInner {
     port_id: u64,
     peer_id: u64,
     peer: Option<Handle>,
-    closed: Cell<bool>,
+    pub(super) closed: Cell<bool>,
     detached: Cell<bool>,
     transferred: Cell<bool>,
     entangled_remote: Cell<bool>,
     started: Cell<bool>,
-    onmessage: Option<PortListener>,
-    listeners: Vec<PortListener>,
+    pub(super) onmessage: Option<PortListener>,
+    pub(super) listeners: Vec<PortListener>,
     remote_inbox: Vec<(SerializedValue, Vec<u64>, Vec<u64>)>,
     drain_scheduled: Cell<bool>,
 }
 
 #[derive(Clone, Default)]
-struct MessagePortData {
-    inner: Rc<RefCell<MessagePortInner>>,
+pub(super) struct MessagePortData {
+    pub(super) inner: Rc<RefCell<MessagePortInner>>,
 }
 
 impl HostData for MessagePortData {
@@ -455,12 +454,29 @@ fn dispatch_remote_port_payload(
     res
 }
 
+fn run_port_drain(
+    vm: &mut Vm,
+    callee: Handle,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let Some(port_handle) = vm
+        .host_data::<crate::js::ecmar_rt::HandleHostData>(callee)
+        .map(|d| d.0)
+    else {
+        return Ok(js_undef());
+    };
+    drain_remote_inbox_for_port(vm, port_handle)
+}
+
 fn schedule_remote_inbox_drain(vm: &mut Vm, port_handle: Handle) -> EcmaResult<()> {
-    let cb = vm.alloc_host_method(Box::new(move |vm, _this, _args| {
-        drain_remote_inbox_for_port(vm, port_handle)
-    }))?;
-    enqueue_microtask(vm, cb)?;
-    Ok(())
+    let cb = vm.alloc_host_fn_with_data(
+        run_port_drain,
+        Box::new(crate::js::ecmar_rt::HandleHostData(port_handle)),
+        "",
+        0,
+    )?;
+    schedule_zero_delay_macrotask(vm, cb)
 }
 
 fn drain_remote_inbox_for_port(vm: &mut Vm, port_handle: Handle) -> EcmaResult<JsValue> {
@@ -498,6 +514,7 @@ pub(crate) fn install_message_channel(vm: &mut Vm, window: Handle) -> EcmaResult
         "MessagePort",
         Box::new(|_vm, _this, _args| Err(type_error("Illegal constructor"))),
     )?;
+    pin_internal_gc_root(vm, port_proto);
     set_vm_data(vm, MessagePortProto(port_proto));
     let _ = register_ctor(vm, window, "MessageChannel", Box::new(message_channel_ctor))?;
     // Pre-capture pristine builtins before any page script executes.
@@ -716,7 +733,7 @@ fn port_post_message(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         ports,
     });
     let cb = vm.alloc_host_method(Box::new(deliver_port_msg))?;
-    enqueue_microtask(vm, cb)?;
+    schedule_zero_delay_macrotask(vm, cb)?;
     Ok(js_undef())
 }
 
@@ -741,51 +758,85 @@ fn deliver_port_msg(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResul
     for &p in &entry.ports {
         push_gc_root(vm, JsValue::from_handle(p));
     }
-    let res = deliver_port_msg_inner(vm, entry.peer, peer_val, entry.data, &entry.ports);
+    let res = super::channel_delivery::deliver_port_msg_inner(
+        vm,
+        entry.peer,
+        peer_val,
+        entry.data,
+        &entry.ports,
+    );
     restore_gc_roots(vm, mark);
     res
 }
 
-fn deliver_port_msg_inner(
-    vm: &mut Vm,
-    peer: Handle,
-    peer_val: JsValue,
-    data: JsValue,
-    ports: &[Handle],
-) -> EcmaResult<JsValue> {
-    let Some((closed, cbs)) = vm.host_data::<MessagePortData>(peer).and_then(|d| {
-        let inner = d.inner.try_borrow().ok()?;
-        let mut cbs = inner.listeners.clone();
-        if let Some(om) = inner.onmessage {
-            cbs.insert(0, om);
-        }
-        Some((inner.closed.get(), cbs))
-    }) else {
-        return Ok(js_undef());
-    };
-    if closed || cbs.is_empty() {
-        return Ok(js_undef());
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn message_port_delivers_as_macrotask_after_microtasks() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let limits = JsLimits::default();
+        let script = r#"
+            var log = [];
+            var ch = new MessageChannel();
+            var sentSecond = false;
+            ch.port1.onmessage = function(e) {
+                log.push("port:" + e.data);
+                if (!sentSecond) {
+                    sentSecond = true;
+                    ch.port2.postMessage("second");
+                    Promise.resolve().then(function() {
+                        log.push("micro2");
+                        document.getElementById("out").textContent = log.join(",");
+                    });
+                }
+                document.getElementById("out").textContent = log.join(",");
+            };
+            ch.port2.postMessage("first");
+            Promise.resolve().then(function() {
+                log.push("micro");
+                document.getElementById("out").textContent = log.join(",");
+            });
+            log.push("sync");
+            document.getElementById("out").textContent = log.join(",");
+        "#;
+        realm
+            .eval_script(
+                &mut dom,
+                script,
+                limits,
+                Some("https://app.example/"),
+                None,
+                &cache,
+            )
+            .expect("eval script");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("#out")
+            .slot_index;
+        let before_tick = dom.text_content(out_slot);
+        assert!(
+            before_tick.starts_with("sync,micro,port:first"),
+            "expected microtask before port delivery, got: {before_tick}"
+        );
+        let (_, tick_err) = realm.tick_frame(
+            &mut dom,
+            0,
+            limits,
+            Some("https://app.example/"),
+            None,
+            &cache,
+        );
+        assert!(tick_err.is_none(), "tick error: {tick_err:?}");
+        assert_eq!(
+            dom.text_content(out_slot),
+            "sync,micro,port:first,micro2,port:second"
+        );
     }
-    let cb_vals: Vec<JsValue> = cbs.iter().map(|l| l.callback).collect();
-    push_gc_roots(vm, &cb_vals);
-    let ports_arr = alloc_array(
-        vm,
-        ports.iter().copied().map(JsValue::from_handle).collect(),
-    )?;
-    let ev = alloc_object(vm)?;
-    let ev_val = JsValue::from_handle(ev);
-    push_gc_root(vm, ev_val);
-    let msg_type = js_str(vm, "message")?;
-    define_readonly_prop(vm, ev, "type", msg_type)?;
-    define_readonly_prop(vm, ev, "data", data)?;
-    define_readonly_prop(vm, ev, "target", peer_val)?;
-    define_readonly_prop(vm, ev, "ports", JsValue::from_handle(ports_arr))?;
-    for listener in cbs {
-        if crate::js::events::is_valid_listener(listener.callback) {
-            let _ = with_child_frame_globals(vm, listener.doc_id, |vm| {
-                crate::js::events::invoke_event_listener(vm, listener.callback, peer_val, ev_val)
-            })?;
-        }
-    }
-    Ok(js_undef())
 }

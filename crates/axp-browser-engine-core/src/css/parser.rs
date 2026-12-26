@@ -1,6 +1,7 @@
 //! CSS rule, selector, declaration, and value parsing backed by `cssparser`.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use cssparser::{ParseError, Parser, Token};
 
@@ -14,15 +15,21 @@ use super::at_rules_ext::{
 use super::color::parse_color_with_current;
 use super::flex_grid::{apply_flex_grid_declaration, split_top_level_whitespace};
 use super::nesting::{resolve_nested_selector, split_style_block};
+pub(super) use super::parser_edges::parse_px;
+use super::parser_edges::{
+    apply_border_shorthand, clamp_non_negative_edges, parse_box_edges, parse_margin_edges,
+    parse_margin_side,
+};
 use super::property_registry::PropertyRegistry;
 use super::selector::parse_selector_list;
+use super::style_map::FxHashMap;
 use super::types::{
-    BoxEdges, ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length, Position,
+    ComputedStyle, Cursor, Declaration, Display, Float, InheritedFlags, Length, Position,
     StyleRule, TextTransform, Visibility, WhiteSpace,
 };
 use super::values::{
     parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length,
-    parse_transform, split_top_level_commas,
+    parse_transform, parse_viewport_length, split_top_level_commas,
 };
 use super::values_ext::{SafeAreaInsets, resolve_env_references, resolve_image_set};
 
@@ -36,6 +43,16 @@ pub(super) struct ParseContext<'a> {
     pub(super) imports: &'a mut Vec<ImportRule>,
     pub(super) out: &'a mut Vec<StyleRule>,
     pub(super) next_order: &'a mut usize,
+    pub(super) string_pool: FxHashMap<Arc<str>, ()>,
+}
+
+fn intern_arc_str(pool: &mut FxHashMap<Arc<str>, ()>, s: &str) -> Arc<str> {
+    if let Some((existing, ())) = pool.get_key_value(s) {
+        return Arc::clone(existing);
+    }
+    let shared: Arc<str> = Arc::from(s);
+    pool.insert(Arc::clone(&shared), ());
+    shared
 }
 
 #[derive(Clone)]
@@ -142,13 +159,14 @@ fn emit_style_rule(
     rule_ctx: &RuleContext,
 ) {
     let (direct_decls, nested_blocks) = split_style_block(block_text);
-    let decls = parse_declaration_list(&direct_decls);
+    let decls = parse_declaration_list_pooled(&direct_decls, &mut ctx.string_pool);
     if !decls.is_empty() {
+        let decls: Arc<[Declaration]> = Arc::from(decls);
         let selector_list = parse_selector_list(selector_str);
         for selector in selector_list.selectors {
             ctx.out.push(StyleRule {
-                selector,
-                declarations: decls.clone(),
+                selector: Arc::new(selector),
+                declarations: Arc::clone(&decls),
                 layer_rank: rule_ctx.layer_rank,
                 container_query: rule_ctx.container_query.clone(),
                 scope: rule_ctx.scope.clone(),
@@ -255,6 +273,14 @@ fn strip_at_keyword<'a>(prelude: &'a str, kw: &str) -> &'a str {
 }
 
 pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
+    let mut pool = FxHashMap::default();
+    parse_declaration_list_pooled(css, &mut pool)
+}
+
+pub(super) fn parse_declaration_list_pooled(
+    css: &str,
+    pool: &mut FxHashMap<Arc<str>, ()>,
+) -> Vec<Declaration> {
     let mut parser = Parser::new(css);
     let mut decls = Vec::new();
 
@@ -265,9 +291,11 @@ pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
             continue;
         };
         let property = if name.starts_with("--") {
-            name.to_string()
+            intern_arc_str(pool, name)
+        } else if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            intern_arc_str(pool, &name.to_ascii_lowercase())
         } else {
-            name.to_ascii_lowercase()
+            intern_arc_str(pool, name)
         };
         if !matches!(parser.next(), Ok(Token::Colon)) {
             consume_until_semicolon(&mut parser);
@@ -284,18 +312,20 @@ pub(super) fn parse_declaration_list(css: &str) -> Vec<Declaration> {
         let (cleaned, important) = strip_important(raw_val.trim_end_matches(';').trim());
         if !cleaned.is_empty() {
             let has_var = super::custom_props::contains_var_call(cleaned);
+            let value = intern_arc_str(pool, cleaned);
             let normalized_value = if has_var || property.starts_with("--") {
-                String::new()
+                intern_arc_str(pool, "")
             } else if cleaned.contains("env(") || cleaned.contains("ENV(") {
-                resolve_env_references(cleaned, SafeAreaInsets::default())
-                    .trim()
-                    .to_ascii_lowercase()
+                let resolved = resolve_env_references(cleaned, SafeAreaInsets::default());
+                intern_arc_str(pool, &resolved.trim().to_ascii_lowercase())
+            } else if cleaned.bytes().any(|b| b.is_ascii_uppercase()) {
+                intern_arc_str(pool, &cleaned.trim().to_ascii_lowercase())
             } else {
-                cleaned.trim().to_ascii_lowercase()
+                Arc::clone(&value)
             };
             decls.push(Declaration {
                 property,
-                value: cleaned.to_owned(),
+                value,
                 normalized_value,
                 important,
                 has_var,
@@ -364,7 +394,13 @@ pub(super) fn apply_declaration_normalized(
             flags.visibility_set = true;
         }
         "opacity" => {
-            if let Ok(num) = v.parse::<f32>()
+            if let Some(pct) = v.strip_suffix('%') {
+                if let Ok(num) = pct.trim().parse::<f32>()
+                    && num.is_finite()
+                {
+                    style.opacity = (num / 100.0).clamp(0.0, 1.0);
+                }
+            } else if let Ok(num) = v.parse::<f32>()
                 && num.is_finite()
             {
                 style.opacity = num.clamp(0.0, 1.0);
@@ -385,12 +421,17 @@ pub(super) fn apply_declaration_normalized(
         "width" => style.width = clamp_non_negative_length(parse_length(v)),
         "height" => style.height = clamp_non_negative_length(parse_length(v)),
         "top" => style.top = parse_length(v),
+        "right" => style.right = parse_length(v),
+        "bottom" => style.bottom = parse_length(v),
         "left" => style.left = parse_length(v),
-        "margin" => style.margin = parse_box_edges(v),
-        "margin-top" => style.margin.top = parse_px(v),
-        "margin-right" => style.margin.right = parse_px(v),
-        "margin-bottom" => style.margin.bottom = parse_px(v),
-        "margin-left" => style.margin.left = parse_px(v),
+        "margin" => {
+            let (edges, auto_flags) = parse_margin_edges(v);
+            style.margin = edges;
+            style.margin_auto = auto_flags;
+        }
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            apply_margin_side(style, property, v);
+        }
         "padding" => style.padding = clamp_non_negative_edges(parse_box_edges(v)),
         "padding-top" => style.padding.top = parse_px(v).max(0.0),
         "padding-right" => style.padding.right = parse_px(v).max(0.0),
@@ -437,6 +478,18 @@ pub(super) fn apply_declaration_normalized(
         }
         _ => apply_flex_grid_declaration(style, property, v),
     }
+}
+
+fn apply_margin_side(style: &mut ComputedStyle, property: &str, v: &str) {
+    let (px, is_auto) = parse_margin_side(v);
+    let (dst, flag) = match property {
+        "margin-top" => (&mut style.margin.top, &mut style.margin_auto.top),
+        "margin-right" => (&mut style.margin.right, &mut style.margin_auto.right),
+        "margin-bottom" => (&mut style.margin.bottom, &mut style.margin_auto.bottom),
+        _ => (&mut style.margin.left, &mut style.margin_auto.left),
+    };
+    *dst = px;
+    *flag = is_auto;
 }
 
 fn apply_text_presentation_decl(
@@ -685,6 +738,9 @@ pub(super) fn parse_length(value: &str) -> Length {
             Length::Auto
         };
     }
+    if let Some(vp_len) = parse_viewport_length(trimmed) {
+        return vp_len;
+    }
     if let Ok(n) = trimmed.parse::<f32>()
         && n.is_finite()
     {
@@ -698,71 +754,11 @@ pub(super) fn clamp_non_negative_length(len: Length) -> Length {
         Length::Auto => Length::Auto,
         Length::Px(n) => Length::Px(n.max(0.0)),
         Length::Percent(n) => Length::Percent(n.max(0.0)),
+        Length::Vw(n) => Length::Vw(n.max(0.0)),
+        Length::Vh(n) => Length::Vh(n.max(0.0)),
+        Length::Vmin(n) => Length::Vmin(n.max(0.0)),
+        Length::Vmax(n) => Length::Vmax(n.max(0.0)),
         Length::Calc { px, pct } => Length::Calc { px, pct },
-    }
-}
-
-fn clamp_non_negative_edges(edges: BoxEdges) -> BoxEdges {
-    BoxEdges {
-        top: edges.top.max(0.0),
-        right: edges.right.max(0.0),
-        bottom: edges.bottom.max(0.0),
-        left: edges.left.max(0.0),
-    }
-}
-
-pub(super) fn parse_px(value: &str) -> f32 {
-    match parse_length(value) {
-        Length::Px(px) => px,
-        _ => 0.0,
-    }
-}
-
-fn parse_box_edges(value: &str) -> BoxEdges {
-    let parts: Vec<f32> = value.split_ascii_whitespace().map(parse_px).collect();
-    match parts.as_slice() {
-        [a] => BoxEdges {
-            top: *a,
-            right: *a,
-            bottom: *a,
-            left: *a,
-        },
-        [v, h] => BoxEdges {
-            top: *v,
-            right: *h,
-            bottom: *v,
-            left: *h,
-        },
-        [t, h, b] => BoxEdges {
-            top: *t,
-            right: *h,
-            bottom: *b,
-            left: *h,
-        },
-        [t, r, b, l, ..] => BoxEdges {
-            top: *t,
-            right: *r,
-            bottom: *b,
-            left: *l,
-        },
-        [] => BoxEdges::default(),
-    }
-}
-
-fn apply_border_shorthand(style: &mut ComputedStyle, value: &str) {
-    if value == "none" {
-        style.border_width = 0.0;
-        style.border_color = None;
-        return;
-    }
-    for token in split_top_level_whitespace(value) {
-        if token == "currentcolor" {
-            style.border_color = style.color;
-        } else if let Some(color) = parse_color_with_current(token, style.color) {
-            style.border_color = Some(color);
-        } else if token.ends_with("px") || token.chars().all(|c| c.is_ascii_digit() || c == '.') {
-            style.border_width = parse_px(token).max(0.0);
-        }
     }
 }
 

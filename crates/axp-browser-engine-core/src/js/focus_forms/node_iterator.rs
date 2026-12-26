@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 
-use ecmar::{EcmaResult, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::node_handle_to_js;
@@ -24,7 +24,9 @@ const MAX_SERIALIZE_NODES: usize = 16_384;
 
 struct NodeIteratorState {
     root: ElementHandle,
+    root_wrapper: Option<Handle>,
     reference: RefCell<ElementHandle>,
+    reference_wrapper: RefCell<Option<Handle>>,
     pointer_before: Cell<bool>,
     what_to_show: u32,
     filter: JsValue,
@@ -41,6 +43,12 @@ impl HostData for NodeIteratorState {
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         visitor(self.filter);
+        if let Some(h) = self.root_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
+        if let Some(h) = *self.reference_wrapper.borrow() {
+            visitor(JsValue::from_handle(h));
+        }
     }
 }
 
@@ -59,10 +67,13 @@ fn read_iter_meta(
     ))
 }
 
-fn set_iter_pos(vm: &Vm, this: JsValue, node: ElementHandle, before: bool) -> EcmaResult<()> {
-    let st = get_this_data::<NodeIteratorState>(vm, this)
+fn set_iter_pos(vm: &mut Vm, this: JsValue, node: ElementHandle, before: bool) -> EcmaResult<()> {
+    let wrapper =
+        crate::js::ecmar_rt::get_cached_wrapper(vm, (node.doc_id, node.slot, node.generation));
+    let st = crate::js::ecmar_rt::get_this_data_mut::<NodeIteratorState>(vm, this)
         .ok_or_else(|| type_error("invalid NodeIterator handle"))?;
     *st.reference.borrow_mut() = node;
+    *st.reference_wrapper.borrow_mut() = wrapper;
     st.pointer_before.set(before);
     Ok(())
 }
@@ -234,12 +245,22 @@ pub(crate) fn document_create_node_iterator(
     } else {
         raw_filter
     };
+    let root_wrapper = root_val.as_handle().or_else(|| {
+        crate::js::ecmar_rt::get_cached_wrapper(
+            vm,
+            (root_handle.doc_id, root_handle.slot, root_handle.generation),
+        )
+    });
+    let iter_proto = crate::js::idl_core_ctors::core_iface_proto(vm, "NodeIterator")
+        .or_else(|| vm.object_proto());
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        iter_proto,
         NodeIteratorState {
             root: root_handle.clone(),
+            root_wrapper,
             reference: RefCell::new(root_handle),
+            reference_wrapper: RefCell::new(root_wrapper),
             pointer_before: Cell::new(true),
             what_to_show,
             filter,
@@ -292,10 +313,22 @@ fn serialize_node(dom: &SlabDom, slot: u32, out: &mut String, depth: usize, visi
     *visited = visited.saturating_add(1);
     match &node.kind {
         NodeKind::Text(t) => out.push_str(&escape_xml(t, false)),
+        NodeKind::CDataSection(t) => {
+            out.push_str("<![CDATA[");
+            out.push_str(t);
+            out.push_str("]]>");
+        }
         NodeKind::Comment(c) => {
             out.push_str("<!--");
             out.push_str(c);
             out.push_str("-->");
+        }
+        NodeKind::ProcessingInstruction { target, data } => {
+            out.push_str("<?");
+            out.push_str(target);
+            out.push(' ');
+            out.push_str(data);
+            out.push_str("?>");
         }
         NodeKind::Document | NodeKind::ShadowRoot(_) => {
             for &child in &node.children {
@@ -477,7 +510,7 @@ mod tests {
                 Node.prototype.ELEMENT_NODE === 1 &&
                 Node.prototype.NOTATION_NODE === 12;
             var bad = 0;
-            var badNames = ["", "a b", "a<b", "a\0b", "1bad"];
+            var badNames = ["", "a b", "a>b", "a\0b", "1bad"];
             for (var i = 0; i < badNames.length; i++) {
                 try { document.createElement(badNames[i]); } catch (e) { if (e.code === 5 && e.name === "InvalidCharacterError") bad++; }
             }
@@ -498,7 +531,7 @@ mod tests {
         );
         assert_eq!(
             got,
-            "true|5|1|prefix:localname|prefix:localname|localname|prefix|10|ROOT|true|click|true|true|true|42"
+            "true|5|1|prefix:localname|prefix:localname|localname|prefix|10|root|true|click|true|true|true|42"
         );
     }
 
@@ -577,7 +610,7 @@ mod tests {
             m2.httpEquiv = "content-type";
             httpOk = httpOk && m2.getAttribute("http-equiv") === "content-type";
             var dt = document.implementation.createDocumentType("foo", "", "");
-            var dtInit = dt.ownerDocument === null;
+            var dtInit = dt.ownerDocument === document;
             var d2 = document.implementation.createDocument(null, "foo", dt);
             var dtUpdated = dt.ownerDocument === d2;
             document.getElementById("out").textContent = [

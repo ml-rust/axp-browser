@@ -5,16 +5,14 @@ use std::cell::RefCell;
 
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
-use super::forms::attach_range_rect_methods;
 use super::node_iterator::{document_create_node_iterator, xml_serializer_ctor};
 pub(super) use super::selection::{SelectionRoot, SelectionState, get_selection};
 use crate::dom::{NO_NODE, NodeKind};
-use crate::js::dom_ranges::{
-    RangeInner, document_create_range, make_range_object, node_handle_to_js,
-};
+use crate::js::dom_ranges::{document_create_range, node_handle_to_js};
 use crate::js::ecmar_rt::{
     alloc_object, arg, define_accessor, define_method, define_readonly_prop, get_prop,
-    get_this_data, install_host_data_object, js_null, js_num, js_undef, set_prop, type_error,
+    get_this_data, get_vm_data, install_host_data_object, js_null, js_num, js_undef,
+    pin_internal_gc_root, set_prop, set_vm_data, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
@@ -25,8 +23,18 @@ pub(super) const MAX_WALKER_STEPS: usize = 65_536;
 pub(super) const MAX_ANCESTOR_HOPS: usize = 512;
 
 pub(super) const SHOW_ALL: u32 = 0xFFFF_FFFF;
+
+#[derive(Clone, Copy)]
+struct TreeWalkerProto(Handle);
+
+/// Record the global `TreeWalker.prototype` handle so created walkers inherit from it.
+pub(crate) fn set_tree_walker_proto(vm: &mut Vm, proto: Handle) {
+    pin_internal_gc_root(vm, proto);
+    set_vm_data(vm, TreeWalkerProto(proto));
+}
 const SHOW_ELEMENT: u32 = 0x1;
 const SHOW_TEXT: u32 = 0x4;
+const SHOW_PROCESSING_INSTRUCTION: u32 = 0x40;
 const SHOW_COMMENT: u32 = 0x80;
 const SHOW_DOCUMENT: u32 = 0x100;
 const SHOW_DOCUMENT_TYPE: u32 = 0x200;
@@ -37,7 +45,9 @@ const FILTER_SKIP: u8 = 3;
 
 struct TreeWalkerState {
     root: Option<ElementHandle>,
+    root_wrapper: Option<Handle>,
     current: RefCell<Option<ElementHandle>>,
+    current_wrapper: RefCell<Option<Handle>>,
     what_to_show: u32,
     filter: JsValue,
 }
@@ -53,14 +63,22 @@ impl HostData for TreeWalkerState {
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         visitor(self.filter);
+        if let Some(h) = self.root_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
+        if let Some(h) = *self.current_wrapper.borrow() {
+            visitor(JsValue::from_handle(h));
+        }
     }
 }
 
 fn node_show_mask(kind: &NodeKind) -> u32 {
     match kind {
         NodeKind::Element { tag } if tag == "#fragment" => SHOW_DOCUMENT_FRAGMENT,
+        NodeKind::Element { tag } if tag == "#doctype" => SHOW_DOCUMENT_TYPE,
         NodeKind::Element { .. } => SHOW_ELEMENT,
-        NodeKind::Text(_) => SHOW_TEXT,
+        NodeKind::Text(_) | NodeKind::CDataSection(_) => SHOW_TEXT,
+        NodeKind::ProcessingInstruction { .. } => SHOW_PROCESSING_INSTRUCTION,
         NodeKind::Comment(_) => SHOW_COMMENT,
         NodeKind::Document => SHOW_DOCUMENT,
         NodeKind::ShadowRoot(_) => SHOW_DOCUMENT_FRAGMENT,
@@ -129,10 +147,13 @@ fn read_walker_meta(
     ))
 }
 
-fn set_walker_current(vm: &Vm, this: JsValue, next: ElementHandle) -> EcmaResult<()> {
-    let st = get_this_data::<TreeWalkerState>(vm, this)
+fn set_walker_current(vm: &mut Vm, this: JsValue, next: ElementHandle) -> EcmaResult<()> {
+    let wrapper =
+        crate::js::ecmar_rt::get_cached_wrapper(vm, (next.doc_id, next.slot, next.generation));
+    let st = crate::js::ecmar_rt::get_this_data_mut::<TreeWalkerState>(vm, this)
         .ok_or_else(|| type_error("invalid TreeWalker handle"))?;
     *st.current.borrow_mut() = Some(next);
+    *st.current_wrapper.borrow_mut() = wrapper;
     Ok(())
 }
 
@@ -486,12 +507,22 @@ pub(crate) fn document_create_tree_walker(
     } else {
         raw_filter
     };
+    let proto = get_vm_data::<TreeWalkerProto>(vm)
+        .map(|p| p.0)
+        .or_else(|| vm.object_proto());
+    let root_wrapper = root_val.as_handle().or_else(|| {
+        root_handle.as_ref().and_then(|h| {
+            crate::js::ecmar_rt::get_cached_wrapper(vm, (h.doc_id, h.slot, h.generation))
+        })
+    });
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        proto,
         TreeWalkerState {
             root: root_handle.clone(),
+            root_wrapper,
             current: RefCell::new(root_handle),
+            current_wrapper: RefCell::new(root_wrapper),
             what_to_show,
             filter,
         },
@@ -516,39 +547,26 @@ pub(crate) fn document_create_tree_walker(
     Ok(JsValue::from_handle(obj))
 }
 
-fn range_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let obj = make_range_object(vm, RangeInner::default())?;
-    attach_range_rect_methods(vm, obj)?;
-    Ok(JsValue::from_handle(obj))
-}
-
 /// Install `Range`, `XMLSerializer`, `NodeFilter`, `window.getSelection`, and `document.getSelection`.
 pub(crate) fn install_dom_ranges_globals(
     vm: &mut Vm,
     window: Handle,
     doc: Handle,
 ) -> EcmaResult<()> {
-    for (name, ctor_fn) in [
-        (
-            "Range",
-            range_ctor as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
-        ),
-        ("XMLSerializer", xml_serializer_ctor),
-    ] {
-        let (c, proto) = vm.create_constructor(Box::new(ctor_fn))?;
-        if name == "Range" {
-            super::range_ops::install_range_constants(vm, c)?;
-            super::range_ops::install_range_constants(vm, proto)?;
-        }
-        let val = JsValue::from_handle(c);
-        set_prop(vm, window, name, val)?;
-        vm.set_global(name, val);
-    }
+    let (c, proto) = vm.create_constructor(Box::new(xml_serializer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "XMLSerializer")?;
+    let val = JsValue::from_handle(c);
+    set_prop(vm, window, "XMLSerializer", val)?;
+    vm.set_global("XMLSerializer", val);
     let nf = alloc_object(vm)?;
     for (k, v) in [
         ("SHOW_ALL", f64::from(SHOW_ALL)),
         ("SHOW_ELEMENT", f64::from(SHOW_ELEMENT)),
         ("SHOW_TEXT", f64::from(SHOW_TEXT)),
+        (
+            "SHOW_PROCESSING_INSTRUCTION",
+            f64::from(SHOW_PROCESSING_INSTRUCTION),
+        ),
         ("SHOW_COMMENT", f64::from(SHOW_COMMENT)),
         ("SHOW_DOCUMENT", f64::from(SHOW_DOCUMENT)),
         ("SHOW_DOCUMENT_TYPE", f64::from(SHOW_DOCUMENT_TYPE)),
@@ -582,4 +600,46 @@ pub(crate) fn install_dom_ranges_globals(
         Box::new(document_create_node_iterator),
     )?;
     Ok(())
+}
+
+fn range_bounding_rect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(start) = crate::js::dom_ranges::read_range(vm, this)?.start_container
+        && let Ok(el) = make_element_object(start, vm)
+        && let Ok(bcr) = crate::js::ecmar_rt::get_prop(vm, el, "getBoundingClientRect")
+        && bcr.as_handle().is_some_and(|h| {
+            matches!(
+                h.kind(),
+                ecmar::HeapKind::Function | ecmar::HeapKind::NativeFn | ecmar::HeapKind::Proxy
+            )
+        })
+        && let Ok(rect) = vm.call_value(bcr, JsValue::from_handle(el), &[])
+        && rect.as_handle().is_some()
+    {
+        return Ok(rect);
+    }
+    Ok(JsValue::from_handle(crate::js::dom_ranges::build_dom_rect(
+        vm, 0.0, 0.0, 8.0, 16.0,
+    )?))
+}
+
+/// Attach `getBoundingClientRect` and `getClientRects` onto a DOM `Range` object.
+pub(super) fn attach_range_rect_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
+    define_method(
+        vm,
+        obj,
+        "getBoundingClientRect",
+        Box::new(range_bounding_rect),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "getClientRects",
+        Box::new(|vm, this, args| {
+            let rect = range_bounding_rect(vm, this, args)?;
+            Ok(JsValue::from_handle(crate::js::ecmar_rt::alloc_array(
+                vm,
+                vec![rect],
+            )?))
+        }),
+    )
 }

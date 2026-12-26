@@ -18,6 +18,8 @@ use crate::js::streams::{
     ReadableInner, build_readable_stream_obj, is_readable_stream_used, make_byte_readable_stream,
 };
 
+use super::fetch_form_data::build_form_data_value;
+
 /// Header list attached to a `Response.headers` object.
 #[derive(Clone)]
 pub(crate) struct FetchHeadersData {
@@ -60,6 +62,7 @@ enum BodyConsumerKind {
     ArrayBuffer,
     Blob { content_type: String },
     Bytes,
+    FormData { content_type: String },
 }
 
 struct PendingBodyConsumer {
@@ -74,14 +77,20 @@ pub(crate) struct StreamingBodyState {
     bytes: Vec<u8>,
     eof: bool,
     consumed: bool,
+    cloned: bool,
     overflowed: bool,
     pending: Vec<PendingBodyConsumer>,
 }
 
 impl StreamingBodyState {
+    /// Record that a clone shares this streaming body so bytes are retained for all clones.
+    pub(crate) fn mark_cloned(&mut self) {
+        self.cloned = true;
+    }
+
     /// Append an inbound chunk unless already disturbed or over the buffering cap.
     pub(crate) fn push_chunk(&mut self, chunk: &[u8], stream_used: bool) {
-        if chunk.is_empty() || self.overflowed || (stream_used && !self.consumed) {
+        if chunk.is_empty() || self.overflowed || (stream_used && !self.consumed && !self.cloned) {
             return;
         }
         if self.bytes.len().saturating_add(chunk.len()) > MAX_STREAMING_BUFFER_BYTES {
@@ -105,7 +114,13 @@ impl StreamingBodyState {
         if pending.is_empty() {
             return Ok(());
         }
-        let bytes = std::mem::take(&mut self.bytes);
+        let owned;
+        let bytes: &[u8] = if self.cloned {
+            &self.bytes
+        } else {
+            owned = std::mem::take(&mut self.bytes);
+            &owned
+        };
         let overflowed = self.overflowed;
         for consumer in pending {
             if overflowed {
@@ -113,7 +128,7 @@ impl StreamingBodyState {
                 let _ = vm.call_value(consumer.reject, JsValue::undefined(), &[reason]);
                 continue;
             }
-            match build_body_value(vm, &consumer.kind, &bytes) {
+            match build_body_value(vm, &consumer.kind, bytes) {
                 Ok(Ok(val)) => {
                     let _ = vm.call_value(consumer.resolve, JsValue::undefined(), &[val]);
                 }
@@ -260,6 +275,7 @@ fn attach_response_properties(
     define_method(vm, obj, "arrayBuffer", Box::new(resp_array_buffer))?;
     define_method(vm, obj, "blob", Box::new(resp_blob))?;
     define_method(vm, obj, "bytes", Box::new(resp_bytes))?;
+    define_method(vm, obj, "formData", Box::new(resp_form_data))?;
     define_method(vm, obj, "clone", Box::new(resp_clone))?;
     Ok(())
 }
@@ -273,9 +289,10 @@ pub(crate) fn build_fetch_response_object(
     let ok = (200..300).contains(&resp.status);
     let url_str = resp.url.clone();
     let status = resp.status;
+    let proto = crate::js::web_modern::response_proto(vm);
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        proto,
         FetchResponseData {
             status,
             url: resp.url,
@@ -313,9 +330,10 @@ pub(crate) fn make_streaming_response(
     let headers_obj = build_fetch_headers_object(vm, headers.clone())?;
     let ok = (200..300).contains(&status);
     let url_str = url.clone();
+    let proto = crate::js::web_modern::response_proto(vm);
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        proto,
         FetchResponseData {
             status,
             url,
@@ -423,8 +441,16 @@ fn build_body_value(
         }
         BodyConsumerKind::Json => {
             let text = String::from_utf8_lossy(bytes);
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(parsed) => Ok(Ok(json_value_to_js(vm, &parsed)?)),
+            let Some(json_obj) = vm.get_global("JSON") else {
+                return Ok(Err(js_str(vm, "SyntaxError: JSON global unavailable")?));
+            };
+            let parse_fn = match vm.get_property(json_obj, "parse") {
+                Ok(f) => f,
+                Err(_) => return Ok(Err(js_str(vm, "SyntaxError: JSON.parse unavailable")?)),
+            };
+            let text_val = js_str(vm, &text)?;
+            match vm.call_value(parse_fn, json_obj, &[text_val]) {
+                Ok(parsed) => Ok(Ok(parsed)),
                 Err(err) => Ok(Err(js_str(
                     vm,
                     &format!("SyntaxError: Invalid JSON in fetch response: {err}"),
@@ -442,6 +468,9 @@ fn build_body_value(
         BodyConsumerKind::Bytes => {
             let arr = alloc_uint8_array(vm, bytes.to_vec())?;
             Ok(Ok(JsValue::from_handle(arr)))
+        }
+        BodyConsumerKind::FormData { content_type } => {
+            build_form_data_value(vm, content_type, bytes)
         }
     }
 }
@@ -468,7 +497,12 @@ fn consume_response_as(vm: &mut Vm, this: JsValue, kind: BodyConsumerKind) -> Ec
                 if inner.overflowed {
                     Action::Overflowed
                 } else if inner.eof {
-                    Action::Ready(std::mem::take(&mut inner.bytes))
+                    let bytes = if inner.cloned {
+                        inner.bytes.clone()
+                    } else {
+                        std::mem::take(&mut inner.bytes)
+                    };
+                    Action::Ready(bytes)
                 } else {
                     Action::Pending(Rc::clone(st))
                 }
@@ -505,6 +539,11 @@ fn fetch_response_body(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
             .ok_or_else(|| type_error("invalid Response receiver"))?;
         if let Some(stream) = data.body_stream.try_borrow().ok().and_then(|s| *s) {
             Ok(stream)
+        } else if let Some(st) = &data.streaming_state
+            && let Ok(inner) = st.try_borrow()
+            && inner.eof
+        {
+            Err(inner.bytes.clone())
         } else {
             Err((*data.body_bytes).clone())
         }
@@ -542,22 +581,29 @@ fn resp_array_buffer(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
     consume_response_as(vm, this, BodyConsumerKind::ArrayBuffer)
 }
 
+fn extract_header_ct(vm: &Vm, this: JsValue, lower: bool) -> EcmaResult<String> {
+    let data = get_this_data::<FetchResponseData>(vm, this)
+        .ok_or_else(|| type_error("invalid Response receiver"))?;
+    let raw = data
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    Ok(if lower {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.to_owned()
+    })
+}
+
 fn resp_blob(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let content_type = {
-        let data = get_this_data::<FetchResponseData>(vm, this)
-            .ok_or_else(|| type_error("invalid Response receiver"))?;
-        data.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
-            .unwrap_or_default()
-    };
+    let content_type = extract_header_ct(vm, this, true)?;
     consume_response_as(vm, this, BodyConsumerKind::Blob { content_type })
 }
 
 fn build_blob_object(vm: &mut Vm, bytes: Vec<u8>, content_type: String) -> EcmaResult<Handle> {
-    let size = bytes.len() as f64;
-    let ct_prop = content_type.clone();
+    let (size, ct_prop) = (bytes.len() as f64, content_type.clone());
     let obj = install_host_data_object(
         vm,
         vm.object_proto(),
@@ -638,6 +684,11 @@ fn resp_bytes(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     consume_response_as(vm, this, BodyConsumerKind::Bytes)
 }
 
+fn resp_form_data(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let content_type = extract_header_ct(vm, this, false)?;
+    consume_response_as(vm, this, BodyConsumerKind::FormData { content_type })
+}
+
 fn resp_clone(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (status, url, headers, body_bytes, streaming_state) = {
         let data = get_this_data::<FetchResponseData>(vm, this)
@@ -664,12 +715,16 @@ fn resp_clone(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     if let Some(st) = streaming_state
         && !st.try_borrow().is_ok_and(|inner| inner.eof)
     {
+        if let Ok(mut inner) = st.try_borrow_mut() {
+            inner.mark_cloned();
+        }
         let headers_obj = build_fetch_headers_object(vm, headers.clone())?;
         let ok = (200..300).contains(&status);
         let url_str = url.clone();
+        let proto = crate::js::web_modern::response_proto(vm);
         let obj = install_host_data_object(
             vm,
-            vm.object_proto(),
+            proto,
             FetchResponseData {
                 status,
                 url,
@@ -693,4 +748,78 @@ fn resp_clone(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
     Ok(JsValue::from_handle(build_fetch_response_object(
         cloned, vm,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::runtime::eval_script_on_dom_with_fetch;
+
+    #[test]
+    fn response_json_parses_lone_utf16_surrogate() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const res = new Response('{"s":"\\uD800"}');
+            res.json().then(function(data) {
+                const code = data.s.charCodeAt(0);
+                document.getElementById('out').textContent = code.toString(16);
+            }).catch(function(err) {
+                document.getElementById('out').textContent = 'ERR:' + String(err);
+            });
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out.slot_index), "d800");
+    }
+
+    #[test]
+    fn response_form_data_parses_urlencoded_and_multipart() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const r1 = new Response('a=1&b=hello+world', {
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }
+            });
+            const mp = '--bnd\r\nContent-Disposition: form-data; name="k"\r\n\r\nval\r\n--bnd--\r\n';
+            const r2 = new Response(mp, {
+                headers: { 'Content-Type': 'multipart/form-data; boundary=bnd' }
+            });
+            const r3 = new Response('plain', { headers: { 'Content-Type': 'text/plain' } });
+            Promise.all([
+                r1.formData().then(fd => fd.get('a') + ':' + fd.get('b')),
+                r2.formData().then(fd => fd.get('k')),
+                r3.formData().then(() => 'NO_ERR', e => e.name)
+            ]).then(parts => {
+                document.getElementById('out').textContent = parts.join('|');
+            });
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "1:hello world|val|TypeError"
+        );
+    }
 }

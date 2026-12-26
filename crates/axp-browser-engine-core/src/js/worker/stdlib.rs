@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use axp_browser_ipc::WireCredentialsMode;
 use ecmar::{EcmaResult, JsValue, Vm};
@@ -111,7 +112,7 @@ pub(super) fn resolve_script_source(
     .unwrap_or(Err(ScriptResolveError::NotFound))
 }
 
-pub(super) fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
+pub(super) fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, Arc<str>>> {
     let map = with_bridge(vm, |state| {
         let mut map = HashMap::new();
         let mut used = 0usize;
@@ -126,7 +127,7 @@ pub(super) fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
             used = next;
             map.insert(
                 url.clone(),
-                String::from_utf8_lossy(&resp.body_bytes).into_owned(),
+                Arc::from(String::from_utf8_lossy(&resp.body_bytes).as_ref()),
             );
         }
         for ((_, url, _), entry) in &state.fetch_cache.http_cache.entries {
@@ -140,7 +141,7 @@ pub(super) fn snapshot_import_scripts(vm: &Vm) -> Rc<HashMap<String, String>> {
             used = next;
             map.insert(
                 url.clone(),
-                String::from_utf8_lossy(&entry.response.body_bytes).into_owned(),
+                Arc::from(String::from_utf8_lossy(&entry.response.body_bytes).as_ref()),
             );
         }
         map

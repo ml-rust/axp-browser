@@ -5,22 +5,10 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use url::Url;
 
 use crate::js::dom_bridge::check_string_limit;
-use crate::js::ecmar_rt::{define_accessor, define_method, js_str, js_undef};
+use crate::js::ecmar_rt::{define_accessor, define_method, js_str, js_undef, type_error};
 use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
 use crate::js::web_apis::arg_str_cow;
-
-/// Return `true` when `tag` is an HTML hyperlink element (`<a>` or `<area>`).
-#[must_use]
-pub(crate) fn is_anchor_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("a") || tag.eq_ignore_ascii_case("area")
-}
-
-/// Return `true` when `tag` is `<link>` or `<base>` (supports resolved `href` reflection).
-#[must_use]
-pub(crate) fn is_link_or_base_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("link") || tag.eq_ignore_ascii_case("base")
-}
 
 /// Attach `href`, `toString`, and URL decomposition properties onto an `<a>` or `<area>` wrapper.
 pub(crate) fn attach_anchor_url_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
@@ -55,36 +43,69 @@ pub(crate) fn attach_href_accessor(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     )
 }
 
+fn is_href_element(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "a" | "area" | "link" | "base"
+    )
+}
+
+fn is_url_decomposition_element(tag: &str) -> bool {
+    matches!(tag.to_ascii_lowercase().as_str(), "a" | "area")
+}
+
 fn read_raw_and_resolved_href(
     vm: &mut Vm,
     this: JsValue,
 ) -> EcmaResult<(Option<String>, Option<Url>)> {
     let handle = require_live_handle(vm, this)?;
     with_doc_dom(vm, handle.doc_id, |state| {
-        let raw = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr("href"))
-            .map(str::to_owned);
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        if !node.tag().is_some_and(is_url_decomposition_element) {
+            return None;
+        }
+        let raw = node.attr("href").map(str::to_owned);
         let Some(ref href) = raw else {
-            return (None, None);
+            return Some((None, None));
         };
         let trimmed = href.trim();
+        let base_from_dom = state
+            .dom
+            .iter_slots()
+            .find(|n| {
+                n.tag().is_some_and(|t| t.eq_ignore_ascii_case("base"))
+                    && state.dom.is_connected(n.slot_index)
+                    && n.attr("href").is_some()
+            })
+            .and_then(|n| n.attr("href"))
+            .map(str::to_owned);
         let parsed = Url::parse(trimmed).ok().or_else(|| {
-            let base = state.document_base_url_for(handle.doc_id)?;
+            let base = base_from_dom
+                .as_deref()
+                .or_else(|| state.document_base_url_for(handle.doc_id))?;
             Url::parse(base).ok()?.join(trimmed).ok()
         });
-        (raw, parsed)
-    })
+        Some((raw, parsed))
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))
 }
 
 fn anchor_get_href(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (raw, parsed) = read_raw_and_resolved_href(vm, this)?;
-    let out = match (parsed, raw) {
-        (Some(url), _) => url.to_string(),
-        (None, Some(raw)) => raw,
-        (None, None) => String::new(),
-    };
+    let handle = require_live_handle(vm, this)?;
+    let out = with_doc_dom(vm, handle.doc_id, |state| {
+        let tag = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|n| n.tag())?;
+        if !is_href_element(tag) {
+            return None;
+        }
+        let is_base = tag.eq_ignore_ascii_case("base");
+        Some(crate::js::focus_forms::resolve_url_attr(
+            state, &handle, "href", is_base,
+        ))
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
     js_str(vm, &out)
 }
 
@@ -93,15 +114,21 @@ fn anchor_set_href(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let max_bytes = crate::js::dom_bridge::with_bridge(vm, |state| state.limits.max_string_bytes)?;
     let value = arg_str_cow(vm, args, 0);
     check_string_limit(&value, max_bytes, "href")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            node.set_attr("href", value.into_owned());
-            state.dom.bump_mutation_epoch();
-            state.dom_mutated = true;
+    let ok = with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(node) = state.dom.get_mut(handle.slot) else {
+            return false;
+        };
+        if node.generation != handle.generation || !node.tag().is_some_and(is_href_element) {
+            return false;
         }
+        node.set_attr("href", value.into_owned());
+        state.dom.bump_mutation_epoch();
+        state.dom_mutated = true;
+        true
     })?;
+    if !ok {
+        return Err(type_error("Illegal invocation"));
+    }
     Ok(js_undef())
 }
 
@@ -311,5 +338,35 @@ mod tests {
             .map(|n| empty_dom.text_content(n.slot_index))
             .unwrap_or_default();
         assert_eq!(empty_out, "string:");
+    }
+
+    #[test]
+    fn anchor_origin_returns_null_for_opaque_urls() {
+        let dom = eval_with_base(
+            "<html><body><div id='out'></div></body></html>",
+            Some("https://example.com/dir/page.html"),
+            r#"
+            const a1 = document.createElement('a');
+            a1.href = 'data:text/html,hi';
+            const a2 = document.createElement('a');
+            a2.href = 'about:blank';
+            const a3 = document.createElement('a');
+            a3.href = 'mailto:user@example.com';
+            const a4 = document.createElement('a');
+            a4.href = 'https://sub.example.com/x';
+            document.getElementById('out').textContent = [
+                a1.origin,
+                a2.origin,
+                a3.origin,
+                a4.origin
+            ].join('|');
+            "#,
+        );
+        let out = dom
+            .iter_slots()
+            .find(|n| n.attr("id") == Some("out"))
+            .map(|n| dom.text_content(n.slot_index))
+            .unwrap_or_default();
+        assert_eq!(out, "null|null|null|https://sub.example.com");
     }
 }

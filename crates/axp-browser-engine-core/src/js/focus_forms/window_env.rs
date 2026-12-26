@@ -35,9 +35,14 @@ pub(crate) fn install_section5_apis(
     install_dom_ranges_globals(vm, window, doc)?;
     install_intersection_observer(vm, window)?;
     install_focus_and_invoker_apis(vm, doc, el_proto)?;
+    super::editing::install_editing_apis(vm, doc, el_proto)?;
+    super::interaction::install_interaction_apis(vm, window, doc, el_proto)?;
+    super::geometry_events::install_geometry_and_event_apis(vm, window)?;
     install_forms_media_table_apis(vm, el_proto)?;
     install_html_table_apis(vm, el_proto)?;
     install_html_form_control_apis(vm, el_proto)?;
+    super::reflect_attrs::install_reflected_attrs(vm, el_proto)?;
+    super::aria_reflect::install_aria_mixin_attrs(vm, el_proto)?;
     install_window_lifecycle_apis(vm, window)?;
     install_screen_orientation(vm, window)?;
     install_data_transfer(vm, window)?;
@@ -156,10 +161,15 @@ fn install_screen_orientation(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
             define_readonly_prop(vm, s, "availHeight", js_num(720.0))?;
             define_readonly_prop(vm, s, "colorDepth", js_num(24.0))?;
             define_readonly_prop(vm, s, "pixelDepth", js_num(24.0))?;
-            set_prop(vm, window, "screen", JsValue::from_handle(s))?;
+            let screen_val = JsValue::from_handle(s);
+            set_prop(vm, window, "screen", screen_val)?;
+            vm.set_global("screen", screen_val);
             s
         }
     };
+    if vm.get_global("screen").is_none_or(|v| v.is_undefined()) {
+        vm.set_global("screen", JsValue::from_handle(screen));
+    }
     let orientation = alloc_object(vm)?;
     let orient_type = js_str(vm, "landscape-primary")?;
     define_readonly_prop(vm, orientation, "type", orient_type)?;
@@ -214,7 +224,8 @@ pub(crate) fn set_data_transfer_files(vm: &mut Vm, dt_obj: Handle, files: Vec<Ha
 }
 
 fn install_data_transfer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _) = vm.create_constructor(Box::new(data_transfer_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(data_transfer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "DataTransfer")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "DataTransfer", val)?;
     vm.set_global("DataTransfer", val);
@@ -714,7 +725,7 @@ mod tests {
                     <input id="em" type="email" value="bad"/>
                     <input id="num" type="number" min="5" max="10" value="2"/>
                 </form>
-                <div id="box" width="100" height="50"></div>
+                <div id="box" style="width: 100px; height: 50px;"></div>
             </body></html>"#,
             r#"
             var f = document.getElementById("f");
@@ -743,5 +754,20 @@ mod tests {
             "#,
         );
         assert_eq!(out, "true|true|true|true|true|true|true|3");
+    }
+
+    #[test]
+    fn screen_global_resolves_for_bare_access_and_dynamic_matomo_script() {
+        let out = run_section5(
+            r#"<!doctype html><html><head></head><body></body></html>"#,
+            r#"
+            var bareWidth = screen.width;
+            var s = document.createElement('script');
+            s.textContent = "var ac = screen; window.Matomo = { w: ac.width, h: ac.height, same: ac === window.screen };";
+            document.head.appendChild(s);
+            [bareWidth, window.Matomo.w, window.Matomo.h, window.Matomo.same].join("|");
+            "#,
+        );
+        assert_eq!(out, "1280|1280|720|true");
     }
 }

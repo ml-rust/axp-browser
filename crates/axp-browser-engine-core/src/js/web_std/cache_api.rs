@@ -428,6 +428,60 @@ fn read_response_meta(vm: &mut Vm, resp_h: Handle) -> (u16, Vec<(String, String)
     (status, headers)
 }
 
+struct CachePutOnFulfilled {
+    origin: String,
+    name: String,
+    url: String,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+impl HostData for CachePutOnFulfilled {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn run_cache_put_fulfilled(
+    vm: &mut Vm,
+    callee: Handle,
+    _this: JsValue,
+    cb_args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let (origin, name, url, status, headers) = match vm.host_data::<CachePutOnFulfilled>(callee) {
+        Some(d) => (
+            d.origin.clone(),
+            d.name.clone(),
+            d.url.clone(),
+            d.status,
+            d.headers.clone(),
+        ),
+        None => return Ok(js_undef()),
+    };
+    let body = extract_inline_bytes(vm, arg(cb_args, 0)).unwrap_or_default();
+    let entry = CacheEntry {
+        url,
+        status,
+        headers,
+        body,
+    };
+    let put_res = get_vm_data_mut::<CacheStorageState>(vm)
+        .ok_or_else(|| type_error("CacheStorage unavailable"))?
+        .put_entry(&origin, &name, entry);
+    match put_res {
+        Ok(()) => Ok(js_undef()),
+        Err(_) => {
+            let err =
+                make_dom_exception_obj(vm, "QuotaExceededError", "Cache storage quota exceeded")?;
+            Err(vm.throw_value(err))
+        }
+    }
+}
+
 fn cache_put(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (origin, name) = read_cache_ref(vm, this)?;
     let url = normalize_request_url(vm, arg(args, 0));
@@ -468,29 +522,18 @@ fn cache_put(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
             && let Ok(then_fn) = get_prop(vm, p_h, "then")
             && is_callable(vm, then_fn)
         {
-            let on_fulfilled = vm.alloc_host_method(Box::new(move |vm, _t, cb_args| {
-                let body = extract_inline_bytes(vm, arg(cb_args, 0)).unwrap_or_default();
-                let entry = CacheEntry {
-                    url: url.clone(),
+            let on_fulfilled = vm.alloc_host_fn_with_data(
+                run_cache_put_fulfilled,
+                Box::new(CachePutOnFulfilled {
+                    origin,
+                    name,
+                    url,
                     status,
-                    headers: headers.clone(),
-                    body,
-                };
-                let put_res = get_vm_data_mut::<CacheStorageState>(vm)
-                    .ok_or_else(|| type_error("CacheStorage unavailable"))?
-                    .put_entry(&origin, &name, entry);
-                match put_res {
-                    Ok(()) => Ok(js_undef()),
-                    Err(_) => {
-                        let err = make_dom_exception_obj(
-                            vm,
-                            "QuotaExceededError",
-                            "Cache storage quota exceeded",
-                        )?;
-                        Err(vm.throw_value(err))
-                    }
-                }
-            }))?;
+                    headers,
+                }),
+                "",
+                1,
+            )?;
             return vm.call_value(then_fn, promise, &[on_fulfilled]);
         }
     }
@@ -522,15 +565,48 @@ fn cache_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         return reject_dom_exception(vm, "TypeError", "fetch did not return a Promise");
     };
     let then_fn = get_prop(vm, p_h, "then")?;
-    let cache_val = this;
-    let on_resp = vm.alloc_host_method(Box::new(move |vm, _t, cb_args| {
+    struct CacheAddOnResp {
+        cache_val: JsValue,
+        req: JsValue,
+    }
+    impl HostData for CacheAddOnResp {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+            visitor(self.cache_val);
+            visitor(self.req);
+        }
+    }
+    fn run_cache_add_resp(
+        vm: &mut Vm,
+        callee: Handle,
+        _this: JsValue,
+        cb_args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        let (cache_val, req) = match vm.host_data::<CacheAddOnResp>(callee) {
+            Some(d) => (d.cache_val, d.req),
+            None => return Ok(js_undef()),
+        };
         let resp = arg(cb_args, 0);
         let Some(cache_h) = cache_val.as_handle() else {
             return Ok(js_undef());
         };
         let put_fn = get_prop(vm, cache_h, "put")?;
         vm.call_value(put_fn, cache_val, &[req, resp])
-    }))?;
+    }
+    let on_resp = vm.alloc_host_fn_with_data(
+        run_cache_add_resp,
+        Box::new(CacheAddOnResp {
+            cache_val: this,
+            req,
+        }),
+        "",
+        1,
+    )?;
     vm.call_value(then_fn, fetch_promise, &[on_resp])
 }
 

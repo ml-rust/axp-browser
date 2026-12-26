@@ -53,6 +53,7 @@ fn register_xr_ctor(
     ctor_fn: ecmar::HostMethodFn,
 ) -> EcmaResult<(Handle, Handle)> {
     let (ctor, proto) = vm.create_constructor(ctor_fn)?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, name, val)?;
     vm.set_global(name, val);

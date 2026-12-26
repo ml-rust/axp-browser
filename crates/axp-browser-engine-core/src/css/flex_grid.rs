@@ -3,7 +3,7 @@
 use super::parser::{clamp_non_negative_length, parse_length, parse_px};
 use super::types::{
     AlignItems, ComputedStyle, FlexDirection, FlexWrap, GridLine, GridPlacement, GridTrack,
-    GridTracks, JustifyContent, Length, MAX_GRID_TRACKS,
+    GridTrackBound, GridTracks, JustifyContent, Length, MAX_GRID_TRACKS,
 };
 
 pub(super) fn apply_flex_grid_declaration(style: &mut ComputedStyle, property: &str, v: &str) {
@@ -34,6 +34,8 @@ pub(super) fn apply_flex_grid_declaration(style: &mut ComputedStyle, property: &
                 style.flex_shrink = n.max(0.0);
             }
         }
+        "flex-basis" => style.flex_basis = parse_flex_basis(v),
+        "flex" => apply_flex_shorthand(style, v),
         "gap" => apply_gap_shorthand(style, v),
         "row-gap" => style.row_gap = parse_px(v).max(0.0),
         "column-gap" => style.column_gap = parse_px(v).max(0.0),
@@ -176,6 +178,83 @@ fn parse_align_items(value: &str, fallback: AlignItems) -> AlignItems {
     }
 }
 
+fn parse_flex_basis(value: &str) -> Length {
+    let trimmed = value.trim();
+    if trimmed == "auto" || trimmed == "content" {
+        return Length::Auto;
+    }
+    clamp_non_negative_length(parse_length(trimmed))
+}
+
+fn parse_flex_factor(token: &str) -> Option<f32> {
+    let n = token.trim().parse::<f32>().ok()?;
+    (n.is_finite() && n >= 0.0).then_some(n)
+}
+
+fn apply_flex_shorthand(style: &mut ComputedStyle, value: &str) {
+    let trimmed = value.trim();
+    match trimmed {
+        "none" => {
+            style.flex_grow = 0.0;
+            style.flex_shrink = 0.0;
+            style.flex_basis = Length::Auto;
+            return;
+        }
+        "auto" => {
+            style.flex_grow = 1.0;
+            style.flex_shrink = 1.0;
+            style.flex_basis = Length::Auto;
+            return;
+        }
+        "initial" => {
+            style.flex_grow = 0.0;
+            style.flex_shrink = 1.0;
+            style.flex_basis = Length::Auto;
+            return;
+        }
+        _ => {}
+    }
+    let parts = split_top_level_whitespace(trimmed);
+    match parts.as_slice() {
+        [single] => {
+            if let Some(grow) = parse_flex_factor(single) {
+                style.flex_grow = grow;
+                style.flex_shrink = 1.0;
+                style.flex_basis = Length::Px(0.0);
+            } else {
+                style.flex_grow = 1.0;
+                style.flex_shrink = 1.0;
+                style.flex_basis = parse_flex_basis(single);
+            }
+        }
+        [first, second] => {
+            let Some(grow) = parse_flex_factor(first) else {
+                return;
+            };
+            style.flex_grow = grow;
+            if let Some(shrink) = parse_flex_factor(second) {
+                style.flex_shrink = shrink;
+                style.flex_basis = Length::Px(0.0);
+            } else {
+                style.flex_shrink = 1.0;
+                style.flex_basis = parse_flex_basis(second);
+            }
+        }
+        [first, second, third, ..] => {
+            let Some(grow) = parse_flex_factor(first) else {
+                return;
+            };
+            let Some(shrink) = parse_flex_factor(second) else {
+                return;
+            };
+            style.flex_grow = grow;
+            style.flex_shrink = shrink;
+            style.flex_basis = parse_flex_basis(third);
+        }
+        [] => {}
+    }
+}
+
 fn apply_gap_shorthand(style: &mut ComputedStyle, value: &str) {
     let parts: Vec<f32> = value
         .split_ascii_whitespace()
@@ -261,8 +340,8 @@ fn append_repeated_tracks(inner: &str, tracks: &mut Vec<GridTrack>) {
     if count == 0 {
         return;
     }
-    let pattern: Vec<GridTrack> = pattern_str
-        .split_ascii_whitespace()
+    let pattern: Vec<GridTrack> = split_top_level_whitespace(pattern_str)
+        .into_iter()
         .filter_map(parse_grid_track)
         .collect();
     if pattern.is_empty() {
@@ -280,6 +359,15 @@ fn append_repeated_tracks(inner: &str, tracks: &mut Vec<GridTrack>) {
 
 fn parse_grid_track(token: &str) -> Option<GridTrack> {
     let t = token.trim();
+    if let Some(inner) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')')) {
+        let args = super::values::split_top_level_commas(inner);
+        if args.len() != 2 {
+            return None;
+        }
+        let min = parse_grid_track_bound(args[0], false)?;
+        let max = parse_grid_track_bound(args[1], true)?;
+        return Some(GridTrack::MinMax { min, max });
+    }
     if t == "auto" {
         return Some(GridTrack::Auto);
     }
@@ -290,6 +378,26 @@ fn parse_grid_track(token: &str) -> Option<GridTrack> {
     match parse_length(t) {
         Length::Px(px) if px.is_finite() => Some(GridTrack::Px(px.max(0.0))),
         Length::Auto => Some(GridTrack::Auto),
+        _ => None,
+    }
+}
+
+fn parse_grid_track_bound(token: &str, allow_fr: bool) -> Option<GridTrackBound> {
+    let t = token.trim();
+    if t == "auto" || t == "min-content" || t == "max-content" {
+        return Some(GridTrackBound::Auto);
+    }
+    if let Some(fr) = t.strip_suffix("fr") {
+        if !allow_fr {
+            return None;
+        }
+        let n = fr.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(GridTrackBound::Fr(n.max(0.0)));
+    }
+    match parse_length(t) {
+        Length::Px(px) if px.is_finite() => Some(GridTrackBound::Px(px.max(0.0))),
+        Length::Percent(pct) if pct.is_finite() => Some(GridTrackBound::Percent(pct.max(0.0))),
+        Length::Auto => Some(GridTrackBound::Auto),
         _ => None,
     }
 }

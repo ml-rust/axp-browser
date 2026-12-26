@@ -8,9 +8,15 @@ use std::rc::Rc;
 use axp_browser_ipc::WireIdbOp;
 use ecmar::heap::CellRef;
 
+#[path = "indexed_db_ctors.rs"]
+mod ctors;
 #[path = "indexed_db_ext.rs"]
 mod ext;
 
+use ctors::{
+    build_request_with_proto, build_versionchange_tx, dispatch_idb_event, idb_databases,
+    idb_protos, install_idb_ctors, parse_value, stringify_value,
+};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 pub(crate) use ext::{seed_idb_from_wire, take_pending_idb_ops};
 
@@ -21,7 +27,7 @@ use crate::js::ecmar_rt::{
     install_host_data_object, js_null, js_num, js_str, js_undef, pin_internal_gc_root, range_error,
     set_prop, set_vm_data, throw_dom_exception, type_error,
 };
-use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
+use crate::js::iframe_lifecycle::active_doc_id;
 
 const MAX_DATABASES: usize = 32;
 const MAX_STORES_PER_DB: usize = 64;
@@ -72,6 +78,7 @@ struct PendingIdbResolution {
     error: JsValue,
     is_upgrade: bool,
     is_error: bool,
+    version_change: Option<(u64, Option<u64>)>,
 }
 
 #[derive(Default)]
@@ -165,55 +172,34 @@ fn is_callable(vm: &Vm, val: JsValue) -> bool {
     })
 }
 
-/// Register `window.indexedDB` and global `indexedDB`.
+/// Register `window.indexedDB`, global `indexedDB`, and `IDB*` interface constructors.
 pub(crate) fn install_indexed_db(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     set_vm_data(vm, IndexedDbStore::default());
     let _ = ensure_idb_queue(vm)?;
     let factory = alloc_object(vm)?;
     define_method(vm, factory, "open", Box::new(idb_open))?;
     define_method(vm, factory, "deleteDatabase", Box::new(idb_delete_database))?;
+    define_method(vm, factory, "databases", Box::new(idb_databases))?;
     let val = JsValue::from_handle(factory);
     set_prop(vm, window_obj, "indexedDB", val)?;
     vm.set_global("indexedDB", val);
+    install_idb_ctors(vm, window_obj)?;
     ext::install_idb_key_range(vm, window_obj)?;
     Ok(())
 }
 
 fn build_request_object(vm: &mut Vm) -> EcmaResult<Handle> {
-    let req = alloc_object(vm)?;
-    let pending = js_str(vm, "pending")?;
-    set_prop(vm, req, "result", js_undef())?;
-    set_prop(vm, req, "error", js_null())?;
-    set_prop(vm, req, "readyState", pending)?;
-    set_prop(vm, req, "onsuccess", js_null())?;
-    set_prop(vm, req, "onerror", js_null())?;
-    set_prop(vm, req, "onupgradeneeded", js_null())?;
-    Ok(req)
+    let proto = idb_protos(vm)
+        .map(|p| p.request_proto)
+        .or_else(|| vm.object_proto());
+    build_request_with_proto(vm, proto, false)
 }
 
-fn invoke_handler(
-    vm: &mut Vm,
-    doc_id: Option<u32>,
-    request: Handle,
-    handler_prop: &str,
-    event_type: &str,
-) -> EcmaResult<()> {
-    let handler = get_prop(vm, request, handler_prop)?;
-    if !is_callable(vm, handler) {
-        return Ok(());
-    }
-    let ev = alloc_object(vm)?;
-    let ev_type = js_str(vm, event_type)?;
-    define_readonly_prop(vm, ev, "type", ev_type)?;
-    define_readonly_prop(vm, ev, "target", JsValue::from_handle(request))?;
-    let _ = call_in_doc(
-        vm,
-        doc_id,
-        handler,
-        JsValue::from_handle(request),
-        &[JsValue::from_handle(ev)],
-    )?;
-    Ok(())
+fn build_open_request_object(vm: &mut Vm) -> EcmaResult<Handle> {
+    let proto = idb_protos(vm)
+        .map(|p| p.open_request_proto)
+        .or_else(|| vm.object_proto());
+    build_request_with_proto(vm, proto, true)
 }
 
 fn schedule_request_resolution(
@@ -223,6 +209,18 @@ fn schedule_request_resolution(
     error: JsValue,
     is_upgrade: bool,
     is_error: bool,
+) -> EcmaResult<()> {
+    schedule_request_resolution_with_version(vm, request, result, error, is_upgrade, is_error, None)
+}
+
+fn schedule_request_resolution_with_version(
+    vm: &mut Vm,
+    request: Handle,
+    result: JsValue,
+    error: JsValue,
+    is_upgrade: bool,
+    is_error: bool,
+    version_change: Option<(u64, Option<u64>)>,
 ) -> EcmaResult<()> {
     let doc_id = active_doc_id(vm);
     let root = ensure_idb_queue(vm)?;
@@ -234,10 +232,11 @@ fn schedule_request_resolution(
             error,
             is_upgrade,
             is_error,
+            version_change,
         });
     }
     let cb = vm.alloc_host_method(Box::new(fire_next_idb_callback))?;
-    vm.enqueue_microtask(cb);
+    crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
     Ok(())
 }
 
@@ -256,54 +255,49 @@ fn fire_next_idb_callback(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> Ecm
     let Some(item) = next else {
         return Ok(js_undef());
     };
-    let done = js_str(vm, "done")?;
     set_prop(vm, item.request, "result", item.result)?;
     set_prop(vm, item.request, "error", item.error)?;
-    set_prop(vm, item.request, "readyState", done)?;
     if item.is_error {
-        invoke_handler(vm, item.doc_id, item.request, "onerror", "error")?;
+        let done = js_str(vm, "done")?;
+        set_prop(vm, item.request, "readyState", done)?;
+        dispatch_idb_event(vm, item.doc_id, item.request, "onerror", "error", None)?;
         return Ok(js_undef());
     }
     if item.is_upgrade {
-        invoke_handler(
+        if let Some(db_rc) = item
+            .result
+            .as_handle()
+            .and_then(|h| vm.host_data::<DbHandle>(h))
+            .map(|d| Rc::clone(&d.db))
+        {
+            let tx_obj = build_versionchange_tx(vm, db_rc)?;
+            set_prop(
+                vm,
+                item.request,
+                "transaction",
+                JsValue::from_handle(tx_obj),
+            )?;
+        }
+        dispatch_idb_event(
             vm,
             item.doc_id,
             item.request,
             "onupgradeneeded",
             "upgradeneeded",
+            item.version_change,
         )?;
     }
-    invoke_handler(vm, item.doc_id, item.request, "onsuccess", "success")?;
+    let done = js_str(vm, "done")?;
+    set_prop(vm, item.request, "readyState", done)?;
+    dispatch_idb_event(vm, item.doc_id, item.request, "onsuccess", "success", None)?;
     Ok(js_undef())
 }
 
-fn stringify_value(vm: &mut Vm, value: JsValue) -> EcmaResult<String> {
-    let json_handle = vm
-        .get_global("JSON")
-        .and_then(|v| v.as_handle())
-        .ok_or_else(|| type_error("JSON object missing"))?;
-    let stringify_fn = get_prop(vm, json_handle, "stringify")?;
-    let encoded = vm.call_value(stringify_fn, JsValue::from_handle(json_handle), &[value])?;
-    if encoded.is_undefined() {
-        return Ok("null".to_owned());
-    }
-    let text = vm.format_value(encoded);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&text, max_bytes, "indexedDB value")?;
-    Ok(text)
-}
-
-fn parse_value(vm: &mut Vm, json: &str) -> EcmaResult<JsValue> {
-    let Some(json_handle) = vm.get_global("JSON").and_then(|v| v.as_handle()) else {
-        return Ok(js_undef());
-    };
-    let parse_fn = get_prop(vm, json_handle, "parse")?;
-    let str_val = js_str(vm, json)?;
-    vm.call_value(parse_fn, JsValue::from_handle(json_handle), &[str_val])
-}
-
 fn build_db_object(vm: &mut Vm, db: Rc<RefCell<DatabaseState>>) -> EcmaResult<Handle> {
-    let obj = install_host_data_object(vm, vm.object_proto(), DbHandle { db })?;
+    let proto = idb_protos(vm)
+        .map(|p| p.db_proto)
+        .or_else(|| vm.object_proto());
+    let obj = install_host_data_object(vm, proto, DbHandle { db })?;
     define_accessor(vm, obj, "name", Some(Box::new(db_get_name)), None)?;
     define_accessor(vm, obj, "version", Some(Box::new(db_get_version)), None)?;
     define_accessor(
@@ -346,19 +340,20 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     };
 
     let db_key = (origin, name.clone());
-    let (db_rc, is_upgrade) = {
+    let (db_rc, is_upgrade, old_version) = {
         let store = get_vm_data_mut::<IndexedDbStore>(vm)
             .ok_or_else(|| type_error("indexedDB store missing"))?;
         if let Some(existing) = store.dbs.get(&db_key).cloned() {
             let mut guard = existing
                 .try_borrow_mut()
                 .map_err(|_| type_error("indexedDB re-entrancy error"))?;
-            let upgrade = requested_version > guard.version;
+            let prev_version = guard.version;
+            let upgrade = requested_version > prev_version;
             if upgrade {
                 guard.version = requested_version;
             }
             drop(guard);
-            (existing, upgrade)
+            (existing, upgrade, prev_version)
         } else {
             if store.dbs.len() >= MAX_DATABASES {
                 return Err(range_error("maximum indexedDB databases exceeded"));
@@ -369,7 +364,7 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 stores: BTreeMap::new(),
             }));
             store.dbs.insert(db_key, Rc::clone(&created));
-            (created, true)
+            (created, true, 0)
         }
     };
 
@@ -381,15 +376,17 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         drop(g);
         ext::record_idb_op(vm, op);
     }
-    let request = build_request_object(vm)?;
+    let request = build_open_request_object(vm)?;
     let db_obj = build_db_object(vm, db_rc)?;
-    schedule_request_resolution(
+    let version_change = is_upgrade.then_some((old_version, Some(requested_version)));
+    schedule_request_resolution_with_version(
         vm,
         request,
         JsValue::from_handle(db_obj),
         js_null(),
         is_upgrade,
         false,
+        version_change,
     )?;
     Ok(JsValue::from_handle(request))
 }
@@ -410,7 +407,7 @@ fn idb_delete_database(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
     }
     subtract_total_bytes(vm, removed_bytes);
     ext::record_idb_op(vm, WireIdbOp::DeleteDb { name });
-    let request = build_request_object(vm)?;
+    let request = build_open_request_object(vm)?;
     schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
     Ok(JsValue::from_handle(request))
 }
@@ -490,12 +487,15 @@ fn db_transaction(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     } else {
         arg_str(vm, args, 1)
     };
-    let tx_obj = install_host_data_object(vm, vm.object_proto(), DbHandle { db })?;
+    let proto = idb_protos(vm)
+        .map(|p| p.tx_proto)
+        .or_else(|| vm.object_proto());
+    let tx_obj = install_host_data_object(vm, proto, DbHandle { db })?;
     let mode_val = js_str(vm, &mode)?;
     define_readonly_prop(vm, tx_obj, "mode", mode_val)?;
-    set_prop(vm, tx_obj, "oncomplete", js_null())?;
-    set_prop(vm, tx_obj, "onabort", js_null())?;
-    set_prop(vm, tx_obj, "onerror", js_null())?;
+    for name in ["oncomplete", "onabort", "onerror"] {
+        set_prop(vm, tx_obj, name, js_null())?;
+    }
     define_method(vm, tx_obj, "objectStore", Box::new(tx_object_store))?;
     define_method(vm, tx_obj, "abort", Box::new(ext::tx_abort))?;
     ext::schedule_tx_complete(vm, tx_obj)?;
@@ -537,9 +537,12 @@ fn build_object_store(
     readonly: bool,
 ) -> EcmaResult<Handle> {
     let name_prop = store_name.clone();
+    let proto = idb_protos(vm)
+        .map(|p| p.store_proto)
+        .or_else(|| vm.object_proto());
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        proto,
         ObjectStoreHandle {
             db,
             store_name,
@@ -693,26 +696,23 @@ fn store_delete(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     }
     let key = arg_str(vm, args, 0);
     let (db_name, removed_bytes) = if let Ok(mut guard) = db.try_borrow_mut() {
-        let dbn = guard.name.clone();
         let bytes = guard
             .stores
             .get_mut(&store_name)
-            .and_then(|store| store.records.remove(&key))
+            .and_then(|s| s.records.remove(&key))
             .map_or(0, |prev| entry_bytes(&key, &prev));
-        (dbn, bytes)
+        (guard.name.clone(), bytes)
     } else {
         (String::new(), 0)
     };
     subtract_total_bytes(vm, removed_bytes);
     if !db_name.is_empty() {
-        ext::record_idb_op(
-            vm,
-            WireIdbOp::Delete {
-                db: db_name,
-                store: store_name,
-                key,
-            },
-        );
+        let op = WireIdbOp::Delete {
+            db: db_name,
+            store: store_name,
+            key,
+        };
+        ext::record_idb_op(vm, op);
     }
     let request = build_request_object(vm)?;
     schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
@@ -733,16 +733,9 @@ fn store_get_all(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
         items.push(parse_value(vm, &json)?);
     }
     let arr = alloc_array(vm, items)?;
-    let request = build_request_object(vm)?;
-    schedule_request_resolution(
-        vm,
-        request,
-        JsValue::from_handle(arr),
-        js_null(),
-        false,
-        false,
-    )?;
-    Ok(JsValue::from_handle(request))
+    let req = build_request_object(vm)?;
+    schedule_request_resolution(vm, req, JsValue::from_handle(arr), js_null(), false, false)?;
+    Ok(JsValue::from_handle(req))
 }
 
 fn store_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -754,33 +747,26 @@ fn store_clear(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVa
         ));
     }
     let (db_name, removed_bytes) = if let Ok(mut guard) = db.try_borrow_mut() {
-        let dbn = guard.name.clone();
-        let bytes = guard
-            .stores
-            .get_mut(&store_name)
-            .map(|store| {
-                let b: usize = store.records.iter().map(|(k, v)| entry_bytes(k, v)).sum();
-                store.records.clear();
-                b
-            })
-            .unwrap_or(0);
-        (dbn, bytes)
+        let bytes = guard.stores.get_mut(&store_name).map_or(0, |s| {
+            let b: usize = s.records.iter().map(|(k, v)| entry_bytes(k, v)).sum();
+            s.records.clear();
+            b
+        });
+        (guard.name.clone(), bytes)
     } else {
         (String::new(), 0)
     };
     subtract_total_bytes(vm, removed_bytes);
     if !db_name.is_empty() {
-        ext::record_idb_op(
-            vm,
-            WireIdbOp::ClearStore {
-                db: db_name,
-                store: store_name,
-            },
-        );
+        let op = WireIdbOp::ClearStore {
+            db: db_name,
+            store: store_name,
+        };
+        ext::record_idb_op(vm, op);
     }
-    let request = build_request_object(vm)?;
-    schedule_request_resolution(vm, request, js_undef(), js_null(), false, false)?;
-    Ok(JsValue::from_handle(request))
+    let req = build_request_object(vm)?;
+    schedule_request_resolution(vm, req, js_undef(), js_null(), false, false)?;
+    Ok(JsValue::from_handle(req))
 }
 
 fn require_db(vm: &Vm, this: JsValue) -> EcmaResult<Rc<RefCell<DatabaseState>>> {
@@ -797,4 +783,156 @@ fn require_store(vm: &Vm, this: JsValue) -> EcmaResult<(Rc<RefCell<DatabaseState
         handle.store_name.clone(),
         handle.readonly,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::backend::JsLimits;
+    use crate::js::runtime::eval_script_on_dom_with_fetch;
+
+    #[test]
+    fn indexed_db_databases_and_global_constructors() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const names = [
+                'IDBFactory', 'IDBDatabase', 'IDBTransaction', 'IDBObjectStore',
+                'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBRequest', 'IDBOpenDBRequest'
+            ];
+            const globalsOk = names.every(function(n) {
+                if (typeof window[n] !== 'function') return false;
+                try { new window[n](); return false; } catch (e) { return e.name === 'TypeError'; }
+            });
+            indexedDB.open('alpha', 2);
+            indexedDB.databases().then(function(list) {
+                const found = list.find(function(d) { return d.name === 'alpha' && d.version === 2; });
+                document.getElementById('out').textContent = globalsOk + ':' + Boolean(found);
+            });
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out.slot_index), "true:true");
+    }
+
+    #[test]
+    fn indexed_db_databases_rejects_opaque_origin() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            indexedDB.databases().then(function() {
+                document.getElementById('out').textContent = 'resolved';
+            }).catch(function(err) {
+                document.getElementById('out').textContent = err.name;
+            });
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("about:blank"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out.slot_index), "SecurityError");
+    }
+
+    #[test]
+    fn idb_open_request_is_event_target_and_fires_listeners() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const log = [];
+            const req = indexedDB.open('evtdb', 1);
+            log.push('et:' + (req instanceof EventTarget));
+            log.push('req:' + (req instanceof IDBRequest));
+            log.push('open:' + (req instanceof IDBOpenDBRequest));
+            req.addEventListener('upgradeneeded', function(ev) {
+                log.push('upg:' + (ev.target === req) + ':' + req.readyState + ':' + (req.transaction && req.transaction.mode));
+            });
+            req.addEventListener('success', function(ev) {
+                log.push('suc:' + (ev.target === req) + ':' + req.readyState + ':' + (req.result instanceof IDBDatabase));
+                document.getElementById('out').textContent = log.join('|');
+            });
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "et:true|req:true|open:true|upg:true:pending:versionchange|suc:true:done:true"
+        );
+    }
+
+    #[test]
+    fn idb_upgradeneeded_event_exposes_old_and_new_version() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const log = [];
+            const r1 = indexedDB.open('verdb', 2);
+            r1.onupgradeneeded = function(ev) {
+                log.push('r1:' + ev.oldVersion + '->' + ev.newVersion);
+                if (ev.oldVersion < 1) {
+                    ev.target.result.createObjectStore('s1');
+                }
+                if (ev.oldVersion < 2) {
+                    ev.target.result.createObjectStore('s2');
+                }
+            };
+            r1.onsuccess = function() {
+                const db1 = r1.result;
+                const names = Array.from(db1.objectStoreNames).join(',');
+                log.push('stores:' + names);
+                db1.close();
+                const r2 = indexedDB.open('verdb', 5);
+                r2.onupgradeneeded = function(ev) {
+                    log.push('r2:' + ev.oldVersion + '->' + ev.newVersion);
+                };
+                r2.onsuccess = function() {
+                    document.getElementById('out').textContent = log.join('|');
+                };
+                document.getElementById('out').textContent = log.join('|');
+            };
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "r1:0->2|stores:s1,s2|r2:2->5"
+        );
+    }
 }

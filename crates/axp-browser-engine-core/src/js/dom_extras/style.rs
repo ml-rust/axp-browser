@@ -65,7 +65,13 @@ fn ensure_style_shared(vm: &mut Vm) -> EcmaResult<StyleShared> {
     {
         return Ok(shared);
     }
-    let proto = alloc_object(vm)?;
+    let proto = match crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.css_style_declaration_proto)
+    {
+        Some(p) => p,
+        None => alloc_object(vm)?,
+    };
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "CSSStyleDeclaration")?;
     define_readonly_prop(vm, proto, "length", js_num(0.0))?;
     define_method(
         vm,
@@ -99,6 +105,33 @@ pub(crate) fn element_get_style(
     Ok(JsValue::from_handle(proxy))
 }
 
+struct StyleProxyData {
+    element: ElementHandle,
+    owner_wrapper: Option<Handle>,
+}
+
+impl HostData for StyleProxyData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if let Some(h) = self.owner_wrapper {
+            visitor(JsValue::from_handle(h));
+        }
+    }
+}
+
+fn read_style_handle(vm: &Vm, val: JsValue) -> Option<ElementHandle> {
+    let h = val.as_handle()?;
+    let target = crate::js::element::unwrap_proxy_target(vm, h);
+    vm.host_data::<StyleProxyData>(target)
+        .map(|d| d.element.clone())
+        .or_else(|| read_handle_from_value(vm, val))
+}
+
 pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> EcmaResult<Handle> {
     let key: WrapperCacheKey = (handle.doc_id, handle.slot, handle.generation);
     if let Some(root) = get_vm_data::<StyleProxyCacheRoot>(vm).copied()
@@ -108,12 +141,20 @@ pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> E
         return Ok(cached);
     }
     let shared = ensure_style_shared(vm)?;
-    let target = install_host_data_object(vm, Some(shared.proto), handle)?;
+    let target = install_host_data_object(
+        vm,
+        Some(shared.proto),
+        StyleProxyData {
+            element: handle.clone(),
+            owner_wrapper: crate::js::ecmar_rt::get_cached_wrapper(vm, key),
+        },
+    )?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
         handler: JsValue::from_handle(shared.handler),
         revoked: false,
         callable: false,
+        private_bag: None,
     }))?;
     let root = ensure_style_proxy_cache(vm)?;
     if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root)
@@ -129,6 +170,17 @@ fn style_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     let Some(target_obj) = target.as_handle() else {
         return Ok(js_undef());
     };
+    let key_val = arg(args, 1);
+    if let Some(h) = key_val.as_handle()
+        && h.kind() == ecmar::HeapKind::Symbol
+    {
+        let receiver = args.get(2).copied().unwrap_or(target);
+        let Some(sym) = vm.heap.symbol(h) else {
+            return Ok(js_undef());
+        };
+        let sym_key = format!("\u{0001}__sym_{}", sym.id);
+        return crate::js::ecmar_rt::get_property_with_receiver(vm, target_obj, &sym_key, receiver);
+    }
     let prop_str = arg_str(vm, args, 1);
     if matches!(
         prop_str.as_str(),
@@ -136,7 +188,7 @@ fn style_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     ) {
         return get_prop(vm, target_obj, &prop_str);
     }
-    let Some(handle) = read_handle_from_value(vm, target) else {
+    let Some(handle) = read_style_handle(vm, target) else {
         return Ok(js_undef());
     };
     if prop_str == "cssText" {
@@ -155,7 +207,19 @@ fn style_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn style_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg(args, 0);
-    let Some(handle) = read_handle_from_value(vm, target) else {
+    let key_val = arg(args, 1);
+    if let Some(h) = key_val.as_handle()
+        && h.kind() == ecmar::HeapKind::Symbol
+    {
+        let Some(sym) = vm.heap.symbol(h) else {
+            return Ok(js_bool(false));
+        };
+        let sym_key = format!("\u{0001}__sym_{}", sym.id);
+        let val = arg(args, 2);
+        vm.set_property(target, &sym_key, val)?;
+        return Ok(js_bool(true));
+    }
+    let Some(handle) = read_style_handle(vm, target) else {
         return Ok(js_bool(false));
     };
     let prop_str = arg_str(vm, args, 1);
@@ -170,7 +234,7 @@ fn style_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn style_get_property_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(handle) = read_handle_from_value(vm, this) else {
+    let Some(handle) = read_style_handle(vm, this) else {
         return js_str(vm, "");
     };
     let name = arg_str(vm, args, 0);
@@ -179,7 +243,7 @@ fn style_get_property_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
 }
 
 fn style_set_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(handle) = read_handle_from_value(vm, this) else {
+    let Some(handle) = read_style_handle(vm, this) else {
         return Ok(js_undef());
     };
     let name = arg_str(vm, args, 0);
@@ -189,7 +253,7 @@ fn style_set_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 }
 
 fn style_remove_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(handle) = read_handle_from_value(vm, this) else {
+    let Some(handle) = read_style_handle(vm, this) else {
         return js_str(vm, "");
     };
     let name = arg_str(vm, args, 0);
@@ -199,7 +263,7 @@ fn style_remove_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
 }
 
 fn style_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(handle) = read_handle_from_value(vm, this) else {
+    let Some(handle) = read_style_handle(vm, this) else {
         return js_str(vm, "");
     };
     let raw_idx = arg(args, 0);
@@ -293,7 +357,7 @@ fn get_style_prop(vm: &Vm, handle: &ElementHandle, name: &str) -> String {
     .unwrap_or_default()
 }
 
-fn set_style_prop(vm: &Vm, handle: &ElementHandle, name: &str, value: &str) {
+pub(crate) fn set_style_prop(vm: &Vm, handle: &ElementHandle, name: &str, value: &str) {
     let key = name.trim();
     let new_val = value.trim();
     let _ = with_doc_dom(vm, handle.doc_id, |state| {
@@ -339,7 +403,7 @@ fn set_style_prop(vm: &Vm, handle: &ElementHandle, name: &str, value: &str) {
     });
 }
 
-fn camel_to_kebab(name: &str) -> Cow<'_, str> {
+pub(crate) fn camel_to_kebab(name: &str) -> Cow<'_, str> {
     if !name.bytes().any(|b| b.is_ascii_uppercase()) {
         return Cow::Borrowed(name);
     }

@@ -201,12 +201,16 @@ fn emit_peer_event(vm: &mut Vm, peer_h: Handle, event_type: &str) -> EcmaResult<
 pub(crate) fn install_webrtc_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let _ = ensure_registry(vm)?;
     let (sd_ctor, sd_proto) = vm.create_constructor(Box::new(session_desc_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, sd_proto, "RTCSessionDescription")?;
     define_method(vm, sd_proto, "toJSON", Box::new(session_desc_to_json))?;
     let (ic_ctor, ic_proto) = vm.create_constructor(Box::new(ice_candidate_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, ic_proto, "RTCIceCandidate")?;
     define_method(vm, ic_proto, "toJSON", Box::new(ice_candidate_to_json))?;
     let (dc_ctor, dc_proto) = vm.create_constructor(Box::new(data_channel_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, dc_proto, "RTCDataChannel")?;
     install_data_channel_proto(vm, dc_proto)?;
     let (pc_ctor, pc_proto) = vm.create_constructor(Box::new(peer_connection_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, pc_proto, "RTCPeerConnection")?;
     install_peer_connection_proto(vm, pc_proto)?;
     set_vm_data(
         vm,

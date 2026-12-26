@@ -78,7 +78,8 @@ pub(crate) fn snapshot_blobs(vm: &Vm) -> HashMap<String, (Vec<u8>, String)> {
 /// Register the global `Blob` constructor.
 pub(crate) fn install_blob_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     set_vm_data(vm, BlobStore::default());
-    let (ctor_handle, _proto) = vm.create_constructor(Box::new(blob_ctor))?;
+    let (ctor_handle, proto) = vm.create_constructor(Box::new(blob_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "Blob")?;
     let ctor_val = JsValue::from_handle(ctor_handle);
     set_prop(vm, window, "Blob", ctor_val)?;
     vm.set_global("Blob", ctor_val);

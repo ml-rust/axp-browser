@@ -98,12 +98,6 @@ pub(crate) fn install_media_store(vm: &mut Vm) {
     set_vm_data(vm, MediaStore::default());
 }
 
-/// Return `true` if `tag` is `<video>` or `<audio>` (ASCII case-insensitive).
-#[must_use]
-pub(crate) fn is_media_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("video") || tag.eq_ignore_ascii_case("audio")
-}
-
 /// Check whether `mime` is a recognized audio/video MIME type.
 #[must_use]
 pub(crate) fn can_play_mime(mime: &str) -> &'static str {
@@ -445,7 +439,9 @@ fn media_can_play_type(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
 
 fn media_get_src(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
-    let src = read_media_state(&handle, vm, |st| st.src.clone())?;
+    let src = with_doc_dom(vm, handle.doc_id, |state| {
+        crate::js::focus_forms::resolve_url_attr(state, &handle, "src", false)
+    })?;
     js_str(vm, &src)
 }
 
@@ -873,7 +869,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         )));
-        let mut realm = Realm::with_config(make_vm_config(JsLimits::default(), None)).unwrap();
+        let mut realm = Realm::with_config(make_vm_config(JsLimits::default())).unwrap();
         let _window = install_dom_globals(realm.vm_mut(), Rc::clone(&state)).unwrap();
         let video_slot = {
             let guard = state.borrow();

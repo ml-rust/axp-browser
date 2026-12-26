@@ -4,9 +4,10 @@ use std::sync::PoisonError;
 
 use http::Method;
 
-use crate::client::{NetworkClient, NetworkResponse};
+use crate::client::NetworkClient;
 use crate::client_http::TargetUrl;
 use crate::client_privacy::find_header_value;
+use crate::client_types::NetworkResponse;
 use crate::cookies::Cookie;
 
 impl NetworkClient {

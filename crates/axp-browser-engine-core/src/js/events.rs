@@ -1,41 +1,30 @@
 //! W3C 3-phase DOM event propagation (capture -> target -> bubble) and `contentEditable`.
 
 use std::any::Any;
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 
-use crate::dom::NO_NODE;
-use crate::js::dom_bridge::{check_string_limit, get_cached_element_wrapper, with_bridge};
+use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_null, js_undef, pin_internal_gc_root,
-    range_error, type_error,
+    arg, get_prop, get_vm_data, get_vm_data_mut, js_undef, pin_internal_gc_root, range_error,
+    type_error,
 };
-use crate::js::element::{
-    ElementHandle, make_element_object, read_element_handle, require_live_handle,
+use crate::js::element::{ElementHandle, read_element_handle, require_live_handle};
+pub(crate) use crate::js::event_ctors::document_create_event;
+pub(crate) use crate::js::events_dispatch::{
+    dispatch_event_on_handle, dispatch_event_with_key, dispatch_event_with_options,
+    element_dispatch_event,
 };
-use crate::js::event_ctors::{
-    EVENT_PHASE_NONE, build_dispatched_event_object, event_flags, finalize_in_place_event,
-    has_event_state, prepare_in_place_event, set_event_cursor, sync_source_event,
-};
-pub(crate) use crate::js::event_ctors::{document_create_event, install_event_constructors};
 use crate::js::events_plain::{plain_add_event_listener, plain_remove_event_listener};
-use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
-use crate::js::iframe::{get_or_create_child_document, get_or_create_child_window, with_doc_dom};
-use crate::js::iframe_lifecycle::{restore_window_globals, swap_window_globals};
-use crate::js::iframe_nav::wrap_frame_window_proxy;
 use crate::js::web_apis::arg_str_cow;
 
-const MAX_PARENT_HOPS: usize = 512;
-pub(super) const EVENT_PHASE_CAPTURING: u8 = 1;
 pub(super) const EVENT_PHASE_AT_TARGET: u8 = 2;
-pub(super) const EVENT_PHASE_BUBBLING: u8 = 3;
 
 type HandleKey = (Option<u32>, u32, u32);
 
 #[inline]
-fn handle_key(h: &ElementHandle) -> HandleKey {
+pub(super) fn handle_key(h: &ElementHandle) -> HandleKey {
     (h.doc_id, h.slot, h.generation)
 }
 
@@ -46,6 +35,7 @@ pub(crate) struct ListenerEntry {
     pub(crate) event_type: String,
     pub(crate) capture: bool,
     pub(crate) once: bool,
+    pub(crate) passive: bool,
     pub(crate) callback: JsValue,
 }
 
@@ -75,10 +65,10 @@ impl HostData for ListenerGcRoots {
 #[derive(Default)]
 pub(crate) struct ListenerStore {
     pub(crate) next_id: u64,
-    by_handle: HashMap<HandleKey, Vec<ListenerEntry>>,
+    pub(super) by_handle: HashMap<HandleKey, Vec<ListenerEntry>>,
     id_to_handle: HashMap<u64, HandleKey>,
-    total_count: usize,
-    capture_count: usize,
+    pub(super) total_count: usize,
+    pub(super) capture_count: usize,
     gc_root: Option<Handle>,
 }
 
@@ -95,7 +85,7 @@ fn ensure_listener_gc_root(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(holder)
 }
 
-fn is_callable(val: JsValue) -> bool {
+pub(super) fn is_callable(val: JsValue) -> bool {
     val.as_handle().is_some_and(|h| {
         matches!(
             h.kind(),
@@ -104,13 +94,59 @@ fn is_callable(val: JsValue) -> bool {
     })
 }
 
-pub(super) fn parse_listener_options(vm: &mut Vm, val: JsValue) -> (bool, bool) {
+pub(crate) fn is_default_passive_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "touchstart" | "touchmove" | "wheel" | "mousewheel"
+    )
+}
+
+fn is_default_passive_dom_target(vm: &Vm, handle: &ElementHandle) -> bool {
+    crate::js::iframe::with_doc_dom(vm, handle.doc_id, |state| {
+        let doc_slot = state.dom.document_slot();
+        if handle.slot == doc_slot {
+            return true;
+        }
+        let Some(node) = state.dom.get(handle.slot) else {
+            return false;
+        };
+        if let Some(tag) = node.tag() {
+            if tag.eq_ignore_ascii_case("html") && node.parent == doc_slot {
+                return true;
+            }
+            if tag.eq_ignore_ascii_case("body")
+                && state
+                    .dom
+                    .get(node.parent)
+                    .is_some_and(|p| p.parent == doc_slot)
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn parse_listener_options_full(vm: &mut Vm, val: JsValue) -> (bool, bool, Option<bool>) {
     if let Some(obj) = val.as_handle() {
         let capture = get_prop(vm, obj, "capture").is_ok_and(|v| vm.is_truthy(v));
         let once = get_prop(vm, obj, "once").is_ok_and(|v| vm.is_truthy(v));
-        return (capture, once);
+        let passive = get_prop(vm, obj, "passive").ok().and_then(|v| {
+            if v.is_undefined() {
+                None
+            } else {
+                Some(vm.is_truthy(v))
+            }
+        });
+        return (capture, once, passive);
     }
-    (vm.is_truthy(val), false)
+    (vm.is_truthy(val), false, None)
+}
+
+pub(super) fn parse_listener_options(vm: &mut Vm, val: JsValue) -> (bool, bool) {
+    let (capture, once, _) = parse_listener_options_full(vm, val);
+    (capture, once)
 }
 
 pub(super) fn parse_dispatch_event_args(
@@ -211,7 +247,10 @@ pub(crate) fn add_handle_listener(
         return Err(type_error("addEventListener requires a callable listener"));
     }
     let event_type = event_type.into_owned();
-    let (capture, once) = parse_listener_options(vm, arg(args, 2));
+    let (capture, once, passive_opt) = parse_listener_options_full(vm, arg(args, 2));
+    let passive = passive_opt.unwrap_or_else(|| {
+        is_default_passive_event(&event_type) && is_default_passive_dom_target(vm, &handle)
+    });
     let root = ensure_listener_gc_root(vm)?;
     let store =
         get_vm_data_mut::<ListenerStore>(vm).ok_or_else(|| type_error("listener store missing"))?;
@@ -230,6 +269,7 @@ pub(crate) fn add_handle_listener(
         event_type,
         capture,
         once,
+        passive,
         callback,
     });
     store.id_to_handle.insert(id, key);
@@ -328,113 +368,6 @@ pub(crate) fn element_remove_event_listener(
     remove_handle_listener(vm, handle, args)
 }
 
-fn collect_ancestors_root_to_parent(
-    handle: ElementHandle,
-    bubbles: bool,
-    composed: bool,
-    vm: &Vm,
-) -> EcmaResult<Vec<ElementHandle>> {
-    if get_vm_data::<ListenerStore>(vm)
-        .is_none_or(|store| store.total_count == 0 || (!bubbles && store.capture_count == 0))
-    {
-        return Ok(Vec::new());
-    }
-    let next_parent = |parent: u32, shadow_host: Option<u32>| {
-        if parent != NO_NODE {
-            parent
-        } else if composed {
-            shadow_host.unwrap_or(NO_NODE)
-        } else {
-            NO_NODE
-        }
-    };
-    with_doc_dom(vm, handle.doc_id, |state| {
-        let mut ancestors = Vec::new();
-        let mut cur = state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .map_or(NO_NODE, |node| next_parent(node.parent, node.shadow_host));
-        let mut hops = 0usize;
-        while cur != NO_NODE && hops < MAX_PARENT_HOPS {
-            let Some(node) = state.dom.get(cur) else {
-                break;
-            };
-            ancestors.push(ElementHandle {
-                slot: node.slot_index,
-                generation: node.generation,
-                doc_id: handle.doc_id,
-            });
-            cur = next_parent(node.parent, node.shadow_host);
-            hops = hops.saturating_add(1);
-        }
-        ancestors.reverse();
-        ancestors
-    })
-}
-
-enum ListenerSnapshot {
-    Empty,
-    One((u64, bool, JsValue)),
-    Many(Vec<(u64, bool, JsValue)>),
-}
-
-impl ListenerSnapshot {
-    fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
-    }
-}
-
-pub(super) fn event_on_prop(event_type: &str) -> Cow<'static, str> {
-    match event_type {
-        "click" => Cow::Borrowed("onclick"),
-        "input" => Cow::Borrowed("oninput"),
-        "change" => Cow::Borrowed("onchange"),
-        "keydown" => Cow::Borrowed("onkeydown"),
-        "keyup" => Cow::Borrowed("onkeyup"),
-        "keypress" => Cow::Borrowed("onkeypress"),
-        "mousedown" => Cow::Borrowed("onmousedown"),
-        "mouseup" => Cow::Borrowed("onmouseup"),
-        "mousemove" => Cow::Borrowed("onmousemove"),
-        "focus" => Cow::Borrowed("onfocus"),
-        "blur" => Cow::Borrowed("onblur"),
-        "submit" => Cow::Borrowed("onsubmit"),
-        "dblclick" => Cow::Borrowed("ondblclick"),
-        "load" => Cow::Borrowed("onload"),
-        "error" => Cow::Borrowed("onerror"),
-        _ => Cow::Owned(format!("on{event_type}")),
-    }
-}
-
-fn snapshot_listeners(
-    handle: &ElementHandle,
-    event_type: &str,
-    capture_filter: Option<bool>,
-    vm: &Vm,
-) -> ListenerSnapshot {
-    let Some(store) = get_vm_data::<ListenerStore>(vm) else {
-        return ListenerSnapshot::Empty;
-    };
-    let Some(list) = store.by_handle.get(&handle_key(handle)) else {
-        return ListenerSnapshot::Empty;
-    };
-    let mut out = ListenerSnapshot::Empty;
-    for entry in list {
-        if entry.event_type != event_type || capture_filter.is_some_and(|c| entry.capture != c) {
-            continue;
-        }
-        let item = (entry.id, entry.once, entry.callback);
-        out = match out {
-            ListenerSnapshot::Empty => ListenerSnapshot::One(item),
-            ListenerSnapshot::One(first) => ListenerSnapshot::Many(vec![first, item]),
-            ListenerSnapshot::Many(mut vec) => {
-                vec.push(item);
-                ListenerSnapshot::Many(vec)
-            }
-        };
-    }
-    out
-}
-
 pub(crate) fn is_valid_listener(v: JsValue) -> bool {
     is_callable(v) || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Object)
 }
@@ -476,7 +409,7 @@ pub(crate) fn invoke_event_listener_in_doc(
     Ok(())
 }
 
-fn remove_listener_by_id(id: u64, vm: &mut Vm) {
+pub(super) fn remove_listener_by_id(id: u64, vm: &mut Vm) {
     let root = if let Some(store) = get_vm_data_mut::<ListenerStore>(vm) {
         if let Some(key) = store.id_to_handle.remove(&id) {
             let mut remove_bucket = false;
@@ -505,222 +438,220 @@ fn remove_listener_by_id(id: u64, vm: &mut Vm) {
     }
 }
 
-fn invoke_snapshot_entry(
-    entry: (u64, bool, JsValue),
-    current_target: JsValue,
-    event_obj: Handle,
-    event_val: JsValue,
-    vm: &mut Vm,
-) -> EcmaResult<bool> {
-    let (id, once, callback) = entry;
-    let (_, stop_immediate, _) = event_flags(vm, event_obj);
-    if stop_immediate {
-        return Ok(false);
-    }
-    if once {
-        remove_listener_by_id(id, vm);
-    }
-    invoke_event_listener(vm, callback, current_target, event_val)?;
-    Ok(true)
+pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
+    crate::js::event_ctors::install_event_constructors(vm, window)?;
+    let event_proto = crate::js::event_ctors::event_base_proto(vm);
+    install_extra_event_ctor(vm, window, event_proto, "ErrorEvent", error_event_ctor)?;
+    install_extra_event_ctor(vm, window, event_proto, "MessageEvent", message_event_ctor)?;
+    Ok(())
 }
 
-pub(super) fn invoke_node_listeners(
-    node_handle: &ElementHandle,
-    event_type: &str,
-    on_prop: &str,
-    phase: u8,
-    capture_filter: Option<bool>,
-    event_obj: Handle,
+fn install_extra_event_ctor(
     vm: &mut Vm,
+    window: Handle,
+    event_proto: Option<Handle>,
+    name: &str,
+    ctor_fn: fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
 ) -> EcmaResult<()> {
-    let listeners = snapshot_listeners(node_handle, event_type, capture_filter, vm);
-    let mut inline_handler = if capture_filter != Some(true)
-        && let Some(cached) = get_cached_element_wrapper(
-            vm,
-            node_handle.doc_id,
-            node_handle.slot,
-            node_handle.generation,
-        ) {
-        get_prop(vm, cached, on_prop)
-            .ok()
-            .filter(|v| is_callable(*v))
-    } else {
-        None
-    };
-    if inline_handler.is_some()
-        && matches!(event_type, "load" | "error")
-        && with_doc_dom(vm, node_handle.doc_id, |state| {
-            state
-                .dom
-                .get_checked(node_handle.slot, node_handle.generation)
-                .is_some_and(|node| node.tag().is_some_and(|t| t.eq_ignore_ascii_case("iframe")))
-        })
-        .unwrap_or(false)
+    let (ctor_h, proto) = vm.create_constructor(Box::new(ctor_fn))?;
+    let ctor_val = JsValue::from_handle(ctor_h);
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
+    let _ = crate::js::ecmar_rt::set_prop(vm, proto, "constructor", ctor_val);
+    let _ = crate::js::ecmar_rt::set_prop(vm, ctor_h, "prototype", JsValue::from_handle(proto));
+    if let Some(base) = event_proto
+        && let Some(mut obj) = vm.heap.obj_mut(proto)
     {
-        inline_handler = None;
+        obj.set_proto(Some(base));
     }
-    if listeners.is_empty() && inline_handler.is_none() {
-        return Ok(());
-    }
-    let mark = save_gc_roots(vm);
-    let event_val = JsValue::from_handle(event_obj);
-    push_gc_root(vm, event_val);
-    match &listeners {
-        ListenerSnapshot::Empty => {}
-        ListenerSnapshot::One((_, _, cb)) => push_gc_root(vm, *cb),
-        ListenerSnapshot::Many(list) => {
-            for &(_, _, cb) in list {
-                push_gc_root(vm, cb);
-            }
-        }
-    }
-    if let Some(handler) = inline_handler {
-        push_gc_root(vm, handler);
-    }
-    let res = (|| -> EcmaResult<()> {
-        let current_target = JsValue::from_handle(make_element_object(node_handle.clone(), vm)?);
-        push_gc_root(vm, current_target);
-        set_event_cursor(vm, event_obj, phase, current_target);
-        match listeners {
-            ListenerSnapshot::Empty => {}
-            ListenerSnapshot::One(entry) => {
-                let _ = invoke_snapshot_entry(entry, current_target, event_obj, event_val, vm)?;
-            }
-            ListenerSnapshot::Many(list) => {
-                for entry in list {
-                    if !invoke_snapshot_entry(entry, current_target, event_obj, event_val, vm)? {
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(handler) = inline_handler {
-            let (_, stop_immediate, _) = event_flags(vm, event_obj);
-            if !stop_immediate {
-                let ret = vm.call_value(handler, current_target, &[event_val])?;
-                if ret.as_bool() == Some(false)
-                    && let Ok(pd) = get_prop(vm, event_obj, "preventDefault")
-                    && is_callable(pd)
-                {
-                    let _ = vm.call_value(pd, event_val, &[]);
-                }
-            }
-        }
-        Ok(())
-    })();
-    restore_gc_roots(vm, mark);
-    res
+    crate::js::ecmar_rt::set_prop(vm, window, name, ctor_val)?;
+    vm.set_global(name, ctor_val);
+    Ok(())
 }
 
-/// Dispatch an event on `handle` with full W3C 3-phase propagation and optional `event.key`.
-///
-/// Returns `Ok(true)` if any listener called `preventDefault()` on a cancelable event.
-pub(crate) fn dispatch_event_with_key(
-    handle: ElementHandle,
-    event_type: &str,
-    bubbles: bool,
-    cancelable: bool,
-    key: Option<&str>,
+fn construct_extra_event(
     vm: &mut Vm,
-) -> EcmaResult<bool> {
-    enter_dispatch(vm)?;
-    let result = dispatch_three_phase(handle, event_type, bubbles, cancelable, true, key, None, vm);
-    exit_dispatch(vm);
-    result
-}
-
-/// Dispatch an event on `handle` with full W3C 3-phase propagation (capture -> target -> bubble).
-pub(crate) fn dispatch_event_with_options(
-    handle: ElementHandle,
-    event_type: &str,
-    bubbles: bool,
-    cancelable: bool,
-    vm: &mut Vm,
-) -> EcmaResult<JsValue> {
-    let default_prevented =
-        dispatch_event_with_key(handle, event_type, bubbles, cancelable, None, vm)?;
-    Ok(js_bool(!default_prevented))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch_three_phase(
-    handle: ElementHandle,
-    event_type: &str,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
-    key: Option<&str>,
-    source_obj: Option<Handle>,
-    vm: &mut Vm,
-) -> EcmaResult<bool> {
-    let ancestors = collect_ancestors_root_to_parent(handle.clone(), bubbles, composed, vm)?;
-    let target_obj = JsValue::from_handle(make_element_object(handle.clone(), vm)?);
-    let (event_obj, in_place) = match source_obj.filter(|&s| has_event_state(vm, s)) {
-        Some(src) => {
-            prepare_in_place_event(vm, src, target_obj, cancelable);
-            (src, true)
-        }
-        None => (
-            build_dispatched_event_object(
-                vm, event_type, bubbles, cancelable, key, target_obj, source_obj,
-            )?,
-            false,
+    this: JsValue,
+    ctor_name: &str,
+    args: &[JsValue],
+) -> EcmaResult<(Handle, Option<Handle>)> {
+    let event_type = crate::js::ecmar_rt::arg_str(vm, args, 0);
+    let init_handle = arg(args, 1).as_handle();
+    let (bubbles, cancelable) = match init_handle {
+        Some(obj) => (
+            get_prop(vm, obj, "bubbles").is_ok_and(|v| vm.is_truthy(v)),
+            get_prop(vm, obj, "cancelable").is_ok_and(|v| vm.is_truthy(v)),
         ),
+        None => (false, false),
     };
-
-    let mark = save_gc_roots(vm);
-    push_gc_root(vm, target_obj);
-    push_gc_root(vm, JsValue::from_handle(event_obj));
-    if let Some(src) = source_obj {
-        push_gc_root(vm, JsValue::from_handle(src));
+    let proto = this
+        .as_handle()
+        .and_then(|h| vm.heap.obj(h))
+        .and_then(|o| o.proto())
+        .or_else(|| {
+            vm.get_global(ctor_name)
+                .and_then(|v| v.as_handle())
+                .and_then(|ctor| get_prop(vm, ctor, "prototype").ok())
+                .and_then(|v| v.as_handle())
+        })
+        .or_else(|| vm.object_proto());
+    let ev = crate::js::event_ctors::build_event_object_with_proto(
+        vm,
+        proto,
+        &event_type,
+        bubbles,
+        cancelable,
+        None,
+        crate::js::ecmar_rt::js_null(),
+    )?;
+    if let Some(obj) = init_handle
+        && let Some(composed) = vm.heap.get_own_property(obj, "composed", &vm.shapes)
+    {
+        crate::js::ecmar_rt::set_prop(vm, ev, "composed", composed)?;
     }
-    let result = (|| -> EcmaResult<bool> {
-        let current_active_doc = with_bridge(vm, |s| s.active_doc)?;
-        let saved = if current_active_doc == handle.doc_id {
-            None
-        } else if let Some(doc_id) = handle.doc_id {
-            let frame_gen = with_bridge(vm, |s| s.child_frames.get(&doc_id).map(|c| c.generation))?
-                .unwrap_or(0);
-            let child_win = get_or_create_child_window(vm, doc_id, frame_gen)?;
-            let child_doc = get_or_create_child_document(vm, doc_id, frame_gen)?;
-            let child_loc = vm
-                .host_data::<crate::js::iframe::ChildWindowHandle>(child_win)
-                .and_then(|h| h.location)
-                .map_or_else(JsValue::undefined, JsValue::from_handle);
-            let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(doc_id))?;
-            Some(swap_window_globals(
-                vm,
-                Some(doc_id),
-                child_win_proxy,
-                JsValue::from_handle(child_doc),
-                child_loc,
-            )?)
-        } else if let Some((p_win, p_doc, p_loc)) =
-            crate::js::iframe_globals::parent_window_handles(vm)
+    Ok((ev, init_handle))
+}
+
+fn error_event_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::js::ecmar_rt::{js_null, js_num, js_str, set_prop};
+    let (ev, init) = construct_extra_event(vm, this, "ErrorEvent", args)?;
+    let empty = js_str(vm, "")?;
+    set_prop(vm, ev, "message", empty)?;
+    set_prop(vm, ev, "filename", empty)?;
+    set_prop(vm, ev, "lineno", js_num(0.0))?;
+    set_prop(vm, ev, "colno", js_num(0.0))?;
+    set_prop(vm, ev, "error", js_null())?;
+    if let Some(obj) = init {
+        for field in ["message", "filename", "lineno", "colno", "error"] {
+            if let Some(val) = vm.heap.get_own_property(obj, field, &vm.shapes) {
+                set_prop(vm, ev, field, val)?;
+            }
+        }
+    }
+    Ok(JsValue::from_handle(ev))
+}
+
+fn message_event_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::js::ecmar_rt::{alloc_array, js_null, js_str, set_prop};
+    let (ev, init) = construct_extra_event(vm, this, "MessageEvent", args)?;
+    let empty = js_str(vm, "")?;
+    let ports = alloc_array(vm, Vec::new())?;
+    set_prop(vm, ev, "data", js_null())?;
+    set_prop(vm, ev, "origin", empty)?;
+    set_prop(vm, ev, "lastEventId", empty)?;
+    set_prop(vm, ev, "source", js_null())?;
+    set_prop(vm, ev, "ports", JsValue::from_handle(ports))?;
+    if let Some(obj) = init {
+        for field in ["data", "origin", "lastEventId", "source", "ports"] {
+            if let Some(val) = vm.heap.get_own_property(obj, field, &vm.shapes) {
+                set_prop(vm, ev, field, val)?;
+            }
+        }
+    }
+    Ok(JsValue::from_handle(ev))
+}
+
+/// Implementation of `Text.prototype.splitText(offset)`.
+pub(crate) fn text_split_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::dom::{NO_NODE, NodeKind};
+    use crate::js::iframe::with_doc_dom;
+    let handle = require_live_handle(vm, this)?;
+    let offset = match args.first().copied() {
+        Some(val) => {
+            let n = vm.to_number(val);
+            if !n.is_finite() || n == 0.0 {
+                0usize
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    n.trunc().rem_euclid(4_294_967_296.0) as u32 as usize
+                }
+            }
+        }
+        None => 0usize,
+    };
+    let text = with_doc_dom(vm, handle.doc_id, |state| {
+        let node = state.dom.get_checked(handle.slot, handle.generation)?;
+        match &node.kind {
+            NodeKind::Text(t) | NodeKind::CDataSection(t) => Some(t.clone()),
+            _ => None,
+        }
+    })?
+    .ok_or_else(|| type_error("Illegal invocation"))?;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if offset > units.len() {
+        return Err(crate::js::ecmar_rt::throw_dom_exception(
+            vm,
+            "IndexSizeError",
+            &format!(
+                "Failed to execute 'splitText' on 'Text': The offset {offset} is larger than the node's length ({}).",
+                units.len()
+            ),
+        ));
+    }
+    let head = String::from_utf16_lossy(&units[..offset]);
+    let tail = String::from_utf16_lossy(&units[offset..]);
+    let (new_handle, insert_info) = with_doc_dom(vm, handle.doc_id, |state| {
+        if let Some(node) = state.dom.get_mut(handle.slot)
+            && node.generation == handle.generation
         {
-            Some(swap_window_globals(vm, None, p_win, p_doc, p_loc)?)
+            match &mut node.kind {
+                NodeKind::Text(buf) | NodeKind::CDataSection(buf) => *buf = head,
+                _ => {}
+            }
+        }
+        let new_slot = state.dom.alloc_slot(NodeKind::Text(tail), Vec::new());
+        let parent = state.dom.get(handle.slot).map_or(NO_NODE, |n| n.parent);
+        let insert_idx = if parent != NO_NODE {
+            let pos = state
+                .dom
+                .get(parent)
+                .and_then(|p| p.children.iter().position(|&c| c == handle.slot));
+            let next_sib = pos.and_then(|i| {
+                state
+                    .dom
+                    .get(parent)
+                    .and_then(|p| p.children.get(i + 1).copied())
+            });
+            match next_sib {
+                Some(anchor) => {
+                    let _ = state.dom.insert_before(parent, new_slot, anchor);
+                }
+                None => state.dom.append_child(parent, new_slot),
+            }
+            pos.map(|i| (parent, i + 1))
         } else {
             None
         };
-
-        let result = run_three_phases(vm, &ancestors, &handle, event_type, bubbles, event_obj);
-        if let Some(prev) = saved {
-            restore_window_globals(vm, prev);
-        }
-        if in_place {
-            finalize_in_place_event(vm, event_obj);
-        } else {
-            set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
-            sync_source_event(vm, source_obj, event_obj, target_obj);
-        }
-        result
-    })();
-    restore_gc_roots(vm, mark);
-    result
+        state.dom_mutated = true;
+        let generation = state.dom.get(new_slot).map_or(0, |n| n.generation);
+        (
+            ElementHandle {
+                slot: new_slot,
+                generation,
+                doc_id: handle.doc_id,
+            },
+            insert_idx,
+        )
+    })?;
+    let (parent_slot, idx_after) = match insert_info {
+        Some((parent, idx)) => (parent, idx),
+        None => (NO_NODE, 0),
+    };
+    crate::js::focus_forms::notify_ranges_split_text(
+        vm,
+        &crate::js::focus_forms::SplitTextInfo {
+            doc_id: handle.doc_id,
+            old_slot: handle.slot,
+            split_offset: offset,
+            new_handle: new_handle.clone(),
+            parent_slot,
+            idx_after,
+        },
+    );
+    Ok(JsValue::from_handle(
+        crate::js::element::make_element_object(new_handle, vm)?,
+    ))
 }
-
-use super::events_dispatch::run_three_phases;
-pub(crate) use super::events_dispatch::{dispatch_event_on_handle, element_dispatch_event};
 
 pub(crate) use crate::js::dom_extras::{
     element_get_content_editable, element_is_content_editable, element_set_content_editable,
@@ -955,6 +886,178 @@ mod tests {
         assert_eq!(
             text_by_id(&dom, "res"),
             "doc-cap:1:true|doc-bub:3:true|doc-cap:1:true||child:true:3"
+        );
+    }
+
+    #[test]
+    fn error_event_and_message_event_constructors_inherit_event() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="res"></div></body></html>"#);
+        run_script(
+            &mut dom,
+            r#"
+            const ee = new ErrorEvent('error', { message: 'boom', filename: 'a.js', lineno: 3, colno: 7, error: 'e1' });
+            const eeDef = new ErrorEvent('error');
+            const eeOk = (ee instanceof ErrorEvent) && (ee instanceof Event) &&
+                ee.type === 'error' && ee.message === 'boom' && ee.filename === 'a.js' &&
+                ee.lineno === 3 && ee.colno === 7 && ee.error === 'e1' &&
+                eeDef.message === '' && eeDef.lineno === 0 && eeDef.colno === 0 && eeDef.error === null;
+
+            const me = new MessageEvent('message', { data: 42, origin: 'https://example.test', lastEventId: '9' });
+            const meDef = new MessageEvent('message');
+            const meOk = (me instanceof MessageEvent) && (me instanceof Event) &&
+                me.type === 'message' && me.data === 42 && me.origin === 'https://example.test' &&
+                me.lastEventId === '9' && Array.isArray(me.ports) &&
+                meDef.data === null && meDef.origin === '' && meDef.lastEventId === '' && meDef.source === null;
+
+            document.getElementById('res').textContent = [eeOk, meOk].join('|');
+        "#,
+        );
+        assert_eq!(text_by_id(&dom, "res"), "true|true");
+    }
+
+    #[test]
+    fn init_event_custom_ui_short_circuit_while_dispatching() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="res"></div></body></html>"#);
+        run_script(
+            &mut dom,
+            r#"
+            const results = [];
+            const target = document.createElement('div');
+
+            const ev = new Event('type');
+            target.addEventListener('type', () => {
+                ev.initEvent('type2', true, true);
+                results.push(ev.type === 'type' && ev.bubbles === false && ev.cancelable === false);
+            });
+            results.push(target.dispatchEvent(ev) === true);
+            ev.initEvent('after', true, true);
+            results.push(ev.type === 'after' && ev.bubbles === true && ev.cancelable === true);
+
+            const ce = new CustomEvent('ctype');
+            target.addEventListener('ctype', () => {
+                ce.initCustomEvent('ctype2', true, true, 99);
+                results.push(ce.type === 'ctype' && ce.bubbles === false && ce.cancelable === false && ce.detail == null);
+            });
+            target.dispatchEvent(ce);
+            ce.initCustomEvent('cafter', true, true, 7);
+            results.push(ce.type === 'cafter' && ce.detail === 7);
+
+            const ue = new UIEvent('utype');
+            target.addEventListener('utype', () => {
+                ue.initUIEvent('utype2', true, true, window, 5);
+                results.push(ue.type === 'utype' && ue.bubbles === false && ue.cancelable === false && ue.view == null && (ue.detail === 0 || ue.detail == null));
+            });
+            target.dispatchEvent(ue);
+            ue.initUIEvent('uafter', true, true, window, 3);
+            results.push(ue.type === 'uafter' && ue.view === window && ue.detail === 3);
+
+            document.getElementById('res').textContent = results.join(',');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "res"),
+            "true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn passive_by_default_and_explicit_options() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="d"></div><div id="res"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const d = document.getElementById('d');
+            function check(name, tgt, opt, expectPassive) {
+                let dp = null;
+                const fn = e => {
+                    e.preventDefault();
+                    dp = e.defaultPrevented;
+                    tgt.removeEventListener(name, fn);
+                };
+                if (opt === 'omitted') {
+                    tgt.addEventListener(name, fn);
+                } else {
+                    tgt.addEventListener(name, fn, { passive: opt });
+                }
+                const ret = tgt.dispatchEvent(new Event(name, { cancelable: true }));
+                return dp === !expectPassive && ret === expectPassive;
+            }
+            const ok = [
+                check('touchstart', window, 'omitted', true),
+                check('touchstart', window, undefined, true),
+                check('touchstart', window, false, false),
+                check('touchmove', document, 'omitted', true),
+                check('wheel', document.documentElement, 'omitted', true),
+                check('mousewheel', document.body, 'omitted', true),
+                check('touchend', window, 'omitted', false),
+                check('touchend', document.body, true, true),
+                check('wheel', d, 'omitted', false),
+                check('wheel', d, true, true),
+                document.constructor.name === 'HTMLDocument',
+                document instanceof HTMLDocument,
+            ];
+            document.getElementById('res').textContent = ok.join(',');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "res"),
+            "true,true,true,true,true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn split_text_range_updates_attached_and_detached() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><p id="p">abcdef</p><div id="res"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const results = [];
+
+            // Detached text node: DOM §4.10 step 9 clamps offsets on oldNode instead of moving to newNode.
+            const det = document.createTextNode('Tuvwxyzab');
+            const dr = document.createRange();
+            dr.setStart(det, 1);
+            dr.setEnd(det, 3);
+            const detTail = det.splitText(1);
+            results.push(det.data === 'T' && detTail.data === 'uvwxyzab');
+            results.push(dr.startContainer === det && dr.startOffset === 1);
+            results.push(dr.endContainer === det && dr.endOffset === 1);
+
+            const det2 = document.createTextNode('Tuvwxyzab');
+            const dr2 = document.createRange();
+            dr2.setStart(det2, 1);
+            dr2.setEnd(det2, 3);
+            const detTail2 = det2.splitText(2);
+            results.push(det2.data === 'Tu' && detTail2.data === 'vwxyzab');
+            results.push(dr2.startContainer === det2 && dr2.startOffset === 1);
+            results.push(dr2.endContainer === det2 && dr2.endOffset === 2);
+
+            // Attached text node: DOM §4.10 step 7 moves endpoints > offset to newNode.
+            const p = document.getElementById('p');
+            const att = p.firstChild;
+            const ar = document.createRange();
+            ar.setStart(att, 1);
+            ar.setEnd(att, 3);
+            const pr = document.createRange();
+            pr.setStart(p, 1);
+            pr.setEnd(p, 1);
+            const attTail = att.splitText(2);
+            results.push(att.data === 'ab' && attTail.data === 'cdef');
+            results.push(ar.startContainer === att && ar.startOffset === 1);
+            results.push(ar.endContainer === attTail && ar.endOffset === 1);
+            results.push(pr.startContainer === p && pr.startOffset === 2);
+            results.push(pr.endContainer === p && pr.endOffset === 2);
+
+            document.getElementById('res').textContent = results.join(',');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "res"),
+            "true,true,true,true,true,true,true,true,true,true,true"
         );
     }
 }

@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
-use html5ever::parse_document;
-use html5ever::tendril::TendrilSink;
+use html5ever::{parse_document, tendril::TendrilSink};
 use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use markup5ever::{Attribute, LocalName, Namespace, QualName};
 use tendril::StrTendril;
@@ -49,6 +48,15 @@ pub enum NodeKind {
     ShadowRoot(ShadowMode),
     /// Merged character data text node.
     Text(String),
+    /// XML CDATA section node.
+    CDataSection(String),
+    /// Processing instruction node (`<?target data?>`).
+    ProcessingInstruction {
+        /// Processing instruction target name.
+        target: String,
+        /// Processing instruction data payload.
+        data: String,
+    },
     /// HTML comment node.
     Comment(String),
 }
@@ -58,13 +66,13 @@ pub enum NodeKind {
 pub struct NodeSlot {
     /// Dense slab slot index.
     pub slot_index: u32,
-    /// Monotonic generation incremented every time the slot is reused.
+    /// Monotonic generation incremented on reuse.
     pub generation: u32,
-    /// Parent slot index, or `NO_NODE` for the document root or detached nodes.
+    /// Parent slot index, or `NO_NODE`.
     pub parent: u32,
-    /// Previous sibling slot index, or `NO_NODE` if first child or detached.
+    /// Previous sibling slot index, or `NO_NODE`.
     pub prev_sibling: u32,
-    /// Next sibling slot index, or `NO_NODE` if last child or detached.
+    /// Next sibling slot index, or `NO_NODE`.
     pub next_sibling: u32,
     /// Ordered child slot indices.
     pub children: Vec<u32>,
@@ -72,10 +80,12 @@ pub struct NodeSlot {
     pub kind: NodeKind,
     /// Element attributes as `(name, value)` pairs.
     pub attrs: Vec<(String, String)>,
-    /// Live interactive control value for `<input>` or `<textarea>`.
+    /// Live control value for `<input>` or `<textarea>`.
     pub value: Option<String>,
-    /// Whether the control is currently disabled.
+    /// Whether the control is disabled.
     pub disabled: bool,
+    /// Whether open as a popover (`:popover-open`).
+    pub popover_open: bool,
     /// Attached shadow root slot index, if this element is a shadow host.
     pub shadow_root: Option<u32>,
     /// Host element slot index, if this node is a shadow root.
@@ -95,17 +105,13 @@ impl NodeSlot {
     /// Look up an attribute value by ASCII case-insensitive name.
     #[must_use]
     pub fn attr(&self, name: &str) -> Option<&str> {
-        if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.attrs
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.as_str())
-        } else {
-            self.attrs
-                .iter()
-                .find(|(k, _)| k.as_str() == name)
-                .map(|(_, v)| v.as_str())
+        if self.attrs.is_empty() {
+            return None;
         }
+        self.attrs
+            .iter()
+            .find(|(k, _)| k.as_str() == name || k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 
     /// Insert or replace an attribute value and update derived flags.
@@ -147,16 +153,20 @@ impl NodeSlot {
 /// Generational slab-backed DOM tree with free-list slot reuse.
 #[derive(Debug, Clone)]
 pub struct SlabDom {
-    slots: Vec<Option<NodeSlot>>,
+    pub(crate) slots: Vec<Option<NodeSlot>>,
     generations: Vec<u32>,
-    free_list: Vec<u32>,
+    pub(crate) free_list: Vec<u32>,
     document_slot: u32,
-    live_count: usize,
+    pub(crate) live_count: usize,
     quirks_mode: QuirksMode,
-    mutation_epoch: u64,
+    pub(crate) mutation_epoch: u64,
+    pub(crate) form_named_epoch: u64,
     pub(crate) style_slots: Vec<u32>,
     pub(crate) style_epoch: u64,
     pub(crate) has_element_in_style: bool,
+    pub(crate) style_dirty_roots: Vec<u32>,
+    pub(crate) style_full_dirty: bool,
+    pub(crate) index_tracker: crate::dom_ops::DomIndexTracker,
 }
 
 impl Default for SlabDom {
@@ -177,9 +187,13 @@ impl SlabDom {
             live_count: 0,
             quirks_mode: QuirksMode::NoQuirks,
             mutation_epoch: 0,
+            form_named_epoch: 0,
             style_slots: Vec::new(),
             style_epoch: 0,
             has_element_in_style: false,
+            style_dirty_roots: Vec::new(),
+            style_full_dirty: true,
+            index_tracker: crate::dom_ops::DomIndexTracker::default(),
         };
         dom.document_slot = dom.alloc_slot(NodeKind::Document, Vec::new());
         dom
@@ -221,6 +235,18 @@ impl SlabDom {
         self.mutation_epoch
     }
 
+    /// Return the monotonic epoch incremented only when form-named elements or
+    /// `id`/`name`/`form` attributes change.
+    #[must_use]
+    pub fn form_named_epoch(&self) -> u64 {
+        self.form_named_epoch
+    }
+
+    /// Increment the form-named epoch after a direct `id`/`name`/`form` attribute write.
+    pub fn bump_form_named_epoch(&mut self) {
+        self.form_named_epoch = self.form_named_epoch.wrapping_add(1);
+    }
+
     /// Increment the monotonic mutation epoch to invalidate derived caches.
     pub fn bump_mutation_epoch(&mut self) {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -235,13 +261,17 @@ impl SlabDom {
     /// Return a mutable reference to the live slot at `slot_index`.
     #[must_use]
     pub fn get_mut(&mut self, slot_index: u32) -> Option<&mut NodeSlot> {
+        let _ = self.slots.get(slot_index as usize)?.as_ref()?;
         let affects_style = !self.style_slots.is_empty() && self.slot_affects_style(slot_index);
-        let slot = self.slots.get_mut(slot_index as usize)?.as_mut()?;
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         if affects_style {
             self.style_epoch = self.style_epoch.wrapping_add(1);
+            self.style_full_dirty = true;
+            self.style_dirty_roots.clear();
+        } else {
+            self.mark_style_dirty(slot_index);
         }
-        Some(slot)
+        self.slots.get_mut(slot_index as usize)?.as_mut()
     }
 
     /// Return a reference to `slot_index` only when its live `generation` matches.
@@ -285,6 +315,7 @@ impl SlabDom {
             attrs,
             value,
             disabled,
+            popover_open: false,
             shadow_root: None,
             shadow_host: None,
         });
@@ -379,6 +410,8 @@ impl SlabDom {
         };
         if let Some(old_pos) = cpos {
             pos = if old_pos < pos { pos - 1 } else { pos };
+            self.note_subtree_removed_for_index(parent, child);
+            self.note_child_form_named_change(child);
             self.unlink_siblings(cprev, cnext);
             if let Some(ps) = self.get_mut(parent)
                 && ps.children.get(old_pos) == Some(&child)
@@ -393,28 +426,10 @@ impl SlabDom {
         true
     }
 
-    fn set_links(&mut self, slot: u32, parent: u32, prev: u32, next: u32) {
-        if let Some(s) = self.get_mut(slot) {
-            (s.parent, s.prev_sibling, s.next_sibling) = (parent, prev, next);
-        }
-    }
-
-    fn unlink_siblings(&mut self, prev: u32, next: u32) {
-        if prev != NO_NODE
-            && let Some(s) = self.get_mut(prev)
-        {
-            s.next_sibling = next;
-        }
-        if next != NO_NODE
-            && let Some(s) = self.get_mut(next)
-        {
-            s.prev_sibling = prev;
-        }
-    }
-
     fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
         self.note_child_inserted_for_style(parent, child);
-        let Some(parent_slot) = self.get_mut(parent) else {
+        self.note_child_form_named_change(child);
+        let Some(parent_slot) = self.slots.get_mut(parent as usize).and_then(Option::as_mut) else {
             return;
         };
         let clamped = pos.min(parent_slot.children.len());
@@ -429,16 +444,20 @@ impl SlabDom {
             .unwrap_or(NO_NODE);
         parent_slot.children.insert(clamped, child);
         if prev != NO_NODE
-            && let Some(s) = self.get_mut(prev)
+            && let Some(s) = self.slots.get_mut(prev as usize).and_then(Option::as_mut)
         {
             s.next_sibling = child;
         }
         if next != NO_NODE
-            && let Some(s) = self.get_mut(next)
+            && let Some(s) = self.slots.get_mut(next as usize).and_then(Option::as_mut)
         {
             s.prev_sibling = child;
         }
         self.set_links(child, parent, prev, next);
+        self.mark_style_dirty(child);
+        if prev != NO_NODE || next != NO_NODE {
+            self.mark_style_dirty(parent);
+        }
     }
 
     /// Detach `child` from its current parent without freeing it.
@@ -451,7 +470,7 @@ impl SlabDom {
         }
         self.unlink_siblings(prev, next);
         if parent != NO_NODE
-            && let Some(parent_slot) = self.get_mut(parent)
+            && let Some(parent_slot) = self.slots.get_mut(parent as usize).and_then(Option::as_mut)
         {
             if parent_slot.children.last() == Some(&child) {
                 parent_slot.children.pop();
@@ -460,57 +479,12 @@ impl SlabDom {
             } else if let Some(pos) = parent_slot.children.iter().position(|&c| c == child) {
                 parent_slot.children.remove(pos);
             }
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            self.mark_style_dirty(parent);
+            self.note_subtree_removed_for_index(parent, child);
+            self.note_child_form_named_change(child);
         }
         self.set_links(child, NO_NODE, NO_NODE, NO_NODE);
-    }
-
-    /// Detach all direct children of `parent` in one pass and return their slot indices.
-    pub fn clear_children(&mut self, parent: u32) -> Vec<u32> {
-        let Some(p) = self.slots.get_mut(parent as usize).and_then(Option::as_mut) else {
-            return Vec::new();
-        };
-        let children = std::mem::take(&mut p.children);
-        for &child in &children {
-            if let Some(s) = self.slots.get_mut(child as usize).and_then(Option::as_mut) {
-                (s.parent, s.prev_sibling, s.next_sibling) = (NO_NODE, NO_NODE, NO_NODE);
-            }
-        }
-        if !children.is_empty() {
-            self.note_children_cleared_for_style(parent);
-            self.bump_mutation_epoch();
-        }
-        children
-    }
-
-    /// Detach and recursively free `root` and all descendants into the generational free-list.
-    pub fn remove_subtree(&mut self, root: u32) -> usize {
-        if root == self.document_slot {
-            return 0;
-        }
-        self.detach(root);
-        let mut stack = vec![root];
-        let mut removed = 0usize;
-        while let Some(slot_index) = stack.pop() {
-            let Some(slot) = self
-                .slots
-                .get_mut(slot_index as usize)
-                .and_then(Option::take)
-            else {
-                continue;
-            };
-            self.note_slot_removed_for_style(&slot, slot_index);
-            if let Some(sr) = slot.shadow_root {
-                stack.push(sr);
-            }
-            stack.extend(slot.children);
-            self.free_list.push(slot_index);
-            self.live_count = self.live_count.saturating_sub(1);
-            removed = removed.saturating_add(1);
-        }
-        if removed > 0 {
-            self.bump_mutation_epoch();
-        }
-        removed
     }
 
     /// Iterate over all live slots in ascending slot-index order.
@@ -685,10 +659,11 @@ impl TreeSink for SlabDomSink<'_> {
     }
 
     fn create_pi(&self, target: StrTendril, data: StrTendril) -> Self::Handle {
-        let slot = self
-            .dom
-            .borrow_mut()
-            .alloc_slot(NodeKind::Comment(format!("{target} {data}")), Vec::new());
+        let kind = NodeKind::ProcessingInstruction {
+            target: target.to_string(),
+            data: data.to_string(),
+        };
+        let slot = self.dom.borrow_mut().alloc_slot(kind, Vec::new());
         DomHandle {
             slot,
             qual_name: empty_qual_name(),
@@ -735,10 +710,15 @@ impl TreeSink for SlabDomSink<'_> {
 
     fn append_doctype_to_document(
         &self,
-        _name: StrTendril,
-        _public_id: StrTendril,
-        _system_id: StrTendril,
+        name: StrTendril,
+        public_id: StrTendril,
+        system_id: StrTendril,
     ) {
+        if !self.is_fragment {
+            self.dom
+                .borrow_mut()
+                .append_doctype(&name, &public_id, &system_id);
+        }
     }
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
@@ -765,21 +745,14 @@ impl TreeSink for SlabDomSink<'_> {
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
-        let mut dom = self.dom.borrow_mut();
-        if let Some(slot) = dom.get_mut(target.slot) {
-            for attr in attrs {
-                let name = AsRef::<str>::as_ref(&attr.name.local).to_ascii_lowercase();
-                if slot.attr(&name).is_none() {
-                    slot.set_attr(&name, attr.value.to_string());
-                }
-            }
-        }
+        self.dom
+            .borrow_mut()
+            .add_attrs_if_missing_slot(target.slot, convert_attrs(attrs));
     }
 
     fn remove_from_parent(&self, target: &Self::Handle) {
         self.dom.borrow_mut().detach(target.slot);
     }
-
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
         let mut dom = self.dom.borrow_mut();
         let children = dom

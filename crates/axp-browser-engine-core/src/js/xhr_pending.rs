@@ -6,12 +6,25 @@ use std::rc::Rc;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
+use crate::js::backend::JsFetchResponse;
 use crate::js::dom_bridge::with_bridge;
-use crate::js::ecmar_rt::{get_vm_data, pin_internal_gc_root, set_vm_data};
+use crate::js::ecmar_rt::{get_vm_data, js_undef, pin_internal_gc_root, set_vm_data};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::xhr::{XhrInner, complete_xhr_failure, complete_xhr_success};
 
 const MAX_PENDING_XHR_REQUESTS: usize = 512;
+
+/// Scheduled immediate completion outcome for an asynchronous `XMLHttpRequest`.
+pub(crate) enum XhrImmediateOutcome {
+    Success {
+        resp: JsFetchResponse,
+        method: String,
+    },
+    Failure {
+        prop_name: &'static str,
+        event_type: &'static str,
+    },
+}
 
 struct PendingXhrEntry {
     request_id: u64,
@@ -21,9 +34,17 @@ struct PendingXhrEntry {
     doc_id: Option<u32>,
 }
 
+struct ScheduledXhrCompletion {
+    xhr_handle: Handle,
+    inner_rc: Rc<RefCell<XhrInner>>,
+    doc_id: Option<u32>,
+    outcome: XhrImmediateOutcome,
+}
+
 #[derive(Default)]
 struct PendingXhrRequests {
     entries: Vec<PendingXhrEntry>,
+    completions: Vec<ScheduledXhrCompletion>,
 }
 
 impl HostData for PendingXhrRequests {
@@ -39,7 +60,71 @@ impl HostData for PendingXhrRequests {
         for entry in &self.entries {
             visitor(JsValue::from_handle(entry.xhr_handle));
         }
+        for comp in &self.completions {
+            visitor(JsValue::from_handle(comp.xhr_handle));
+        }
     }
+}
+
+fn deliver_next_xhr_completion(
+    vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let next = get_vm_data::<PendingXhrRoot>(vm)
+        .copied()
+        .and_then(|root| vm.host_data_mut::<PendingXhrRequests>(root.0))
+        .and_then(|store| {
+            if store.completions.is_empty() {
+                None
+            } else {
+                Some(store.completions.remove(0))
+            }
+        });
+    let Some(comp) = next else {
+        return Ok(js_undef());
+    };
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, JsValue::from_handle(comp.xhr_handle));
+    let res =
+        crate::js::iframe_lifecycle::with_child_frame_globals(vm, comp.doc_id, |vm| {
+            match comp.outcome {
+                XhrImmediateOutcome::Success { resp, method } => {
+                    complete_xhr_success(vm, comp.xhr_handle, &comp.inner_rc, resp, &method)
+                }
+                XhrImmediateOutcome::Failure {
+                    prop_name,
+                    event_type,
+                } => {
+                    complete_xhr_failure(vm, comp.xhr_handle, &comp.inner_rc, prop_name, event_type)
+                }
+            }
+        });
+    restore_gc_roots(vm, mark);
+    res?;
+    Ok(js_undef())
+}
+
+/// Queue an `XMLHttpRequest` completion to run as a zero-delay macrotask.
+pub(crate) fn schedule_xhr_completion(
+    vm: &mut Vm,
+    xhr_handle: Handle,
+    inner_rc: Rc<RefCell<XhrInner>>,
+    outcome: XhrImmediateOutcome,
+) -> EcmaResult<()> {
+    let root = ensure_pending_xhrs(vm)?;
+    let doc_id = with_bridge(vm, |state| state.active_doc)?;
+    if let Some(store) = vm.host_data_mut::<PendingXhrRequests>(root) {
+        store.completions.push(ScheduledXhrCompletion {
+            xhr_handle,
+            inner_rc,
+            doc_id,
+            outcome,
+        });
+    }
+    let cb = vm.alloc_host_method(Box::new(deliver_next_xhr_completion))?;
+    crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +181,7 @@ pub(crate) fn cancel_pending_xhr(vm: &mut Vm, xhr_handle: Handle) {
                 true
             }
         });
+        store.completions.retain(|c| c.xhr_handle != xhr_handle);
     }
     crate::js::fetch_api::record_cancelled_fetches(vm, &cancelled);
 }

@@ -3,23 +3,19 @@
 
 use std::sync::Arc;
 
-use crate::dom::parse_html_chunked;
 use crate::js::JsFetchResponse;
 use crate::subresource::CompletedSubresource;
 
 use super::bench::is_tracked_script_url;
 use super::frame_state::{
-    SubresourceKind, append_external_stylesheet, apply_script_to_frame_with_limits,
+    SubresourceKind, append_external_stylesheet, apply_script_to_frame_with_current,
     classify_subresource, diff_local_storage, normalized_origin, parse_fetch_subresource_meta,
     replay_document_scripts, target_frame_id, wrap_stylesheet_media_query,
 };
 pub(super) use super::iframe_ingest::collect_iframe_missing_scripts;
-use super::iframe_ingest::{
-    collect_iframe_scripts, mark_iframe_script_completed, register_ingested_script_source,
-    run_same_origin_iframe_turn,
-};
+use super::iframe_ingest::{mark_iframe_script_completed, register_ingested_script_source};
 use super::renderer::CoreRenderer;
-use super::subresource_ingest_helpers::{attach_oopif_remote_child, mark_script_slots_executed};
+use super::subresource_ingest_helpers::{mark_script_slots_executed, should_block_script_response};
 
 type SubresourceWrites = (
     Vec<(String, Option<String>)>,
@@ -27,7 +23,7 @@ type SubresourceWrites = (
 );
 
 impl CoreRenderer {
-    pub(super) fn ingest_completed_subresource(
+    pub(crate) fn ingest_completed_subresource(
         &mut self,
         completed: CompletedSubresource,
     ) -> SubresourceWrites {
@@ -60,11 +56,11 @@ impl CoreRenderer {
                 self.ingest_font_subresource(&completed);
                 Vec::new()
             }
-            _ if !(200..300).contains(&completed.status) => Vec::new(),
             Some(SubresourceKind::Stylesheet) => {
                 self.ingest_stylesheet_subresource(&completed);
                 Vec::new()
             }
+            _ if !(200..300).contains(&completed.status) => Vec::new(),
             Some(SubresourceKind::Document) => self.ingest_document_subresource(&completed),
             None => Vec::new(),
         };
@@ -259,39 +255,79 @@ impl CoreRenderer {
     }
 
     fn ingest_stylesheet_subresource(&mut self, completed: &CompletedSubresource) {
-        let Ok(raw) = std::str::from_utf8(&completed.body) else {
-            return;
-        };
-        let css = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-        if css.trim().is_empty() {
-            return;
-        }
         let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
             return;
         };
+        let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
+        let limits = self.active_js_limits();
+        if !(200..300).contains(&completed.status) {
+            if let Some(ref raw_url) = url_opt {
+                self.dispatch_dynamic_stylesheet_event(frame_id, raw_url, "error", limits);
+            }
+            return;
+        }
+        let Ok(raw) = std::str::from_utf8(&completed.body) else {
+            if let Some(ref raw_url) = url_opt {
+                self.dispatch_dynamic_stylesheet_event(frame_id, raw_url, "error", limits);
+            }
+            return;
+        };
+        let css = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        if !css.trim().is_empty() {
+            let Some(frame) = self.frames.get_mut(&frame_id) else {
+                return;
+            };
+            let stylesheet_base_url = url_opt
+                .as_deref()
+                .map(|raw_url| resolve_url_against_base(&frame.url, raw_url))
+                .unwrap_or_else(|| frame.url.clone());
+            let wrapped_css = url_opt.as_deref().and_then(|raw_url| {
+                wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css)
+            });
+            let effective_css = wrapped_css.as_deref().unwrap_or(css);
+            append_external_stylesheet(&mut frame.dom, effective_css);
+            super::subresource_ingest_helpers::register_font_faces_from_css(
+                frame,
+                effective_css,
+                &stylesheet_base_url,
+            );
+            frame.styles_dirty = true;
+            frame.layout_dirty = true;
+            frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+            frame.cursor = frame.cursor.saturating_add(1);
+        }
+        if let Some(ref raw_url) = url_opt {
+            self.dispatch_dynamic_stylesheet_event(frame_id, raw_url, "load", limits);
+        }
+        let _ = self.refresh_frame_layout_with_resources(frame_id);
+    }
+
+    fn dispatch_dynamic_stylesheet_event(
+        &mut self,
+        frame_id: u64,
+        raw_url: &str,
+        event_type: &str,
+        limits: crate::js::JsLimits,
+    ) {
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return;
         };
-        let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
-        let stylesheet_base_url = url_opt
-            .as_deref()
-            .map(|raw_url| resolve_url_against_base(&frame.url, raw_url))
-            .unwrap_or_else(|| frame.url.clone());
-        let wrapped_css = url_opt
-            .as_deref()
-            .and_then(|raw_url| wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css));
-        let effective_css = wrapped_css.as_deref().unwrap_or(css);
-        append_external_stylesheet(&mut frame.dom, effective_css);
-        super::subresource_ingest_helpers::register_font_faces_from_css(
-            frame,
-            effective_css,
-            &stylesheet_base_url,
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
         );
-        frame.styles_dirty = true;
-        frame.layout_dirty = true;
-        frame.mutation_seq = frame.mutation_seq.saturating_add(1);
-        frame.cursor = frame.cursor.saturating_add(1);
-        let _ = self.refresh_frame_layout_with_resources(frame_id);
+        let origin = ls_key.1.clone();
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
+        super::bench_subresources_dynamic::dispatch_dynamic_stylesheet_event_on_frame(
+            frame,
+            raw_url,
+            event_type,
+            limits,
+            &self.fetch_cache,
+            local_storage,
+            &origin,
+            &mut self.pending_fetch_meta,
+        );
     }
 
     fn ingest_font_subresource(&mut self, completed: &CompletedSubresource) {
@@ -346,6 +382,7 @@ impl CoreRenderer {
     ) -> Vec<(String, Option<String>)> {
         let mut is_tracked = false;
         if let Some(raw_url) = url_opt {
+            let mut failed_resolved = None;
             if let Some(frame) = self.frames.get_mut(&frame_id) {
                 let resolved = resolve_url_against_base(&frame.url, raw_url);
                 is_tracked = is_tracked_script_url(frame, raw_url)
@@ -365,6 +402,19 @@ impl CoreRenderer {
                     &mut self.local_storage_by_origin,
                     &mut self.pending_fetch_meta,
                 );
+                failed_resolved = Some(resolved);
+            }
+            if let Some(resolved) = failed_resolved {
+                let err_msg =
+                    format!("TypeError: Failed to fetch dynamically imported module: {resolved}");
+                self.finish_module_load_on_frame(
+                    frame_id,
+                    &resolved,
+                    Err(err_msg),
+                    None,
+                    limits,
+                    max_hints,
+                );
             }
             self.dispatch_dynamic_script_event(frame_id, raw_url, "error", limits);
         }
@@ -374,6 +424,30 @@ impl CoreRenderer {
         let mut writes = self.try_finalize_pending_scripts(frame_id);
         writes.extend(self.try_finalize_pending_iframes(frame_id));
         writes
+    }
+
+    fn is_script_blocked_for_frame(
+        &self,
+        frame_id: u64,
+        url_opt: Option<&str>,
+        headers: &[(String, String)],
+        source: &str,
+    ) -> Option<bool> {
+        let frame = self.frames.get(&frame_id)?;
+        let is_module = match url_opt {
+            Some(raw_url) => {
+                let resolved = resolve_url_against_base(&frame.url, raw_url);
+                super::frame_state::is_module_script_url(&frame.dom, &frame.url, raw_url)
+                    || super::frame_state::is_module_script_url(&frame.dom, &frame.url, &resolved)
+                    || frame.module_script_urls.contains(&resolved)
+                    || (frame.pending_script_urls.contains(&resolved)
+                        && !is_tracked_script_url(frame, raw_url))
+            }
+            None => false,
+        };
+        Some(should_block_script_response(
+            &frame.url, url_opt, headers, source, is_module,
+        ))
     }
 
     fn ingest_script_subresource(
@@ -398,6 +472,22 @@ impl CoreRenderer {
             return Vec::new();
         };
         let source = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        let Some(blocked) = self.is_script_blocked_for_frame(
+            frame_id,
+            url_opt.as_deref(),
+            &completed.headers,
+            source,
+        ) else {
+            return Vec::new();
+        };
+        if blocked {
+            return self.ingest_failed_script_subresource(
+                frame_id,
+                url_opt.as_deref(),
+                limits,
+                max_hints,
+            );
+        }
         let Some(frame) = self.frames.get_mut(&frame_id) else {
             return Vec::new();
         };
@@ -406,10 +496,33 @@ impl CoreRenderer {
                 .then(|| value.trim().to_owned())
         });
         let (is_dom_module_script, is_module_url, is_tracked) = match url_opt.as_deref() {
-            Some(raw_url) => {
-                register_ingested_script_source(frame, raw_url, source, allow_origin, max_hints)
-            }
+            Some(raw_url) => register_ingested_script_source(
+                frame,
+                raw_url,
+                source,
+                allow_origin.clone(),
+                max_hints,
+            ),
             None => (false, false, false),
+        };
+        if let Some(ref raw_url) = url_opt {
+            let resolved = resolve_url_against_base(&frame.url, raw_url);
+            let shared_src = frame
+                .module_sources
+                .get(&resolved)
+                .map(|m| Arc::clone(&m.source))
+                .unwrap_or_else(|| Arc::from(source));
+            self.finish_module_load_on_frame(
+                frame_id,
+                &resolved,
+                Ok(shared_src),
+                allow_origin.clone(),
+                limits,
+                max_hints,
+            );
+        }
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
         };
         if is_tracked || (is_module_url && !is_dom_module_script) {
             let mut writes = self.try_finalize_pending_scripts(frame_id);
@@ -433,29 +546,50 @@ impl CoreRenderer {
         {
             return Vec::new();
         }
+        self.execute_ingested_script(
+            frame_id,
+            url_opt.as_deref(),
+            source,
+            is_dom_module_script,
+            limits,
+        )
+    }
+
+    fn execute_ingested_script(
+        &mut self,
+        frame_id: u64,
+        url_opt: Option<&str>,
+        source: &str,
+        is_dom_module_script: bool,
+        limits: crate::js::JsLimits,
+    ) -> Vec<(String, Option<String>)> {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return Vec::new();
+        };
         let ls_key = (
             super::frame_state::schemeful_site(&frame.url),
             normalized_origin(&frame.url),
         );
-        let already_executed = url_opt
-            .as_deref()
-            .is_some_and(|raw_url| mark_script_slots_executed(frame, raw_url));
+        let (already_executed, current_script) = url_opt.map_or((false, None), |raw_url| {
+            mark_script_slots_executed(frame, raw_url)
+        });
         let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         let before_local_storage = local_storage.clone();
         if !already_executed && !source.trim().is_empty() {
             let res = if is_dom_module_script {
                 super::iframe_ingest::eval_dynamic_module_script(
                     frame,
-                    url_opt.as_deref(),
+                    url_opt,
                     source,
                     limits,
                     &self.fetch_cache,
                     local_storage,
                 )
             } else {
-                apply_script_to_frame_with_limits(
+                apply_script_to_frame_with_current(
                     frame,
                     source,
+                    current_script,
                     limits,
                     &self.fetch_cache,
                     local_storage,
@@ -466,7 +600,7 @@ impl CoreRenderer {
                 frame.last_script_error = Some(err.to_string());
             }
         }
-        if let Some(ref raw_url) = url_opt {
+        if let Some(raw_url) = url_opt {
             self.dispatch_dynamic_script_event(frame_id, raw_url, "load", limits);
         }
         let Some(frame) = self.frames.get(&frame_id) else {
@@ -478,6 +612,54 @@ impl CoreRenderer {
         );
         let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
         diff_local_storage(&before_local_storage, local_storage)
+    }
+
+    fn finish_module_load_on_frame(
+        &mut self,
+        frame_id: u64,
+        resolved_url: &str,
+        result: Result<Arc<str>, String>,
+        allow_origin: Option<String>,
+        limits: crate::js::JsLimits,
+        max_hints: usize,
+    ) {
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        if frame.js_actor.is_none() {
+            return;
+        }
+        let ls_key = (
+            super::frame_state::schemeful_site(&frame.url),
+            normalized_origin(&frame.url),
+        );
+        let url = frame.url.clone();
+        let raf_mode = frame.js_raf_mode;
+        let farbling_seed = frame.js_farbling_seed;
+        let module_sources = Arc::clone(&frame.module_sources);
+        let local_storage = self.local_storage_by_origin.entry(ls_key).or_default();
+        let turn_state = super::bench_subresources::take_turn_state(frame, local_storage);
+        let Some(actor) = frame.js_actor.as_mut() else {
+            return;
+        };
+        let (returned, outcome, err) = actor.finish_module_load(
+            turn_state,
+            resolved_url.to_owned(),
+            result,
+            allow_origin,
+            limits,
+            Some(url),
+            Arc::clone(&self.fetch_cache),
+            module_sources,
+            raf_mode,
+            farbling_seed,
+        );
+        super::bench_subresources::restore_turn_state(frame, local_storage, returned);
+        if let Some(error) = err {
+            frame.last_script_error = Some(error.to_string());
+        }
+        super::frame_state::apply_turn_side_effects(frame, &outcome);
+        super::bench_subresources::record_turn_subresource_hints(frame, &outcome, max_hints);
     }
 
     fn dispatch_dynamic_script_event(
@@ -506,289 +688,6 @@ impl CoreRenderer {
             &origin,
             &mut self.pending_fetch_meta,
         );
-    }
-
-    fn ingest_document_subresource(
-        &mut self,
-        completed: &CompletedSubresource,
-    ) -> Vec<(String, Option<String>)> {
-        let Ok(raw) = std::str::from_utf8(&completed.body) else {
-            return Vec::new();
-        };
-        let html = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-        let max_hints = self.max_subresource_hints();
-        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
-            return Vec::new();
-        };
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return Vec::new();
-        };
-        let Some(raw_url) = super::bench_subresources::subresource_url_header(&completed.headers)
-        else {
-            return Vec::new();
-        };
-        let final_url_header = completed.headers.iter().find_map(|(k, v)| {
-            k.eq_ignore_ascii_case("x-axp-final-url")
-                .then(|| v.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        });
-        let resolved_url = resolve_url_against_base(&frame.url, &raw_url);
-        let effective_base_url = final_url_header.unwrap_or_else(|| resolved_url.clone());
-        let top_url = frame.url.clone();
-        super::navigation::apply_child_storage_header(
-            &mut self.local_storage_by_origin,
-            &completed.headers,
-            &top_url,
-            &effective_base_url,
-        );
-        let resolved_no_frag = strip_url_fragment(&resolved_url);
-        let raw_no_frag = strip_url_fragment(&raw_url);
-        let matching_slots = super::iframe_ingest::collect_matching_iframe_slots(
-            frame,
-            resolved_no_frag,
-            raw_no_frag,
-        );
-
-        if completed
-            .headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("x-axp-replace-crashed") && v.trim() == "1")
-        {
-            super::iframe_ingest::replace_crashed_iframe_slots(
-                frame,
-                &matching_slots,
-                &effective_base_url,
-                html,
-            );
-            return Vec::new();
-        }
-        if let Some(oopif_fid) = completed.headers.iter().find_map(|(k, v)| {
-            k.eq_ignore_ascii_case("x-axp-oopif-frame-id")
-                .then(|| v.trim().parse::<u64>().ok())
-                .flatten()
-        }) {
-            attach_oopif_remote_child(
-                frame,
-                &completed.headers,
-                &matching_slots,
-                oopif_fid,
-                &effective_base_url,
-            );
-            return Vec::new();
-        }
-        let effective_no_frag = strip_url_fragment(&effective_base_url);
-        super::iframe_ingest::register_matching_iframe_slots(
-            frame,
-            matching_slots,
-            html,
-            resolved_no_frag,
-            effective_no_frag,
-            &effective_base_url,
-            max_hints,
-        );
-        let matching_agent_slots = super::agent_routing::match_agent_iframe_slots(
-            &mut frame.agent_pool,
-            resolved_no_frag,
-            raw_no_frag,
-        );
-        let mut writes = self.try_finalize_pending_iframes(frame_id);
-        if !matching_agent_slots.is_empty() {
-            writes.extend(self.finalize_matching_agent_slots(
-                frame_id,
-                matching_agent_slots,
-                &effective_base_url,
-                html,
-            ));
-        }
-        writes
-    }
-
-    fn finalize_matching_agent_slots(
-        &mut self,
-        frame_id: u64,
-        matching_agent_slots: Vec<(u64, u32, u32, String, Option<String>)>,
-        effective_base_url: &str,
-        html: &str,
-    ) -> Vec<(String, Option<String>)> {
-        let limits = self.active_js_limits();
-        let fetch_cache = Arc::clone(&self.fetch_cache);
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return Vec::new();
-        };
-        let top_key = (
-            super::frame_state::schemeful_site(&frame.url),
-            normalized_origin(&frame.url),
-        );
-        let before_ls = self
-            .local_storage_by_origin
-            .get(&top_key)
-            .cloned()
-            .unwrap_or_default();
-        for (parent_fid, iframe_slot, generation, slot_resolved, sandbox_attr) in
-            matching_agent_slots
-        {
-            let effective_url = if !effective_base_url.contains('#')
-                && let Some(frag_idx) = slot_resolved.find('#')
-            {
-                format!("{effective_base_url}{}", &slot_resolved[frag_idx..])
-            } else {
-                effective_base_url.to_owned()
-            };
-            let (opaque_origin, allow_scripts) =
-                crate::js::parse_iframe_sandbox_flags(sandbox_attr.as_deref());
-            let child_dom = parse_html_chunked(html);
-            super::agent_routing::finalize_nested_agent_iframe(
-                frame,
-                parent_fid,
-                iframe_slot,
-                generation,
-                &effective_url,
-                child_dom,
-                opaque_origin,
-                allow_scripts,
-                limits,
-                &fetch_cache,
-                &mut self.local_storage_by_origin,
-                &mut self.pending_fetch_meta,
-            );
-        }
-        let after_ls = self
-            .local_storage_by_origin
-            .get(&top_key)
-            .cloned()
-            .unwrap_or_default();
-        diff_local_storage(&before_ls, &after_ls)
-    }
-
-    pub(super) fn try_finalize_pending_iframes(
-        &mut self,
-        frame_id: u64,
-    ) -> Vec<(String, Option<String>)> {
-        let limits = self.active_js_limits();
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return Vec::new();
-        };
-        let mut ready_slots: Vec<u32> = frame
-            .pending_iframes
-            .iter()
-            .filter_map(|(&slot, p)| p.pending_script_urls.is_empty().then_some(slot))
-            .collect();
-        if ready_slots.is_empty() {
-            return Vec::new();
-        }
-        ready_slots.sort_unstable();
-        let top_key = (
-            super::frame_state::schemeful_site(&frame.url),
-            normalized_origin(&frame.url),
-        );
-        let before_storage = self
-            .local_storage_by_origin
-            .get(&top_key)
-            .cloned()
-            .unwrap_or_default();
-        let fetch_cache = Arc::clone(&self.fetch_cache);
-
-        for iframe_slot in ready_slots {
-            self.finalize_one_pending_iframe(frame_id, iframe_slot, &top_key, limits, &fetch_cache);
-        }
-        let after_storage = self
-            .local_storage_by_origin
-            .get(&top_key)
-            .cloned()
-            .unwrap_or_default();
-        diff_local_storage(&before_storage, &after_storage)
-    }
-
-    fn finalize_one_pending_iframe(
-        &mut self,
-        frame_id: u64,
-        iframe_slot: u32,
-        top_key: &(String, String),
-        limits: crate::js::JsLimits,
-        fetch_cache: &Arc<crate::js::FetchCacheMap>,
-    ) {
-        let Some(frame) = self.frames.get_mut(&frame_id) else {
-            return;
-        };
-        let Some(pending) = frame.pending_iframes.remove(&iframe_slot) else {
-            return;
-        };
-        let still_live = frame
-            .dom
-            .get_checked(iframe_slot, pending.generation)
-            .is_some()
-            && frame.dom.is_connected(iframe_slot);
-        if !still_live {
-            frame.child_frames.remove(&iframe_slot);
-            return;
-        }
-        let iframe_url = pending.resolved_url.clone();
-        let (classic_scripts, module_entries) =
-            collect_iframe_scripts(frame, &iframe_url, pending.pending_script_order);
-        let (opaque_origin, allow_scripts) = frame
-            .child_frames
-            .get(&iframe_slot)
-            .map_or((false, true), |c| (c.opaque_origin, c.allow_scripts));
-        if let Some(child) = frame.child_frames.get_mut(&iframe_slot) {
-            child.loaded = true;
-            child.url = pending.resolved_url;
-        }
-        if super::agent_routing::finalize_cross_origin_iframe(
-            frame,
-            iframe_slot,
-            pending.generation,
-            &iframe_url,
-            opaque_origin,
-            allow_scripts,
-            classic_scripts.clone(),
-            module_entries.clone(),
-            limits,
-            fetch_cache,
-            Arc::clone(&pending.import_map),
-            &mut self.local_storage_by_origin,
-            &mut self.pending_fetch_meta,
-        )
-        .is_some()
-        {
-            return;
-        }
-        let local_storage = self
-            .local_storage_by_origin
-            .entry(top_key.clone())
-            .or_default();
-        let outcome = run_same_origin_iframe_turn(
-            frame,
-            local_storage,
-            iframe_slot,
-            pending.generation,
-            classic_scripts,
-            module_entries,
-            limits,
-            fetch_cache,
-            pending.import_map,
-        );
-        let mut outbound = outcome.outbound_agent_messages;
-        if !outbound.is_empty() {
-            super::agent_routing::drain_agent_messages(
-                frame,
-                &mut outbound,
-                limits,
-                fetch_cache,
-                &mut self.local_storage_by_origin,
-                &mut self.pending_fetch_meta,
-            );
-        }
-        let default_origin = normalized_origin(&frame.url);
-        for pf in &outcome.pending_fetches {
-            let req_origin = pf
-                .request_origin
-                .clone()
-                .unwrap_or_else(|| default_origin.clone());
-            self.pending_fetch_meta.insert(
-                pf.request_id,
-                (pf.cache_mode, pf.headers.clone(), req_origin),
-            );
-        }
     }
 }
 
@@ -1365,6 +1264,91 @@ mod tests {
     }
 
     #[test]
+    fn document_current_script_src_during_untracked_async_script() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html>
+<html><body>
+<div id="out">none</div>
+<script src="/chunks/async.js" async></script>
+</body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let async_js = CompletedSubresource {
+            stream_id: 2,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "script".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/chunks/async.js".to_owned(),
+                ),
+            ],
+            body: br#"var cs = document.currentScript; document.getElementById('out').textContent = cs ? cs.getAttribute('src') : 'null';"#.to_vec(),
+        };
+        let _ = renderer.ingest_completed_subresource(async_js);
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("/chunks/async.js"));
+    }
+
+    #[test]
+    fn document_scrolling_element_matches_document_element() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body><div id="out">none</div><script>
+            const ok = document.scrollingElement === document.documentElement;
+            const st = document.scrollingElement.scrollTop;
+            document.getElementById('out').textContent = ok + ':' + (typeof st);
+        </script></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("true:number"));
+    }
+
+    #[test]
+    fn document_type_constructor_prototype_exists() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body><div id="out">none</div><script>
+            document.getElementById('out').textContent =
+                (typeof DocumentType) + ':' + (DocumentType.prototype instanceof Node);
+        </script></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query #out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("function:true"));
+    }
+
+    #[test]
     fn document_write_external_script_runs_before_following_script() {
         let mut renderer = CoreRenderer::new();
         renderer.set_bench_mode(true);
@@ -1618,6 +1602,276 @@ document.body.appendChild(s);
             text.as_deref().unwrap_or("").contains("Access Paper PDF"),
             "print-only stylesheet must not hide screen text, got: {text:?}"
         );
+    }
+
+    #[test]
+    fn stylesheet_link_dispatches_load_and_error_events() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <link id="ok-css" rel="stylesheet" href="/a.css">
+            <link id="bad-css" rel="stylesheet" href="/missing.css">
+        </head><body><div id="out"></div><script>
+            var log = [];
+            document.getElementById("ok-css").addEventListener("load", function() {
+                log.push("load:/a.css");
+                document.getElementById("out").textContent = log.join("|");
+            });
+            document.getElementById("bad-css").addEventListener("error", function() {
+                log.push("error:/missing.css");
+                document.getElementById("out").textContent = log.join("|");
+            });
+        </script></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "stylesheet".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/a.css".to_owned(),
+                ),
+            ],
+            body: br#"body { color: black; }"#.to_vec(),
+        });
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 2,
+            status: 404,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "stylesheet".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://app.example.test/missing.css".to_owned(),
+                ),
+            ],
+            body: Vec::new(),
+        });
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("load:/a.css|error:/missing.css"));
+    }
+
+    #[test]
+    fn window_origin_link_rel_and_dynamic_stylesheet_hint_and_load() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head></head><body><div id="out"></div><script>
+            var originOk = (globalThis.origin === window.origin) && (window.origin === location.origin) && (window.origin === "https://www.typescriptlang.org");
+            var link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = "/dyn.css";
+            var relOk = link.rel === "stylesheet" && link.getAttribute("rel") === "stylesheet";
+            link.addEventListener("load", function() {
+                document.getElementById("out").textContent = originOk + "|" + relOk + "|loaded";
+            });
+            document.head.appendChild(link);
+            document.getElementById("out").textContent = originOk + "|" + relOk + "|pending";
+        </script></body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(
+                1,
+                "https://www.typescriptlang.org/play",
+                Some(html),
+                Vec::new(),
+            )
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let RendererToHost::TickFrameResult {
+            pending_subresources,
+            ..
+        } = renderer.tick_frame(frame_id, 50).expect("tick frame")
+        else {
+            panic!("expected TickFrameResult");
+        };
+        assert!(
+            pending_subresources.iter().any(|h| {
+                h.kind == axp_browser_ipc::WireSubresourceKind::Stylesheet
+                    && h.raw_url == "https://www.typescriptlang.org/dyn.css"
+            }),
+            "expected dynamic stylesheet hint, got: {pending_subresources:?}"
+        );
+        let _ = renderer.ingest_completed_subresource(CompletedSubresource {
+            stream_id: 1,
+            status: 200,
+            headers: vec![
+                ("x-axp-kind".to_owned(), "stylesheet".to_owned()),
+                ("x-axp-frame-id".to_owned(), frame_id.to_string()),
+                (
+                    "x-axp-url".to_owned(),
+                    "https://www.typescriptlang.org/dyn.css".to_owned(),
+                ),
+            ],
+            body: br#"body { color: green; }"#.to_vec(),
+        });
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("true|true|loaded"));
+    }
+
+    #[test]
+    fn stylesheet_load_event_and_query_selector_text_see_waiting_stylesheet() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><head>
+            <link id="s" rel="stylesheet" href="https://example.test/late.css">
+        </head><body>
+            <div id="box">visible</div>
+            <div id="hidden">secret</div>
+            <div id="out">pending</div>
+            <script>
+              document.getElementById("s").addEventListener("load", function() {
+                var box = document.getElementById("box");
+                var cs = getComputedStyle(box);
+                var rect = box.getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                  cs.color,
+                  cs.width,
+                  Math.round(rect.width),
+                  box.offsetWidth
+                ].join("|");
+              });
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "stylesheet",
+            "https://example.test/late.css",
+            "text/css",
+            "#box { color: rgb(0, 128, 0); width: 240px; } #hidden { display: none; }",
+        ));
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("rgb(0, 128, 0)|240px|240|240"));
+        let RendererToHost::QuerySelectorTextResult {
+            found: body_found,
+            text: body_text,
+        } = renderer
+            .query_selector_text(frame_id, "body")
+            .expect("query body")
+        else {
+            panic!("unexpected body query result");
+        };
+        assert!(body_found);
+        let body_text = body_text.unwrap_or_default();
+        assert!(
+            !body_text.contains("secret"),
+            "expected display:none from waiting stylesheet to hide #hidden, got: {body_text:?}"
+        );
+    }
+
+    #[test]
+    fn cross_origin_json_script_blocked_by_orb_fires_error_without_syntax_error() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="out">pending</div>
+            <script id="orb-target" src="https://api.other.test/data.json"></script>
+            <script>
+              document.getElementById("orb-target").addEventListener("error", function() {
+                document.getElementById("out").textContent = "blocked-error";
+              });
+              document.getElementById("orb-target").addEventListener("load", function() {
+                document.getElementById("out").textContent = "unexpected-load";
+              });
+            </script>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "script",
+            "https://api.other.test/data.json",
+            "application/json; charset=utf-8",
+            r#"{"key": "value"}"#,
+        ));
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("blocked-error"));
+        assert!(
+            renderer
+                .last_script_error(frame_id)
+                .is_none_or(|e| !e.contains("SyntaxError")),
+            "ORB-blocked JSON script must not raise SyntaxError, got: {:?}",
+            renderer.last_script_error(frame_id)
+        );
+    }
+
+    #[test]
+    fn same_origin_and_js_mime_scripts_execute_normally() {
+        let mut renderer = CoreRenderer::new();
+        let html = r#"<!doctype html><html><body>
+            <div id="out">init</div>
+            <script src="https://app.example.test/same.js"></script>
+            <script src="https://cdn.other.test/cross.js"></script>
+        </body></html>"#;
+        let RendererToHost::Navigated { frame_id, .. } = renderer
+            .open_url(1, "https://app.example.test/", Some(html), Vec::new())
+            .expect("open page")
+        else {
+            panic!("expected Navigated");
+        };
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            1,
+            frame_id,
+            "script",
+            "https://app.example.test/same.js",
+            "application/json",
+            r#"document.getElementById("out").textContent = "same";"#,
+        ));
+        let _ = renderer.ingest_completed_subresource(make_completed(
+            2,
+            frame_id,
+            "script",
+            "https://cdn.other.test/cross.js",
+            "text/javascript; charset=utf-8",
+            r#"document.getElementById("out").textContent += "|cross";"#,
+        ));
+        let RendererToHost::QuerySelectorTextResult { found, text } = renderer
+            .query_selector_text(frame_id, "#out")
+            .expect("query out")
+        else {
+            panic!("unexpected query result");
+        };
+        assert!(found);
+        assert_eq!(text.as_deref(), Some("same|cross"));
     }
 
     #[test]

@@ -2,24 +2,28 @@
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use ecmar::{EcmaError, EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 use wasmtime::{
-    AsContext, AsContextMut, Config, Engine, Func, Global, GlobalType, Module, Mutability, Ref,
-    RefType, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Table, TableType, Val,
-    ValType,
+    AsContext, AsContextMut, Config, Engine, Func, Global, GlobalType, Module, Mutability, Store,
+    StoreContextMut, StoreLimits, StoreLimitsBuilder, Val, ValType,
 };
 
 use crate::js::ecmar_rt::{
-    alloc_object, alloc_object_with_proto, arg, define_accessor, define_method, get_this_data,
-    get_vm_data, js_null, js_num, js_str, js_undef, make_dom_exception_obj, make_rejected_promise,
-    make_resolved_promise, range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
+    alloc_object, alloc_object_with_proto, arg, define_accessor, define_method,
+    define_stateless_method, get_this_data, get_vm_data, js_null, js_num, js_str, js_undef,
+    make_dom_exception_obj, make_rejected_promise, make_resolved_promise, pin_internal_gc_root,
+    range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 
-use super::instance::{build_wasm_func_object, instantiate_module, js_to_wasm_val, wasm_val_to_js};
+use super::export_index::{parse_custom_sections, parse_func_export_indices};
+use super::instance::{instantiate_module, js_to_wasm_val, wasm_func_trampoline, wasm_val_to_js};
 use super::memory::wasm_memory_ctor;
+use super::table::wasm_table_ctor;
+pub(super) use super::table::{WasmTableData, build_table_object};
 
 const MAX_WASM_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_WASM_TABLES: usize = 32;
@@ -128,20 +132,9 @@ pub(super) struct WasmRuntimeData {
     pub(super) global_proto: Handle,
     pub(super) module_proto: Handle,
     pub(super) instance_proto: Handle,
-}
-
-pub(super) struct WasmTableData {
-    pub(super) table: Table,
-}
-
-impl HostData for WasmTableData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    pub(super) pristine_bind: JsValue,
+    pub(super) wasm_trampoline: JsValue,
+    pub(super) exported_funcs: Rc<RefCell<HashMap<Handle, WasmFuncData>>>,
 }
 
 pub(super) struct WasmGlobalData {
@@ -160,6 +153,8 @@ impl HostData for WasmGlobalData {
 
 pub(super) struct WasmModuleData {
     pub(super) module: Module,
+    pub(super) func_export_indices: HashMap<String, u32>,
+    pub(super) custom_sections: Vec<(String, Vec<u8>)>,
 }
 
 impl HostData for WasmModuleData {
@@ -224,7 +219,37 @@ pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle, allow_jit: bool) -> 
     let (mod_ctor, module_proto) = vm.create_constructor(Box::new(wasm_module_ctor))?;
     let (inst_ctor, instance_proto) = vm.create_constructor(Box::new(wasm_instance_ctor))?;
     let (glb_ctor, global_proto) = vm.create_constructor(Box::new(wasm_global_ctor))?;
+    for (proto, tag) in [
+        (memory_proto, "WebAssembly.Memory"),
+        (table_proto, "WebAssembly.Table"),
+        (module_proto, "WebAssembly.Module"),
+        (instance_proto, "WebAssembly.Instance"),
+        (global_proto, "WebAssembly.Global"),
+    ] {
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, tag)?;
+    }
 
+    for proto in [
+        memory_proto,
+        table_proto,
+        global_proto,
+        module_proto,
+        instance_proto,
+    ] {
+        pin_internal_gc_root(vm, proto);
+    }
+    let wasm_trampoline = vm.alloc_stateless_method(wasm_func_trampoline)?;
+    let fn_ctor = vm
+        .get_global("Function")
+        .ok_or_else(|| type_error("Function constructor is not installed"))?;
+    let fn_proto = vm.get_property(fn_ctor, "prototype")?;
+    let pristine_bind = vm.get_property(fn_proto, "bind")?;
+    if let Some(h) = wasm_trampoline.as_handle() {
+        pin_internal_gc_root(vm, h);
+    }
+    if let Some(h) = pristine_bind.as_handle() {
+        pin_internal_gc_root(vm, h);
+    }
     set_vm_data(
         vm,
         WasmRuntimeData {
@@ -237,17 +262,21 @@ pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle, allow_jit: bool) -> 
             global_proto,
             module_proto,
             instance_proto,
+            pristine_bind,
+            wasm_trampoline,
+            exported_funcs: Rc::new(RefCell::new(HashMap::new())),
         },
     );
 
     let wasm_obj = alloc_object(vm)?;
+    define_stateless_method(vm, mod_ctor, "customSections", wasm_module_custom_sections)?;
     set_prop(vm, wasm_obj, "Memory", JsValue::from_handle(mem_ctor))?;
     set_prop(vm, wasm_obj, "Table", JsValue::from_handle(tbl_ctor))?;
     set_prop(vm, wasm_obj, "Module", JsValue::from_handle(mod_ctor))?;
     set_prop(vm, wasm_obj, "Instance", JsValue::from_handle(inst_ctor))?;
     set_prop(vm, wasm_obj, "Global", JsValue::from_handle(glb_ctor))?;
-    define_method(vm, wasm_obj, "compile", Box::new(wasm_compile))?;
-    define_method(vm, wasm_obj, "instantiate", Box::new(wasm_instantiate))?;
+    define_stateless_method(vm, wasm_obj, "compile", wasm_compile)?;
+    define_stateless_method(vm, wasm_obj, "instantiate", wasm_instantiate)?;
 
     let wasm_val = JsValue::from_handle(wasm_obj);
     vm.set_global("WebAssembly", wasm_val);
@@ -429,129 +458,6 @@ pub(super) fn opt_u32_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<Op
     Ok(Some(n as u32))
 }
 
-fn parse_table_ref_type(vm: &Vm, val: JsValue) -> EcmaResult<RefType> {
-    let s = vm.format_value(val);
-    match s.as_str() {
-        "funcref" | "anyfunc" => Ok(RefType::FUNCREF),
-        "externref" => Ok(RefType::EXTERNREF),
-        other => Err(type_error(&format!(
-            "unsupported Table element type: {other}"
-        ))),
-    }
-}
-
-fn wasm_table_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let _ = ensure_wasm_ready(vm)?;
-    let desc = arg(args, 0)
-        .as_handle()
-        .ok_or_else(|| type_error("Table descriptor must be an object"))?;
-    let elem_val = vm.get_property(JsValue::from_handle(desc), "element")?;
-    let elem = parse_table_ref_type(vm, elem_val)?;
-    let initial = opt_u32_prop(vm, desc, "initial")?
-        .ok_or_else(|| type_error("Table descriptor missing initial property"))?;
-    let maximum = opt_u32_prop(vm, desc, "maximum")?;
-    let init_ref = if matches!(elem.heap_type(), wasmtime::HeapType::Func) {
-        Ref::Func(None)
-    } else {
-        Ref::Extern(None)
-    };
-    let table = with_store(vm, |store| {
-        Table::new(store, TableType::new(elem, initial, maximum), init_ref)
-            .map_err(|e| range_error(&format!("Table alloc error: {e}")))
-    })?;
-    Ok(JsValue::from_handle(build_table_object(vm, table)?))
-}
-
-pub(super) fn build_table_object(vm: &mut Vm, table: Table) -> EcmaResult<Handle> {
-    let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.table_proto);
-    let obj = alloc_object_with_proto(vm, proto)?;
-    vm.set_host_data(obj, Box::new(WasmTableData { table }))?;
-    define_accessor(vm, obj, "length", Some(Box::new(wasm_table_length)), None)?;
-    define_method(vm, obj, "get", Box::new(wasm_table_get))?;
-    define_method(vm, obj, "set", Box::new(wasm_table_set))?;
-    define_method(vm, obj, "grow", Box::new(wasm_table_grow))?;
-    Ok(obj)
-}
-
-fn table_from_this(vm: &Vm, this: JsValue) -> EcmaResult<Table> {
-    get_this_data::<WasmTableData>(vm, this)
-        .map(|d| d.table)
-        .ok_or_else(|| type_error("invalid WebAssembly.Table"))
-}
-
-fn wasm_table_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let table = table_from_this(vm, this)?;
-    let len = with_store_ctx(vm, move |store| table.size(store.as_context()))?;
-    Ok(js_num(len as f64))
-}
-
-fn require_table_u32_arg(vm: &Vm, val: JsValue, label: &str) -> EcmaResult<u64> {
-    let n = vm.to_number(val);
-    if !n.is_finite() || n < 0.0 || n > f64::from(u32::MAX) {
-        return Err(range_error(&format!("{label} out of range")));
-    }
-    Ok(n as u64)
-}
-
-fn wasm_table_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let table = table_from_this(vm, this)?;
-    let idx = require_table_u32_arg(vm, arg(args, 0), "Table.get index")?;
-    let entry = with_store_ctx(vm, move |store| {
-        table.get(store, idx).map(|r| match r {
-            Ref::Func(Some(f)) => Some(f),
-            _ => None,
-        })
-    })?
-    .ok_or_else(|| range_error("Table.get index out of bounds"))?;
-    match entry {
-        Some(f) => {
-            let (val, _) = build_wasm_func_object(vm, f, Vec::new(), Vec::new())?;
-            Ok(val)
-        }
-        None => Ok(js_null()),
-    }
-}
-
-fn wasm_table_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let table = table_from_this(vm, this)?;
-    let idx = require_table_u32_arg(vm, arg(args, 0), "Table.set index")?;
-    let val = arg(args, 1);
-    let func_opt = if val.is_nullish() {
-        None
-    } else if let Some(f) = super::instance::read_wasm_func_from_value(vm, val) {
-        Some(f)
-    } else {
-        return Err(type_error(
-            "Table.set requires null or exported WebAssembly function",
-        ));
-    };
-    with_store_ctx(vm, move |store| {
-        table
-            .set(store, idx, Ref::Func(func_opt))
-            .map_err(|e| e.to_string())
-    })?
-    .map_err(|e| range_error(&format!("Table.set error: {e}")))?;
-    Ok(js_undef())
-}
-
-fn wasm_table_grow(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let table = table_from_this(vm, this)?;
-    let delta = require_table_u32_arg(vm, arg(args, 0), "Table.grow delta")?;
-    let prev = with_store_ctx(vm, move |store| {
-        let init = if matches!(
-            table.ty(store.as_context()).element().heap_type(),
-            wasmtime::HeapType::Func
-        ) {
-            Ref::Func(None)
-        } else {
-            Ref::Extern(None)
-        };
-        table.grow(store, delta, init).map_err(|e| e.to_string())
-    })?
-    .map_err(|e| range_error(&format!("Table.grow error: {e}")))?;
-    Ok(js_num(prev as f64))
-}
-
 fn wasm_global_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = ensure_wasm_ready(vm)?;
     let desc = arg(args, 0)
@@ -621,23 +527,56 @@ fn wasm_global_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     Ok(js_undef())
 }
 
-fn compile_module_from_bytes(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<Module> {
+fn compile_module_from_bytes(vm: &mut Vm, bytes: &[u8]) -> EcmaResult<WasmModuleData> {
     let engine = ensure_wasm_ready(vm)?;
-    Module::new(&engine, bytes).map_err(|e| EcmaError::Thrown(format!("CompileError: {e}")))
+    let module =
+        Module::new(&engine, bytes).map_err(|e| EcmaError::Thrown(format!("CompileError: {e}")))?;
+    Ok(WasmModuleData {
+        module,
+        func_export_indices: parse_func_export_indices(bytes),
+        custom_sections: parse_custom_sections(bytes),
+    })
 }
 
-fn build_module_object(vm: &mut Vm, module: Module) -> EcmaResult<Handle> {
+fn build_module_object(vm: &mut Vm, data: WasmModuleData) -> EcmaResult<Handle> {
     let proto = get_vm_data::<WasmRuntimeData>(vm).map(|r| r.module_proto);
     let obj = alloc_object_with_proto(vm, proto)?;
-    vm.set_host_data(obj, Box::new(WasmModuleData { module }))?;
+    vm.set_host_data(obj, Box::new(data))?;
     Ok(obj)
+}
+
+fn wasm_module_custom_sections(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let mod_h = arg(args, 0)
+        .as_handle()
+        .ok_or_else(|| type_error("Argument 0 must be a WebAssembly.Module"))?;
+    let md = vm
+        .host_data::<WasmModuleData>(mod_h)
+        .ok_or_else(|| type_error("Argument 0 must be a WebAssembly.Module"))?;
+    let target_name = vm.format_value(arg(args, 1));
+    let matching: Vec<Vec<u8>> = md
+        .custom_sections
+        .iter()
+        .filter(|(name, _)| name == &target_name)
+        .map(|(_, data)| data.clone())
+        .collect();
+    let mut buffers = Vec::with_capacity(matching.len());
+    for data in matching {
+        let buf = crate::js::fetch_response::alloc_array_buffer(vm, data)?;
+        buffers.push(JsValue::from_handle(buf));
+    }
+    let arr = crate::js::ecmar_rt::alloc_array(vm, buffers)?;
+    Ok(JsValue::from_handle(arr))
 }
 
 fn wasm_module_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let _ = ensure_wasm_ready(vm)?;
     let bytes = extract_wasm_bytes(vm, arg(args, 0))?;
-    let module = compile_module_from_bytes(vm, &bytes)?;
-    Ok(JsValue::from_handle(build_module_object(vm, module)?))
+    let data = compile_module_from_bytes(vm, &bytes)?;
+    Ok(JsValue::from_handle(build_module_object(vm, data)?))
 }
 
 fn wasm_compile(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -646,8 +585,8 @@ fn wasm_compile(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     }
     let res = extract_wasm_bytes(vm, arg(args, 0)).and_then(|b| compile_module_from_bytes(vm, &b));
     match res {
-        Ok(m) => {
-            let mod_obj = build_module_object(vm, m)?;
+        Ok(data) => {
+            let mod_obj = build_module_object(vm, data)?;
             make_resolved_promise(vm, JsValue::from_handle(mod_obj))
         }
         Err(e) => {
@@ -667,7 +606,8 @@ fn wasm_instantiate(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
         && let Some(md) = vm.host_data::<WasmModuleData>(h)
     {
         let module = md.module.clone();
-        return match instantiate_module(vm, &module, imports) {
+        let indices = md.func_export_indices.clone();
+        return match instantiate_module(vm, &module, &indices, imports) {
             Ok(inst) => make_resolved_promise(vm, JsValue::from_handle(inst)),
             Err(e) => {
                 let reason = js_str(vm, &e.to_string())?;
@@ -676,9 +616,9 @@ fn wasm_instantiate(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
         };
     }
     let res = extract_wasm_bytes(vm, src).and_then(|bytes| {
-        let module = compile_module_from_bytes(vm, &bytes)?;
-        let inst_obj = instantiate_module(vm, &module, imports)?;
-        let mod_obj = build_module_object(vm, module)?;
+        let data = compile_module_from_bytes(vm, &bytes)?;
+        let inst_obj = instantiate_module(vm, &data.module, &data.func_export_indices, imports)?;
+        let mod_obj = build_module_object(vm, data)?;
         let pair = alloc_object(vm)?;
         vm.define_property(
             pair,
@@ -708,11 +648,10 @@ fn wasm_instance_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
     let mod_obj = arg(args, 0)
         .as_handle()
         .ok_or_else(|| type_error("Instance requires WebAssembly.Module"))?;
-    let module = vm
+    let (module, indices) = vm
         .host_data::<WasmModuleData>(mod_obj)
-        .ok_or_else(|| type_error("Instance requires WebAssembly.Module"))?
-        .module
-        .clone();
-    let inst = instantiate_module(vm, &module, args.get(1).copied())?;
+        .map(|md| (md.module.clone(), md.func_export_indices.clone()))
+        .ok_or_else(|| type_error("Instance requires WebAssembly.Module"))?;
+    let inst = instantiate_module(vm, &module, &indices, args.get(1).copied())?;
     Ok(JsValue::from_handle(inst))
 }

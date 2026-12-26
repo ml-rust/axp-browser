@@ -8,9 +8,9 @@ use url::Url;
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_method, get_this_data, get_this_data_mut, get_vm_data,
-    js_bool, js_num, js_str, js_undef, pin_internal_gc_root, range_error, set_prop, set_vm_data,
-    throw_dom_exception, type_error,
+    alloc_object, arg, arg_str, define_method_with_data, get_this_data, get_this_data_mut,
+    get_vm_data, js_bool, js_num, js_str, js_undef, pin_internal_gc_root, range_error, set_prop,
+    set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::iframe_lifecycle::call_in_doc;
 
@@ -296,6 +296,7 @@ pub(crate) fn deliver_realtime_events(vm: &mut Vm, events: Vec<RealtimeEvent>) -
             } => deliver_sse_event(vm, id, event_type, data, last_event_id)?,
             RealtimeEvent::SseError { id, message } => deliver_error(vm, id, false, message)?,
         }
+        let _ = vm.drain_microtasks();
     }
     Ok(())
 }
@@ -303,7 +304,8 @@ pub(crate) fn deliver_realtime_events(vm: &mut Vm, events: Vec<RealtimeEvent>) -
 /// Register `EventSource` and `WebSocket` constructors on `window_obj` and globals.
 pub(crate) fn install_realtime_apis(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     let _ = ensure_realtime_queue(vm)?;
-    let (es_h, _es_proto) = vm.create_constructor(Box::new(event_source_ctor))?;
+    let (es_h, es_proto) = vm.create_constructor(Box::new(event_source_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, es_proto, "EventSource")?;
     let es_ctor = JsValue::from_handle(es_h);
     set_prop(vm, es_h, "CONNECTING", js_num(ES_CONNECTING as f64))?;
     set_prop(vm, es_h, "OPEN", js_num(ES_OPEN as f64))?;
@@ -311,7 +313,8 @@ pub(crate) fn install_realtime_apis(vm: &mut Vm, window_obj: Handle) -> EcmaResu
     set_prop(vm, window_obj, "EventSource", es_ctor)?;
     vm.set_global("EventSource", es_ctor);
 
-    let (ws_h, _ws_proto) = vm.create_constructor(Box::new(web_socket_ctor))?;
+    let (ws_h, ws_proto) = vm.create_constructor(Box::new(web_socket_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, ws_proto, "WebSocket")?;
     let ws_ctor = JsValue::from_handle(ws_h);
     set_prop(vm, ws_h, "CONNECTING", js_num(WS_CONNECTING as f64))?;
     set_prop(vm, ws_h, "OPEN", js_num(WS_OPEN as f64))?;
@@ -530,23 +533,65 @@ fn dispatch_simple_event(
 }
 
 pub(super) fn attach_event_target_methods(vm: &mut Vm, obj: Handle, is_ws: bool) -> EcmaResult<()> {
-    define_method(
+    struct RealtimeKind(bool);
+    impl HostData for RealtimeKind {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    fn run_push_listener(
+        vm: &mut Vm,
+        callee: Handle,
+        this: JsValue,
+        args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        let is_ws = vm.host_data::<RealtimeKind>(callee).is_some_and(|k| k.0);
+        push_listener(vm, this, args, is_ws)
+    }
+    fn run_drop_listener(
+        vm: &mut Vm,
+        callee: Handle,
+        this: JsValue,
+        args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        let is_ws = vm.host_data::<RealtimeKind>(callee).is_some_and(|k| k.0);
+        drop_listener(vm, this, args, is_ws)
+    }
+    fn run_dispatch_simple_event(
+        vm: &mut Vm,
+        callee: Handle,
+        this: JsValue,
+        args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        let is_ws = vm.host_data::<RealtimeKind>(callee).is_some_and(|k| k.0);
+        dispatch_simple_event(vm, this, args, is_ws)
+    }
+    define_method_with_data(
         vm,
         obj,
         "addEventListener",
-        Box::new(move |vm, this, args| push_listener(vm, this, args, is_ws)),
+        run_push_listener,
+        Box::new(RealtimeKind(is_ws)),
+        2,
     )?;
-    define_method(
+    define_method_with_data(
         vm,
         obj,
         "removeEventListener",
-        Box::new(move |vm, this, args| drop_listener(vm, this, args, is_ws)),
+        run_drop_listener,
+        Box::new(RealtimeKind(is_ws)),
+        2,
     )?;
-    define_method(
+    define_method_with_data(
         vm,
         obj,
         "dispatchEvent",
-        Box::new(move |vm, this, args| dispatch_simple_event(vm, this, args, is_ws)),
+        run_dispatch_simple_event,
+        Box::new(RealtimeKind(is_ws)),
+        1,
     )
 }
 

@@ -12,7 +12,9 @@ use super::frame_state_scripts::elapsed_us;
 use super::frame_tree::EngineFrameTree;
 pub(super) use super::ime::ImeTraceEvent;
 use super::subresource_ingest::resolve_url_against_base;
-use crate::css::{InteractionState, MediaEnv, StyleMap, compute_styles, compute_styles_with_state};
+use crate::css::{
+    InteractionState, MediaEnv, StyleMap, compute_styles, recompute_styles_incremental,
+};
 use crate::dom::{NodeKind, NodeSlot, SlabDom};
 use crate::js::{
     ChildFrameDoc, FarblingSeed, ImportMap, JsLimits, JsPendingFetch, JsRealmActor, JsRunOutcome,
@@ -57,8 +59,11 @@ pub(super) struct FrameState {
     pub(super) pointer_down_slot: Option<(u32, u32)>,
     pub(super) video_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
     pub(super) canvas_frames: HashMap<u32, (u32, u32, Vec<u8>)>,
+    pub(super) first_script_error: Option<String>,
     pub(super) last_script_error: Option<String>,
     pub(super) console_logs: Vec<String>,
+    pub(super) console_errors: Vec<(Option<u32>, String)>,
+    pub(super) unhandled_rejections: Vec<(Option<u32>, String)>,
     pub(super) layout_us: u32,
     pub(super) paint_us: u32,
     pub(super) script_us: u32,
@@ -69,7 +74,7 @@ pub(super) struct FrameState {
     pub(super) pending_script_urls: HashSet<String>,
     pub(super) failed_script_urls: HashSet<String>,
     pub(super) pending_script_order: Vec<PendingScriptEntry>,
-    pub(super) script_sources: HashMap<String, String>,
+    pub(super) script_sources: HashMap<String, Arc<str>>,
     pub(super) import_map: Arc<ImportMap>,
     pub(super) lifecycle_dispatched: bool,
     pub(super) seen_subresource_urls: HashSet<String>,
@@ -137,16 +142,24 @@ impl FrameState {
         }
     }
 
+    pub(crate) fn recompute_styles(&mut self) {
+        let interaction = self.interaction_state();
+        let (full, roots) = self.dom.take_style_dirty();
+        let _ = recompute_styles_incremental(
+            &self.dom,
+            &mut self.styles,
+            &roots,
+            full,
+            &MediaEnv::default(),
+            &self.cosmetic_selectors,
+            &interaction,
+        );
+        self.styles_dirty = false;
+    }
+
     pub(crate) fn ensure_layout_fresh(&mut self) {
         if self.styles_dirty {
-            let interaction = self.interaction_state();
-            self.styles = compute_styles_with_state(
-                &self.dom,
-                &MediaEnv::default(),
-                &self.cosmetic_selectors,
-                &interaction,
-            );
-            self.styles_dirty = false;
+            self.recompute_styles();
         }
         if self.layout_dirty {
             self.layout =
@@ -187,6 +200,8 @@ pub(super) struct BuiltDocumentState {
     pub(super) layout: LayoutTree,
     pub(super) last_script_error: Option<String>,
     pub(super) console_logs: Vec<String>,
+    pub(super) console_errors: Vec<(Option<u32>, String)>,
+    pub(super) unhandled_rejections: Vec<(Option<u32>, String)>,
     pub(super) layout_us: u32,
     pub(super) script_us: u32,
     pub(super) pending_fetches: Vec<JsPendingFetch>,
@@ -297,6 +312,7 @@ pub(super) fn build_document_state(
         &mut frame_tree,
     );
     let styles = compute_styles(&dom);
+    dom.clear_style_dirty();
     let layout_start = std::time::Instant::now();
     let layout = compute_layout(&dom, &styles, viewport);
     let layout_us = elapsed_us(layout_start);
@@ -307,6 +323,8 @@ pub(super) fn build_document_state(
         layout,
         last_script_error,
         console_logs: outcome.console_logs,
+        console_errors: outcome.console_errors,
+        unhandled_rejections: outcome.unhandled_rejections,
         layout_us,
         script_us,
         pending_fetches: outcome.pending_fetches,
@@ -552,7 +570,7 @@ pub(super) use super::frame_font::primary_document_font_style;
 
 pub(super) use super::frame_state_scripts::{
     SubresourceKind, apply_isolated_scripts_to_frame, apply_script_to_frame,
-    apply_script_to_frame_with_limits, apply_turn_side_effects, classify_subresource,
+    apply_script_to_frame_with_current, apply_turn_side_effects, classify_subresource,
     dispatch_dom_event_to_frame, is_module_script_url, parse_fetch_subresource_meta,
     replay_document_scripts, target_frame_id,
 };

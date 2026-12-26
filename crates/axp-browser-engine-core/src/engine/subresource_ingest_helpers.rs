@@ -17,8 +17,12 @@ pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
 }
 
 /// Mark all connected `<script src=...>` slots matching `raw_url` as executed.
-/// Returns `true` if matching slots existed and all were already executed.
-pub(super) fn mark_script_slots_executed(frame: &mut FrameState, raw_url: &str) -> bool {
+/// Returns `(already_executed, current_script_slot)` where `current_script_slot`
+/// is the first newly-executed matching slot.
+pub(super) fn mark_script_slots_executed(
+    frame: &mut FrameState,
+    raw_url: &str,
+) -> (bool, Option<(u32, u32)>) {
     let resolved = resolve_url_against_base(&frame.url, raw_url);
     let matching_slots: Vec<(u32, u32)> = frame
         .dom
@@ -36,15 +40,105 @@ pub(super) fn mark_script_slots_executed(frame: &mut FrameState, raw_url: &str) 
         })
         .collect();
     if matching_slots.is_empty() {
-        return false;
+        return (false, None);
     }
-    let mut ran_new = false;
+    let mut first_new = None;
     for pair in matching_slots {
-        if frame.executed_script_slots.insert(pair) {
-            ran_new = true;
+        if frame.executed_script_slots.insert(pair) && first_new.is_none() {
+            first_new = Some(pair);
         }
     }
-    !ran_new
+    (first_new.is_none(), first_new)
+}
+
+/// Apply Fetch ORB, `nosniff`, and ES module MIME checks before executing a script response.
+pub(super) fn should_block_script_response(
+    doc_url: &str,
+    url_opt: Option<&str>,
+    headers: &[(String, String)],
+    body: &str,
+    is_module: bool,
+) -> bool {
+    let mime = extract_mime_essence(headers);
+    if is_module {
+        return match mime.as_deref() {
+            Some(essence) => !is_js_mime_essence(essence),
+            None => has_nosniff_header(headers),
+        };
+    }
+    let Some(raw_url) = url_opt else {
+        return false;
+    };
+    if !is_cross_origin(doc_url, raw_url) {
+        return false;
+    }
+    let Some(essence) = mime.as_deref() else {
+        return false;
+    };
+    let is_json =
+        essence == "application/json" || essence == "text/json" || essence.ends_with("+json");
+    let is_html = essence == "text/html";
+    let is_xml = essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml");
+    if !(is_json || is_html || is_xml) {
+        return false;
+    }
+    if has_nosniff_header(headers) {
+        return true;
+    }
+    let trimmed = body.trim_start();
+    if is_json && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return true;
+    }
+    (is_html || is_xml) && trimmed.starts_with('<')
+}
+
+fn is_cross_origin(doc_url: &str, script_url: &str) -> bool {
+    let resolved = resolve_url_against_base(doc_url, script_url);
+    let (Ok(doc), Ok(script)) = (Url::parse(doc_url), Url::parse(&resolved)) else {
+        return false;
+    };
+    (doc.scheme(), doc.host_str(), doc.port_or_known_default())
+        != (
+            script.scheme(),
+            script.host_str(),
+            script.port_or_known_default(),
+        )
+}
+
+fn extract_mime_essence(headers: &[(String, String)]) -> Option<String> {
+    let raw = headers
+        .iter()
+        .find_map(|(k, v)| k.eq_ignore_ascii_case("content-type").then_some(v.as_str()))?;
+    let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
+    (!essence.is_empty()).then_some(essence)
+}
+
+fn has_nosniff_header(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("x-content-type-options") && v.trim().eq_ignore_ascii_case("nosniff")
+    })
+}
+
+fn is_js_mime_essence(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/javascript"
+            | "application/javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+            | "application/x-javascript"
+            | "text/x-javascript"
+            | "application/x-ecmascript"
+            | "text/x-ecmascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+    )
 }
 
 pub(super) fn attach_oopif_remote_child(

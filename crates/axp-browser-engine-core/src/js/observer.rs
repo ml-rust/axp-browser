@@ -22,7 +22,7 @@ use crate::js::element::{
     ElementHandle, make_element_object, read_handle_from_value, require_live_handle,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
-use crate::js::iframe::{with_doc_dom, with_target_dom};
+use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 pub(crate) use crate::js::observer_proto::{
     element_get_children, element_get_first_element_child, element_get_id, element_get_parent_node,
@@ -125,6 +125,7 @@ fn is_callable(val: JsValue) -> bool {
 /// Register the `MutationObserver` constructor on globals and `window`.
 pub(crate) fn install_mutation_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, proto) = vm.create_constructor(Box::new(mutation_observer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "MutationObserver")?;
     define_method(vm, proto, "observe", Box::new(observer_observe))?;
     define_method(vm, proto, "disconnect", Box::new(observer_disconnect))?;
     define_method(vm, proto, "takeRecords", Box::new(observer_take_records))?;
@@ -187,32 +188,53 @@ fn observer_take_records(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
 
 /// Register the `ResizeObserver` constructor on globals and `window`.
 pub(crate) fn install_resize_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(resize_observer_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(resize_observer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "ResizeObserver")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "ResizeObserver", val)?;
     vm.set_global("ResizeObserver", val);
     Ok(())
 }
 
-/// Measure an element's width/height from attributes (falling back to viewport for `html`/`body`).
-pub(crate) fn measure_element_box(vm: &Vm, handle: &ElementHandle) -> (f64, f64) {
-    with_target_dom(vm, handle.doc_id, |dom, _, _| {
+/// Measure an element's laid-out width/height, falling back to attributes or viewport.
+pub(crate) fn measure_element_box(vm: &mut Vm, handle: &ElementHandle) -> (f64, f64) {
+    let env = super::dom_extras::current_media_env(vm);
+    crate::js::doc_layout_cache::compute_doc_layout(vm, handle.doc_id, |dom, tree| {
         let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
             return (0.0, 0.0);
         };
         let is_vp = node
             .tag()
             .is_some_and(|t| t.eq_ignore_ascii_case("body") || t.eq_ignore_ascii_case("html"));
-        let default_w = if is_vp { 1280.0 } else { 0.0 };
-        let default_h = if is_vp { 720.0 } else { 0.0 };
-        let w = node
+        let layout_rect = tree.bounding_client_rect(handle.slot, 0.0, 0.0);
+        let (lw, lh) =
+            layout_rect.map_or((0.0, 0.0), |r| (f64::from(r.width), f64::from(r.height)));
+        let attr_w = node
             .attr("width")
             .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
-            .unwrap_or(default_w);
-        let h = node
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let attr_h = node
             .attr("height")
             .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
-            .unwrap_or(default_h);
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let w = if lw > 0.0 {
+            lw
+        } else {
+            attr_w.unwrap_or(if is_vp {
+                f64::from(env.viewport_width)
+            } else {
+                0.0
+            })
+        };
+        let h = if lh > 0.0 {
+            lh
+        } else {
+            attr_h.unwrap_or(if is_vp {
+                f64::from(env.viewport_height)
+            } else {
+                0.0
+            })
+        };
         (w, h)
     })
     .unwrap_or((0.0, 0.0))
@@ -348,6 +370,7 @@ fn build_resize_entry(vm: &mut Vm, target: ElementHandle) -> EcmaResult<JsValue>
     let b_arr = build_size_box(vm, w, h)?;
     let c_arr = build_size_box(vm, w, h)?;
     let entry = alloc_object(vm)?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, entry, "ResizeObserverEntry");
     let t_val = JsValue::from_handle(make_element_object(target, vm)?);
     define_readonly_prop(vm, entry, "target", t_val)?;
     define_readonly_prop(vm, entry, "contentRect", JsValue::from_handle(content_rect))?;
@@ -376,7 +399,7 @@ fn ro_observe(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             queue.entries.push((this, target));
         }
         let cb = vm.alloc_host_method(Box::new(deliver_next_resize_observer))?;
-        vm.enqueue_microtask(cb);
+        crate::js::web_apis::push_zero_delay_task(vm, cb, None)?;
     }
     Ok(js_undef())
 }
@@ -664,6 +687,7 @@ fn build_record_array(vm: &mut Vm, records: Vec<MutationRecordData>) -> EcmaResu
         let target_val = JsValue::from_handle(make_element_object(rec.target, vm)?);
         let type_val = js_str(vm, rec.record_type)?;
         let obj = alloc_object(vm)?;
+        crate::js::idl_core_ctors::set_instance_proto(vm, obj, "MutationRecord");
         define_readonly_prop(vm, obj, "type", type_val)?;
         define_readonly_prop(vm, obj, "target", target_val)?;
         define_readonly_prop(vm, obj, "attributeName", attr_val)?;
@@ -737,7 +761,7 @@ mod tests {
     #[test]
     fn resize_observer_fires_asynchronously_after_observe() {
         let mut dom = parse_html_chunked(
-            r#"<!doctype html><html><body><div id="box" width="320" height="180"></div><div id="out"></div></body></html>"#,
+            r#"<!doctype html><html><body><div id="box" style="width: 320px; height: 180px;"></div><div id="out"></div></body></html>"#,
         );
         let mut realm = FrameJsRealm::new(1);
         let cache = crate::js::FetchCacheMap::default();

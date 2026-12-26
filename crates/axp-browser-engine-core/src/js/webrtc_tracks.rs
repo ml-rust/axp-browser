@@ -121,12 +121,16 @@ impl HostData for RtcRtpReceiverData {
 /// on `window` and global scope.
 pub(crate) fn install_media_stream_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (track_ctor, track_proto) = vm.create_constructor(Box::new(media_stream_track_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, track_proto, "MediaStreamTrack")?;
     install_track_proto(vm, track_proto)?;
     let (stream_ctor, stream_proto) = vm.create_constructor(Box::new(media_stream_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, stream_proto, "MediaStream")?;
     install_stream_proto(vm, stream_proto)?;
     let (sender_ctor, sender_proto) = vm.create_constructor(Box::new(illegal_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, sender_proto, "RTCRtpSender")?;
     install_sender_proto(vm, sender_proto)?;
     let (receiver_ctor, receiver_proto) = vm.create_constructor(Box::new(illegal_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, receiver_proto, "RTCRtpReceiver")?;
     install_receiver_proto(vm, receiver_proto)?;
 
     set_vm_data(
