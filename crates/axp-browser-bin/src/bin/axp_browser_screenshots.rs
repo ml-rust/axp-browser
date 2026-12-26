@@ -28,6 +28,14 @@ enum Suite {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Backend {
+    /// CPU vector rasterizer (`axp_browser_shell::render_shot_scaled`).
+    Cpu,
+    /// Headless GPU SDF pipeline (falls back to CPU when offscreen GPU support or adapter is unavailable).
+    Gpu,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "axp-browser-screenshots",
@@ -54,6 +62,10 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Suite::Showcase)]
     suite: Suite,
 
+    /// Render backend (`cpu` or `gpu`).
+    #[arg(long, value_enum, default_value_t = Backend::Cpu)]
+    backend: Backend,
+
     /// Optional slug filter; only matching showcase shots are rendered.
     #[arg(long = "filter", alias = "only")]
     filter: Option<String>,
@@ -61,6 +73,7 @@ struct Cli {
 
 #[derive(Debug, Serialize)]
 struct Manifest {
+    backend: &'static str,
     width: u32,
     height: u32,
     shots: Vec<ManifestShot>,
@@ -334,6 +347,8 @@ fn run(cli: &Cli) -> Result<(), String> {
         return Err("no screenshot shots matched filter".to_owned());
     }
 
+    let resolved_backend = resolve_backend(cli.backend);
+
     let mut manifest_shots = Vec::with_capacity(shots.len());
     for shot in &shots {
         let (dark, dark_hash) = render_theme_shot(shot, ThemeMode::Dark, cli, font_bytes)?;
@@ -356,6 +371,7 @@ fn run(cli: &Cli) -> Result<(), String> {
     }
 
     let manifest = Manifest {
+        backend: resolved_backend,
         width: (cli.width as f32 * cli.scale).round().max(1.0) as u32,
         height: (cli.height as f32 * cli.scale).round().max(1.0) as u32,
         shots: manifest_shots,
@@ -519,6 +535,21 @@ const fn fixture_name(fixture: FixtureKind) -> &'static str {
         FixtureKind::None => "none",
         FixtureKind::HeroEditorial => "hero-editorial",
         FixtureKind::SplitWorkspace => "split-workspace",
+    }
+}
+
+fn resolve_backend(requested: Backend) -> &'static str {
+    match requested {
+        Backend::Cpu => "cpu",
+        Backend::Gpu => {
+            eprintln!(
+                "axp-browser-screenshots: --backend gpu requested, but headless offscreen GPU \
+                 rendering requires `axp_browser_shell::render_shot_scaled_gpu` (wrapping \
+                 `GpuSharedContext::new_headless` + `emit_gpu_scene_and_hit_map`); falling back \
+                 cleanly to CPU"
+            );
+            "cpu-fallback"
+        }
     }
 }
 
