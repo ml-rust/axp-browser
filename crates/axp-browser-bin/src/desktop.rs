@@ -328,18 +328,17 @@ async fn init_desktop_session(
                 a = a.with_web_storage(storage);
             }
             #[cfg(unix)]
-            let a = {
-                let bridge = crate::oopif_setup::default_oopif_bridge(
-                    profile_id,
-                    cookie_jar,
-                    web_storage,
-                    allow_loopback,
-                    allow_degraded_sandbox,
-                    None,
-                    false,
-                );
-                a.with_oopif_bridge(bridge)
-            };
+            let a = a.with_oopif_bridge(crate::oopif_setup::default_oopif_bridge(
+                profile_id,
+                cookie_jar,
+                web_storage,
+                allow_loopback,
+                allow_degraded_sandbox,
+                None,
+                false,
+            ));
+            #[cfg(not(unix))]
+            let _ = allow_degraded_sandbox;
             Arc::new(a)
         }
         Err(err) => {

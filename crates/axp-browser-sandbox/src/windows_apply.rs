@@ -11,12 +11,12 @@ use std::sync::Mutex;
 use sandboxr::windows::WindowsSandboxConfig;
 use sandboxr::{SandboxReport, SandboxStatus};
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Security::{GetTokenInformation, TokenIsAppContainer};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessToken};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::error::SandboxError;
 
@@ -199,13 +199,22 @@ fn create_configured_job(config: &WindowsSandboxConfig) -> Result<OwnedHandle, S
 }
 
 fn query_current_process_is_appcontainer() -> bool {
+    let mut raw_token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle; `raw_token` is writable.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) };
+    if opened == 0 || raw_token.is_null() {
+        return false;
+    }
+    // SAFETY: `raw_token` is a valid non-null handle uniquely owned here.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token as RawHandle) };
+
     let mut is_appcontainer: u32 = 0;
     let mut return_len: u32 = 0;
-    // SAFETY: `GetCurrentProcessToken()` returns a valid pseudo-handle; `is_appcontainer`
-    // and `return_len` point to writable stack `u32` storage.
+    // SAFETY: `token` is a valid process token handle; `is_appcontainer` and `return_len`
+    // point to writable stack `u32` storage.
     let ok = unsafe {
         GetTokenInformation(
-            GetCurrentProcessToken(),
+            token.as_raw_handle() as HANDLE,
             TokenIsAppContainer,
             (&raw mut is_appcontainer).cast(),
             size_of::<u32>() as u32,

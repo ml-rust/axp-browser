@@ -27,16 +27,16 @@ use windows_sys::Win32::Security::Isolation::{
 };
 use windows_sys::Win32::Security::{
     FreeSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_CAPABILITIES, TOKEN_USER, TokenUser,
+    SECURITY_CAPABILITIES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW as WIN32_CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcessToken,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::ipc_stream::IpcStream;
@@ -503,11 +503,20 @@ fn build_current_user_pipe_sddl(user_sid: &str) -> String {
 }
 
 fn query_current_user_sid_string() -> io::Result<String> {
+    let mut raw_token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle; `raw_token` is writable.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) };
+    if opened == 0 || raw_token.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_token` is a valid non-null handle uniquely owned here.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token as RawHandle) };
+
     let mut needed: u32 = 0;
     // SAFETY: First call queries required buffer size for `TokenUser` on current process token.
     unsafe {
         let _ = GetTokenInformation(
-            GetCurrentProcessToken(),
+            token.as_raw_handle() as HANDLE,
             TokenUser,
             ptr::null_mut(),
             0,
@@ -521,7 +530,7 @@ fn query_current_user_sid_string() -> io::Result<String> {
     // SAFETY: `buf` is 8-byte aligned and holds at least `needed` bytes for `TOKEN_USER`.
     let ok = unsafe {
         GetTokenInformation(
-            GetCurrentProcessToken(),
+            token.as_raw_handle() as HANDLE,
             TokenUser,
             buf.as_mut_ptr().cast(),
             needed,
