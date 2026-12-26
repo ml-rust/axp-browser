@@ -173,6 +173,21 @@ pub enum InternalHitTarget {
     AgentTakeover,
     /// Revoke all grants and disconnect the active agent session.
     AgentDisconnect,
+    /// Open a modal dialog by its identifier.
+    OpenDialog(String),
+    /// Update a setting key/value pair via authoritative host `SettingsUpdate`.
+    UpdateSetting {
+        /// Canonical setting key name.
+        key: String,
+        /// Canonical string-encoded setting value.
+        value: String,
+    },
+    /// Remove a saved bookmark by 0-based index.
+    RemoveBookmark(usize),
+    /// Remove an installed extension by 0-based index.
+    RemoveExtension(usize),
+    /// Open the browser developer tools dock.
+    OpenDevTools,
 }
 
 pub use super::actions_control::control_command_for_internal_target;
@@ -406,6 +421,24 @@ pub fn dispatch_internal_action(
         InternalHitTarget::FocusOmnibox => state.omnibox.focused = true,
         InternalHitTarget::NavigateUrl { url, title } => navigate_active_tab(state, &url, &title),
         InternalHitTarget::SelectReportCategory(cat) => state.report_site_category = cat,
+        InternalHitTarget::OpenDialog(id) => {
+            if let Some(spec) = crate::dialogs::dialog_spec_for_state(&id, state) {
+                state.modal_dialog.open_from_spec(spec);
+            }
+        }
+        InternalHitTarget::RemoveBookmark(idx) => {
+            if idx < state.bookmarks.len() {
+                state.bookmarks.remove(idx);
+            }
+        }
+        InternalHitTarget::RemoveExtension(idx) => {
+            if idx < state.extensions.len() {
+                state.extensions.remove(idx);
+            }
+        }
+        InternalHitTarget::OpenDevTools => {
+            state.devtools.open = true;
+        }
         InternalHitTarget::GoBack | InternalHitTarget::ChangeDownloadDir => {}
         _ => {}
     }
@@ -509,14 +542,23 @@ fn blur_rule_editor_if_needed(state: &mut ShellState, target: &InternalHitTarget
 
 /// Apply an [`InternalHitTarget`] action, sync live chrome, and persist settings when `data_dir` is set.
 pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) -> bool {
-    let mut persist = true;
     let blurred = blur_rule_editor_if_needed(state, &target);
+    let Some(persist) = apply_internal_action_inner(state, target) else {
+        return blurred;
+    };
+    state.sync_from_settings();
+    if persist && let Some(dir) = state.data_dir.as_deref() {
+        persist_settings_logged(dir, &state.settings);
+    }
+    true
+}
+
+fn apply_internal_action_inner(state: &mut ShellState, target: InternalHitTarget) -> Option<bool> {
+    let mut persist = true;
     match target {
         InternalHitTarget::StartBrowsing
         | InternalHitTarget::OnboardingSkip
-        | InternalHitTarget::OnboardingNext => {
-            persist = apply_onboarding_local(state, target);
-        }
+        | InternalHitTarget::OnboardingNext => persist = apply_onboarding_local(state, target),
         InternalHitTarget::SelectSettingsCategory(cat) => {
             state.active_settings_category = cat;
             if cat != SettingsCategory::Sync
@@ -534,14 +576,14 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
         }
         InternalHitTarget::AddCustomRule => {
             if !commit_custom_rule(state) {
-                return blurred;
+                return None;
             }
         }
         InternalHitTarget::RemoveCustomRule(idx) => {
             if idx < state.settings.content_blocking.custom_rules.len() {
                 state.settings.content_blocking.custom_rules.remove(idx);
             } else {
-                return blurred;
+                return None;
             }
         }
         InternalHitTarget::FocusOmnibox => {
@@ -552,9 +594,7 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
             navigate_active_tab(state, &url, &title);
             persist = false;
         }
-        InternalHitTarget::GoBack => {
-            persist = false;
-        }
+        InternalHitTarget::GoBack => persist = false,
         InternalHitTarget::AgentPause
         | InternalHitTarget::AgentResume
         | InternalHitTarget::AgentTakeover
@@ -562,31 +602,28 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
             apply_agent_action(state, target);
             persist = false;
         }
-        InternalHitTarget::ToggleExtensionEnabled(idx) => {
-            if let Some(ext) = state.extensions.get_mut(idx) {
-                ext.enabled = !ext.enabled;
-            } else {
-                return blurred;
-            }
+        InternalHitTarget::ToggleExtensionEnabled(_)
+        | InternalHitTarget::OpenDialog(_)
+        | InternalHitTarget::RemoveBookmark(_)
+        | InternalHitTarget::RemoveExtension(_)
+        | InternalHitTarget::OpenDevTools
+        | InternalHitTarget::UpdateSetting { .. } => {
+            return apply_library_local_action(state, target);
         }
         InternalHitTarget::ToggleSyncEnabled
         | InternalHitTarget::SelectSyncBackend(_)
-        | InternalHitTarget::SyncNow => {
-            apply_sync_action(state, target);
-        }
+        | InternalHitTarget::SyncNow => apply_sync_action(state, target),
         InternalHitTarget::ChangeDownloadDir
         | InternalHitTarget::PauseDownload(_)
         | InternalHitTarget::ResumeDownload(_)
         | InternalHitTarget::CancelDownload(_)
         | InternalHitTarget::RetryDownload(_)
-        | InternalHitTarget::OpenDownloadFolder(_) => {
-            persist = false;
-        }
+        | InternalHitTarget::OpenDownloadFolder(_) => persist = false,
         InternalHitTarget::ClearFinishedDownloads
         | InternalHitTarget::RevokeSitePermission(_)
         | InternalHitTarget::ClearSitePermissions => {
             if !apply_list_cleanup_action(state, target) {
-                return blurred;
+                return None;
             }
             persist = false;
         }
@@ -594,17 +631,45 @@ pub fn apply_internal_action(state: &mut ShellState, target: InternalHitTarget) 
         | InternalHitTarget::ClearCrashReports
         | InternalHitTarget::SelectReportCategory(_) => {
             if !apply_diagnostics_action(state, target) {
-                return blurred;
+                return None;
             }
             persist = false;
         }
         other => apply_settings_action(state, other),
     }
-    state.sync_from_settings();
-    if persist && let Some(dir) = state.data_dir.as_deref() {
-        persist_settings_logged(dir, &state.settings);
+    Some(persist)
+}
+
+fn apply_library_local_action(state: &mut ShellState, target: InternalHitTarget) -> Option<bool> {
+    match target {
+        InternalHitTarget::ToggleExtensionEnabled(idx) => {
+            state.extensions.get_mut(idx)?.enabled = !state.extensions[idx].enabled;
+            Some(true)
+        }
+        InternalHitTarget::OpenDialog(id) => {
+            if let Some(spec) = crate::dialogs::dialog_spec_for_state(&id, state) {
+                state.modal_dialog.open_from_spec(spec);
+            }
+            Some(false)
+        }
+        InternalHitTarget::RemoveBookmark(idx) => (idx < state.bookmarks.len()).then(|| {
+            state.bookmarks.remove(idx);
+            false
+        }),
+        InternalHitTarget::RemoveExtension(idx) => (idx < state.extensions.len()).then(|| {
+            state.extensions.remove(idx);
+            false
+        }),
+        InternalHitTarget::OpenDevTools => {
+            state.devtools.open = true;
+            Some(false)
+        }
+        InternalHitTarget::UpdateSetting { key, value } => {
+            let _ = super::settings_specs::apply_settings_change(state, &key, &value);
+            Some(true)
+        }
+        _ => None,
     }
-    true
 }
 
 fn persist_settings_logged(dir: &std::path::Path, settings: &BrowserSettings) {

@@ -11,7 +11,8 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use axp_browser_present::{DamageRect, ViewerInputEvent};
 use axp_browser_proto::{
-    CrashKind, CrashReport, CursorKind, HostEvent, ShellControlCommand, sanitize_report_url,
+    CrashKind, CrashReport, CursorKind, HostEvent, LastTabCloseBehavior, ShellControlCommand,
+    sanitize_report_url,
 };
 
 use crate::a11y::{A11yActionOutcome, translate_a11y_action};
@@ -77,6 +78,8 @@ pub(crate) enum UserEventOutcome {
     WakeAsyncFeedback,
     /// Sideband bridge disconnected; transition to disconnected state with reason.
     Disconnected(String),
+    /// Last tab closed while `last_tab_close_behavior == CloseWindow`; exit window cleanly.
+    CloseWindow,
 }
 
 /// Wake `winit`'s event loop from any background callback when a proxy is registered.
@@ -96,6 +99,7 @@ pub(crate) fn apply_user_event(
     event: ShellUserEvent,
     latest_web_frame: &mut Option<(u32, u32, DamageRect, Vec<u8>)>,
     web_pane_generation: &mut u64,
+    web_pane_valid: &mut bool,
     state: &mut ShellState,
     has_layout: bool,
     chrome_dirty: &mut bool,
@@ -111,8 +115,16 @@ pub(crate) fn apply_user_event(
             rgba,
             devtools: snapshot,
         } => {
-            if !rgba.is_empty() {
+            let active_is_web = state
+                .active_tab()
+                .is_some_and(|t| !crate::internal_pages::is_internal_url(&t.url));
+            if !rgba.is_empty() && active_is_web {
+                let was_invalid = !*web_pane_valid;
                 *latest_web_frame = Some((width, height, damage, rgba));
+                *web_pane_valid = true;
+                if was_invalid {
+                    *chrome_dirty = true;
+                }
             }
             *web_pane_generation = web_pane_generation.wrapping_add(1);
             let dt_open = state.devtools.open;
@@ -124,13 +136,42 @@ pub(crate) fn apply_user_event(
             }
             UserEventOutcome::Redraw { a11y_dirty: false }
         }
-        ShellUserEvent::HostEvent(host_event) => apply_host_event(
-            host_event,
-            state,
-            chrome_dirty,
-            pending_commands,
-            host_revision,
-        ),
+        ShellUserEvent::HostEvent(host_event) => {
+            let prev_active = state
+                .active_tab()
+                .map(|t| (t.tab_id, crate::internal_pages::is_internal_url(&t.url)));
+            let outcome = apply_host_event(
+                host_event,
+                state,
+                chrome_dirty,
+                pending_commands,
+                host_revision,
+            );
+            let next_active = state
+                .active_tab()
+                .map(|t| (t.tab_id, crate::internal_pages::is_internal_url(&t.url)));
+            let tab_changed_or_non_web = match (prev_active, next_active) {
+                (_, None) => true,
+                (_, Some((_, true))) => true,
+                (Some((prev_id, _)), Some((next_id, false))) => prev_id != next_id,
+                (None, Some((_, false))) => false,
+            };
+            if tab_changed_or_non_web {
+                *latest_web_frame = None;
+                *web_pane_valid = false;
+                *chrome_dirty = true;
+            }
+            if prev_active.is_some() && next_active.is_none() {
+                match state.settings.last_tab_close_behavior {
+                    LastTabCloseBehavior::CloseWindow => return UserEventOutcome::CloseWindow,
+                    LastTabCloseBehavior::ShowHomePage => {
+                        state.open_new_home_tab();
+                        *chrome_dirty = true;
+                    }
+                }
+            }
+            outcome
+        }
         ShellUserEvent::FileDialogResult { request_id, path } => {
             if *active_dialog_request == Some(request_id) {
                 *active_dialog_request = None;
@@ -294,13 +335,31 @@ pub(crate) fn compute_viewport_size(phys_width: u32, phys_height: u32, scale: f3
     }
 }
 
-/// Convert a [`MouseScrollDelta`] into CSS pixel deltas.
+/// Convert a [`MouseScrollDelta`] into CSS pixel deltas (positive `dy` scrolls down).
 pub(crate) fn scroll_delta_to_pixels(delta: MouseScrollDelta, scale: f32) -> (f32, f32) {
     match delta {
-        MouseScrollDelta::LineDelta(lx, ly) => (lx * 16.0, ly * 16.0),
+        MouseScrollDelta::LineDelta(lx, ly) => {
+            let dx = if lx.is_finite() { -lx * 48.0 } else { 0.0 };
+            let dy = if ly.is_finite() { -ly * 48.0 } else { 0.0 };
+            (dx, dy)
+        }
         MouseScrollDelta::PixelDelta(pos) => {
-            let s = scale.max(0.01);
-            (pos.x as f32 / s, pos.y as f32 / s)
+            let s = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            let dx = if pos.x.is_finite() {
+                -(pos.x as f32) / s
+            } else {
+                0.0
+            };
+            let dy = if pos.y.is_finite() {
+                -(pos.y as f32) / s
+            } else {
+                0.0
+            };
+            (dx, dy)
         }
     }
 }
@@ -742,5 +801,78 @@ mod tests {
             UserEventOutcome::CursorChanged(CursorIcon::Pointer)
         );
         assert!(!chrome_dirty);
+    }
+
+    #[test]
+    fn scroll_delta_to_pixels_uses_standard_scroll_direction() {
+        // Scrolling wheel down (negative LineDelta y) produces positive dy (scrolls content down).
+        let (dx, dy) = scroll_delta_to_pixels(MouseScrollDelta::LineDelta(0.0, -1.0), 1.0);
+        assert_eq!(dx, 0.0);
+        assert!(dy > 0.0);
+
+        // Scrolling wheel up (positive LineDelta y) produces negative dy (scrolls content up).
+        let (_, dy_up) = scroll_delta_to_pixels(MouseScrollDelta::LineDelta(0.0, 1.0), 1.0);
+        assert!(dy_up < 0.0);
+
+        // PixelDelta scales by HiDPI factor and negates sign.
+        let (pdx, pdy) = scroll_delta_to_pixels(
+            MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -30.0)),
+            2.0,
+        );
+        assert_eq!(pdx, 0.0);
+        assert!((pdy - 15.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tab_close_clears_stale_web_frame_and_respects_last_tab_setting() {
+        let mut state = ShellState::new_host_backed();
+        state.reconcile_host_tabs(
+            &[(1, "Google".to_owned(), "https://www.google.com/".to_owned())],
+            Some(1),
+        );
+        let mut latest_frame = Some((
+            4,
+            4,
+            DamageRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            vec![255u8; 64],
+        ));
+        let mut web_gen = 1u64;
+        let mut web_valid = true;
+        let mut chrome_dirty = false;
+        let mut dialog_req = None;
+        let mut pending = PendingCommandTracker::default();
+        let mut host_rev = 1u64;
+
+        let empty_tabs = r#"{"active_tab_id": null, "tabs": [], "total_count": 0}"#;
+        let outcome = apply_user_event(
+            ShellUserEvent::HostEvent(HostEvent::StateSnapshot {
+                uri: "state://browser/tabs".to_owned(),
+                revision: 2,
+                payload_json: empty_tabs.to_owned(),
+            }),
+            &mut latest_frame,
+            &mut web_gen,
+            &mut web_valid,
+            &mut state,
+            true,
+            &mut chrome_dirty,
+            &mut dialog_req,
+            &mut pending,
+            &mut host_rev,
+        );
+        assert!(latest_frame.is_none());
+        assert!(!web_valid);
+        assert!(chrome_dirty);
+        assert_eq!(outcome, UserEventOutcome::Redraw { a11y_dirty: true });
+        let cmds = state.drain_control_commands();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            ShellControlCommand::CreateTab { url: Some(u) } if u == "browsr://home"
+        )));
     }
 }

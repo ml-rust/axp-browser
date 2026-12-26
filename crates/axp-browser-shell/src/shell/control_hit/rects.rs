@@ -285,17 +285,6 @@ pub fn hit_test_shell_control(layout: &ShellLayout, x: f32, y: f32) -> Option<Sh
         .find_map(|(rect, hit)| rect.filter(|rect| rect.contains(x, y)).map(|_| hit))
 }
 
-/// Actionable row matched inside an open popover menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PopoverHit {
-    /// Row index inside [`crate::popovers::MenuSpec::rows`].
-    pub row_index: usize,
-    /// Action, dialog, or submenu target identifier.
-    pub target: &'static str,
-    /// True when the row is declared as a nested submenu.
-    pub is_submenu: bool,
-}
-
 /// Resolve the anchor rectangle, vertical flip flag, and right-alignment flag for a popover ID.
 #[must_use]
 pub fn popover_anchor_for_id(active_id: &str, layout: &ShellLayout) -> (PixelRect, bool, bool) {
@@ -365,6 +354,97 @@ pub fn popover_anchor_for_id(active_id: &str, layout: &ShellLayout) -> (PixelRec
     }
 }
 
+/// Actionable row matched inside a live state-bound popover menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicPopoverHit {
+    /// Row index inside [`crate::popovers::DynamicMenuSpec::rows`].
+    pub row_index: usize,
+    /// Action, dialog, URL, or submenu target identifier.
+    pub target: String,
+    /// True when the row is declared as a nested submenu.
+    pub is_submenu: bool,
+}
+
+/// Compute the rendered logical rectangle for `active_id` using live [`ShellState`].
+#[must_use]
+pub fn active_popover_rect_for_state(
+    active_id: &str,
+    state: &ShellState,
+    layout: &ShellLayout,
+) -> Option<PixelRect> {
+    let spec = crate::popovers::menu_spec_for_state(active_id, state)?;
+    let (anchor_rect, open_upward, align_right) = popover_anchor_for_id(active_id, layout);
+    let anchor = crate::popovers::PopoverAnchor {
+        x: anchor_rect.x,
+        y: anchor_rect.y,
+        w: anchor_rect.width,
+        h: anchor_rect.height,
+    };
+    let (pop_w, pop_h) = crate::popovers::measure_dynamic_menu(&spec);
+    Some(crate::popovers::position_popover_aligned(
+        anchor,
+        pop_w,
+        pop_h,
+        layout.window_w,
+        layout.window_h,
+        open_upward,
+        align_right,
+    ))
+}
+
+/// Hit-test a logical coordinate `(x, y)` against the rows of a live state-bound popover menu.
+#[must_use]
+pub fn hit_test_popover_for_state(
+    active_id: &str,
+    state: &ShellState,
+    layout: &ShellLayout,
+    x: f32,
+    y: f32,
+) -> Option<DynamicPopoverHit> {
+    let spec = crate::popovers::menu_spec_for_state(active_id, state)?;
+    let rect = active_popover_rect_for_state(active_id, state, layout)?;
+    if !rect.contains(x, y) {
+        return None;
+    }
+    let header_h = if spec.title.is_empty() || spec.id == "tooltip" {
+        0
+    } else {
+        POPOVER_HEADER_H_PX
+    };
+    let inner_x = rect.x.saturating_add(POPOVER_PAD_PX);
+    let inner_w = rect.width.saturating_sub(POPOVER_PAD_PX.saturating_mul(2));
+    let mut cursor_y = rect
+        .y
+        .saturating_add(POPOVER_PAD_PX)
+        .saturating_add(header_h);
+    for (row_index, row) in spec.rows.iter().enumerate() {
+        match row {
+            crate::popovers::DynamicMenuRowKind::Action {
+                target, submenu, ..
+            } => {
+                let row_rect = PixelRect {
+                    x: inner_x,
+                    y: cursor_y,
+                    width: inner_w,
+                    height: POPOVER_ROW_H_PX,
+                };
+                if row_rect.contains(x, y) {
+                    return Some(DynamicPopoverHit {
+                        row_index,
+                        target: target.clone(),
+                        is_submenu: *submenu,
+                    });
+                }
+                cursor_y = cursor_y.saturating_add(POPOVER_ROW_H_PX);
+            }
+            crate::popovers::DynamicMenuRowKind::Separator => {
+                cursor_y = cursor_y.saturating_add(POPOVER_SEP_H_PX);
+            }
+        }
+    }
+    None
+}
+
 /// Compute the rendered logical rectangle for `active_id` when it names a known popover menu.
 #[must_use]
 pub fn active_popover_rect(active_id: &str, layout: &ShellLayout) -> Option<PixelRect> {
@@ -388,61 +468,11 @@ pub fn active_popover_rect(active_id: &str, layout: &ShellLayout) -> Option<Pixe
     ))
 }
 
-/// Hit-test a logical coordinate `(x, y)` against the rows of an open popover menu.
-#[must_use]
-pub fn hit_test_popover(
-    active_id: &str,
-    layout: &ShellLayout,
-    x: f32,
-    y: f32,
-) -> Option<PopoverHit> {
-    let spec = crate::popovers::menu_spec(active_id)?;
-    let rect = active_popover_rect(active_id, layout)?;
-    if !rect.contains(x, y) {
-        return None;
-    }
-    let header_h = if spec.title.is_empty() || spec.id == "tooltip" {
-        0
-    } else {
-        POPOVER_HEADER_H_PX
-    };
-    let inner_x = rect.x.saturating_add(POPOVER_PAD_PX);
-    let inner_w = rect.width.saturating_sub(POPOVER_PAD_PX.saturating_mul(2));
-    let mut cursor_y = rect
-        .y
-        .saturating_add(POPOVER_PAD_PX)
-        .saturating_add(header_h);
-    for (row_index, row) in spec.rows.iter().enumerate() {
-        match *row {
-            crate::popovers::MenuRowKind::Action {
-                target, submenu, ..
-            } => {
-                let row_rect = PixelRect {
-                    x: inner_x,
-                    y: cursor_y,
-                    width: inner_w,
-                    height: POPOVER_ROW_H_PX,
-                };
-                if row_rect.contains(x, y) {
-                    return Some(PopoverHit {
-                        row_index,
-                        target,
-                        is_submenu: submenu,
-                    });
-                }
-                cursor_y = cursor_y.saturating_add(POPOVER_ROW_H_PX);
-            }
-            crate::popovers::MenuRowKind::Separator => {
-                cursor_y = cursor_y.saturating_add(POPOVER_SEP_H_PX);
-            }
-        }
-    }
-    None
-}
-
 /// Hit target inside an open modal dialog surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalDialogHit {
+    /// Interactive form field at 0-based field index.
+    Field(usize),
     /// Cancel / dismiss button.
     Cancel,
     /// Primary confirmation button.
@@ -451,7 +481,7 @@ pub enum ModalDialogHit {
     Outside,
 }
 
-/// Hit-test a logical coordinate `(x, y)` against the active modal dialog's buttons.
+/// Hit-test a logical coordinate `(x, y)` against the active modal dialog's fields and buttons.
 #[must_use]
 pub fn hit_test_modal_dialog(
     state: &ShellState,
@@ -460,14 +490,23 @@ pub fn hit_test_modal_dialog(
     y: f32,
 ) -> Option<ModalDialogHit> {
     let id = state.modal_dialog.active_id()?;
-    let spec = crate::dialog_specs::dialog_spec(id)?;
-    let safety = state.modal_dialog.effective_safety(&spec);
-    let dlg = crate::dialogs::compute_dialog_layout(viewport, &spec, safety);
+    let base = crate::dialog_specs::dialog_spec(id)?;
+    let spec = crate::dialogs::dialog_spec_for_state(id, state)?;
+    let safety = state.modal_dialog.effective_safety(&base);
+    let dlg = crate::dialogs::compute_dynamic_dialog_layout(viewport, &spec, safety);
     if dlg.primary_btn.contains(x, y) {
-        Some(ModalDialogHit::Primary)
-    } else if dlg.cancel_btn.contains(x, y) {
-        Some(ModalDialogHit::Cancel)
-    } else {
-        Some(ModalDialogHit::Outside)
+        return Some(ModalDialogHit::Primary);
     }
+    if dlg.cancel_btn.contains(x, y) {
+        return Some(ModalDialogHit::Cancel);
+    }
+    for (idx, field_rect) in crate::dialogs::compute_dialog_field_rects(&dlg, &spec.fields)
+        .into_iter()
+        .enumerate()
+    {
+        if field_rect.contains(x, y) {
+            return Some(ModalDialogHit::Field(idx));
+        }
+    }
+    Some(ModalDialogHit::Outside)
 }

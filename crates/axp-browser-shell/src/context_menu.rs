@@ -30,6 +30,20 @@ pub enum ContextMenuAction {
     ViewSource,
     /// Trigger saving the active page to disk.
     SavePage,
+    /// Undo the last edit in the focused omnibox.
+    OmniboxUndo,
+    /// Cut the active omnibox selection to the clipboard.
+    OmniboxCut,
+    /// Copy the active omnibox selection (or full URL) to the clipboard.
+    OmniboxCopy,
+    /// Paste clipboard text into the focused omnibox.
+    OmniboxPaste,
+    /// Paste clipboard text into the omnibox and immediately navigate.
+    OmniboxPasteAndGo,
+    /// Delete the active omnibox selection.
+    OmniboxDelete,
+    /// Select all text in the focused omnibox.
+    OmniboxSelectAll,
 }
 
 impl ContextMenuAction {
@@ -45,6 +59,13 @@ impl ContextMenuAction {
             Self::InspectElement => "Inspect element",
             Self::ViewSource => "View page source",
             Self::SavePage => "Save page as...",
+            Self::OmniboxUndo => "Undo",
+            Self::OmniboxCut => "Cut",
+            Self::OmniboxCopy => "Copy",
+            Self::OmniboxPaste => "Paste",
+            Self::OmniboxPasteAndGo => "Paste and go",
+            Self::OmniboxDelete => "Delete",
+            Self::OmniboxSelectAll => "Select all",
         }
     }
 }
@@ -92,6 +113,25 @@ impl ContextMenuState {
         self.y = if y.is_finite() { y.max(0.0) } else { 0.0 };
         self.link_url = safe_link.map(|url| url.trim().to_owned());
         self.items = items;
+        self.hovered_index = None;
+        self.pressed_index = None;
+    }
+
+    /// Open the omnibox editing context menu at `(x, y)`.
+    pub fn open_omnibox_at(&mut self, x: f32, y: f32) {
+        self.open = true;
+        self.x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        self.y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        self.link_url = None;
+        self.items = vec![
+            ContextMenuAction::OmniboxUndo,
+            ContextMenuAction::OmniboxCut,
+            ContextMenuAction::OmniboxCopy,
+            ContextMenuAction::OmniboxPaste,
+            ContextMenuAction::OmniboxPasteAndGo,
+            ContextMenuAction::OmniboxDelete,
+            ContextMenuAction::OmniboxSelectAll,
+        ];
         self.hovered_index = None;
         self.pressed_index = None;
     }
@@ -234,7 +274,14 @@ impl ContextMenuState {
             ContextMenuAction::Back
             | ContextMenuAction::Forward
             | ContextMenuAction::Reload
-            | ContextMenuAction::SavePage => None,
+            | ContextMenuAction::SavePage
+            | ContextMenuAction::OmniboxUndo
+            | ContextMenuAction::OmniboxCut
+            | ContextMenuAction::OmniboxCopy
+            | ContextMenuAction::OmniboxPaste
+            | ContextMenuAction::OmniboxPasteAndGo
+            | ContextMenuAction::OmniboxDelete
+            | ContextMenuAction::OmniboxSelectAll => None,
         }
     }
 }

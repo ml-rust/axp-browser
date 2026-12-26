@@ -508,7 +508,7 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
     let layout = ctx.layout;
     if ctx.state.popovers.is_open()
         && let Some(active_id) = ctx.state.popovers.active_id()
-        && let Some(spec) = crate::popovers::menu_spec(active_id)
+        && let Some(spec) = crate::popovers::menu_spec_for_state(active_id, ctx.state)
     {
         let (anchor_rect, open_upward, align_right) = popover_anchor_for_menu(active_id, layout);
         let anchor = crate::popovers::PopoverAnchor {
@@ -517,7 +517,7 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
             w: anchor_rect.width,
             h: anchor_rect.height,
         };
-        let (pop_w, pop_h) = crate::popovers::measure_menu(&spec);
+        let (pop_w, pop_h) = crate::popovers::measure_dynamic_menu(&spec);
         let rect = crate::popovers::position_popover_aligned(
             anchor,
             pop_w,
@@ -527,7 +527,7 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
             open_upward,
             align_right,
         );
-        crate::popovers::paint_popover_menu(
+        crate::popovers::paint_dynamic_popover_menu(
             buf,
             phys_w,
             phys_h,

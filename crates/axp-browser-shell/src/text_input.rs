@@ -300,6 +300,83 @@ impl TextInputState {
         self.anchor = None;
     }
 
+    /// Move the caret to `byte_idx` (clamped to a UTF-8 char boundary), optionally extending selection.
+    pub fn set_caret(&mut self, byte_idx: usize, extend: bool) {
+        self.preedit = None;
+        self.move_caret_to(byte_idx, extend);
+    }
+
+    /// Select the word, whitespace run, or punctuation token containing `byte_idx`.
+    pub fn select_word_at(&mut self, byte_idx: usize) {
+        self.preedit = None;
+        if self.text.is_empty() {
+            self.caret = 0;
+            self.anchor = None;
+            return;
+        }
+        let mut pos = clamp_char_boundary(&self.text, byte_idx);
+        if pos >= self.text.len() {
+            pos = prev_char_boundary(&self.text, self.text.len());
+        }
+        let Some(target_ch) = self.text[pos..].chars().next() else {
+            return;
+        };
+        let kind = char_class(target_ch);
+        let mut start = pos;
+        for (idx, ch) in self.text[..pos].char_indices().rev() {
+            if char_class(ch) != kind {
+                break;
+            }
+            start = idx;
+        }
+        let mut end = pos + target_ch.len_utf8();
+        for (rel_idx, ch) in self.text[end..].char_indices() {
+            if char_class(ch) != kind {
+                return self.set_selection(start, end + rel_idx);
+            }
+        }
+        end = self.text.len();
+        self.set_selection(start, end);
+    }
+
+    /// Delete the active selection (recording an undo snapshot), returning `true` if text was removed.
+    pub fn delete_selection(&mut self) -> bool {
+        self.preedit = None;
+        self.delete_selection_with_undo()
+    }
+
+    /// Compute the closest UTF-8 byte boundary for pointer coordinate `local_x` relative to text origin.
+    #[must_use]
+    pub fn byte_index_from_x(&self, local_x: f32, measure: impl Fn(&str) -> f32) -> usize {
+        if !local_x.is_finite() || local_x <= 0.0 || self.text.is_empty() {
+            return 0;
+        }
+        let mut prev_byte = 0usize;
+        let mut prev_w = 0.0_f32;
+        for (byte_idx, ch) in self.text.char_indices() {
+            let next_byte = byte_idx + ch.len_utf8();
+            let next_w = measure(&self.text[..next_byte]);
+            if local_x < (prev_w + next_w) * 0.5 {
+                return prev_byte;
+            }
+            prev_byte = next_byte;
+            prev_w = next_w;
+        }
+        self.text.len()
+    }
+
+    fn set_selection(&mut self, start: usize, end: usize) {
+        let s = clamp_char_boundary(&self.text, start);
+        let e = clamp_char_boundary(&self.text, end);
+        if s == e {
+            self.anchor = None;
+            self.caret = s;
+        } else {
+            self.anchor = Some(s);
+            self.caret = e;
+        }
+    }
+
     /// Insert `s` at the caret, replacing any active selection.
     pub fn insert_text(&mut self, s: &str) {
         self.preedit = None;
@@ -540,6 +617,23 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Whitespace,
+    Punct,
+}
+
+fn char_class(ch: char) -> CharClass {
+    if is_word_char(ch) {
+        CharClass::Word
+    } else if ch.is_whitespace() {
+        CharClass::Whitespace
+    } else {
+        CharClass::Punct
+    }
+}
+
 fn prev_word_boundary(s: &str, idx: usize) -> usize {
     let clamped = clamp_char_boundary(s, idx);
     let mut iter = s[..clamped].char_indices().rev().peekable();
@@ -693,5 +787,33 @@ mod tests {
         if clip.inner.is_none() {
             assert!(clip.last_error().is_some());
         }
+    }
+
+    #[test]
+    fn byte_index_from_x_and_drag_selection_handles_utf8() {
+        let mut input = TextInputState::with_text("https://ex🦀.com");
+        // Monospace 10px per char measurement.
+        let measure = |s: &str| s.chars().count() as f32 * 10.0;
+        assert_eq!(input.byte_index_from_x(-5.0, measure), 0);
+        assert_eq!(input.byte_index_from_x(24.0, measure), 2);
+        assert_eq!(input.byte_index_from_x(26.0, measure), 3);
+        let after_crab = input.byte_index_from_x(112.0, measure);
+        assert_eq!(&input.text()[..after_crab], "https://ex🦀");
+        input.set_caret(8, false);
+        input.set_caret(after_crab, true);
+        assert_eq!(input.selected_text(), Some("ex🦀"));
+        assert!(input.delete_selection());
+        assert_eq!(input.text(), "https://.com");
+    }
+
+    #[test]
+    fn select_word_at_selects_url_segment() {
+        let mut input = TextInputState::with_text("https://www.google.com/search");
+        // Click inside "google" (starts at byte 12).
+        input.select_word_at(14);
+        assert_eq!(input.selected_text(), Some("google"));
+        // Click at end of string selects "search".
+        input.select_word_at(input.text().len());
+        assert_eq!(input.selected_text(), Some("search"));
     }
 }

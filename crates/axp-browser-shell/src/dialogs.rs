@@ -1,9 +1,12 @@
 //! Modal dialog state machine, focus-trap navigation, safe `Enter` handling, and layout.
 
+pub use crate::dialog_fields::{DynamicDialogField, DynamicDialogSpec, dialog_spec_for_state};
+use crate::dialog_fields::{default_field_value, field_options};
 pub(crate) use crate::dialog_paint::paint_modal_dialog;
 pub use crate::dialog_specs::{
     DIALOG_IDS, DialogFieldKind, DialogFieldSpec, DialogSafety, DialogSpec, dialog_spec,
 };
+use crate::model::ShellState;
 use crate::shell::font_bitmap::GLYPH_ADVANCE;
 use crate::shell::font_vector::{UiFont, measure_text_styled};
 use crate::shell::layout::PixelRect;
@@ -54,6 +57,7 @@ pub struct ModalDialogState {
     active_id: Option<String>,
     focused_index: usize,
     safety_override: Option<DialogSafety>,
+    field_values: Vec<String>,
 }
 
 impl ModalDialogState {
@@ -64,6 +68,7 @@ impl ModalDialogState {
             active_id: None,
             focused_index: 0,
             safety_override: None,
+            field_values: Vec::new(),
         }
     }
 
@@ -79,14 +84,143 @@ impl ModalDialogState {
         self.focused_index = initial_focus_slot(spec.safety, field_count);
         self.active_id = Some(id.to_owned());
         self.safety_override = None;
+        self.field_values = spec.fields.iter().map(default_field_value).collect();
         true
     }
 
-    /// Close the active dialog and reset focus.
+    /// Open a dialog from a precomputed `DynamicDialogSpec`.
+    pub fn open_from_spec(&mut self, spec: DynamicDialogSpec) {
+        let field_count = spec.fields.len();
+        self.focused_index = initial_focus_slot(spec.safety, field_count);
+        self.active_id = Some(spec.id.to_owned());
+        self.safety_override = None;
+        self.field_values = spec.fields.into_iter().map(|f| f.value).collect();
+    }
+
+    /// Open a dialog by `id` with field values initialized from live [`ShellState`].
+    pub fn open_for_state(&mut self, id: &str, state: &ShellState) -> bool {
+        let Some(spec) = dialog_spec_for_state(id, state) else {
+            return false;
+        };
+        self.open_from_spec(spec);
+        true
+    }
+
+    /// Close the active dialog and reset focus and field buffers.
     pub fn close(&mut self) {
         self.active_id = None;
         self.focused_index = 0;
         self.safety_override = None;
+        self.field_values.clear();
+    }
+
+    /// Return all editable field values for the active dialog.
+    #[must_use]
+    pub fn field_values(&self) -> &[String] {
+        &self.field_values
+    }
+
+    /// Return the current value for field `index`, if present.
+    #[must_use]
+    pub fn field_value(&self, index: usize) -> Option<&str> {
+        self.field_values.get(index).map(String::as_str)
+    }
+
+    /// Set the focused slot index directly (clamped to valid slot bounds).
+    pub fn set_focused_index(&mut self, index: usize) {
+        let total = self.total_slots();
+        if total > 0 {
+            self.focused_index = index.min(total - 1);
+        }
+    }
+
+    /// Append printable characters into the currently focused text/password field.
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        let Some(spec) = self.active_id.as_deref().and_then(dialog_spec) else {
+            return false;
+        };
+        let Some(field) = spec.fields.get(self.focused_index) else {
+            return false;
+        };
+        if !matches!(
+            field.kind,
+            DialogFieldKind::Text | DialogFieldKind::Password
+        ) {
+            return false;
+        }
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(buf) = self.field_values.get_mut(self.focused_index) {
+            buf.push_str(&clean);
+            return true;
+        }
+        false
+    }
+
+    /// Delete the last character in the currently focused text/password field.
+    pub fn backspace(&mut self) -> bool {
+        let Some(spec) = self.active_id.as_deref().and_then(dialog_spec) else {
+            return false;
+        };
+        let Some(field) = spec.fields.get(self.focused_index) else {
+            return false;
+        };
+        if !matches!(
+            field.kind,
+            DialogFieldKind::Text | DialogFieldKind::Password
+        ) {
+            return false;
+        }
+        self.field_values
+            .get_mut(self.focused_index)
+            .and_then(String::pop)
+            .is_some()
+    }
+
+    /// Toggle a focused `Toggle` field or cycle options on a focused `Select` field.
+    pub fn toggle_or_cycle_focused_field(&mut self, state: Option<&ShellState>) -> bool {
+        self.toggle_or_cycle_field(self.focused_index, state)
+    }
+
+    /// Toggle a `Toggle` field or cycle options on a `Select` field at `index`.
+    pub fn toggle_or_cycle_field(&mut self, index: usize, state: Option<&ShellState>) -> bool {
+        let Some(id) = self.active_id.as_deref() else {
+            return false;
+        };
+        let (kind, options) = if let Some(st) = state
+            && let Some(dyn_spec) = dialog_spec_for_state(id, st)
+            && let Some(f) = dyn_spec.fields.get(index)
+        {
+            (f.kind, f.options.clone())
+        } else if let Some(spec) = dialog_spec(id)
+            && let Some(f) = spec.fields.get(index)
+        {
+            (f.kind, field_options(f))
+        } else {
+            return false;
+        };
+        let Some(val) = self.field_values.get_mut(index) else {
+            return false;
+        };
+        match kind {
+            DialogFieldKind::Toggle => {
+                *val = if val == "true" {
+                    "false".to_owned()
+                } else {
+                    "true".to_owned()
+                };
+                true
+            }
+            DialogFieldKind::Select if !options.is_empty() => {
+                let pos = options.iter().position(|o| o == val).unwrap_or(0);
+                let next = (pos + 1) % options.len();
+                *val = options[next].clone();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Return `true` when a modal dialog is currently open.
@@ -238,7 +372,11 @@ pub(crate) fn field_row_height(kind: DialogFieldKind) -> u32 {
     }
 }
 
-fn measure_card_height(body_line_count: usize, fields: &[DialogFieldSpec], has_icon: bool) -> u32 {
+fn measure_card_height(
+    body_line_count: usize,
+    field_kinds: &[DialogFieldKind],
+    has_icon: bool,
+) -> u32 {
     let top_h = if has_icon {
         TOP_ICON_Y_PX + LEADING_ICON_SIZE as u32 + LEADING_ICON_GAP_PX
     } else {
@@ -251,13 +389,13 @@ fn measure_card_height(body_line_count: usize, fields: &[DialogFieldSpec], has_i
             .saturating_add(BODY_GAP_PX)
             .saturating_add((body_line_count as u32).saturating_mul(BODY_LINE_H_PX));
     }
-    if !fields.is_empty() {
+    if !field_kinds.is_empty() {
         h = h.saturating_add(SECTION_GAP_PX);
-        for (idx, field) in fields.iter().enumerate() {
+        for (idx, kind) in field_kinds.iter().enumerate() {
             if idx > 0 {
                 h = h.saturating_add(FIELD_ROW_GAP_PX);
             }
-            h = h.saturating_add(field_row_height(field.kind));
+            h = h.saturating_add(field_row_height(*kind));
         }
     }
     h.saturating_add(SECTION_GAP_PX + 6)
@@ -288,6 +426,41 @@ pub(crate) fn compute_dialog_layout(
     spec: &DialogSpec,
     safety: DialogSafety,
 ) -> DialogLayout {
+    let kinds: Vec<DialogFieldKind> = spec.fields.iter().map(|f| f.kind).collect();
+    compute_dialog_layout_parts(
+        viewport,
+        spec.body,
+        spec.primary_label,
+        CANCEL_LABEL,
+        &kinds,
+        safety,
+    )
+}
+
+pub(crate) fn compute_dynamic_dialog_layout(
+    viewport: PixelRect,
+    spec: &DynamicDialogSpec,
+    safety: DialogSafety,
+) -> DialogLayout {
+    let kinds: Vec<DialogFieldKind> = spec.fields.iter().map(|f| f.kind).collect();
+    compute_dialog_layout_parts(
+        viewport,
+        &spec.body,
+        &spec.primary_label,
+        &spec.cancel_label,
+        &kinds,
+        safety,
+    )
+}
+
+fn compute_dialog_layout_parts(
+    viewport: PixelRect,
+    body: &str,
+    primary_label: &str,
+    cancel_label: &str,
+    field_kinds: &[DialogFieldKind],
+    safety: DialogSafety,
+) -> DialogLayout {
     let has_icon = safety == DialogSafety::Destructive;
     let max_w = viewport
         .width
@@ -296,8 +469,8 @@ pub(crate) fn compute_dialog_layout(
     let inner_w = card_w.saturating_sub(DIALOG_PAD_PX.saturating_mul(2));
     let approx_char_w = (GLYPH_ADVANCE.max(1) as f32 * (BODY_FONT_PX / 11.0)).round() as u32;
     let max_chars = (inner_w / approx_char_w.max(1)) as usize;
-    let body_lines = wrap_lines(spec.body, max_chars);
-    let card_h = measure_card_height(body_lines.len(), spec.fields, has_icon).min(
+    let body_lines = wrap_lines(body, max_chars);
+    let card_h = measure_card_height(body_lines.len(), field_kinds, has_icon).min(
         viewport
             .height
             .saturating_sub(DIALOG_MARGIN_PX.saturating_mul(2))
@@ -334,9 +507,9 @@ pub(crate) fn compute_dialog_layout(
         .saturating_add(card.height)
         .saturating_sub(DIALOG_PAD_PX)
         .saturating_sub(BUTTON_H_PX);
-    let primary_w = button_width(spec.primary_label).min(inner_w / 2 + 24);
+    let primary_w = button_width(primary_label).min(inner_w / 2 + 24);
     let cancel_w =
-        button_width(CANCEL_LABEL).min(inner_w.saturating_sub(primary_w + BUTTON_GAP_PX));
+        button_width(cancel_label).min(inner_w.saturating_sub(primary_w + BUTTON_GAP_PX));
     let primary_x = inner_x.saturating_add(inner_w).saturating_sub(primary_w);
     let cancel_x = primary_x
         .saturating_sub(BUTTON_GAP_PX)
@@ -363,6 +536,26 @@ pub(crate) fn compute_dialog_layout(
         },
         body_lines,
     }
+}
+
+/// Compute logical bounding rectangles for each field row in a modal dialog layout.
+pub(crate) fn compute_dialog_field_rects(
+    layout: &DialogLayout,
+    fields: &[DynamicDialogField],
+) -> Vec<PixelRect> {
+    let mut rects = Vec::with_capacity(fields.len());
+    let mut y = layout.fields_y;
+    for field in fields {
+        let h = field_row_height(field.kind);
+        rects.push(PixelRect {
+            x: layout.inner_x,
+            y,
+            width: layout.inner_w,
+            height: h,
+        });
+        y = y.saturating_add(h).saturating_add(FIELD_ROW_GAP_PX);
+    }
+    rects
 }
 
 #[cfg(test)]

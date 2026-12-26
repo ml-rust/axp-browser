@@ -12,7 +12,7 @@ use crate::tokens::{ICON_STROKE_PX, POPOVER_RADIUS_PX, RADIUS_CONTROL_PX, RADIUS
 
 use super::context::GpuSharedContext;
 use super::draw_list::{DrawLayer, SceneDrawList};
-use super::scene_popovers::emit_active_popover_gpu;
+use super::scene_popovers::{emit_active_popover_gpu, emit_modal_dialog_gpu};
 use super::scene_text::{emit_text_run_gpu, flush_vector_recorder_to_scene};
 
 /// Emit all active floating overlays into `scene` (`DrawLayer::Overlay`).
@@ -458,94 +458,6 @@ fn emit_context_menu_gpu(
             );
         }
     }
-}
-
-fn emit_modal_dialog_gpu(
-    scene: &mut SceneDrawList,
-    shared_gpu: &GpuSharedContext,
-    state: &ShellState,
-    layout: &ShellLayout,
-    palette: &ShellPalette,
-    accent: [u8; 4],
-    s: f32,
-) {
-    let Some(id) = state.modal_dialog.active_id() else {
-        return;
-    };
-    let Some(spec) = crate::dialog_specs::dialog_spec(id) else {
-        return;
-    };
-    let vp_rect = PixelRect {
-        x: 0,
-        y: 0,
-        width: layout.window_w,
-        height: layout.window_h,
-    };
-    let dlg = crate::dialogs::compute_dialog_layout(
-        vp_rect,
-        &spec,
-        state.modal_dialog.effective_safety(&spec),
-    );
-    let mut vp = VectorPainter::new_sdf_recorder(s);
-    vp.draw_backdrop_veil(layout.window_w, layout.window_h, 1.0);
-    vp.draw_shadow_stack(dlg.card, f64::from(RADIUS_PANEL_PX), 1.0);
-    vp.fill_rounded_rect(dlg.card, f64::from(RADIUS_PANEL_PX), palette.panel);
-    vp.stroke_rounded_rect(dlg.card, f64::from(RADIUS_PANEL_PX), 1.0, palette.divider);
-    vp.fill_rounded_rect(dlg.cancel_btn, f64::from(RADIUS_CONTROL_PX), palette.raised);
-    vp.fill_rounded_rect(dlg.primary_btn, f64::from(RADIUS_CONTROL_PX), accent);
-    flush_vector_recorder_to_scene(vp, scene, DrawLayer::Overlay, shared_gpu, s);
-
-    emit_text_run_gpu(
-        scene,
-        DrawLayer::Overlay,
-        shared_gpu,
-        scale_u32(dlg.card.x.saturating_add(20), s),
-        scale_u32(dlg.card.y.saturating_add(18), s),
-        scale_u32(dlg.card.width.saturating_sub(40), s),
-        16.0 * s,
-        UiFont::SemiBold,
-        palette.text,
-        spec.title,
-        s,
-    );
-    let cy = vertical_center_text_y(
-        scale_u32(dlg.cancel_btn.y, s),
-        scale_u32(dlg.cancel_btn.height, s),
-        13.0 * s,
-        UiFont::Medium,
-    );
-    emit_text_run_gpu(
-        scene,
-        DrawLayer::Overlay,
-        shared_gpu,
-        scale_u32(dlg.cancel_btn.x.saturating_add(12), s),
-        cy,
-        scale_u32(dlg.cancel_btn.width.saturating_sub(24), s),
-        13.0 * s,
-        UiFont::Medium,
-        palette.text,
-        crate::dialogs::CANCEL_LABEL,
-        s,
-    );
-    let py = vertical_center_text_y(
-        scale_u32(dlg.primary_btn.y, s),
-        scale_u32(dlg.primary_btn.height, s),
-        13.0 * s,
-        UiFont::SemiBold,
-    );
-    emit_text_run_gpu(
-        scene,
-        DrawLayer::Overlay,
-        shared_gpu,
-        scale_u32(dlg.primary_btn.x.saturating_add(12), s),
-        py,
-        scale_u32(dlg.primary_btn.width.saturating_sub(24), s),
-        13.0 * s,
-        UiFont::SemiBold,
-        palette.on_accent,
-        spec.primary_label,
-        s,
-    );
 }
 
 fn emit_toast_gpu(

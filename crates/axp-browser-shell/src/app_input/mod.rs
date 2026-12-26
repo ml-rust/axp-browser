@@ -6,7 +6,8 @@ mod shortcuts;
 pub(crate) use pointer_wheel::{
     ContextMenuPointerOutcome, apply_chrome_left_click_with_layout, apply_chrome_wheel,
     apply_context_menu_pointer, apply_find_bar_key, apply_internal_editor_key,
-    apply_profile_switcher_key, save_page_dialog_request, translate_page_key,
+    apply_omnibox_pointer_click, apply_profile_switcher_key, next_omnibox_click_count,
+    omnibox_byte_index_at_x, save_page_dialog_request, translate_page_key, try_handle_csd_press,
 };
 pub(crate) use shortcuts::{
     PrimaryShortcutOutcome, apply_command_palette_key, apply_context_menu_key,

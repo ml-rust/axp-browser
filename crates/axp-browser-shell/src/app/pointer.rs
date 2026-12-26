@@ -1,10 +1,9 @@
 //! Window lifecycle, pointer, keyboard, pinch, IME, and redraw handlers for [`ShellApp`].
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use axp_browser_present::ViewerInputEvent;
-use axp_browser_proto::ShellControlCommand;
+use axp_browser_proto::{LastTabCloseBehavior, ShellControlCommand};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
@@ -18,9 +17,10 @@ use crate::app_input::{
     ContextMenuPointerOutcome, PrimaryShortcutOutcome, apply_chrome_left_click_with_layout,
     apply_chrome_wheel, apply_command_palette_key, apply_context_menu_key,
     apply_context_menu_pointer, apply_escape_dismiss, apply_find_bar_key,
-    apply_internal_editor_key, apply_modal_dialog_key, apply_popover_key, apply_primary_shortcut,
-    apply_profile_switcher_key, is_new_window_shortcut, save_page_dialog_request,
-    translate_page_key,
+    apply_internal_editor_key, apply_modal_dialog_key, apply_omnibox_pointer_click,
+    apply_popover_key, apply_primary_shortcut, apply_profile_switcher_key, is_new_window_shortcut,
+    next_omnibox_click_count, omnibox_byte_index_at_x, save_page_dialog_request,
+    translate_page_key, try_handle_csd_press,
 };
 use crate::app_windows::{
     DirtyFlags, ImeCommitOutcome, WindowCtx, apply_ime_commit, apply_ime_preedit,
@@ -33,10 +33,9 @@ use crate::shell::layout::{
     ChromeControlOutcome, PixelRect, ShellHitTarget, apply_modal_dialog_left_click,
     apply_popover_left_click, hit_test_shell,
 };
+use crate::text_input::ClipboardBackend;
 
 use super::handler::ShellApp;
-
-const DOUBLE_CLICK_MS: u128 = 400;
 
 impl ShellApp {
     pub(super) fn handle_key_event(
@@ -50,12 +49,24 @@ impl ShellApp {
         }
         let mut dirty = DirtyFlags::NONE;
         if event.state == ElementState::Pressed && self.state.modal_dialog.is_open() {
-            if apply_modal_dialog_key(&mut self.state, self.modifiers, event) {
-                dirty = DirtyFlags::OVERLAY.union(DirtyFlags::A11Y);
+            if let Some(outcome) =
+                apply_modal_dialog_key(&mut self.state, self.modifiers, event, &mut self.clipboard)
+            {
+                dirty = self.finish_chrome_control_outcome(
+                    outcome,
+                    DirtyFlags::CHROME
+                        .union(DirtyFlags::OVERLAY)
+                        .union(DirtyFlags::A11Y),
+                );
             }
         } else if event.state == ElementState::Pressed && self.state.popovers.is_open() {
-            if apply_popover_key(&mut self.state, event) {
-                dirty = DirtyFlags::OVERLAY.union(DirtyFlags::A11Y);
+            if let Some(outcome) = apply_popover_key(&mut self.state, event, &mut self.clipboard) {
+                dirty = self.finish_chrome_control_outcome(
+                    outcome,
+                    DirtyFlags::CHROME
+                        .union(DirtyFlags::OVERLAY)
+                        .union(DirtyFlags::A11Y),
+                );
             }
         } else if is_new_window_shortcut(self.modifiers, event) {
             self.spawn_secondary_window(event_loop);
@@ -68,6 +79,16 @@ impl ShellApp {
                 &mut self.clipboard,
             ) {
                 PrimaryShortcutOutcome::Quit => {
+                    event_loop.exit();
+                    return;
+                }
+                PrimaryShortcutOutcome::CloseWindow { tab_id } => {
+                    if let Some(tid) = tab_id {
+                        self.send_control_command(ShellControlCommand::CloseTab { tab_id: tid });
+                    }
+                    self.windows.clear();
+                    self.sideband = None;
+                    self.control_sender = None;
                     event_loop.exit();
                     return;
                 }
@@ -132,6 +153,7 @@ impl ShellApp {
 
     fn handle_pointer_button(
         &mut self,
+        event_loop: &ActiveEventLoop,
         window_id: WindowId,
         button_state: ElementState,
         button: MouseButton,
@@ -139,6 +161,9 @@ impl ShellApp {
         let Some(mut ctx) = self.windows.remove(&window_id) else {
             return;
         };
+        if button_state == ElementState::Released && button == MouseButton::Left {
+            ctx.omnibox_dragging = false;
+        }
         let (cx, cy) = ctx.transform.physical_to_css(
             ctx.last_pointer_phys.0 as f32,
             ctx.last_pointer_phys.1 as f32,
@@ -157,6 +182,13 @@ impl ShellApp {
             self.windows.insert(window_id, ctx);
             return;
         }
+        if is_left && self.try_close_window_on_last_tab_close_hit(&ctx, cx, cy) {
+            self.windows.clear();
+            self.sideband = None;
+            self.control_sender = None;
+            event_loop.exit();
+            return;
+        }
         dirty.insert(self.dispatch_pointer_click(
             &mut ctx,
             button_state,
@@ -173,6 +205,36 @@ impl ShellApp {
         self.windows.insert(window_id, ctx);
     }
 
+    fn try_close_window_on_last_tab_close_hit(
+        &mut self,
+        ctx: &WindowCtx,
+        cx: f32,
+        cy: f32,
+    ) -> bool {
+        if self.state.modal_dialog.is_open() || self.state.popovers.is_open() {
+            return false;
+        }
+        if self.state.settings.last_tab_close_behavior != LastTabCloseBehavior::CloseWindow {
+            return false;
+        }
+        let Some(entry) = ctx.interaction.hit_map.hit_test(cx, cy) else {
+            return false;
+        };
+        let FrameHitTarget::TabClose(tab_id) = entry.target else {
+            return false;
+        };
+        let is_last = self
+            .state
+            .active_workspace()
+            .is_some_and(|ws| ws.tabs.len() <= 1 && ws.tabs.iter().any(|t| t.tab_id == tab_id));
+        if is_last {
+            self.send_control_command(ShellControlCommand::CloseTab { tab_id });
+            true
+        } else {
+            false
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_pointer_click(
         &mut self,
@@ -184,27 +246,8 @@ impl ShellApp {
         cx: f32,
         cy: f32,
     ) -> DirtyFlags {
-        let was_dt = self.state.devtools.open;
-        match apply_context_menu_pointer(&mut self.state, cx, cy, is_right, is_left) {
-            ContextMenuPointerOutcome::Ignored => {}
-            ContextMenuPointerOutcome::Redraw => {
-                if self.state.devtools.open != was_dt {
-                    self.send_control_command(ShellControlCommand::SetDevToolsOpen {
-                        open: self.state.devtools.open,
-                    });
-                }
-                return DirtyFlags::OVERLAY.union(DirtyFlags::A11Y);
-            }
-            ContextMenuPointerOutcome::SavePage => {
-                self.spawn_save_page_dialog(ctx);
-                return DirtyFlags::OVERLAY;
-            }
-            ContextMenuPointerOutcome::Command(cmd) => {
-                self.send_control_command(cmd);
-                return DirtyFlags::CHROME
-                    .union(DirtyFlags::OVERLAY)
-                    .union(DirtyFlags::A11Y);
-            }
+        if let Some(flags) = self.dispatch_context_menu_click(ctx, is_left, is_right, cx, cy) {
+            return flags;
         }
         if is_left && let Some(flags) = self.try_dispatch_overlay_or_tab_close_click(ctx, cx, cy) {
             return flags;
@@ -264,19 +307,94 @@ impl ShellApp {
             };
         }
         if is_left {
-            let outcome = apply_chrome_left_click_with_layout(
-                &mut self.state,
-                ctx.last_layout.as_ref(),
-                cx,
-                cy,
-                hit,
-            );
-            return self.finish_chrome_control_outcome(
-                outcome,
-                DirtyFlags::CHROME.union(DirtyFlags::A11Y),
-            );
+            return self.dispatch_left_chrome_click(ctx, hit, cx, cy);
         }
         DirtyFlags::NONE
+    }
+
+    fn dispatch_context_menu_click(
+        &mut self,
+        ctx: &mut WindowCtx,
+        is_left: bool,
+        is_right: bool,
+        cx: f32,
+        cy: f32,
+    ) -> Option<DirtyFlags> {
+        let was_dt = self.state.devtools.open;
+        match apply_context_menu_pointer(
+            &mut self.state,
+            ctx.last_layout.as_ref(),
+            &mut self.clipboard,
+            cx,
+            cy,
+            is_right,
+            is_left,
+        ) {
+            ContextMenuPointerOutcome::Ignored => None,
+            ContextMenuPointerOutcome::Redraw => {
+                if self.state.devtools.open != was_dt {
+                    self.send_control_command(ShellControlCommand::SetDevToolsOpen {
+                        open: self.state.devtools.open,
+                    });
+                }
+                Some(
+                    DirtyFlags::CHROME
+                        .union(DirtyFlags::OVERLAY)
+                        .union(DirtyFlags::A11Y),
+                )
+            }
+            ContextMenuPointerOutcome::SavePage => {
+                self.spawn_save_page_dialog(ctx);
+                Some(DirtyFlags::OVERLAY)
+            }
+            ContextMenuPointerOutcome::Command(cmd) => {
+                self.send_control_command(cmd);
+                Some(
+                    DirtyFlags::CHROME
+                        .union(DirtyFlags::OVERLAY)
+                        .union(DirtyFlags::A11Y),
+                )
+            }
+        }
+    }
+
+    fn dispatch_left_chrome_click(
+        &mut self,
+        ctx: &mut WindowCtx,
+        hit: ShellHitTarget,
+        cx: f32,
+        cy: f32,
+    ) -> DirtyFlags {
+        if matches!(hit, ShellHitTarget::Omnibox)
+            && !self.state.modal_dialog.is_open()
+            && !self.state.popovers.is_open()
+            && let Some(layout) = ctx.last_layout.as_ref()
+            && crate::shell::layout::hit_test_shell_control(layout, cx, cy).is_none()
+        {
+            let click_count = next_omnibox_click_count(&mut ctx.last_omnibox_click, cx, cy);
+            ctx.omnibox_dragging = apply_omnibox_pointer_click(
+                &mut self.state,
+                layout,
+                cx,
+                click_count,
+                self.modifiers.shift_key(),
+            );
+            return DirtyFlags::CHROME.union(DirtyFlags::A11Y);
+        }
+        let prev_copied = self.state.last_copied_url.take();
+        let outcome = apply_chrome_left_click_with_layout(
+            &mut self.state,
+            ctx.last_layout.as_ref(),
+            cx,
+            cy,
+            hit,
+        );
+        if let Some(ref url) = self.state.last_copied_url {
+            self.clipboard.set_text(url);
+        } else {
+            self.state.last_copied_url = prev_copied;
+        }
+        self.finish_chrome_control_outcome(outcome, DirtyFlags::CHROME.union(DirtyFlags::A11Y))
     }
 
     fn try_dispatch_overlay_or_tab_close_click(
@@ -285,13 +403,20 @@ impl ShellApp {
         cx: f32,
         cy: f32,
     ) -> Option<DirtyFlags> {
-        let (outcome, flags) = dispatch_overlay_or_tab_close_left_click(
+        let prev_copied = self.state.last_copied_url.take();
+        let res = dispatch_overlay_or_tab_close_left_click(
             &mut self.state,
             ctx.last_layout.as_ref(),
             &ctx.interaction.hit_map,
             cx,
             cy,
-        )?;
+        );
+        if let Some(ref url) = self.state.last_copied_url {
+            self.clipboard.set_text(url);
+        } else {
+            self.state.last_copied_url = prev_copied;
+        }
+        let (outcome, flags) = res?;
         Some(self.finish_chrome_control_outcome(outcome, flags))
     }
 
@@ -341,6 +466,15 @@ impl ShellApp {
         };
         ctx.last_pointer_phys = (phys_x, phys_y);
         let (cx, cy) = ctx.transform.physical_to_css(phys_x as f32, phys_y as f32);
+        if ctx.omnibox_dragging
+            && self.state.omnibox.focused
+            && let Some(layout) = ctx.last_layout.as_ref()
+        {
+            let byte_idx = omnibox_byte_index_at_x(&self.state.omnibox.input, cx, layout);
+            self.state.omnibox.input.set_caret(byte_idx, true);
+            ctx.mark_dirty_and_schedule(DirtyFlags::CHROME);
+            return;
+        }
         let mut hover_changed = ctx.interaction.update_hover_from_hit_map((cx, cy));
         if self.state.context_menu.open && self.state.context_menu.update_hover(cx, cy) {
             hover_changed = true;
@@ -438,6 +572,7 @@ impl ShellApp {
                 if let Some(ctx) = self.windows.get_mut(&window_id) {
                     ctx.focused = *focused;
                     if !focused {
+                        ctx.omnibox_dragging = false;
                         let _ = ctx.interaction.clear_hover();
                         let _ = ctx.interaction.clear_press();
                         ctx.sync_cursor(CursorIcon::Default);
@@ -479,7 +614,7 @@ impl ShellApp {
                 self.handle_pinch_gesture(window_id, delta, phase);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                self.handle_pointer_button(window_id, state, button);
+                self.handle_pointer_button(event_loop, window_id, state, button);
                 self.flush_inputs_to_sideband();
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -602,6 +737,7 @@ impl ShellApp {
             &mut ctx,
             self.system_dark,
             self.latest_web_frame.as_ref(),
+            &mut self.web_pane_valid,
             self.sideband.as_ref(),
             &mut self.last_a11y_tree,
             &mut self.render_pass_count,
@@ -659,33 +795,6 @@ fn dispatch_overlay_or_tab_close_left_click(
     None
 }
 
-fn try_handle_csd_press(ctx: &mut WindowCtx, cx: f32, cy: f32) -> bool {
-    let Some(entry) = ctx.interaction.hit_map.hit_test(cx, cy) else {
-        return false;
-    };
-    match &entry.target {
-        FrameHitTarget::ResizeEdge(dir) => {
-            let _ = ctx.window.drag_resize_window(*dir);
-            true
-        }
-        FrameHitTarget::TitlebarDrag => {
-            let now = Instant::now();
-            if ctx
-                .last_titlebar_click
-                .is_some_and(|t| now.duration_since(t).as_millis() <= DOUBLE_CLICK_MS)
-            {
-                ctx.last_titlebar_click = None;
-                ctx.window.set_maximized(!ctx.window.is_maximized());
-            } else {
-                ctx.last_titlebar_click = Some(now);
-                let _ = ctx.window.drag_window();
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,7 +802,7 @@ mod tests {
     use crate::model::ShellState;
     use crate::shell::control_hit::{
         POPOVER_HEADER_H_PX, POPOVER_PAD_PX, POPOVER_ROW_H_PX, POPOVER_SEP_H_PX,
-        active_popover_rect,
+        active_popover_rect_for_state,
     };
     use crate::shell::layout::compute_shell_layout;
 
@@ -736,13 +845,24 @@ mod tests {
         state.popovers.open("extensions-pop");
         let layout = compute_shell_layout(&state, 1280, 800);
         let hit_map = FrameHitMap::new();
-        let pop_rect = active_popover_rect("extensions-pop", &layout).expect("extensions popover");
-        let manage_y = pop_rect.y
-            + POPOVER_PAD_PX
-            + POPOVER_HEADER_H_PX
-            + POPOVER_ROW_H_PX * 3
-            + POPOVER_SEP_H_PX
-            + POPOVER_ROW_H_PX / 2;
+        let pop_rect = active_popover_rect_for_state("extensions-pop", &state, &layout)
+            .expect("extensions popover");
+        let spec = crate::popovers::menu_spec_for_state("extensions-pop", &state).expect("spec");
+        let mut cursor_y = pop_rect.y + POPOVER_PAD_PX + POPOVER_HEADER_H_PX;
+        let mut manage_y = cursor_y + POPOVER_ROW_H_PX / 2;
+        for row in &spec.rows {
+            match row {
+                crate::popovers::DynamicMenuRowKind::Separator => {
+                    cursor_y += POPOVER_SEP_H_PX;
+                }
+                crate::popovers::DynamicMenuRowKind::Action { target, .. } => {
+                    if target == "extensions" {
+                        manage_y = cursor_y + POPOVER_ROW_H_PX / 2;
+                    }
+                    cursor_y += POPOVER_ROW_H_PX;
+                }
+            }
+        }
         let cx = (pop_rect.x + pop_rect.width / 2) as f32;
         let cy = manage_y as f32;
         assert!(

@@ -141,6 +141,15 @@ pub(crate) fn prepare_window_frame(state: &mut ShellState, ctx: &mut WindowCtx) 
     }
 }
 
+/// Return `true` only when the active tab is a live web page with a fresh frame ready to draw.
+#[must_use]
+pub(crate) fn should_draw_web_pane(state: &ShellState, web_pane_valid: bool) -> bool {
+    web_pane_valid
+        && state
+            .active_tab()
+            .is_some_and(|t| !crate::internal_pages::is_internal_url(&t.url))
+}
+
 /// Render dirty layers via GPU SDF + `R8Unorm` glyph/icon atlas, upload only web-pane damage
 /// directly to `pane_texture`, present via `render_scene`, sync AccessKit if `A11Y` dirty, and sync IME.
 #[allow(clippy::too_many_arguments)]
@@ -149,6 +158,7 @@ pub(crate) fn render_window_frame(
     ctx: &mut WindowCtx,
     system_dark: bool,
     latest_web_frame: Option<&(u32, u32, DamageRect, Vec<u8>)>,
+    web_pane_valid: &mut bool,
     sideband: Option<&crate::sideband_bridge::SidebandBridgeHandle>,
     last_a11y_tree: &mut Option<(u64, accesskit::TreeUpdate)>,
     render_pass_count: &mut u64,
@@ -167,10 +177,20 @@ pub(crate) fn render_window_frame(
             state.devtools.apply_snapshot((**dt).clone());
             ctx.dirty.insert(DirtyFlags::CHROME);
         }
-        ctx.dirty.insert(DirtyFlags::CONTENT);
+        let active_is_web = state
+            .active_tab()
+            .is_some_and(|t| !crate::internal_pages::is_internal_url(&t.url));
+        if active_is_web {
+            if !*web_pane_valid {
+                *web_pane_valid = true;
+                ctx.dirty.insert(DirtyFlags::CHROME);
+            }
+            ctx.dirty.insert(DirtyFlags::CONTENT);
+        }
     }
 
-    let web_upload: Option<(u32, u32, DamageRect, &[u8])> = {
+    let draw_web = should_draw_web_pane(state, *web_pane_valid);
+    let web_upload: Option<(u32, u32, DamageRect, &[u8])> = if draw_web {
         #[cfg(target_os = "linux")]
         {
             memfd_frame
@@ -184,6 +204,8 @@ pub(crate) fn render_window_frame(
         {
             latest_web_frame.map(|(w, h, dmg, rgba)| (*w, *h, *dmg, rgba.as_slice()))
         }
+    } else {
+        None
     };
 
     if ctx.gpu.is_some() {
@@ -191,6 +213,7 @@ pub(crate) fn render_window_frame(
             state,
             ctx,
             system_dark,
+            draw_web,
             web_upload,
             render_pass_count,
             skipped_present_retry,
@@ -280,6 +303,7 @@ fn render_window_frame_gpu(
     state: &mut ShellState,
     ctx: &mut WindowCtx,
     system_dark: bool,
+    draw_web: bool,
     web_upload: Option<(u32, u32, DamageRect, &[u8])>,
     render_pass_count: &mut u64,
     skipped_present_retry: &mut bool,
@@ -294,6 +318,7 @@ fn render_window_frame_gpu(
             || ctx.dirty.contains(DirtyFlags::OVERLAY)
             || ctx.dirty.contains(DirtyFlags::SURFACE_RESIZE);
         if ctx.dirty.contains(DirtyFlags::CONTENT)
+            && draw_web
             && let Some((w, h, dmg, rgba)) = web_upload
         {
             gpu.upload_damage(w, h, rgba, dmg)?;
@@ -320,8 +345,13 @@ fn render_window_frame_gpu(
                 &mut ctx.cached_scene,
             );
             state.theme_mode = saved_theme;
+            if !draw_web {
+                ctx.cached_scene.draw_content = false;
+            }
             ctx.last_layout = Some(layout);
             ctx.interaction.hit_map = next_hit_map;
+        } else if !draw_web {
+            ctx.cached_scene.draw_content = false;
         }
         ctx.dirty.remove(
             DirtyFlags::CHROME
@@ -348,4 +378,31 @@ fn render_window_frame_gpu(
         crate::gpu::PresentOutcome::SkippedZeroSize => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_draw_web_pane_skips_empty_tabs_internal_pages_and_stale_frames() {
+        let mut state = ShellState::new_host_backed();
+        // Empty tabs -> never draw stale web pane.
+        assert!(!should_draw_web_pane(&state, true));
+
+        // Internal browsr:// page -> never draw web pane.
+        state.reconcile_host_tabs(
+            &[(1, "Home".to_owned(), "browsr://home".to_owned())],
+            Some(1),
+        );
+        assert!(!should_draw_web_pane(&state, true));
+
+        // Live web page with stale frame (valid=false) -> skip until fresh frame arrives.
+        state.reconcile_host_tabs(
+            &[(2, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(2),
+        );
+        assert!(!should_draw_web_pane(&state, false));
+        assert!(should_draw_web_pane(&state, true));
+    }
 }

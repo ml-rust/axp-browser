@@ -394,7 +394,9 @@ impl UiInteractionState {
             | FrameHitTarget::ModalDialog(ModalDialogHit::Primary | ModalDialogHit::Cancel) => {
                 CursorIcon::Pointer
             }
-            FrameHitTarget::FindInput => CursorIcon::Text,
+            FrameHitTarget::FindInput | FrameHitTarget::ModalDialog(ModalDialogHit::Field(_)) => {
+                CursorIcon::Text
+            }
             FrameHitTarget::InternalPage(hit) => match hit.kind {
                 InternalHitKind::TextInput => CursorIcon::Text,
                 _ if entry.enabled => CursorIcon::Pointer,

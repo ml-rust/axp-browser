@@ -15,7 +15,7 @@ use super::manager_ui::{
     draw_rail_brand_header, emit_text, emit_text_centered, paint_filter_bar,
 };
 use super::settings_specs::{
-    SETTINGS_ROUTES, SettingControl, parse_accent, parse_engine, parse_layout, parse_theme,
+    SETTINGS_ROUTES, SettingControl, hit_for_select, hit_for_toggle, setting_wire_key_value,
     settings_section_spec,
 };
 use super::sync_settings::build_sync_panel;
@@ -257,25 +257,6 @@ fn populate_nav_horizontal(
     }
 }
 
-fn hit_for_select(key: &str, option: &str) -> Option<InternalHitTarget> {
-    match key {
-        "Theme" => parse_theme(option).map(InternalHitTarget::SelectTheme),
-        "Tab layout" => parse_layout(option).map(InternalHitTarget::SelectLayout),
-        "Accent" => parse_accent(option).map(InternalHitTarget::SelectAccent),
-        "Default engine" => parse_engine(option).map(InternalHitTarget::SelectSearchEngine),
-        _ => None,
-    }
-}
-
-fn hit_for_toggle(key: &str) -> Option<InternalHitTarget> {
-    match key {
-        "Block ads" => Some(InternalHitTarget::ToggleShield),
-        "Online suggestions" => Some(InternalHitTarget::ToggleSearchSuggestions),
-        "Ask where to save" => Some(InternalHitTarget::ToggleAskDownloadLocation),
-        _ => None,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn populate_toggle_control(
     painter: Option<&mut VectorPainter>,
@@ -324,9 +305,7 @@ fn populate_toggle_control(
         };
         p.fill_circle(knob_cx, knob_cy, 7.5, knob_color);
     }
-    if let Some(target) = hit_for_toggle(key) {
-        scene.hit(sw, target);
-    }
+    scene.hit(sw, hit_for_toggle(key, checked));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,9 +382,7 @@ fn populate_select_control(
             UiFont::Regular
         };
         emit_text_centered(scene, styled, seg, 13.0, font, color, option);
-        if let Some(target) = hit_for_select(key, option) {
-            scene.hit(seg, target);
-        }
+        scene.hit(seg, hit_for_select(key, option));
         cx = cx.saturating_add(sw);
     }
     if let Some(p) = painter
@@ -460,10 +437,13 @@ fn populate_row(
             );
         }
         SettingControl::Range {
-            label, value_pct, ..
+            key,
+            label,
+            value_pct,
         } => {
             populate_range_control(
-                painter, scene, styled, row, label, *value_pct, text_y, right_edge, palette, accent,
+                painter, scene, styled, row, key, label, *value_pct, text_y, right_edge, palette,
+                accent,
             );
         }
         SettingControl::DrillDown {
@@ -495,13 +475,17 @@ fn populate_row(
                     palette.text_muted,
                 );
             }
-            scene.hit(
-                row,
+            let target = if *target_route == "network" || *target_route == "dev-settings" {
+                InternalHitTarget::OpenDevTools
+            } else if crate::dialog_specs::dialog_spec(target_route).is_some() {
+                InternalHitTarget::OpenDialog((*target_route).to_owned())
+            } else {
                 InternalHitTarget::NavigateUrl {
                     url: format!("browsr://{target_route}"),
                     title: (*label).to_owned(),
-                },
-            );
+                }
+            };
+            scene.hit(row, target);
         }
     }
 }
@@ -512,6 +496,7 @@ fn populate_range_control(
     scene: &mut PageScene,
     styled: &mut Vec<StyledLabel>,
     row: PixelRect,
+    key: &str,
     label: &str,
     value_pct: u8,
     text_y: u32,
@@ -545,6 +530,25 @@ fn populate_range_control(
             p.fill_circle(thumb_cx, thumb_cy, 6.5, palette.panel);
             p.stroke_circle(thumb_cx, thumb_cy, 6.5, 1.5, accent);
         }
+    }
+    let stops = [0u8, 25, 50, 75, 100];
+    let seg_w = (bar_w / stops.len() as u32).max(1);
+    let hit_y = row.y.saturating_add(ROW_H.saturating_sub(24) / 2);
+    for (idx, stop) in stops.iter().enumerate() {
+        let seg_x = track_x.saturating_add((idx as u32).saturating_mul(seg_w));
+        let (wire_k, _) = setting_wire_key_value(key, "");
+        scene.hit(
+            PixelRect {
+                x: seg_x,
+                y: hit_y,
+                width: seg_w,
+                height: 24,
+            },
+            InternalHitTarget::UpdateSetting {
+                key: wire_k,
+                value: stop.to_string(),
+            },
+        );
     }
     let label_w = track_x.saturating_sub(row.x.saturating_add(ROW_PAD_X + 12));
     emit_text(
@@ -892,5 +896,66 @@ mod tests {
         assert!(filtered.labels.iter().any(|l| l.text == "Block ads"));
         assert!(!filtered.labels.iter().any(|l| l.text == "HTTPS only"));
         assert!(filtered.labels.len() < full.labels.len());
+    }
+
+    #[test]
+    fn all_settings_controls_register_real_hits_and_valid_drilldowns() {
+        let state = test_state();
+        let palette = theme_palette(ThemeMode::Light);
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 1600,
+        };
+        let accent = [0x4e, 0xf7, 0xcf, 0xff];
+
+        for &(route_id, _) in SETTINGS_ROUTES {
+            if route_id == "sync" {
+                continue;
+            }
+            let spec = settings_section_spec(route_id, &state).expect("spec");
+            let scene =
+                build_settings_route_scene(route_id, &state, "", 0, rect, &palette, None, accent);
+            // Every non-nav hit must either be a valid internal URL, a valid dialog, or a setting/devtools action.
+            for hit in &scene.hits {
+                match &hit.target {
+                    InternalHitTarget::NavigateUrl { url, .. } => {
+                        assert!(
+                            crate::internal_pages::is_internal_url(url),
+                            "broken drilldown URL `{url}` on settings route `{route_id}`"
+                        );
+                    }
+                    InternalHitTarget::OpenDialog(id) => {
+                        assert!(
+                            crate::dialog_specs::dialog_spec(id).is_some(),
+                            "unknown dialog `{id}` on settings route `{route_id}`"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                scene.hits.len() > SETTINGS_ROUTES.len() + spec.items.len() - 1,
+                "route `{route_id}` missing hit targets for controls"
+            );
+        }
+
+        // Verify "When closing the last tab" in tabs-settings registers real UpdateSetting hits.
+        let tabs_scene = build_settings_route_scene(
+            "tabs-settings",
+            &state,
+            "",
+            0,
+            rect,
+            &palette,
+            None,
+            accent,
+        );
+        assert!(tabs_scene.hits.iter().any(|h| matches!(
+            &h.target,
+            InternalHitTarget::UpdateSetting { key, value }
+                if key == "last_tab_close_behavior" && value == "close_window"
+        )));
     }
 }

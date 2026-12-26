@@ -63,6 +63,23 @@ pub fn control_command_for_internal_target(
         InternalHitTarget::AgentResume => agent_ctrl("resume"),
         InternalHitTarget::AgentTakeover => agent_ctrl("takeover"),
         InternalHitTarget::AgentDisconnect => agent_ctrl("disconnect"),
+        InternalHitTarget::OpenDevTools => {
+            Some(ShellControlCommand::SetDevToolsOpen { open: true })
+        }
+        InternalHitTarget::UpdateSetting { key, value } => {
+            Some(ShellControlCommand::SettingsUpdate {
+                key: key.clone(),
+                value: value.clone(),
+            })
+        }
+        InternalHitTarget::RemoveExtension(idx) => {
+            let ext = state.extensions.get(*idx)?;
+            Some(ShellControlCommand::ExtensionSetEnabled {
+                id: ext.id.clone(),
+                enabled: false,
+            })
+        }
+        InternalHitTarget::OpenDialog(_) | InternalHitTarget::RemoveBookmark(_) => None,
         InternalHitTarget::NavigateUrl { url, .. } => {
             let tab_id = state.active_workspace().and_then(|w| w.active_tab_id)?;
             Some(ShellControlCommand::Navigate {

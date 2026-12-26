@@ -149,6 +149,10 @@ pub struct WindowCtx {
     pub last_ime_area: Option<(i32, i32, u32, u32)>,
     /// Timestamp of the last titlebar left-click for double-click maximize detection.
     pub last_titlebar_click: Option<Instant>,
+    /// Last omnibox left-click `(timestamp, (cx, cy), click_count)` for double/triple click.
+    pub last_omnibox_click: Option<(Instant, (f32, f32), u8)>,
+    /// Whether the user is actively dragging a text selection inside the omnibox.
+    pub omnibox_dragging: bool,
     /// Accumulated pinch gesture scale delta while a pinch is active.
     pub pinch_delta_accum: f64,
     /// Retained GPU [`SceneDrawList`] reused across web-pane-only frames.

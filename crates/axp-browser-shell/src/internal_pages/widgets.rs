@@ -144,6 +144,11 @@ pub(super) fn internal_hit_id(target: &InternalHitTarget) -> String {
         InternalHitTarget::AgentResume => "agent:resume".to_owned(),
         InternalHitTarget::AgentTakeover => "agent:takeover".to_owned(),
         InternalHitTarget::AgentDisconnect => "agent:disconnect".to_owned(),
+        InternalHitTarget::OpenDialog(id) => format!("dialog:{id}"),
+        InternalHitTarget::UpdateSetting { key, value } => format!("setting:{key}={value}"),
+        InternalHitTarget::RemoveBookmark(i) => format!("bm:rm:{i}"),
+        InternalHitTarget::RemoveExtension(i) => format!("ext:rm:{i}"),
+        InternalHitTarget::OpenDevTools => "devtools:open".to_owned(),
     }
 }
 
@@ -161,9 +166,9 @@ pub(super) const fn internal_hit_kind(target: &InternalHitTarget) -> InternalHit
         | InternalHitTarget::ToggleExtensionEnabled(_)
         | InternalHitTarget::ToggleSyncEnabled
         | InternalHitTarget::ToggleAskDownloadLocation => InternalHitKind::Toggle,
-        InternalHitTarget::NavigateUrl { .. } | InternalHitTarget::SelectSettingsCategory(_) => {
-            InternalHitKind::Link
-        }
+        InternalHitTarget::NavigateUrl { .. }
+        | InternalHitTarget::SelectSettingsCategory(_)
+        | InternalHitTarget::OpenDialog(_) => InternalHitKind::Link,
         InternalHitTarget::SelectAccent(_)
         | InternalHitTarget::SelectSyncBackend(_)
         | InternalHitTarget::SelectReportCategory(_) => InternalHitKind::Card,
