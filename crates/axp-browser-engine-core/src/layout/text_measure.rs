@@ -20,6 +20,102 @@ const FALLBACK_LINE_HEIGHT_FACTOR: f32 = 1.25;
 /// Subpixel tolerance applied during line wrapping so shaped widths never false-overflow.
 const WRAP_SUBPIXEL_EPSILON: f64 = 1.0;
 
+/// Return `true` for ASCII control characters (`\x00..=\x1F`, `\x7F`) and zero-width
+/// format characters (`\u{200B}`, `\u{FEFF}`) that must never render as `.notdef` boxes.
+#[must_use]
+pub(crate) fn is_ignorable_control_char(ch: char) -> bool {
+    matches!(ch, '\x00'..='\x1F' | '\x7F' | '\u{200B}' | '\u{FEFF}')
+}
+
+/// Normalize whitespace and strip control/zero-width characters according to `white_space`.
+///
+/// Under `Normal` and `NoWrap`, runs of `' '`, `'\t'`, `'\r'`, and `'\n'` collapse into a
+/// single `' '` (optionally trimming leading/trailing spaces when `trim_edges` is `true`).
+#[must_use]
+pub(crate) fn normalize_whitespace(
+    text: &str,
+    white_space: WhiteSpace,
+    trim_edges: bool,
+) -> String {
+    match white_space {
+        WhiteSpace::Normal | WhiteSpace::NoWrap => normalize_collapsed_ws(text, trim_edges),
+        WhiteSpace::PreLine => normalize_pre_line_ws(text),
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => {
+            normalize_preserved_ws(text)
+        }
+    }
+}
+
+fn normalize_collapsed_ws(text: &str, trim_edges: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if matches!(ch, ' ' | '\t' | '\n' | '\r') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !is_ignorable_control_char(ch) {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if trim_edges {
+        let trimmed = out.trim_matches(' ');
+        if trimmed.len() != out.len() {
+            return trimmed.to_owned();
+        }
+    }
+    out
+}
+
+fn normalize_pre_line_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut prev_space = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            while out.ends_with(' ') {
+                let _ = out.pop();
+            }
+            out.push('\n');
+            prev_space = true;
+        } else if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !is_ignorable_control_char(ch) {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn normalize_preserved_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else if ch == '\n' {
+            out.push('\n');
+        } else if ch == '\t' {
+            out.push_str("    ");
+        } else if !is_ignorable_control_char(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Measure the advance width of a single character in CSS pixels.
 #[must_use]
 pub(crate) fn char_advance(
@@ -75,7 +171,7 @@ pub(crate) fn line_height_px(
 /// Uses [`shape_paragraph`] for lines containing Arabic/Jawi, Hebrew, CJK,
 /// Devanagari, or Emoji so shaped and full-width runs report accurate widths.
 #[must_use]
-fn measure_line_width(
+pub(crate) fn measure_line_width(
     font: Option<&FontRef<'_>>,
     line: &str,
     font_px: f32,
@@ -186,6 +282,7 @@ pub fn wrap_text_lines<'a>(
 
 /// Wrap `text` into borrowed line slices using explicit variable font `axes` and `white_space`.
 #[must_use]
+#[allow(dead_code)]
 pub(crate) fn wrap_text_lines_with_axes<'a>(
     font: Option<&FontRef<'_>>,
     text: &'a str,
@@ -198,6 +295,34 @@ pub(crate) fn wrap_text_lines_with_axes<'a>(
         .into_iter()
         .map(|(line, _)| line)
         .collect()
+}
+
+/// Normalize whitespace/control characters and wrap `text` into owned line strings.
+#[must_use]
+pub(crate) fn wrap_normalized_lines_with_axes(
+    font: Option<&FontRef<'_>>,
+    text: &str,
+    font_px: f32,
+    max_width: f64,
+    axes: VariableAxisConfig,
+    white_space: WhiteSpace,
+) -> Vec<String> {
+    let normalized = normalize_whitespace(text, white_space, true);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    wrap_text_lines_with_widths(
+        font,
+        &normalized,
+        font_px,
+        max_width,
+        false,
+        axes,
+        white_space,
+    )
+    .into_iter()
+    .map(|(line, _)| line.to_owned())
+    .collect()
 }
 
 fn wrap_text_lines_with_widths<'a>(
@@ -497,18 +622,20 @@ pub(crate) fn measure_min_content_width_with_axes(
     if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
         return 0.0;
     }
+    let normalized = normalize_whitespace(text, white_space, true);
+    if normalized.is_empty() {
+        return 0.0;
+    }
     let raw = match white_space {
-        WhiteSpace::NoWrap => {
-            measure_line_width(font, text.trim_end_matches(['\r', '\n']), font_px, axes)
-        }
-        WhiteSpace::Pre => text
+        WhiteSpace::NoWrap => measure_line_width(font, &normalized, font_px, axes),
+        WhiteSpace::Pre => normalized
             .split('\n')
-            .map(|line| measure_line_width(font, line.trim_end_matches('\r'), font_px, axes))
+            .map(|line| measure_line_width(font, line, font_px, axes))
             .fold(0.0f32, f32::max),
         WhiteSpace::Normal
         | WhiteSpace::PreWrap
         | WhiteSpace::PreLine
-        | WhiteSpace::BreakSpaces => text
+        | WhiteSpace::BreakSpaces => normalized
             .split_whitespace()
             .map(|word| measure_line_width(font, word, font_px, axes))
             .fold(0.0f32, f32::max),
@@ -547,12 +674,17 @@ pub(crate) fn measure_text_block_with_axes(
     if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
         return (0.0, 0.0);
     }
+    let normalized = normalize_whitespace(text, white_space, true);
+    if normalized.is_empty() {
+        return (0.0, 0.0);
+    }
     let lh = line_height_px(font, font_px, axes);
     let max_w = match max_width {
         Some(w) if w.is_finite() && w > 0.0 => f64::from(w),
         _ => f64::INFINITY,
     };
-    let lines = wrap_text_lines_with_widths(font, text, font_px, max_w, true, axes, white_space);
+    let lines =
+        wrap_text_lines_with_widths(font, &normalized, font_px, max_w, true, axes, white_space);
     if lines.is_empty() {
         return (0.0, lh);
     }
@@ -618,5 +750,30 @@ mod tests {
         assert!(lines.len() >= 3);
         let joined: String = lines.concat();
         assert_eq!(joined, word);
+    }
+
+    #[test]
+    fn normalize_whitespace_strips_controls_and_collapses_newlines_tabs() {
+        let raw = "\n\t  www.speedtest.net\r\n\u{200B}\u{FEFF}\x07\x7F  ";
+        assert_eq!(
+            normalize_whitespace(raw, WhiteSpace::Normal, true),
+            "www.speedtest.net"
+        );
+        assert_eq!(
+            normalize_whitespace(raw, WhiteSpace::NoWrap, true),
+            "www.speedtest.net"
+        );
+        assert_eq!(
+            normalize_whitespace("  foo\n\tbar  ", WhiteSpace::Normal, false),
+            " foo bar "
+        );
+        assert_eq!(
+            normalize_whitespace("a\tb\r\nc\x00\u{200B}", WhiteSpace::Pre, true),
+            "a    b\nc"
+        );
+        let font = FontRef::new(resolve_bundled_orlo_font(None, 400, false)).ok();
+        let clean_dims = measure_text_block(font.as_ref(), "www.speedtest.net", 14.0, None);
+        let dirty_dims = measure_text_block(font.as_ref(), raw, 14.0, None);
+        assert_eq!(dirty_dims, clean_dims);
     }
 }

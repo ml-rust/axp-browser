@@ -21,6 +21,7 @@ use crate::images::{DecodedImage, DecodedImageCache};
 use crate::layout::{LayoutBox, LayoutTree, Viewport};
 
 use super::control_paint::{paint_form_control_text, paint_svg_box, paint_text_box};
+use super::inline_paint::paint_inline_runs;
 use super::scaled::{SceneResources, checked_byte_len, checked_target_dims};
 
 /// Maximum pixel width or height permitted for a software capture buffer.
@@ -235,7 +236,20 @@ pub(super) fn render_scene(
         } else {
             false
         };
-        paint_single_box(&mut ctx, b, rect, scale_min, scene_resources);
+        let box_origin = (
+            f64::from((b.bounds.x - viewport.scroll_x) * sx),
+            f64::from((b.bounds.y - viewport.scroll_y) * sy),
+        );
+        paint_single_box(
+            &mut ctx,
+            b,
+            box_origin,
+            rect,
+            sx,
+            sy,
+            scale_min,
+            scene_resources,
+        );
         if pushed_clip {
             ctx.pop_clip();
         }
@@ -306,10 +320,14 @@ fn effective_canvas_color(style: &crate::css::ComputedStyle) -> Option<Color> {
         .and_then(|g| g.stops.iter().find(|s| s.color.a > 0).map(|s| s.color))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_single_box(
     ctx: &mut RenderContext,
     b: &LayoutBox,
+    box_origin: (f64, f64),
     rect: KRect,
+    sx: f32,
+    sy: f32,
     scale_min: f32,
     resources: &SceneResources<'_, '_, '_>,
 ) {
@@ -387,6 +405,24 @@ fn paint_single_box(
         }
     }
 
+    paint_box_text_and_inline(ctx, b, box_origin, rect, sx, sy, scale_min, resources);
+
+    if has_tf {
+        ctx.reset_transform();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box_text_and_inline(
+    ctx: &mut RenderContext,
+    b: &LayoutBox,
+    box_origin: (f64, f64),
+    rect: KRect,
+    sx: f32,
+    sy: f32,
+    scale_min: f32,
+    resources: &SceneResources<'_, '_, '_>,
+) {
     if let Some(dom) = resources.dom
         && let Some(slot) = dom.get(b.slot_index)
     {
@@ -400,8 +436,8 @@ fn paint_single_box(
         }
     }
 
-    if has_tf {
-        ctx.reset_transform();
+    if !b.inline_runs().is_empty() {
+        paint_inline_runs(ctx, b, box_origin, rect, sx, sy, scale_min, resources);
     }
 }
 

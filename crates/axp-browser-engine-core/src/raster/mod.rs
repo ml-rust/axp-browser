@@ -3,6 +3,7 @@
 mod backend;
 mod control_paint;
 mod glyphs;
+mod inline_paint;
 mod scaled;
 mod text_paint;
 

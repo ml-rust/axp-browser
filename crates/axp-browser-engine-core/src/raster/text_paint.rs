@@ -3,10 +3,13 @@
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
 use vello_cpu::RenderContext;
+use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{BezPath, Rect as KRect};
 
 use crate::css::WhiteSpace;
-use crate::layout::{LayoutBox, line_height_px, wrap_text_lines_with_axes};
+use crate::layout::{
+    LayoutBox, line_height_px, measure_line_width, wrap_normalized_lines_with_axes,
+};
 use crate::opentype_shaper::shape_run_opentype;
 use crate::shaping_metrics::VariableAxisConfig;
 use crate::text_shaping::{
@@ -26,6 +29,7 @@ pub(super) struct TextPaintStyle {
     pub(super) italic: bool,
     pub(super) stretch: f32,
     pub(super) white_space: WhiteSpace,
+    pub(super) text_overflow_ellipsis: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -51,7 +55,7 @@ pub(super) fn paint_text_with_font(
     let base_dir = style
         .explicit_dir
         .unwrap_or_else(|| detect_base_direction(text));
-    let lines = wrap_text_lines_with_axes(
+    let mut lines = wrap_normalized_lines_with_axes(
         Some(font),
         text,
         font_px,
@@ -59,6 +63,12 @@ pub(super) fn paint_text_with_font(
         axes,
         style.white_space,
     );
+    if style.white_space == WhiteSpace::NoWrap
+        && style.text_overflow_ellipsis
+        && let Some(first) = lines.first_mut()
+    {
+        *first = truncate_line_with_ellipsis(font, first, font_px, rect.width(), axes);
+    }
     let paint_max_x = rect.x1 + 1.0;
     let mut path = BezPath::new();
     let mut emitted = false;
@@ -102,6 +112,91 @@ pub(super) fn paint_text_with_font(
         ctx.set_paint(paint);
         ctx.fill_path(&path);
     }
+}
+
+/// Paint a single pre-laid-out line of text at `rect` with `paint`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_single_line_text(
+    ctx: &mut RenderContext,
+    font: &FontRef<'_>,
+    line_text: &str,
+    rect: KRect,
+    paint_max_x: f64,
+    font_px: f32,
+    paint: AlphaColor<Srgb>,
+    style: TextPaintStyle,
+) {
+    let axes = VariableAxisConfig::from_css(style.weight, style.stretch)
+        .with_italic(style.italic)
+        .with_optical_size(font_px);
+    let ascent = scaled_ascent(font, font_px).min(rect.height());
+    let baseline_y = rect.y0 + ascent;
+    let base_dir = style
+        .explicit_dir
+        .unwrap_or_else(|| detect_base_direction(line_text));
+    let runs = shape_paragraph(line_text, base_dir, font_px);
+    let mut pen_x = rect.x0;
+    let mut path = BezPath::new();
+    let mut emitted = false;
+    for run in runs {
+        if pen_x > paint_max_x {
+            break;
+        }
+        let (run_emitted, next_x) = paint_shaped_run(
+            font,
+            &run,
+            font_px,
+            pen_x,
+            baseline_y,
+            paint_max_x,
+            style.weight,
+            style.italic,
+            axes,
+            &mut path,
+        );
+        emitted |= run_emitted;
+        pen_x = if run_emitted {
+            next_x
+        } else {
+            pen_x.max(next_x).max(pen_x + f64::from(run.advance_px))
+        };
+    }
+    if emitted {
+        ctx.set_paint(paint);
+        ctx.fill_path(&path);
+    }
+}
+
+fn truncate_line_with_ellipsis(
+    font: &FontRef<'_>,
+    line: &str,
+    font_px: f32,
+    max_width: f64,
+    axes: VariableAxisConfig,
+) -> String {
+    if !max_width.is_finite() || max_width <= 0.0 {
+        return line.to_owned();
+    }
+    let full_w = f64::from(measure_line_width(Some(font), line, font_px, axes));
+    if full_w <= max_width + 1.0 {
+        return line.to_owned();
+    }
+    let ellipsis = "\u{2026}";
+    let ell_w = f64::from(measure_line_width(Some(font), ellipsis, font_px, axes));
+    let budget = (max_width - ell_w).max(0.0);
+    let mut best_end = 0usize;
+    for (idx, ch) in line.char_indices() {
+        let end = idx + ch.len_utf8();
+        let w = f64::from(measure_line_width(Some(font), &line[..end], font_px, axes));
+        if w <= budget {
+            best_end = end;
+        } else {
+            break;
+        }
+    }
+    let mut out = line[..best_end].trim_end().to_owned();
+    out.push_str(ellipsis);
+    out
 }
 
 fn reverse_rtl_graphemes(text: &str) -> String {
@@ -249,5 +344,45 @@ mod tests {
         assert!(emitted);
         assert!(end_x > 10.0);
         assert!(!path.elements().is_empty());
+    }
+
+    #[test]
+    fn shape_run_opentype_never_emits_notdef_for_whitespace_or_controls() {
+        let bytes = crate::fonts::resolve_bundled_orlo_font(None, 400, false);
+        let font = FontRef::new(bytes).expect("bundled font");
+        let axes = VariableAxisConfig::default();
+        let dirty = "\n\r\twww.speedtest.net\r\n\u{200B}\u{FEFF}\x07\x7F";
+        let shaped = shape_run_opentype(
+            &font,
+            dirty,
+            ScriptKind::Latin,
+            TextDirection::Ltr,
+            14.0,
+            axes,
+        );
+        assert!(!shaped.is_empty());
+        assert!(
+            shaped.iter().all(|g| g.glyph_id.to_u32() != 0),
+            "control/newline/tab/zwsp chars must never emit .notdef (glyph 0): {shaped:?}"
+        );
+    }
+
+    #[test]
+    fn truncate_line_with_ellipsis_preserves_clean_boundary() {
+        let bytes = crate::fonts::resolve_bundled_orlo_font(None, 700, false);
+        let font = FontRef::new(bytes).expect("bundled bold font");
+        let axes = VariableAxisConfig::from_css(700, 100.0);
+        let title = "Speedtest by Ookla - The Global Broadband Speed Test";
+        let truncated = truncate_line_with_ellipsis(&font, title, 18.0, 260.0, axes);
+        assert!(
+            truncated.ends_with('\u{2026}'),
+            "expected ellipsis suffix, got {truncated:?}"
+        );
+        assert!(truncated.len() < title.len());
+        let width = measure_line_width(Some(&font), &truncated, 18.0, axes);
+        assert!(
+            f64::from(width) <= 261.0,
+            "truncated line ({width}) must fit within max_width 260"
+        );
     }
 }

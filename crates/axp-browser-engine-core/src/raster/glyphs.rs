@@ -77,9 +77,13 @@ pub(super) fn append_text_run_advancing_with_fallback(
         if pen_x > max_x {
             break;
         }
-        if ch == '\n' || ch == '\r' {
+        let ch = if ch == '\t' {
+            ' '
+        } else if matches!(ch, '\x00'..='\x1F' | '\x7F' | '\u{200B}' | '\u{FEFF}') {
             continue;
-        }
+        } else {
+            ch
+        };
         let (drew, adv) = if let Some(glyph_id) = charmap.map(ch).filter(|g| g.to_u32() != 0) {
             draw_glyph_and_advance(
                 font,

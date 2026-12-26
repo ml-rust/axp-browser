@@ -1,5 +1,8 @@
 //! Translation from `ComputedStyle` and `NodeSlot` into `taffy::Style`.
 
+use std::sync::OnceLock;
+
+use skrifa::FontRef;
 use taffy::style_helpers::{
     auto as taffy_auto, fr as taffy_fr, length as taffy_length, line as taffy_line,
     span as taffy_span,
@@ -14,14 +17,101 @@ use crate::css::{
     GridTrack, JustifyContent, Length, Position,
 };
 use crate::dom::{NodeKind, NodeSlot};
+use crate::fonts::{BUNDLED_ORLO_FONTS, resolve_bundled_orlo_font};
 use crate::images::DecodedImageCache;
 
 use super::intrinsic::intrinsic_media_size;
 use super::taffy_bridge::{
-    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, finite_or, is_form_control,
-    is_open_dialog_slot,
+    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, finite_or,
 };
 use super::tree::Viewport;
+
+pub(super) struct FontRefCache<'f> {
+    entries: Vec<(usize, usize, Option<FontRef<'f>>)>,
+}
+
+impl<'f> FontRefCache<'f> {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub(super) fn get_or_parse(&mut self, bytes: &'f [u8]) -> Option<FontRef<'f>> {
+        let key = (bytes.as_ptr() as usize, bytes.len());
+        if let Some((_, _, cached)) = self
+            .entries
+            .iter()
+            .find(|(ptr, len, _)| *ptr == key.0 && *len == key.1)
+        {
+            return cached.clone();
+        }
+        let parsed = FontRef::new(bytes).ok();
+        self.entries.push((key.0, key.1, parsed.clone()));
+        parsed
+    }
+}
+
+pub(super) fn cached_bundled_font(style: &ComputedStyle) -> Option<&'static FontRef<'static>> {
+    static BUNDLED_REFS: OnceLock<Vec<(&'static [u8], Option<FontRef<'static>>)>> = OnceLock::new();
+    let table = BUNDLED_REFS.get_or_init(|| {
+        BUNDLED_ORLO_FONTS
+            .iter()
+            .map(|face| (face.bytes, FontRef::new(face.bytes).ok()))
+            .collect()
+    });
+    let target = resolve_bundled_orlo_font(
+        style.font_family.as_deref(),
+        style.font_weight,
+        style.font_italic,
+    );
+    table
+        .iter()
+        .find(|(bytes, _)| std::ptr::eq(bytes.as_ptr(), target.as_ptr()))
+        .and_then(|(_, font)| font.as_ref())
+}
+
+pub(super) fn is_open_dialog_slot(slot: &NodeSlot) -> bool {
+    slot.tag()
+        .is_some_and(|t| t.eq_ignore_ascii_case("dialog") && slot.attr("open").is_some())
+}
+
+pub(super) fn is_form_control(slot: &NodeSlot) -> bool {
+    matches!(slot.tag(), Some("button" | "input" | "textarea" | "select"))
+}
+
+/// Return `true` when `slot` is a single-line collapsed `<select>` control
+/// (no `multiple` attribute and `size <= 1` or omitted).
+pub(crate) fn is_collapsed_select(slot: &NodeSlot) -> bool {
+    if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("select")) {
+        return false;
+    }
+    if slot.attr("multiple").is_some() {
+        return false;
+    }
+    let size = slot
+        .attr("size")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    size <= 1
+}
+
+pub(super) fn is_sensitive_slot(slot: &NodeSlot) -> bool {
+    if slot.attr("data-axp-sensitive").is_some() {
+        return true;
+    }
+    if let Some(ac) = slot.attr("autocomplete")
+        && ac
+            .split_ascii_whitespace()
+            .any(|tok| tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("cc-")))
+    {
+        return true;
+    }
+    slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("input"))
+        && slot
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+}
 
 pub(super) fn translate_style(
     slot: &NodeSlot,

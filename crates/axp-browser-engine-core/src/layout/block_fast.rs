@@ -5,12 +5,19 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::images::DecodedImageCache;
 use crate::shaping_metrics::VariableAxisConfig;
 
+use super::inline_flow::{
+    can_host_inline_flow, commit_inline_group_boxes, inline_phrasing_run_end, layout_inline_group,
+    should_group_inline_run,
+};
 use super::intrinsic::intrinsic_media_size;
 use super::taffy_bridge::{
-    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx, FontRefCache,
-    LayoutFontResolver, MAX_LAYOUT_DEPTH, build_child_ctx, cached_bundled_font, finite_or,
-    is_form_control, is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
-    resolve_viewport_origin, should_skip_slot,
+    DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx,
+    LayoutFontResolver, MAX_LAYOUT_DEPTH, build_child_ctx, finite_or, resolve_length_px,
+    resolve_stacking, resolve_viewport_origin, should_skip_slot,
+};
+use super::taffy_style::{
+    FontRefCache, cached_bundled_font, is_collapsed_select, is_form_control, is_open_dialog_slot,
+    is_sensitive_slot,
 };
 use super::text_measure::measure_text_block_with_axes;
 use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
@@ -78,6 +85,7 @@ pub(super) fn compute_block_fast_layout<'f>(
         sensitive: false,
         in_flex_or_grid: false,
         parent_slot: None,
+        parent_box_idx: None,
         offset_parent_slot: None,
         depth: 0,
     };
@@ -217,7 +225,7 @@ impl<'a> FastLayouter<'a, '_> {
         let pad_t = finite_or(style.padding.top, 0.0).max(0.0);
         let pad_b = finite_or(style.padding.bottom, 0.0).max(0.0);
         let child_container_h = explicit_h.unwrap_or(ctx.container_h);
-        let child_ctx = build_child_ctx(
+        let mut child_ctx = build_child_ctx(
             style,
             ctx,
             slot.slot_index,
@@ -230,8 +238,11 @@ impl<'a> FastLayouter<'a, '_> {
             inert_or_disabled,
             is_sensitive,
         );
+        child_ctx.parent_box_idx = Some(box_idx);
 
-        let content_h = if style.display == Display::TableRow {
+        let content_h = if is_collapsed_select(slot) {
+            0.0
+        } else if style.display == Display::TableRow {
             self.layout_table_row_children(slot, style, child_ctx, bw, pad_t)
         } else {
             self.layout_block_children(slot, style, child_ctx, bw, pad_t)
@@ -259,8 +270,48 @@ impl<'a> FastLayouter<'a, '_> {
         let start_y = parent_pad_t + parent_bw;
         let mut cursor_y = start_y;
 
-        for &child_idx in &slot.children {
-            cursor_y = self.place_block_child(child_idx, child_ctx, start_x, cursor_y);
+        if can_host_inline_flow(self.dom, self.styles, slot.slot_index) {
+            let mut i = 0usize;
+            while i < slot.children.len() {
+                let j = inline_phrasing_run_end(
+                    self.dom,
+                    self.styles,
+                    self.images,
+                    self.base_url,
+                    &slot.children,
+                    i,
+                    child_ctx.depth,
+                );
+                if j > i && should_group_inline_run(self.dom, self.styles, &slot.children[i..j]) {
+                    let max_w = (child_ctx.container_w > 0.0).then_some(child_ctx.container_w);
+                    let group = layout_inline_group(
+                        self.dom,
+                        self.styles,
+                        self.resolve_font,
+                        &mut self.font_cache,
+                        &slot.children[i..j],
+                        max_w,
+                    );
+                    cursor_y += commit_inline_group_boxes(
+                        self.dom,
+                        self.styles,
+                        group,
+                        child_ctx,
+                        start_x,
+                        cursor_y,
+                        &mut self.boxes,
+                        &mut self.next_paint_order,
+                    );
+                    i = j;
+                    continue;
+                }
+                cursor_y = self.place_block_child(slot.children[i], child_ctx, start_x, cursor_y);
+                i += 1;
+            }
+        } else {
+            for &child_idx in &slot.children {
+                cursor_y = self.place_block_child(child_idx, child_ctx, start_x, cursor_y);
+            }
         }
         if let Some(sr_slot) = slot.shadow_root
             && let Some(sr) = self.dom.get(sr_slot)
