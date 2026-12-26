@@ -16,7 +16,8 @@ pub use crate::js::ecmar_cache::{
 };
 pub(crate) use crate::js::ecmar_cache::{
     cache_weak_wrapper, demote_cached_wrapper, has_cached_wrapper, link_detached_child_wrapper,
-    promote_cached_wrapper, sweep_dead_weak_wrappers, weak_wrapper_count,
+    promote_cached_wrapper, should_trigger_detached_reclaim, sweep_dead_weak_wrappers,
+    update_detached_reclaim_threshold,
 };
 pub(crate) use crate::js::internal_roots::pin_internal_gc_root;
 

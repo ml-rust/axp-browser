@@ -167,6 +167,12 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
         cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
     } else {
         cache_detached_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
+        crate::js::dom_bridge::link_detached_wrapper_to_ancestor(
+            vm,
+            cache_key.0,
+            cache_key.1,
+            wrapped,
+        );
     }
     Ok(wrapped)
 }

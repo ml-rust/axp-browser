@@ -41,6 +41,7 @@ pub struct EcmarWrapperCache {
     weak_child_docs: Vec<(u32, SlotTable)>,
     weak_overflow: HashMap<WrapperCacheKey, Handle>,
     weak_len: usize,
+    weak_reclaim_threshold: usize,
 }
 
 fn slot_evict(
@@ -372,6 +373,33 @@ pub(crate) fn weak_wrapper_count(vm: &Vm) -> usize {
     };
     vm.host_data::<EcmarWrapperCache>(root.0)
         .map_or(0, EcmarWrapperCache::weak_len)
+}
+
+/// Minimum weak detached wrapper count before triggering periodic reclamation.
+pub(crate) const DETACHED_RECLAIM_MIN_BATCH: usize = 16_384;
+
+/// Return whether weak detached wrappers reached the current adaptive reclamation threshold.
+pub(crate) fn should_trigger_detached_reclaim(vm: &Vm) -> bool {
+    let Some(root) = vm.host_state::<WrapperCacheRoot>() else {
+        return false;
+    };
+    vm.host_data::<EcmarWrapperCache>(root.0).is_some_and(|c| {
+        let threshold = c.weak_reclaim_threshold.max(DETACHED_RECLAIM_MIN_BATCH);
+        c.weak_len >= threshold
+    })
+}
+
+/// Update the adaptive reclamation threshold to `max(weak_len * 2, DETACHED_RECLAIM_MIN_BATCH)`.
+pub(crate) fn update_detached_reclaim_threshold(vm: &mut Vm) {
+    let Some(root) = vm.host_state::<WrapperCacheRoot>().copied() else {
+        return;
+    };
+    if let Some(cache) = vm.host_data_mut::<EcmarWrapperCache>(root.0) {
+        cache.weak_reclaim_threshold = cache
+            .weak_len
+            .saturating_mul(2)
+            .max(DETACHED_RECLAIM_MIN_BATCH);
+    }
 }
 
 /// Insert or overwrite a strongly-rooted wrapper handle for `key`.

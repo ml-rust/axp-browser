@@ -18,13 +18,15 @@ pub(crate) use crate::js::dom_bridge_install::{RootWindowRef, install_dom_global
 pub(crate) use crate::js::dom_constructors::{dispatch_lifecycle_event, dispatch_window_event_obj};
 use crate::js::dom_index::FxHashMap;
 use crate::js::ecmar_rt::{
-    arg_str, cache_weak_wrapper, cache_wrapper, demote_cached_wrapper, evict_wrappers,
-    get_cached_wrapper, get_vm_data, has_cached_wrapper, promote_cached_wrapper, range_error,
-    sweep_dead_weak_wrappers, weak_wrapper_count,
+    arg_str, cache_weak_wrapper, cache_wrapper, evict_wrappers, get_cached_wrapper, get_vm_data,
+    has_cached_wrapper, range_error, should_trigger_detached_reclaim, sweep_dead_weak_wrappers,
+    update_detached_reclaim_threshold,
 };
 
-const DETACHED_RECLAIM_BATCH: usize = 8_192;
-const MAX_CONNECT_HOPS: usize = 65_536;
+pub(super) const MAX_CONNECT_HOPS: usize = 65_536;
+pub(crate) use super::dom_bridge_wrappers::{
+    demote_subtree_wrappers, link_detached_wrapper_to_ancestor, promote_subtree_wrappers,
+};
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::iframe::ChildFrameDoc;
 use crate::js::web_apis::DomLookupIndex;
@@ -92,49 +94,6 @@ pub(crate) fn is_node_connected(dom: &SlabDom, slot: u32) -> bool {
         return false;
     }
     false
-}
-
-fn collect_subtree_keys(dom: &SlabDom, roots: &[u32]) -> Vec<(u32, u32)> {
-    let mut keys = Vec::new();
-    let mut stack = Vec::new();
-    for &root in roots {
-        stack.push(root);
-        while let Some(idx) = stack.pop() {
-            let Some(node) = dom.get(idx) else { continue };
-            keys.push((node.slot_index, node.generation));
-            stack.extend(node.shadow_root);
-            stack.extend(node.children.iter().copied());
-        }
-    }
-    keys
-}
-
-/// Promote all cached wrappers in `roots` and their descendants to the strong GC cache.
-pub(crate) fn promote_subtree_wrappers(vm: &mut Vm, doc_id: Option<u32>, roots: &[u32]) {
-    let Ok(keys) = with_bridge(vm, |state| {
-        state
-            .dom_for(doc_id)
-            .map_or_else(Vec::new, |dom| collect_subtree_keys(dom, roots))
-    }) else {
-        return;
-    };
-    for (slot, generation) in keys {
-        promote_cached_wrapper(vm, (doc_id, slot, generation));
-    }
-}
-
-/// Demote all cached wrappers in `roots` and their descendants to the weak GC cache.
-pub(crate) fn demote_subtree_wrappers(vm: &mut Vm, doc_id: Option<u32>, roots: &[u32]) {
-    let Ok(keys) = with_bridge(vm, |state| {
-        state
-            .dom_for(doc_id)
-            .map_or_else(Vec::new, |dom| collect_subtree_keys(dom, roots))
-    }) else {
-        return;
-    };
-    for (slot, generation) in keys {
-        demote_cached_wrapper(vm, (doc_id, slot, generation));
-    }
 }
 
 /// Sweep dead weak wrappers and reclaim unreachable detached DOM subtrees.
@@ -211,19 +170,25 @@ pub(crate) fn ensure_dom_node_budget(
 ) -> EcmaResult<bool> {
     let (live, limit) = live_and_limit(vm, doc_id)?;
     if live.saturating_add(needed) <= limit {
-        if weak_wrapper_count(vm) >= DETACHED_RECLAIM_BATCH {
-            let _ = vm.collect_garbage();
+        if should_trigger_detached_reclaim(vm) {
             reclaim_dead_detached_dom_nodes(vm);
+            if should_trigger_detached_reclaim(vm) {
+                let _ = vm.collect_garbage();
+                reclaim_dead_detached_dom_nodes(vm);
+            }
+            update_detached_reclaim_threshold(vm);
         }
         return Ok(true);
     }
     reclaim_dead_detached_dom_nodes(vm);
     let (live, limit) = live_and_limit(vm, doc_id)?;
     if live.saturating_add(needed) <= limit {
+        update_detached_reclaim_threshold(vm);
         return Ok(true);
     }
     let _ = vm.collect_garbage();
     reclaim_dead_detached_dom_nodes(vm);
+    update_detached_reclaim_threshold(vm);
     let (live, limit) = live_and_limit(vm, doc_id)?;
     Ok(live.saturating_add(needed) <= limit)
 }
@@ -232,9 +197,13 @@ pub(crate) fn ensure_dom_node_budget(
 pub(crate) fn remaining_dom_node_budget(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<usize> {
     let (live, limit) = live_and_limit(vm, doc_id)?;
     if live < limit {
-        if weak_wrapper_count(vm) >= DETACHED_RECLAIM_BATCH {
-            let _ = vm.collect_garbage();
+        if should_trigger_detached_reclaim(vm) {
             reclaim_dead_detached_dom_nodes(vm);
+            if should_trigger_detached_reclaim(vm) {
+                let _ = vm.collect_garbage();
+                reclaim_dead_detached_dom_nodes(vm);
+            }
+            update_detached_reclaim_threshold(vm);
             let (live, limit) = live_and_limit(vm, doc_id)?;
             return Ok(limit.saturating_sub(live));
         }
@@ -242,6 +211,7 @@ pub(crate) fn remaining_dom_node_budget(vm: &mut Vm, doc_id: Option<u32>) -> Ecm
     }
     let _ = vm.collect_garbage();
     reclaim_dead_detached_dom_nodes(vm);
+    update_detached_reclaim_threshold(vm);
     let (live, limit) = live_and_limit(vm, doc_id)?;
     Ok(limit.saturating_sub(live))
 }
@@ -969,5 +939,89 @@ mod tests {
             )
             .expect("read child expando after GC");
         assert_eq!(outcome.console_logs, vec!["7"]);
+    }
+
+    #[test]
+    fn expando_on_detached_shadow_query_child_survives_gc() {
+        use crate::js::realm::FrameJsRealm;
+
+        let mut dom = parse_html_chunked("<!doctype html><html><body></body></html>");
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let limits = JsLimits::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                window._host = document.createElement('div');
+                window._shadow = window._host.attachShadow({ mode: 'open' });
+                window._shadow.innerHTML = '<div id="wrap"><span id="inner"></span></div>';
+                let el = window._shadow.querySelector('#inner');
+                el.component = function () { return 42; };
+                el = null;
+                "#,
+                limits,
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("attach expando to queried detached shadow child");
+        if let Some(r) = realm.realm.as_mut() {
+            let _ = r.collect_garbage();
+            reclaim_dead_detached_dom_nodes(r.vm_mut());
+        }
+        let outcome = realm
+            .eval_script(
+                &mut dom,
+                "console.log(window._shadow.querySelector('#inner').component());",
+                limits,
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("read shadow child expando after GC");
+        assert_eq!(outcome.console_logs, vec!["42"]);
+    }
+
+    #[test]
+    fn expando_on_demoted_removed_subtree_child_survives_gc() {
+        use crate::js::realm::FrameJsRealm;
+
+        let mut dom = parse_html_chunked("<!doctype html><html><body></body></html>");
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let limits = JsLimits::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                const p = document.createElement('div');
+                const c = document.createElement('span');
+                c.component = function () { return 99; };
+                p.appendChild(c);
+                document.body.appendChild(p);
+                window._removed = document.body.removeChild(p);
+                "#,
+                limits,
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("remove connected subtree with child expando");
+        if let Some(r) = realm.realm.as_mut() {
+            let _ = r.collect_garbage();
+            reclaim_dead_detached_dom_nodes(r.vm_mut());
+        }
+        let outcome = realm
+            .eval_script(
+                &mut dom,
+                "console.log(window._removed.firstChild.component());",
+                limits,
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("read removed subtree child expando after GC");
+        assert_eq!(outcome.console_logs, vec!["99"]);
     }
 }

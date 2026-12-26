@@ -25,6 +25,7 @@ pub(crate) mod dom_bridge_doc;
 mod dom_bridge_doc_create;
 mod dom_bridge_install;
 mod dom_bridge_query;
+mod dom_bridge_wrappers;
 mod dom_constructors;
 mod dom_exception;
 mod dom_extras;
