@@ -6,5 +6,6 @@ Exec=axp-browser desktop --url %u
 Icon=browsr
 Terminal=false
 StartupNotify=true
+StartupWMClass=org.mlrust.browsr
 MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
 Categories=Network;WebBrowser;
