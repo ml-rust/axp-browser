@@ -11,7 +11,7 @@ use super::at_rules_ext::{
     ContainerQuery, ImportRule, ScopeRule, eval_supports_query, parse_container_prelude,
     parse_import_rule, parse_scope_prelude,
 };
-use super::color::parse_color;
+use super::color::parse_color_with_current;
 use super::flex_grid::{apply_flex_grid_declaration, split_top_level_whitespace};
 use super::nesting::{resolve_nested_selector, split_style_block};
 use super::property_registry::PropertyRegistry;
@@ -409,7 +409,7 @@ pub(super) fn apply_declaration_normalized(
         | "box-shadow"
         | "border" => apply_decoration_declaration(style, property, v),
         "color" => {
-            if let Some(color) = parse_color(v) {
+            if let Some(color) = parse_color_with_current(v, style.color) {
                 style.color = Some(color);
                 flags.color_set = true;
             }
@@ -489,21 +489,23 @@ fn apply_decoration_declaration(style: &mut ComputedStyle, property: &str, v: &s
         "background-image" => {
             if v == "none" {
                 style.background_gradient = None;
-            } else if let Some(grad) = parse_linear_gradient(v, parse_color) {
+            } else if let Some(grad) =
+                parse_linear_gradient(v, |c| parse_color_with_current(c, style.color))
+            {
                 style.background_gradient = Some(grad);
             }
         }
         "background-color" => {
             if v == "currentcolor" {
                 style.background = style.color;
-            } else if let Some(color) = parse_color(v) {
+            } else if let Some(color) = parse_color_with_current(v, style.color) {
                 style.background = Some(color);
             }
         }
         "border-color" => {
             if v == "currentcolor" {
                 style.border_color = style.color;
-            } else if let Some(color) = parse_color(v) {
+            } else if let Some(color) = parse_color_with_current(v, style.color) {
                 style.border_color = Some(color);
             }
         }
@@ -523,7 +525,9 @@ fn apply_decoration_declaration(style: &mut ComputedStyle, property: &str, v: &s
         "border-bottom-left-radius" => style.border_radii.bottom_left = parse_px(v).max(0.0),
         "box-shadow" => {
             let tokens = split_top_level_whitespace(v);
-            style.box_shadow = parse_box_shadow(v, &tokens, parse_px, parse_color);
+            style.box_shadow = parse_box_shadow(v, &tokens, parse_px, |c| {
+                parse_color_with_current(c, style.color)
+            });
         }
         "border" => apply_border_shorthand(style, v),
         _ => {}
@@ -541,12 +545,12 @@ fn apply_background_shorthand(style: &mut ComputedStyle, v: &str) {
         style.background_gradient = None;
         return;
     }
-    if let Some(grad) = parse_linear_gradient(v, parse_color) {
+    if let Some(grad) = parse_linear_gradient(v, |c| parse_color_with_current(c, style.color)) {
         style.background_gradient = Some(grad);
         style.background = None;
         return;
     }
-    if let Some(color) = parse_color(v) {
+    if let Some(color) = parse_color_with_current(v, style.color) {
         style.background = Some(color);
         style.background_gradient = None;
         return;
@@ -557,12 +561,13 @@ fn apply_background_shorthand(style: &mut ComputedStyle, v: &str) {
     for layer in split_top_level_commas(v) {
         for token in split_top_level_whitespace(layer) {
             if found_grad.is_none()
-                && let Some(grad) = parse_linear_gradient(token, parse_color)
+                && let Some(grad) =
+                    parse_linear_gradient(token, |c| parse_color_with_current(c, style.color))
             {
                 found_grad = Some(grad);
             } else if token == "currentcolor" {
                 found_color = style.color;
-            } else if let Some(color) = parse_color(token) {
+            } else if let Some(color) = parse_color_with_current(token, style.color) {
                 found_color = Some(color);
             } else if is_background_image_fn(token) {
                 found_image = true;
@@ -753,7 +758,7 @@ fn apply_border_shorthand(style: &mut ComputedStyle, value: &str) {
     for token in split_top_level_whitespace(value) {
         if token == "currentcolor" {
             style.border_color = style.color;
-        } else if let Some(color) = parse_color(token) {
+        } else if let Some(color) = parse_color_with_current(token, style.color) {
             style.border_color = Some(color);
         } else if token.ends_with("px") || token.chars().all(|c| c.is_ascii_digit() || c == '.') {
             style.border_width = parse_px(token).max(0.0);

@@ -4,22 +4,31 @@ use super::types::Color;
 
 const MAX_COLOR_MIX_DEPTH: usize = 8;
 
-/// Parse a CSS color token into an RGBA [`Color`].
+/// Parse a CSS color token into an RGBA [`Color`], resolving `currentcolor` (including inside
+/// `color-mix()`) against `current` when available.
 ///
 /// Supports 3/4/6/8-digit hex, legacy comma-separated and CSS Color 4 space/slash-separated
 /// `rgb()`/`rgba()` and `hsl()`/`hsla()`, `color(srgb|srgb-linear|display-p3 ...)`,
 /// `color-mix(in srgb|srgb-linear, ...)`, and standard named colors.
-pub(super) fn parse_color(value: &str) -> Option<Color> {
-    parse_color_with_depth(value, 0)
+pub(super) fn parse_color_with_current(value: &str, current: Option<Color>) -> Option<Color> {
+    parse_color_with_depth(value, current, 0)
 }
 
-fn parse_color_with_depth(value: &str, depth: usize) -> Option<Color> {
+#[cfg(test)]
+fn parse_color(value: &str) -> Option<Color> {
+    parse_color_with_current(value, None)
+}
+
+fn parse_color_with_depth(value: &str, current: Option<Color>, depth: usize) -> Option<Color> {
     let v = value.trim();
+    if v.eq_ignore_ascii_case("currentcolor") {
+        return current;
+    }
     if let Some(hex) = v.strip_prefix('#') {
         return parse_hex_color(hex);
     }
     if let Some(inner) = strip_color_fn(v, "color-mix(") {
-        return parse_color_mix_fn(inner, depth);
+        return parse_color_mix_fn(inner, current, depth);
     }
     if let Some(inner) = strip_color_fn(v, "color(") {
         return parse_color_fn(inner);
@@ -296,15 +305,19 @@ fn parse_mix_percent(tok: &str) -> Option<f32> {
     (pct.is_finite() && (0.0..=100.0).contains(&pct)).then_some(pct)
 }
 
-fn parse_mix_item(item: &str, depth: usize) -> Option<(Color, Option<f32>)> {
+fn parse_mix_item(
+    item: &str,
+    current: Option<Color>,
+    depth: usize,
+) -> Option<(Color, Option<f32>)> {
     let tokens = split_top_level(item, ' ');
     match tokens.as_slice() {
-        [only] => Some((parse_color_with_depth(only, depth)?, None)),
+        [only] => Some((parse_color_with_depth(only, current, depth)?, None)),
         [a, b] => {
             if let Some(pct) = parse_mix_percent(b) {
-                Some((parse_color_with_depth(a, depth)?, Some(pct)))
+                Some((parse_color_with_depth(a, current, depth)?, Some(pct)))
             } else if let Some(pct) = parse_mix_percent(a) {
-                Some((parse_color_with_depth(b, depth)?, Some(pct)))
+                Some((parse_color_with_depth(b, current, depth)?, Some(pct)))
             } else {
                 None
             }
@@ -313,7 +326,7 @@ fn parse_mix_item(item: &str, depth: usize) -> Option<(Color, Option<f32>)> {
     }
 }
 
-fn parse_color_mix_fn(inner: &str, depth: usize) -> Option<Color> {
+fn parse_color_mix_fn(inner: &str, current: Option<Color>, depth: usize) -> Option<Color> {
     if depth >= MAX_COLOR_MIX_DEPTH {
         return None;
     }
@@ -321,22 +334,27 @@ fn parse_color_mix_fn(inner: &str, depth: usize) -> Option<Color> {
     if parts.len() != 3 {
         return None;
     }
-    let method = parts[0].trim();
-    let rest = method
-        .get(..3)
-        .filter(|p| p.eq_ignore_ascii_case("in "))
-        .and_then(|_| method.get(3..))?
-        .trim();
-    let is_linear = if rest.eq_ignore_ascii_case("srgb") {
+    let mut method_parts = parts[0].split_ascii_whitespace();
+    if !method_parts
+        .next()
+        .is_some_and(|kw| kw.eq_ignore_ascii_case("in"))
+    {
+        return None;
+    }
+    let space = method_parts.next()?;
+    if method_parts.next().is_some() {
+        return None;
+    }
+    let is_linear = if space.eq_ignore_ascii_case("srgb") {
         false
-    } else if rest.eq_ignore_ascii_case("srgb-linear") {
+    } else if space.eq_ignore_ascii_case("srgb-linear") {
         true
     } else {
         return None;
     };
 
-    let (c1, p1_opt) = parse_mix_item(parts[1], depth + 1)?;
-    let (c2, p2_opt) = parse_mix_item(parts[2], depth + 1)?;
+    let (c1, p1_opt) = parse_mix_item(parts[1], current, depth + 1)?;
+    let (c2, p2_opt) = parse_mix_item(parts[2], current, depth + 1)?;
     let (p1, p2) = match (p1_opt, p2_opt) {
         (None, None) => (50.0, 50.0),
         (Some(a), None) => (a, 100.0 - a),
@@ -744,6 +762,70 @@ mod tests {
                 g: 50,
                 b: 50,
                 a: 179,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_color_mix_with_ascii_whitespace_after_in() {
+        assert_eq!(
+            parse_color("color-mix(in\tsrgb, red 50%, blue)"),
+            Some(Color {
+                r: 128,
+                g: 0,
+                b: 128,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("color-mix(in\n  srgb-linear, #000000 50%, #ffffff)"),
+            parse_color("color-mix(in srgb-linear, #000000 50%, #ffffff)")
+        );
+        assert_eq!(parse_color("color-mix(insrgb, red 50%, blue)"), None);
+        assert_eq!(parse_color("color-mix(in srgb extra, red 50%, blue)"), None);
+    }
+
+    #[test]
+    fn parses_color_mix_with_currentcolor() {
+        let cur = Color {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 255,
+        };
+        assert_eq!(
+            parse_color_with_current("color-mix(in\tsrgb, currentColor 50%, red)", Some(cur)),
+            Some(Color {
+                r: 128,
+                g: 0,
+                b: 128,
+                a: 255,
+            })
+        );
+        assert_eq!(
+            parse_color("color-mix(in srgb, currentColor 50%, red)"),
+            None
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            #chip {
+                color: #0000ff;
+                background-color: color-mix(in srgb, currentColor 50%, #ff0000);
+            }
+        </style></head><body><div id="chip">Tag</div></body></html>"#;
+        let dom = crate::dom::parse_html_chunked(html);
+        let styles = crate::css::compute_styles(&dom);
+        let chip_slot = (0..dom.len() as u32)
+            .find(|&idx| dom.get(idx).and_then(|s| s.attr("id")) == Some("chip"))
+            .expect("chip slot");
+        let style = styles.get(&chip_slot).expect("chip style");
+        assert_eq!(
+            style.background,
+            Some(Color {
+                r: 128,
+                g: 0,
+                b: 128,
+                a: 255,
             })
         );
     }
