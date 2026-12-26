@@ -2,12 +2,77 @@
 
 use ecmar::{EcmaResult, JsValue, Vm};
 
+use crate::dom::{NodeSlot, SlabDom};
 use crate::js::ecmar_rt::{arg_bool, arg_f64, js_bool, js_num};
 
 use super::element::{
     ElementHandle, collect_select_options, has_tag, set_presence_attr, with_live_node,
     with_live_node_mut,
 };
+
+fn collapse_ascii_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_ws = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\t' | '\n' | '\x0c' | '\r' | ' ') {
+            if !out.is_empty() {
+                in_ws = true;
+            }
+        } else {
+            if in_ws {
+                out.push(' ');
+                in_ws = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn option_value_string(dom: &SlabDom, slot: u32, node: &NodeSlot) -> String {
+    if let Some(v) = node.value.as_deref().or_else(|| node.attr("value")) {
+        v.to_owned()
+    } else {
+        collapse_ascii_whitespace(&dom.text_content(slot))
+    }
+}
+
+pub(crate) fn select_value_string(dom: &SlabDom, slot: u32) -> String {
+    let Some(sel_node) = dom.get(slot) else {
+        return String::new();
+    };
+    let multiple = sel_node.attr("multiple").is_some();
+    let opts = collect_select_options(dom, slot, None);
+    let Some(chosen) = opts
+        .iter()
+        .find(|h| {
+            dom.get_checked(h.slot, h.generation)
+                .is_some_and(|n| n.attr("selected").is_some())
+        })
+        .or_else(|| if multiple { None } else { opts.first() })
+    else {
+        return String::new();
+    };
+    let Some(opt_node) = dom.get_checked(chosen.slot, chosen.generation) else {
+        return String::new();
+    };
+    option_value_string(dom, chosen.slot, opt_node)
+}
+
+pub(crate) fn set_select_value(dom: &mut SlabDom, slot: u32, value: &str) -> bool {
+    let opts = collect_select_options(dom, slot, None);
+    let matched = opts.iter().position(|h| {
+        dom.get_checked(h.slot, h.generation)
+            .is_some_and(|n| option_value_string(dom, h.slot, n) == value)
+    });
+    let mut changed = false;
+    for (i, h) in opts.into_iter().enumerate() {
+        if let Some(node) = dom.get_mut(h.slot).filter(|n| n.generation == h.generation) {
+            changed |= set_presence_attr(node, "selected", matched == Some(i));
+        }
+    }
+    changed
+}
 
 fn select_state(vm: &mut Vm, this: JsValue) -> EcmaResult<Option<(Vec<ElementHandle>, i32)>> {
     with_live_node(vm, this, |dom, handle, node| {
@@ -126,4 +191,50 @@ pub(super) fn set_bool_attr(
         return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
     }
     Ok(JsValue::undefined())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn select_and_option_value_fallback_to_collapsed_text() {
+        let mut dom = parse_html_chunked(
+            r#"<!doctype html><html><body>
+            <select id="se"><option>1<option selected>2</select>
+            <select id="ws"><option>  hello   \n  world  </option><option value="x">ignored</option></select>
+            <div id="out"></div>
+            </body></html>"#,
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var se = document.getElementById("se");
+                var ws = document.getElementById("ws");
+                var before = se.value + se.selectedIndex + se.options.length;
+                se.value = "1";
+                var after = se.value + se.selectedIndex;
+                var optVal = ws.options[0].value;
+                var optExplicit = ws.options[1].value;
+                document.getElementById("out").textContent = [before, after, optVal, optExplicit].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval select value");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "212|10|hello \\n world|x"
+        );
+    }
 }

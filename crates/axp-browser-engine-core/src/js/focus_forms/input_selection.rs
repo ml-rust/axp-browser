@@ -103,8 +103,18 @@ pub(crate) fn is_editable_text_control(dom: &SlabDom, h: &ElementHandle) -> bool
 }
 
 pub(crate) fn node_value_string(dom: &SlabDom, h: &ElementHandle) -> String {
-    dom.get_checked(h.slot, h.generation)
-        .and_then(|n| n.value.as_deref().or_else(|| n.attr("value")))
+    let Some(node) = dom.get_checked(h.slot, h.generation) else {
+        return String::new();
+    };
+    if node.tag().is_some_and(|t| t.eq_ignore_ascii_case("option")) {
+        return crate::js::element_select::option_value_string(dom, h.slot, node);
+    }
+    if node.tag().is_some_and(|t| t.eq_ignore_ascii_case("select")) {
+        return crate::js::element_select::select_value_string(dom, h.slot);
+    }
+    node.value
+        .as_deref()
+        .or_else(|| node.attr("value"))
         .unwrap_or_default()
         .to_owned()
 }

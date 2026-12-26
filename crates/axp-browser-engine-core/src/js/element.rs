@@ -559,17 +559,11 @@ pub(super) fn element_get_value(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let val = with_live_node(vm, this, |_, _, n| {
+    let val = with_live_node(vm, this, |dom, h, n| {
         if !is_value_element(n) {
             return None;
         }
-        Some(
-            n.value
-                .as_deref()
-                .or_else(|| n.attr("value"))
-                .unwrap_or_default()
-                .to_owned(),
-        )
+        Some(crate::js::focus_forms::node_value_string(dom, &h))
     })?
     .ok_or_else(|| type_error("Illegal invocation"))?;
     js_str(vm, &val)
@@ -583,11 +577,17 @@ pub(super) fn element_set_value(
     let value = arg_str(vm, args, 0);
     let ok = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
         check_string_limit(&value, limits.max_string_bytes, "value")?;
-        if !dom
-            .get_checked(handle.slot, handle.generation)
-            .is_some_and(is_value_element)
-        {
+        let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
             return EcmaResult::Ok(false);
+        };
+        if !is_value_element(node) {
+            return EcmaResult::Ok(false);
+        }
+        if has_tag(node, "select") {
+            if super::element_select::set_select_value(dom, handle.slot, &value) {
+                *mutated = true;
+            }
+            return EcmaResult::Ok(true);
         }
         if dom.set_value(handle.slot, value) {
             *mutated = true;
