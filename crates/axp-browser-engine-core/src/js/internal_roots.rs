@@ -70,10 +70,15 @@ pub(crate) fn pin_internal_gc_root(vm: &mut Vm, handle: Handle) {
         }
         return;
     }
-    let _ = vm.set_host_data(
+    if let Err(err) = vm.set_host_data(
         owner,
         Box::new(VmInternalGcRoots {
             handles: vec![handle],
         }),
-    );
+    ) {
+        debug_assert!(
+            false,
+            "failed to attach internal GC roots host data to globalThis: {err}"
+        );
+    }
 }
