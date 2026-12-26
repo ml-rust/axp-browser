@@ -114,6 +114,8 @@ struct EventDispatchState {
     default_prevented: Cell<bool>,
     event_phase: Cell<u8>,
     current_target: RefCell<JsValue>,
+    dispatching: Cell<bool>,
+    in_passive_listener: Cell<bool>,
 }
 
 impl HostData for EventDispatchState {
@@ -328,11 +330,19 @@ pub(crate) fn document_create_event(
     Ok(JsValue::from_handle(ev))
 }
 
+fn event_is_dispatching(vm: &Vm, obj: Handle) -> bool {
+    vm.host_data::<EventDispatchState>(obj)
+        .is_some_and(|s| s.dispatching.get())
+}
+
 fn event_init_ui_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    event_init_event(vm, this, args)?;
     let Some(obj) = this.as_handle() else {
         return Ok(js_undef());
     };
+    if event_is_dispatching(vm, obj) {
+        return Ok(js_undef());
+    }
+    event_init_event(vm, this, args)?;
     let view = args.get(3).copied().unwrap_or_else(js_null);
     let detail = args
         .get(4)
@@ -350,6 +360,9 @@ fn event_init_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let Some(obj) = this.as_handle() else {
         return Ok(js_undef());
     };
+    if event_is_dispatching(vm, obj) {
+        return Ok(js_undef());
+    }
     let ev_type = arg_str(vm, args, 0);
     let bubbles = arg_bool(vm, args, 1);
     let cancelable = arg_bool(vm, args, 2);
@@ -365,10 +378,13 @@ fn event_init_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
 }
 
 fn event_init_custom_event(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    event_init_event(vm, this, args)?;
     let Some(obj) = this.as_handle() else {
         return Ok(js_undef());
     };
+    if event_is_dispatching(vm, obj) {
+        return Ok(js_undef());
+    }
+    event_init_event(vm, this, args)?;
     let detail = args.get(3).copied().unwrap_or_else(js_null);
     let ro = PropertyAttributes::new(false, true, true);
     let _ = vm.define_property(obj, "detail", detail, ro);
@@ -423,6 +439,7 @@ fn event_stop_immediate_propagation(
 fn event_prevent_default(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(state) = get_this_data::<EventDispatchState>(vm, this)
         && state.cancelable.get()
+        && !state.in_passive_listener.get()
     {
         state.default_prevented.set(true);
     }
@@ -484,6 +501,8 @@ pub(crate) fn build_event_object_with_proto(
         default_prevented: Cell::new(false),
         event_phase: Cell::new(EVENT_PHASE_NONE),
         current_target: RefCell::new(js_null()),
+        dispatching: Cell::new(false),
+        in_passive_listener: Cell::new(false),
     };
     let ev = install_host_data_object(vm, proto, state)?;
     let type_val = js_str(vm, event_type)?;
@@ -516,6 +535,8 @@ pub(crate) fn prepare_in_place_event(
         state.stop_propagation.set(false);
         state.stop_immediate_propagation.set(false);
         state.event_phase.set(EVENT_PHASE_NONE);
+        state.dispatching.set(true);
+        state.in_passive_listener.set(false);
         if let Ok(mut slot) = state.current_target.try_borrow_mut() {
             *slot = js_null();
         }
@@ -530,10 +551,29 @@ pub(crate) fn finalize_in_place_event(vm: &mut Vm, event_obj: Handle) {
         state.stop_propagation.set(false);
         state.stop_immediate_propagation.set(false);
         state.event_phase.set(EVENT_PHASE_NONE);
+        state.dispatching.set(false);
+        state.in_passive_listener.set(false);
         if let Ok(mut slot) = state.current_target.try_borrow_mut() {
             *slot = js_null();
         }
     }
+}
+
+/// Set or clear the DOM dispatch flag on `event_obj`.
+pub(crate) fn set_event_dispatching(vm: &mut Vm, event_obj: Handle, active: bool) {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj) {
+        state.dispatching.set(active);
+    }
+}
+
+/// Set the DOM in-passive-listener flag on `event_obj`, returning the previous value.
+pub(crate) fn set_event_in_passive_listener(vm: &mut Vm, event_obj: Handle, active: bool) -> bool {
+    if let Some(state) = vm.host_data_mut::<EventDispatchState>(event_obj) {
+        let prev = state.in_passive_listener.get();
+        state.in_passive_listener.set(active);
+        return prev;
+    }
+    false
 }
 
 /// Build a fresh dispatch event object (preserving non-Object custom prototype and own properties).

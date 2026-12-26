@@ -8,11 +8,13 @@ use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{arg, js_bool, js_null, js_undef, range_error, type_error};
 use crate::js::event_ctors::{
     EVENT_PHASE_NONE, build_dispatched_event_object, event_flags, finalize_in_place_event,
-    has_event_state, prepare_in_place_event, set_event_cursor, sync_source_event,
+    has_event_state, prepare_in_place_event, set_event_cursor, set_event_dispatching,
+    set_event_in_passive_listener, sync_source_event,
 };
 use crate::js::events::{
     EVENT_PHASE_AT_TARGET, enter_dispatch, exit_dispatch, invoke_event_listener_in_doc,
     is_valid_listener, parse_dispatch_event_args, parse_listener_options,
+    parse_listener_options_full,
 };
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::active_doc_id;
@@ -20,7 +22,7 @@ use crate::js::web_apis::arg_str_cow;
 
 #[derive(Default)]
 struct PlainEventTargetListeners {
-    entries: Vec<(String, bool, bool, Option<u32>, JsValue)>,
+    entries: Vec<(String, bool, bool, bool, Option<u32>, JsValue)>,
 }
 
 impl HostData for PlainEventTargetListeners {
@@ -33,7 +35,7 @@ impl HostData for PlainEventTargetListeners {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &(_, _, _, _, cb) in &self.entries {
+        for &(_, _, _, _, _, cb) in &self.entries {
             visitor(cb);
         }
     }
@@ -45,8 +47,8 @@ fn plain_target_handle(this: JsValue) -> Option<Handle> {
 
 enum PlainListenerSnapshot {
     Empty,
-    One((bool, bool, Option<u32>, JsValue)),
-    Many(Vec<(bool, bool, Option<u32>, JsValue)>),
+    One((bool, bool, bool, Option<u32>, JsValue)),
+    Many(Vec<(bool, bool, bool, Option<u32>, JsValue)>),
 }
 
 fn snapshot_plain_listeners(vm: &Vm, target: Handle, event_type: &str) -> PlainListenerSnapshot {
@@ -54,11 +56,11 @@ fn snapshot_plain_listeners(vm: &Vm, target: Handle, event_type: &str) -> PlainL
         return PlainListenerSnapshot::Empty;
     };
     let mut out = PlainListenerSnapshot::Empty;
-    for (t, capture, once, doc_id, cb) in &data.entries {
+    for (t, capture, once, passive, doc_id, cb) in &data.entries {
         if t != event_type {
             continue;
         }
-        let item = (*capture, *once, *doc_id, *cb);
+        let item = (*capture, *once, *passive, *doc_id, *cb);
         out = match out {
             PlainListenerSnapshot::Empty => PlainListenerSnapshot::One(item),
             PlainListenerSnapshot::One(first) => PlainListenerSnapshot::Many(vec![first, item]),
@@ -97,7 +99,8 @@ pub(crate) fn plain_add_event_listener(
         return Err(type_error("addEventListener requires a callable listener"));
     }
     let event_type = event_type.into_owned();
-    let (capture, once) = parse_listener_options(vm, arg(args, 2));
+    let (capture, once, passive_opt) = parse_listener_options_full(vm, arg(args, 2));
+    let passive = passive_opt.unwrap_or(false);
     if vm
         .host_data_mut::<PlainEventTargetListeners>(target)
         .is_none()
@@ -112,7 +115,7 @@ pub(crate) fn plain_add_event_listener(
         return Err(range_error("maximum event listeners per element exceeded"));
     }
     data.entries
-        .push((event_type, capture, once, doc_id, callback));
+        .push((event_type, capture, once, passive, doc_id, callback));
     Ok(js_undef())
 }
 
@@ -135,7 +138,7 @@ pub(crate) fn plain_remove_event_listener(
         let event_type = arg_str_cow(vm, args, 0);
         vm.host_data::<PlainEventTargetListeners>(target)
             .and_then(|data| {
-                data.entries.iter().position(|(t, c, _, _, cb)| {
+                data.entries.iter().position(|(t, c, _, _, _, cb)| {
                     t == event_type.as_ref() && *c == capture && *cb == callback
                 })
             })
@@ -156,22 +159,30 @@ fn invoke_plain_entry(
     event_type: &str,
     event_obj: Handle,
     event_val: JsValue,
-    entry: (bool, bool, Option<u32>, JsValue),
+    entry: (bool, bool, bool, Option<u32>, JsValue),
 ) -> EcmaResult<bool> {
     if event_flags(vm, event_obj).1 {
         return Ok(false);
     }
-    let (capture, once, doc_id, callback) = entry;
+    let (capture, once, passive, doc_id, callback) = entry;
     if once
         && let Some(data) = vm.host_data_mut::<PlainEventTargetListeners>(target)
-        && let Some(pos) = data
-            .entries
-            .iter()
-            .position(|(t, c, o, _, cb)| *t == event_type && *c == capture && *o && *cb == callback)
+        && let Some(pos) = data.entries.iter().position(|(t, c, o, _, _, cb)| {
+            *t == event_type && *c == capture && *o && *cb == callback
+        })
     {
         data.entries.remove(pos);
     }
-    invoke_event_listener_in_doc(vm, doc_id, callback, this, event_val)?;
+    let prev_passive = if passive {
+        set_event_in_passive_listener(vm, event_obj, true)
+    } else {
+        false
+    };
+    let res = invoke_event_listener_in_doc(vm, doc_id, callback, this, event_val);
+    if passive {
+        let _ = set_event_in_passive_listener(vm, event_obj, prev_passive);
+    }
+    res?;
     Ok(true)
 }
 
@@ -192,9 +203,9 @@ pub(crate) fn plain_dispatch_event(
     }
     match &listeners {
         PlainListenerSnapshot::Empty => {}
-        PlainListenerSnapshot::One((_, _, _, cb)) => push_gc_root(vm, *cb),
+        PlainListenerSnapshot::One((_, _, _, _, cb)) => push_gc_root(vm, *cb),
         PlainListenerSnapshot::Many(list) => {
-            for &(_, _, _, cb) in list {
+            for &(_, _, _, _, cb) in list {
                 push_gc_root(vm, cb);
             }
         }
@@ -221,6 +232,9 @@ pub(crate) fn plain_dispatch_event(
         let event_val = JsValue::from_handle(event_obj);
         push_gc_root(vm, event_val);
         enter_dispatch(vm)?;
+        if !in_place {
+            set_event_dispatching(vm, event_obj, true);
+        }
         set_event_cursor(vm, event_obj, EVENT_PHASE_AT_TARGET, this);
         let call_result = match listeners {
             PlainListenerSnapshot::Empty => Ok(()),
@@ -255,6 +269,7 @@ pub(crate) fn plain_dispatch_event(
         if in_place {
             finalize_in_place_event(vm, event_obj);
         } else {
+            set_event_dispatching(vm, event_obj, false);
             set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
             sync_source_event(vm, source_obj, event_obj, this);
         }

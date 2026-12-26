@@ -12,7 +12,8 @@ use crate::js::element::{
 };
 use crate::js::event_ctors::{
     EVENT_PHASE_NONE, build_dispatched_event_object, event_flags, finalize_in_place_event,
-    has_event_state, prepare_in_place_event, set_event_cursor, sync_source_event,
+    has_event_state, prepare_in_place_event, set_event_cursor, set_event_dispatching,
+    set_event_in_passive_listener, sync_source_event,
 };
 use crate::js::events_plain::plain_dispatch_event;
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
@@ -75,8 +76,8 @@ fn collect_ancestors_root_to_parent(
 
 enum ListenerSnapshot {
     Empty,
-    One((u64, bool, JsValue)),
-    Many(Vec<(u64, bool, JsValue)>),
+    One((u64, bool, bool, JsValue)),
+    Many(Vec<(u64, bool, bool, JsValue)>),
 }
 
 impl ListenerSnapshot {
@@ -123,7 +124,7 @@ fn snapshot_listeners(
         if entry.event_type != event_type || capture_filter.is_some_and(|c| entry.capture != c) {
             continue;
         }
-        let item = (entry.id, entry.once, entry.callback);
+        let item = (entry.id, entry.once, entry.passive, entry.callback);
         out = match out {
             ListenerSnapshot::Empty => ListenerSnapshot::One(item),
             ListenerSnapshot::One(first) => ListenerSnapshot::Many(vec![first, item]),
@@ -137,13 +138,13 @@ fn snapshot_listeners(
 }
 
 fn invoke_snapshot_entry(
-    entry: (u64, bool, JsValue),
+    entry: (u64, bool, bool, JsValue),
     current_target: JsValue,
     event_obj: Handle,
     event_val: JsValue,
     vm: &mut Vm,
 ) -> EcmaResult<bool> {
-    let (id, once, callback) = entry;
+    let (id, once, passive, callback) = entry;
     let (_, stop_immediate, _) = event_flags(vm, event_obj);
     if stop_immediate {
         return Ok(false);
@@ -151,7 +152,16 @@ fn invoke_snapshot_entry(
     if once {
         remove_listener_by_id(id, vm);
     }
-    invoke_event_listener(vm, callback, current_target, event_val)?;
+    let prev_passive = if passive {
+        set_event_in_passive_listener(vm, event_obj, true)
+    } else {
+        false
+    };
+    let res = invoke_event_listener(vm, callback, current_target, event_val);
+    if passive {
+        let _ = set_event_in_passive_listener(vm, event_obj, prev_passive);
+    }
+    res?;
     Ok(true)
 }
 
@@ -198,9 +208,9 @@ fn invoke_node_listeners(
     push_gc_root(vm, event_val);
     match &listeners {
         ListenerSnapshot::Empty => {}
-        ListenerSnapshot::One((_, _, cb)) => push_gc_root(vm, *cb),
+        ListenerSnapshot::One((_, _, _, cb)) => push_gc_root(vm, *cb),
         ListenerSnapshot::Many(list) => {
-            for &(_, _, cb) in list {
+            for &(_, _, _, cb) in list {
                 push_gc_root(vm, cb);
             }
         }
@@ -334,6 +344,9 @@ fn dispatch_three_phase(
             None
         };
 
+        if !in_place {
+            set_event_dispatching(vm, event_obj, true);
+        }
         let result = run_three_phases(vm, &ancestors, &handle, event_type, bubbles, event_obj);
         if let Some(prev) = saved {
             restore_window_globals(vm, prev);
@@ -341,6 +354,7 @@ fn dispatch_three_phase(
         if in_place {
             finalize_in_place_event(vm, event_obj);
         } else {
+            set_event_dispatching(vm, event_obj, false);
             set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
             sync_source_event(vm, source_obj, event_obj, target_obj);
         }

@@ -35,6 +35,7 @@ pub(crate) struct ListenerEntry {
     pub(crate) event_type: String,
     pub(crate) capture: bool,
     pub(crate) once: bool,
+    pub(crate) passive: bool,
     pub(crate) callback: JsValue,
 }
 
@@ -93,13 +94,59 @@ pub(super) fn is_callable(val: JsValue) -> bool {
     })
 }
 
-pub(super) fn parse_listener_options(vm: &mut Vm, val: JsValue) -> (bool, bool) {
+pub(crate) fn is_default_passive_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "touchstart" | "touchmove" | "wheel" | "mousewheel"
+    )
+}
+
+fn is_default_passive_dom_target(vm: &Vm, handle: &ElementHandle) -> bool {
+    crate::js::iframe::with_doc_dom(vm, handle.doc_id, |state| {
+        let doc_slot = state.dom.document_slot();
+        if handle.slot == doc_slot {
+            return true;
+        }
+        let Some(node) = state.dom.get(handle.slot) else {
+            return false;
+        };
+        if let Some(tag) = node.tag() {
+            if tag.eq_ignore_ascii_case("html") && node.parent == doc_slot {
+                return true;
+            }
+            if tag.eq_ignore_ascii_case("body")
+                && state
+                    .dom
+                    .get(node.parent)
+                    .is_some_and(|p| p.parent == doc_slot)
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn parse_listener_options_full(vm: &mut Vm, val: JsValue) -> (bool, bool, Option<bool>) {
     if let Some(obj) = val.as_handle() {
         let capture = get_prop(vm, obj, "capture").is_ok_and(|v| vm.is_truthy(v));
         let once = get_prop(vm, obj, "once").is_ok_and(|v| vm.is_truthy(v));
-        return (capture, once);
+        let passive = get_prop(vm, obj, "passive").ok().and_then(|v| {
+            if v.is_undefined() {
+                None
+            } else {
+                Some(vm.is_truthy(v))
+            }
+        });
+        return (capture, once, passive);
     }
-    (vm.is_truthy(val), false)
+    (vm.is_truthy(val), false, None)
+}
+
+pub(super) fn parse_listener_options(vm: &mut Vm, val: JsValue) -> (bool, bool) {
+    let (capture, once, _) = parse_listener_options_full(vm, val);
+    (capture, once)
 }
 
 pub(super) fn parse_dispatch_event_args(
@@ -200,7 +247,10 @@ pub(crate) fn add_handle_listener(
         return Err(type_error("addEventListener requires a callable listener"));
     }
     let event_type = event_type.into_owned();
-    let (capture, once) = parse_listener_options(vm, arg(args, 2));
+    let (capture, once, passive_opt) = parse_listener_options_full(vm, arg(args, 2));
+    let passive = passive_opt.unwrap_or_else(|| {
+        is_default_passive_event(&event_type) && is_default_passive_dom_target(vm, &handle)
+    });
     let root = ensure_listener_gc_root(vm)?;
     let store =
         get_vm_data_mut::<ListenerStore>(vm).ok_or_else(|| type_error("listener store missing"))?;
@@ -219,6 +269,7 @@ pub(crate) fn add_handle_listener(
         event_type,
         capture,
         once,
+        passive,
         callback,
     });
     store.id_to_handle.insert(id, key);
@@ -857,5 +908,95 @@ mod tests {
         "#,
         );
         assert_eq!(text_by_id(&dom, "res"), "true|true");
+    }
+
+    #[test]
+    fn init_event_custom_ui_short_circuit_while_dispatching() {
+        let mut dom = parse_html_chunked(r#"<html><body><div id="res"></div></body></html>"#);
+        run_script(
+            &mut dom,
+            r#"
+            const results = [];
+            const target = document.createElement('div');
+
+            const ev = new Event('type');
+            target.addEventListener('type', () => {
+                ev.initEvent('type2', true, true);
+                results.push(ev.type === 'type' && ev.bubbles === false && ev.cancelable === false);
+            });
+            results.push(target.dispatchEvent(ev) === true);
+            ev.initEvent('after', true, true);
+            results.push(ev.type === 'after' && ev.bubbles === true && ev.cancelable === true);
+
+            const ce = new CustomEvent('ctype');
+            target.addEventListener('ctype', () => {
+                ce.initCustomEvent('ctype2', true, true, 99);
+                results.push(ce.type === 'ctype' && ce.bubbles === false && ce.cancelable === false && ce.detail == null);
+            });
+            target.dispatchEvent(ce);
+            ce.initCustomEvent('cafter', true, true, 7);
+            results.push(ce.type === 'cafter' && ce.detail === 7);
+
+            const ue = new UIEvent('utype');
+            target.addEventListener('utype', () => {
+                ue.initUIEvent('utype2', true, true, window, 5);
+                results.push(ue.type === 'utype' && ue.bubbles === false && ue.cancelable === false && ue.view == null && (ue.detail === 0 || ue.detail == null));
+            });
+            target.dispatchEvent(ue);
+            ue.initUIEvent('uafter', true, true, window, 3);
+            results.push(ue.type === 'uafter' && ue.view === window && ue.detail === 3);
+
+            document.getElementById('res').textContent = results.join(',');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "res"),
+            "true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn passive_by_default_and_explicit_options() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="d"></div><div id="res"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const d = document.getElementById('d');
+            function check(name, tgt, opt, expectPassive) {
+                let dp = null;
+                const fn = e => {
+                    e.preventDefault();
+                    dp = e.defaultPrevented;
+                    tgt.removeEventListener(name, fn);
+                };
+                if (opt === 'omitted') {
+                    tgt.addEventListener(name, fn);
+                } else {
+                    tgt.addEventListener(name, fn, { passive: opt });
+                }
+                const ret = tgt.dispatchEvent(new Event(name, { cancelable: true }));
+                return dp === !expectPassive && ret === expectPassive;
+            }
+            const ok = [
+                check('touchstart', window, 'omitted', true),
+                check('touchstart', window, undefined, true),
+                check('touchstart', window, false, false),
+                check('touchmove', document, 'omitted', true),
+                check('wheel', document.documentElement, 'omitted', true),
+                check('mousewheel', document.body, 'omitted', true),
+                check('touchend', window, 'omitted', false),
+                check('touchend', document.body, true, true),
+                check('wheel', d, 'omitted', false),
+                check('wheel', d, true, true),
+            ];
+            document.getElementById('res').textContent = ok.join(',');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "res"),
+            "true,true,true,true,true,true,true,true,true,true"
+        );
     }
 }
