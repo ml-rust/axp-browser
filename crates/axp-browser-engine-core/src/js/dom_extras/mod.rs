@@ -6,6 +6,7 @@
 mod attributes;
 mod child_nodes;
 mod computed_style;
+mod dataset;
 mod element;
 mod inline_script;
 mod media_query;
@@ -21,6 +22,7 @@ mod window;
 
 pub(crate) use child_nodes::el_get_child_nodes;
 pub(crate) use computed_style::invalidate_computed_style_cache;
+pub(crate) use dataset::evict_doc_dataset_proxies;
 pub(crate) use element::{
     attach_extra_element_apis, attach_extra_node_apis, element_append, element_remove_child,
 };
@@ -45,9 +47,7 @@ pub(crate) use node_std::{
 };
 pub(crate) use std_members::{form_associated_value, install_std_members_apis};
 pub(crate) use style::{camel_to_kebab, evict_doc_style_proxies, set_style_prop};
-pub(crate) use traversal::{
-    el_query_selector, el_query_selector_all, el_replace_child, evict_doc_dataset_proxies,
-};
+pub(crate) use traversal::{el_query_selector, el_query_selector_all, el_replace_child};
 pub(crate) use window::{
     document_close, document_create_element_ns, document_element_from_point,
     document_get_document_element, document_get_title, document_open, document_set_title,

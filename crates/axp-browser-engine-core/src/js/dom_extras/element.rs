@@ -24,6 +24,7 @@ use crate::js::web_apis::arg_str_cow;
 
 use super::attributes::element_get_attributes;
 use super::child_nodes::el_get_child_nodes;
+use super::dataset::el_get_dataset;
 use super::node_ops::{
     el_clone_node, el_compare_document_position, el_contains, el_insert_adjacent_html,
     el_insert_adjacent_text, el_is_equal_node, el_is_same_node,
@@ -33,12 +34,12 @@ use super::outer_html::{
 };
 use super::style::element_get_style;
 use super::traversal::{
-    el_get_dataset, el_get_elements_by_class_name, el_get_elements_by_tag_name,
-    el_get_is_connected, el_get_last_child, el_get_last_el_child, el_get_local_name,
-    el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type,
-    el_get_owner_doc, el_get_parent_element, el_get_prev_el_sib, el_get_prev_sib,
-    el_get_scroll_top, el_has_attribute, el_noop, el_query_selector, el_query_selector_all,
-    el_replace_child, el_replace_children, el_set_scroll_top,
+    el_get_elements_by_class_name, el_get_elements_by_tag_name, el_get_is_connected,
+    el_get_last_child, el_get_last_el_child, el_get_local_name, el_get_namespace_uri,
+    el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type, el_get_owner_doc,
+    el_get_parent_element, el_get_prev_el_sib, el_get_prev_sib, el_get_scroll_top,
+    el_has_attribute, el_noop, el_query_selector, el_query_selector_all, el_replace_child,
+    el_replace_children, el_set_scroll_top,
 };
 use super::window::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 

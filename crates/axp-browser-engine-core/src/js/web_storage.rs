@@ -119,14 +119,19 @@ fn storage_has_in_chain(vm: &Vm, mut cur: Handle, key: &str) -> bool {
 fn storage_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg(args, 0);
     let key_val = arg(args, 1);
+    let receiver = args.get(2).copied().unwrap_or(target);
+    let Some(target_h) = target.as_handle() else {
+        return Ok(js_undef());
+    };
     if storage_is_symbol(key_val) {
         let Some(sym_key) = storage_symbol_key(vm, key_val) else {
             return Ok(js_undef());
         };
-        return vm.get_property(target, &sym_key);
+        return crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &sym_key, receiver);
     }
     let prop = arg_str(vm, args, 1);
-    let from_target = vm.get_property(target, &prop)?;
+    let from_target =
+        crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &prop, receiver)?;
     if !from_target.is_undefined() {
         return Ok(from_target);
     }

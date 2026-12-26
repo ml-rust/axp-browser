@@ -147,6 +147,7 @@ pub(crate) fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         ("contains", class_list_contains),
         ("item", class_list_item),
         ("supports", crate::js::class_list_proxy::token_list_supports),
+        ("toString", token_list_get_value),
     ];
     for &(name, method) in methods {
         define_stateless_method(vm, proto, name, method)?;
@@ -300,13 +301,16 @@ fn validate_class_token(vm: &mut Vm, token: &str, max_bytes: usize) -> EcmaResul
 }
 
 fn read_attr_tokens(node: &NodeSlot, attr: &str) -> Vec<String> {
-    node.attr(attr)
-        .map(|raw| {
-            raw.split_ascii_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    let Some(raw) = node.attr(attr) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for tok in raw.split_ascii_whitespace() {
+        if !out.iter().any(|existing| existing == tok) {
+            out.push(tok.to_owned());
+        }
+    }
+    out
 }
 
 enum ClassListError {

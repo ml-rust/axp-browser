@@ -35,7 +35,10 @@ pub(crate) use focus::{evict_doc_focus, evict_doc_selection};
 pub(crate) use forms::evict_doc_form_control_state;
 #[cfg(test)]
 pub(crate) use forms::form_control_state_counts;
-pub(crate) use html_forms::{collect_listed_form_controls, install_document_named_access};
+pub(crate) use html_forms::{
+    collect_form_named_elements, collect_listed_form_controls, find_form_owner_slot,
+    install_document_named_access, is_form_named_element,
+};
 pub(crate) use input_selection::{
     get_input_selection, is_text_control_slot, node_value_string, set_input_selection, utf16_len,
     utf16_to_byte,
@@ -46,7 +49,8 @@ pub(crate) use interaction::{
 };
 pub(crate) use node_iterator::document_create_node_iterator;
 pub(crate) use range_live::{
-    notify_ranges_insert, notify_ranges_remove, notify_ranges_replace_data, register_live_range,
+    SplitTextInfo, notify_ranges_insert, notify_ranges_remove, notify_ranges_replace_data,
+    notify_ranges_split_text, register_live_range,
 };
 pub(crate) use range_ops::{
     install_range_constants, range_clone_contents, range_clone_range, range_collapse,

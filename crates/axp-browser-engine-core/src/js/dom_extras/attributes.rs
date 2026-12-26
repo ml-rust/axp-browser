@@ -191,6 +191,7 @@ fn make_configurable_data_desc(
 
 fn named_node_map_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg(args, 0);
+    let receiver = args.get(2).copied().unwrap_or(target);
     let (owner, owner_val) = match get_this_data::<NamedNodeMapData>(vm, target) {
         Some(data) => (data.owner.clone(), data.owner_val),
         None => return Ok(js_undef()),
@@ -201,13 +202,16 @@ fn named_node_map_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
         return Ok(js_num(read_live_attr_len(vm, &owner)? as f64));
     }
     if RESERVED_MAP_PROPS.contains(&key.as_str()) {
-        return vm.get_property(target, &key);
+        return match target.as_handle() {
+            Some(th) => crate::js::ecmar_rt::get_property_with_receiver(vm, th, &key, receiver),
+            None => vm.get_property(target, &key),
+        };
     }
     if is_symbol_key(key_val) {
         if let Some(reflect) = vm.get_global("Reflect")
             && let Ok(get_fn) = vm.get_property(reflect, "get")
         {
-            return vm.call_value(get_fn, reflect, &[target, key_val, target]);
+            return vm.call_value(get_fn, reflect, &[target, key_val, receiver]);
         }
         return vm.get_property(target, &key);
     }
@@ -226,7 +230,10 @@ fn named_node_map_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ec
             None => alloc_attr_object(vm, &name, "", owner_val),
         };
     }
-    vm.get_property(target, &key)
+    match target.as_handle() {
+        Some(th) => crate::js::ecmar_rt::get_property_with_receiver(vm, th, &key, receiver),
+        None => vm.get_property(target, &key),
+    }
 }
 
 fn named_node_map_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

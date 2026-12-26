@@ -20,11 +20,23 @@ pub(super) fn install_option_ctor(
     window: Handle,
     protos: &HashMap<&'static str, Handle>,
 ) -> EcmaResult<()> {
-    let (opt_ctor, opt_proto) = vm.create_constructor(Box::new(option_ctor))?;
-    if let Some(&html_opt_proto) = protos.get("HTMLOptionElement")
-        && let Some(mut obj) = vm.heap.obj_mut(opt_proto)
-    {
-        obj.set_proto(Some(html_opt_proto));
+    let (opt_ctor, mut opt_proto) = vm.create_constructor(Box::new(option_ctor))?;
+    if let Some(&html_opt_proto) = protos.get("HTMLOptionElement") {
+        opt_proto = html_opt_proto;
+        let proto_val = JsValue::from_handle(opt_proto);
+        vm.define_property(
+            opt_ctor,
+            "prototype",
+            proto_val,
+            ecmar::PropertyAttributes::new(true, false, true),
+        )?;
+        set_prop(vm, opt_ctor, "prototype", proto_val)?;
+        vm.define_property(
+            opt_ctor,
+            "prototype",
+            proto_val,
+            ecmar::PropertyAttributes::new(false, false, false),
+        )?;
     } else if let Some(&html_el_proto) = protos.get("HTMLElement")
         && let Some(mut obj) = vm.heap.obj_mut(opt_proto)
     {

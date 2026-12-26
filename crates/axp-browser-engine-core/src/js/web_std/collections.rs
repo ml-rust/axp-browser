@@ -414,19 +414,38 @@ fn collect_form_data_entries(
         if !root.tag().is_some_and(|t| t.eq_ignore_ascii_case("form")) {
             return out;
         }
-        let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
+        let tree_root = {
+            let mut cur = form_h.slot;
+            for _ in 0..512 {
+                let Some(parent) = state.dom.get(cur).map(|n| n.parent) else {
+                    break;
+                };
+                if parent == crate::dom::NO_NODE {
+                    break;
+                }
+                cur = parent;
+            }
+            cur
+        };
+        let mut stack: Vec<u32> = state
+            .dom
+            .get(tree_root)
+            .map(|r| r.children.iter().rev().copied().collect())
+            .unwrap_or_default();
         while let Some(slot) = stack.pop() {
             let Some(n) = state.dom.get(slot) else {
                 continue;
             };
-            let is_sub = submitter_h
-                .as_ref()
-                .is_some_and(|s| s.slot == slot && s.generation == n.generation);
-            if let Some((cand, was_sub)) =
-                collect_node_candidate(&state.dom, form_h.doc_id, n, is_sub)
-            {
-                out.push(cand);
-                submitter_included |= was_sub;
+            if crate::js::focus_forms::find_form_owner_slot(&state.dom, slot) == Some(form_h.slot) {
+                let is_sub = submitter_h
+                    .as_ref()
+                    .is_some_and(|s| s.slot == slot && s.generation == n.generation);
+                if let Some((cand, was_sub)) =
+                    collect_node_candidate(&state.dom, form_h.doc_id, n, is_sub)
+                {
+                    out.push(cand);
+                    submitter_included |= was_sub;
+                }
             }
             stack.extend(n.children.iter().rev().copied());
         }

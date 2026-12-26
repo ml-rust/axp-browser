@@ -53,6 +53,10 @@ fn token_list_has_prop_in_chain(vm: &Vm, mut cur: Handle, key: &str) -> bool {
 fn token_list_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg(args, 0);
     let key_val = arg(args, 1);
+    let receiver = args.get(2).copied().unwrap_or(target);
+    let Some(target_h) = target.as_handle() else {
+        return Ok(js_undef());
+    };
     if key_val
         .as_handle()
         .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
@@ -60,7 +64,7 @@ fn token_list_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
         let Some(sym_key) = token_list_symbol_key(vm, key_val) else {
             return Ok(js_undef());
         };
-        return vm.get_property(target, &sym_key);
+        return crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &sym_key, receiver);
     }
     let prop = arg_str(vm, args, 1);
     if prop == "length" {
@@ -73,7 +77,7 @@ fn token_list_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
             None => Ok(js_undef()),
         };
     }
-    vm.get_property(target, &prop)
+    crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &prop, receiver)
 }
 
 fn token_list_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

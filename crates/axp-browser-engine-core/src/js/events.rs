@@ -632,16 +632,20 @@ pub(crate) fn text_split_text(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
             insert_idx,
         )
     })?;
-    if let Some((parent, idx)) = insert_info {
-        crate::js::focus_forms::notify_ranges_insert(vm, handle.doc_id, parent, idx, 1);
-    }
-    crate::js::focus_forms::notify_ranges_replace_data(
+    let (parent_slot, idx_after) = match insert_info {
+        Some((parent, idx)) => (parent, idx),
+        None => (NO_NODE, 0),
+    };
+    crate::js::focus_forms::notify_ranges_split_text(
         vm,
-        handle.doc_id,
-        handle.slot,
-        offset,
-        units.len().saturating_sub(offset),
-        0,
+        &crate::js::focus_forms::SplitTextInfo {
+            doc_id: handle.doc_id,
+            old_slot: handle.slot,
+            split_offset: offset,
+            new_handle: new_handle.clone(),
+            parent_slot,
+            idx_after,
+        },
     );
     Ok(JsValue::from_handle(
         crate::js::element::make_element_object(new_handle, vm)?,

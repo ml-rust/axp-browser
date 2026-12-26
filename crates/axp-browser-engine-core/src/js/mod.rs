@@ -52,6 +52,7 @@ mod fetch_api;
 mod fetch_form_data;
 mod fetch_response;
 pub(crate) mod focus_forms;
+mod form_proxy;
 mod frame_promise;
 pub(crate) mod gc_roots;
 mod history;

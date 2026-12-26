@@ -181,15 +181,16 @@ fn trap_get_index(vm: &mut Vm, target_h: Handle, idx: usize) -> EcmaResult<JsVal
 fn trap_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg(args, 0);
     let key_val = arg(args, 1);
+    let receiver = args.get(2).copied().unwrap_or(target);
+    let Some(target_h) = target.as_handle() else {
+        return Ok(js_undef());
+    };
     if is_symbol_value(key_val) {
         let Some(sym_key) = symbol_key_from_value(vm, key_val) else {
             return Ok(js_undef());
         };
-        return vm.get_property(target, &sym_key);
+        return crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &sym_key, receiver);
     }
-    let Some(target_h) = target.as_handle() else {
-        return Ok(js_undef());
-    };
     if let Some(n) = key_val.as_number()
         && n.is_finite()
         && n >= 0.0
@@ -229,7 +230,13 @@ fn trap_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     }
     let prop_owned = prop_cow.into_owned();
     let is_html_collection = spec_ref.kind.is_html_collection();
-    let from_target = vm.get_property(target, &prop_owned)?;
+    let is_select_options = matches!(spec_ref.kind, LiveCollectionKind::SelectOptions);
+    if is_select_options && prop_owned == "remove" {
+        let fn_val = vm.alloc_stateless_method(select_options_remove)?;
+        return Ok(fn_val);
+    }
+    let from_target =
+        crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &prop_owned, receiver)?;
     if !from_target.is_undefined() {
         return Ok(from_target);
     }
@@ -487,6 +494,26 @@ fn trap_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         }
     }
     Ok(JsValue::from_handle(alloc_array(vm, keys)?))
+}
+
+fn select_options_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(spec) = crate::js::ecmar_rt::get_this_data::<LiveCollectionSpec>(vm, this).cloned()
+    else {
+        return Ok(js_undef());
+    };
+    if !matches!(spec.kind, LiveCollectionKind::SelectOptions) {
+        return Ok(js_undef());
+    }
+    let raw = crate::js::ecmar_rt::arg_f64(vm, args, 0).unwrap_or(0.0);
+    let idx = if raw.is_finite() {
+        raw.trunc() as isize
+    } else {
+        0
+    };
+    if idx >= 0 {
+        let _ = select_set_option_at(vm, &spec, idx as usize, None)?;
+    }
+    Ok(js_undef())
 }
 
 /// Build the single shared proxy handler object used by every live collection proxy.

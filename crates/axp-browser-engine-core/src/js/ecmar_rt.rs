@@ -93,6 +93,50 @@ pub fn get_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<JsValue> {
     vm.get_property(JsValue::from_handle(obj), key)
 }
 
+/// Walk `target` and its prototype chain to read `key`, invoking any accessor getter with `receiver`.
+pub(crate) fn get_property_with_receiver(
+    vm: &mut Vm,
+    target: Handle,
+    key: &str,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    let mut cur = Some(target);
+    for _ in 0..64 {
+        let Some(c) = cur else { break };
+        if let Some((val, desc)) = vm.heap.get_property_descriptor(c, key, &vm.shapes) {
+            return match desc.kind {
+                ecmar::PropertyKind::Data => Ok(val),
+                ecmar::PropertyKind::Accessor {
+                    getter: Some(g), ..
+                } => vm.call_value(g, receiver, &[]),
+                ecmar::PropertyKind::Accessor { getter: None, .. } => Ok(js_undef()),
+            };
+        }
+        cur = vm.heap.obj(c).and_then(|o| o.proto());
+    }
+    Ok(js_undef())
+}
+
+/// Read an own property from `target` (without walking its prototype), invoking any accessor getter with `receiver`.
+pub(crate) fn get_own_property_with_receiver(
+    vm: &mut Vm,
+    target: Handle,
+    key: &str,
+    receiver: JsValue,
+) -> EcmaResult<Option<JsValue>> {
+    if let Some((val, desc)) = vm.heap.get_property_descriptor(target, key, &vm.shapes) {
+        let res = match desc.kind {
+            ecmar::PropertyKind::Data => val,
+            ecmar::PropertyKind::Accessor {
+                getter: Some(g), ..
+            } => vm.call_value(g, receiver, &[])?,
+            ecmar::PropertyKind::Accessor { getter: None, .. } => js_undef(),
+        };
+        return Ok(Some(res));
+    }
+    Ok(None)
+}
+
 /// Define a read-only, enumerable, configurable data property on `obj`.
 pub fn define_readonly_prop(vm: &mut Vm, obj: Handle, name: &str, val: JsValue) -> EcmaResult<()> {
     vm.define_property(obj, name, val, PropertyAttributes::new(false, true, true))

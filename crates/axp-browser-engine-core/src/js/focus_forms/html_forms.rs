@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use super::html_tables::{has_tag, make_handle};
-use crate::dom::{NO_NODE, NodeSlot, SlabDom};
+use crate::dom::{NO_NODE, SlabDom};
 use crate::js::ecmar_rt::{
-    alloc_array, arg, arg_f64, arg_str, define_stateless_accessor, define_stateless_method,
-    get_prop, js_null, js_str, js_undef, set_prop, type_error,
+    arg, arg_f64, arg_str, define_stateless_accessor, define_stateless_method, get_prop, js_null,
+    js_str, js_undef, set_prop, type_error,
 };
 use crate::js::element::{
     ElementHandle, element_remove, make_element_object, read_handle_from_value, require_live_handle,
@@ -334,13 +334,97 @@ fn is_listed_form_control(dom: &SlabDom, slot: u32) -> bool {
     }
 }
 
-pub(crate) fn collect_listed_form_controls(
+fn is_form_associated_tag(dom: &SlabDom, slot: u32) -> bool {
+    let Some(tag) = dom.get(slot).and_then(|n| n.tag()) else {
+        return false;
+    };
+    tag.contains('-')
+        || matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea" | "img"
+        )
+}
+
+pub(crate) fn is_form_named_element(dom: &SlabDom, slot: u32) -> bool {
+    is_listed_form_control(dom, slot)
+        || dom
+            .get(slot)
+            .and_then(|n| n.tag())
+            .is_some_and(|t| t.eq_ignore_ascii_case("img"))
+}
+
+fn tree_root_slot(dom: &SlabDom, slot: u32) -> u32 {
+    let mut cur = slot;
+    for _ in 0..512 {
+        let Some(parent) = dom.get(cur).map(|n| n.parent) else {
+            return cur;
+        };
+        if parent == NO_NODE {
+            return cur;
+        }
+        cur = parent;
+    }
+    cur
+}
+
+fn find_element_by_id_in_tree(dom: &SlabDom, root_slot: u32, id: &str) -> Option<u32> {
+    let mut stack = vec![root_slot];
+    while let Some(slot) = stack.pop() {
+        let Some(node) = dom.get(slot) else {
+            continue;
+        };
+        if node.attr("id") == Some(id) {
+            return Some(slot);
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    None
+}
+
+/// Resolve the owning `<form>` slot for a form-associated element per HTML §4.10.18.3.
+///
+/// Honors `form="<id>"` attributes (in the same tree root), overriding ancestor `<form>` lookup.
+pub(crate) fn find_form_owner_slot(dom: &SlabDom, slot: u32) -> Option<u32> {
+    let node = dom.get(slot)?;
+    if let Some(form_attr) = node.attr("form")
+        && is_form_associated_tag(dom, slot)
+    {
+        if form_attr.is_empty() {
+            return None;
+        }
+        let root = tree_root_slot(dom, slot);
+        let target = find_element_by_id_in_tree(dom, root, form_attr)?;
+        return has_tag(dom, target, "form").then_some(target);
+    }
+    let mut cur = node.parent;
+    let mut hops = 0usize;
+    while cur != NO_NODE && hops < 512 {
+        if has_tag(dom, cur, "form") {
+            return Some(cur);
+        }
+        cur = dom.get(cur).map(|n| n.parent).unwrap_or(NO_NODE);
+        hops += 1;
+    }
+    None
+}
+
+fn collect_form_elements_matching(
     dom: &SlabDom,
     form_slot: u32,
     doc_id: Option<u32>,
+    pred: fn(&SlabDom, u32) -> bool,
 ) -> Vec<(ElementHandle, Option<String>, Option<String>)> {
     let mut out = Vec::new();
-    let Some(root) = dom.get(form_slot) else {
+    let Some(form_node) = dom.get(form_slot) else {
+        return out;
+    };
+    let has_id = form_node.attr("id").is_some_and(|s| !s.is_empty());
+    let start_root = if has_id {
+        tree_root_slot(dom, form_slot)
+    } else {
+        form_slot
+    };
+    let Some(root) = dom.get(start_root) else {
         return out;
     };
     let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
@@ -348,7 +432,7 @@ pub(crate) fn collect_listed_form_controls(
         let Some(node) = dom.get(slot) else {
             continue;
         };
-        if is_listed_form_control(dom, slot) {
+        if pred(dom, slot) && find_form_owner_slot(dom, slot) == Some(form_slot) {
             let name = node
                 .attr("name")
                 .filter(|s| !s.is_empty())
@@ -359,6 +443,23 @@ pub(crate) fn collect_listed_form_controls(
         stack.extend(node.children.iter().rev().copied());
     }
     out
+}
+
+pub(crate) fn collect_listed_form_controls(
+    dom: &SlabDom,
+    form_slot: u32,
+    doc_id: Option<u32>,
+) -> Vec<(ElementHandle, Option<String>, Option<String>)> {
+    collect_form_elements_matching(dom, form_slot, doc_id, is_listed_form_control)
+}
+
+/// Collect all listed controls and `<img>` elements associated with `form_slot` in tree order.
+pub(crate) fn collect_form_named_elements(
+    dom: &SlabDom,
+    form_slot: u32,
+    doc_id: Option<u32>,
+) -> Vec<(ElementHandle, Option<String>, Option<String>)> {
+    collect_form_elements_matching(dom, form_slot, doc_id, is_form_named_element)
 }
 
 fn form_get_elements(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -380,20 +481,8 @@ fn form_get_elements(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
 fn control_get_form(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     let found = with_doc_dom(vm, handle.doc_id, |state| {
-        let mut cur = state
-            .dom
-            .get(handle.slot)
-            .map(|n| n.parent)
-            .unwrap_or(NO_NODE);
-        let mut hops = 0usize;
-        while cur != NO_NODE && hops < 512 {
-            if has_tag(&state.dom, cur, "form") {
-                return Some(make_handle(&state.dom, cur, handle.doc_id));
-            }
-            cur = state.dom.get(cur).map(|n| n.parent).unwrap_or(NO_NODE);
-            hops += 1;
-        }
-        None
+        find_form_owner_slot(&state.dom, handle.slot)
+            .map(|slot| make_handle(&state.dom, slot, handle.doc_id))
     })?;
     match found {
         Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
@@ -453,74 +542,6 @@ fn element_set_hidden(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
     Ok(js_undef())
 }
 
-fn is_listed_form_ctrl(node: &NodeSlot) -> bool {
-    let Some(t) = node.tag() else { return false };
-    (t.eq_ignore_ascii_case("input")
-        && !node
-            .attr("type")
-            .is_some_and(|v| v.eq_ignore_ascii_case("image")))
-        || [
-            "button", "fieldset", "object", "output", "select", "textarea",
-        ]
-        .iter()
-        .any(|k| t.eq_ignore_ascii_case(k))
-}
-
-fn sync_form_controls(vm: &mut Vm, form_obj: Handle, fh: ElementHandle) -> EcmaResult<()> {
-    let ctrls = with_target_dom(vm, fh.doc_id, |dom, _, _| {
-        let mut out = Vec::new();
-        let Some(root) = dom.get(fh.slot) else {
-            return out;
-        };
-        let mut stack: Vec<u32> = root.children.iter().rev().copied().collect();
-        while let Some(slot) = stack.pop() {
-            let Some(n) = dom.get(slot) else { continue };
-            if is_listed_form_ctrl(n) {
-                let name = n.attr("name").filter(|s| !s.is_empty()).map(str::to_owned);
-                let id = n.attr("id").filter(|s| !s.is_empty()).map(str::to_owned);
-                out.push((
-                    ElementHandle {
-                        slot,
-                        generation: n.generation,
-                        doc_id: fh.doc_id,
-                    },
-                    name,
-                    id,
-                ));
-            }
-            stack.extend(n.children.iter().rev().copied());
-        }
-        out
-    })?;
-    let mut named: HashMap<String, Vec<JsValue>> = HashMap::new();
-    let mut order = Vec::new();
-    for (ch, name, id) in ctrls {
-        let el = JsValue::from_handle(make_element_object(ch, vm)?);
-        for key in [name, id].into_iter().flatten() {
-            named
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    order.push(key);
-                    Vec::new()
-                })
-                .push(el);
-        }
-    }
-    for key in order {
-        if let Some(g) = named.remove(&key)
-            && get_prop(vm, form_obj, &key)?.is_undefined()
-        {
-            let v = if g.len() == 1 {
-                g[0]
-            } else {
-                JsValue::from_handle(alloc_array(vm, g)?)
-            };
-            set_prop(vm, form_obj, &key, v)?;
-        }
-    }
-    Ok(())
-}
-
 /// Expose named `form`/`embed`/`applet`/`img`/`object`/`iframe` elements on `document`.
 pub(crate) fn install_document_named_access(
     vm: &mut Vm,
@@ -573,11 +594,8 @@ pub(crate) fn install_document_named_access(
             continue;
         }
         let mut vals = Vec::with_capacity(handles.len());
-        for (h, is_form) in handles {
-            let el = make_element_object(h.clone(), vm)?;
-            if is_form {
-                sync_form_controls(vm, el, h)?;
-            }
+        for (h, _is_form) in handles {
+            let el = make_element_object(h, vm)?;
             vals.push(JsValue::from_handle(el));
         }
         let val = if vals.len() == 1 {
