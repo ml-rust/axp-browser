@@ -10,6 +10,7 @@ mod canvas_export;
 mod canvas_image;
 mod canvas_image_data;
 mod channel;
+mod channel_delivery;
 mod collections;
 mod eme;
 mod helpers;

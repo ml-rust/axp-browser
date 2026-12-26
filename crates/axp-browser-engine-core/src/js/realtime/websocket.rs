@@ -227,7 +227,24 @@ pub(super) fn web_socket_ctor(
         state.next_timer_id = state.next_timer_id.saturating_add(1);
         (next, state.limits.max_timers)
     }) {
-        let cb = vm.alloc_host_fn(Box::new(move |vm, _args| {
+        struct WsFallbackData(u64);
+        impl HostData for WsFallbackData {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        fn run_ws_fallback(
+            vm: &mut Vm,
+            callee: Handle,
+            _this: JsValue,
+            _args: &[JsValue],
+        ) -> EcmaResult<JsValue> {
+            let Some(id) = vm.host_data::<WsFallbackData>(callee).map(|d| d.0) else {
+                return Ok(js_undef());
+            };
             let still_connecting = lookup_handle(vm, id, true)
                 .and_then(|h| vm.host_data::<WebSocketData>(h))
                 .is_some_and(|d| d.ready_state == WS_CONNECTING);
@@ -236,7 +253,9 @@ pub(super) fn web_socket_ctor(
                 let _ = deliver_ws_closed(vm, id, 1006, String::new(), false);
             }
             Ok(js_undef())
-        }))?;
+        }
+        let cb =
+            vm.alloc_host_fn_with_data(run_ws_fallback, Box::new(WsFallbackData(id)), "", 0)?;
         let _ = push_host_timer(
             vm,
             TimerEntry {

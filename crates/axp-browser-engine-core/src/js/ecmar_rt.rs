@@ -195,6 +195,19 @@ pub fn define_stateless_method(
     set_prop(vm, obj, name, val)
 }
 
+/// Attach a re-entrancy-safe host method with GC-traced [`HostData`] onto `obj`.
+pub fn define_method_with_data(
+    vm: &mut Vm,
+    obj: Handle,
+    name: &str,
+    f: ecmar::HostDataFn,
+    data: Box<dyn HostData>,
+    length: usize,
+) -> EcmaResult<()> {
+    let val = vm.alloc_host_fn_with_data(f, data, name, length)?;
+    set_prop(vm, obj, name, val)
+}
+
 /// Attach a host function (ignoring `this`) onto `obj`.
 pub fn define_fn(vm: &mut Vm, obj: Handle, name: &str, f: HostFn) -> EcmaResult<()> {
     let val = vm.alloc_host_fn(f)?;
@@ -586,6 +599,23 @@ pub fn define_symbol_iterator(vm: &mut Vm, obj: Handle, f: HostMethodFn) -> Ecma
 pub use super::ecmar_rt_iter::{
     PairIterKind, ValueIterKind, build_pair_iterator, build_value_iterator,
 };
+
+/// GC-traced [`HostData`] holding a single JS [`Handle`] for `alloc_host_fn_with_data`.
+pub(crate) struct HandleHostData(pub(crate) Handle);
+
+impl ecmar::HostData for HandleHostData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        visitor(JsValue::from_handle(self.0));
+    }
+}
 
 /// Update fuel and call-depth limits on an existing `ecmar` [`Vm`].
 pub fn configure_vm_limits(vm: &mut Vm, limits: JsLimits) {

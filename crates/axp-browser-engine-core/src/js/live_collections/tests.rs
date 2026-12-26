@@ -430,3 +430,72 @@ fn get_elements_by_class_name_numeric_ids_map() {
         .expect("out div");
     assert_eq!(dom.text_content(out.slot_index), "3|true|1,2,3");
 }
+
+#[test]
+fn node_list_host_collection_factory_allocates_host_collection() {
+    let mut realm = ecmar::Realm::new().expect("realm");
+    let vm = realm.vm_mut();
+    super::install_collection_protos(vm, None, None, None).expect("install protos");
+
+    let cn_spec = super::LiveCollectionSpec::new(None, 0, 0, super::LiveCollectionKind::ChildNodes);
+    let cn_h =
+        super::proxy::make_node_list_host_collection(vm, cn_spec).expect("alloc host collection");
+    assert!(vm.heap.is_host_collection(cn_h));
+    assert_ne!(cn_h.kind(), ecmar::HeapKind::Proxy);
+}
+
+#[test]
+fn child_nodes_host_collection_semantics() {
+    let html = r#"<!doctype html><body>
+        <div id=d><p>a</p><b>b</b></div>
+        <div id=out></div>
+    </body>"#;
+    let res = eval_out(
+        html,
+        r#"
+        var el = document.getElementById('d');
+        var cn = el.childNodes;
+        var R = [];
+        function check(name, ok) { if (!ok) R.push(name); }
+
+        check('cached identity', el.childNodes === cn);
+        check('toStringTag', Object.prototype.toString.call(cn) === '[object NodeList]');
+        check('proto', Object.getPrototypeOf(cn) === NodeList.prototype);
+        check('keys', Object.keys(cn).join(',') === '0,1');
+        check('in bounds', (0 in cn) === true && (99 in cn) === false);
+
+        var desc0 = Object.getOwnPropertyDescriptor(cn, '0');
+        check('desc0', desc0 && desc0.value === el.firstChild && desc0.writable === false && desc0.enumerable === true && desc0.configurable === true);
+
+        var strictThrew = false;
+        try {
+            (function () {
+                'use strict';
+                cn[0] = null;
+            })();
+        } catch (e) {
+            strictThrew = e instanceof TypeError;
+        }
+        check('strict assign throws TypeError', strictThrew);
+
+        var before = cn.length;
+        el.appendChild(document.createElement('span'));
+        check('live update grow', before === 2 && cn.length === 3 && cn[2].nodeName === 'SPAN');
+        el.removeChild(el.lastChild);
+        check('live update shrink', cn.length === 2);
+
+        cn.foo = 5;
+        check('expando', cn.foo === 5 && delete cn.foo === true && !('foo' in cn));
+
+        Object.defineProperty(NodeList.prototype, 'me', {
+            configurable: true,
+            get: function () { return this; }
+        });
+        check('proto getter this === list', cn.me === cn);
+        delete NodeList.prototype.me;
+
+        document.getElementById('out').textContent = R.length === 0 ? 'OK' : R.join(', ');
+        "#,
+    );
+    assert_eq!(res, "OK");
+}

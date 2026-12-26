@@ -534,10 +534,42 @@ fn schedule_deliveries(
             state.next_timer_id = state.next_timer_id.saturating_add(1);
             (next, state.limits.max_timers)
         })?;
-        let payload = Rc::new(event);
-        let callback = vm.alloc_host_fn(Box::new(move |vm, _args| {
+        struct WorkerEventTimerData {
+            worker_obj: Handle,
+            payload: WorkerEventPayload,
+        }
+        impl HostData for WorkerEventTimerData {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+                visitor(JsValue::from_handle(self.worker_obj));
+            }
+        }
+        fn run_worker_event_timer(
+            vm: &mut Vm,
+            callee: Handle,
+            _this: JsValue,
+            _args: &[JsValue],
+        ) -> EcmaResult<JsValue> {
+            let (worker_obj, payload) = match vm.host_data::<WorkerEventTimerData>(callee) {
+                Some(d) => (d.worker_obj, d.payload.clone()),
+                None => return Ok(js_undef()),
+            };
             deliver_worker_event(vm, worker_obj, &payload)
-        }))?;
+        }
+        let callback = vm.alloc_host_fn_with_data(
+            run_worker_event_timer,
+            Box::new(WorkerEventTimerData {
+                worker_obj,
+                payload: event,
+            }),
+            "",
+            0,
+        )?;
         let _ = push_host_timer(
             vm,
             TimerEntry {

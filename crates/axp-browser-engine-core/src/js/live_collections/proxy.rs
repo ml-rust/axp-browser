@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 use ecmar::heap::{HeapObject, JsProxy};
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::{EcmaResult, Handle, HostCollection, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, alloc_object_with_proto, arg, arg_str, define_stateless_method,
@@ -87,6 +87,45 @@ impl HostData for LiveCollectionSpec {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+impl HostCollection for LiveCollectionSpec {
+    fn supports_indexed(&self) -> bool {
+        true
+    }
+
+    fn indexed_writable(&self) -> bool {
+        false
+    }
+
+    fn supports_named(&self) -> bool {
+        false
+    }
+
+    fn has_named_properties(&self) -> bool {
+        false
+    }
+
+    fn length(&self, vm: &mut Vm, _this: Handle) -> EcmaResult<u32> {
+        let len = match fast_item_count(vm, self.doc_id, self.slot, self.generation, &self.kind) {
+            Some(res) => res?,
+            None => snapshot_handles(vm, self)?.len(),
+        };
+        Ok(u32::try_from(len).unwrap_or(u32::MAX))
+    }
+
+    fn get_index(&self, vm: &mut Vm, _this: Handle, index: u32) -> EcmaResult<Option<JsValue>> {
+        let idx = index as usize;
+        let found =
+            match fast_nth_item(vm, self.doc_id, self.slot, self.generation, &self.kind, idx) {
+                Some(res) => res?,
+                None => snapshot_handles(vm, self)?.get(idx).cloned(),
+            };
+        match found {
+            Some(h) => Ok(Some(JsValue::from_handle(make_element_object(h, vm)?))),
+            None => Ok(None),
+        }
     }
 }
 
@@ -533,7 +572,23 @@ pub(super) fn build_shared_handler(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(handler)
 }
 
-/// Allocate a live `NodeList` or `HTMLCollection` proxy backed by `spec`.
+/// Allocate an ordinary object backed by [`HostCollection`] for non-named `NodeList` collections.
+///
+/// Kept ready for activation once `ecmar`'s `has_own_prim_key_impl` queries `HostCollection`
+/// virtual indexed properties (`Object.prototype.hasOwnProperty` / `Object.hasOwn`).
+#[cfg(test)]
+pub(super) fn make_node_list_host_collection(
+    vm: &mut Vm,
+    spec: LiveCollectionSpec,
+) -> EcmaResult<Handle> {
+    let proto = collection_node_list_proto(vm);
+    let obj = alloc_object_with_proto(vm, proto)?;
+    let coll: std::rc::Rc<dyn HostCollection> = std::rc::Rc::new(spec);
+    vm.set_host_collection(obj, coll)?;
+    Ok(obj)
+}
+
+/// Allocate a live `NodeList` or `HTMLCollection` backed by `spec`.
 ///
 /// No own methods (`item`, `forEach`, `values`, `namedItem`, `[Symbol.iterator]`)
 /// are attached to the target; all methods are inherited from the captured

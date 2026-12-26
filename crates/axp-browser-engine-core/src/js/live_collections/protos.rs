@@ -439,6 +439,7 @@ fn install_node_list_proto_members(
     ),
 ) -> EcmaResult<()> {
     let (arr_for_each, arr_keys, arr_values, arr_entries) = array_methods;
+    let len_getter = vm.alloc_stateless_method(proto_collection_length)?;
     let item_fn = vm.alloc_stateless_method(proto_collection_item)?;
     let for_each_fn = match arr_for_each {
         Some(v) => v,
@@ -456,6 +457,13 @@ fn install_node_list_proto_members(
         Some(v) => v,
         None => vm.alloc_stateless_method(proto_node_list_entries)?,
     };
+    vm.define_accessor(
+        proto,
+        "length",
+        Some(len_getter),
+        None,
+        PropertyAttributes::new(false, false, true),
+    )?;
     let method_attrs = PropertyAttributes::new(true, false, true);
     vm.define_property(proto, "item", item_fn, method_attrs)?;
     vm.define_property(proto, "forEach", for_each_fn, method_attrs)?;

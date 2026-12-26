@@ -190,7 +190,24 @@ fn schedule_es_connect_fallback(vm: &mut Vm, id: u64, doc_id: Option<u32>) -> Ec
         state.next_timer_id = state.next_timer_id.saturating_add(1);
         (next, state.limits.max_timers)
     }) {
-        let cb = vm.alloc_host_fn(Box::new(move |vm, _args| {
+        struct EsFallbackData(u64);
+        impl HostData for EsFallbackData {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        fn run_es_fallback(
+            vm: &mut Vm,
+            callee: ecmar::Handle,
+            _this: JsValue,
+            _args: &[JsValue],
+        ) -> EcmaResult<JsValue> {
+            let Some(id) = vm.host_data::<EsFallbackData>(callee).map(|d| d.0) else {
+                return Ok(js_undef());
+            };
             let still_connecting = lookup_handle(vm, id, false)
                 .and_then(|h| vm.host_data::<EventSourceData>(h))
                 .is_some_and(|d| d.ready_state == ES_CONNECTING);
@@ -198,7 +215,9 @@ fn schedule_es_connect_fallback(vm: &mut Vm, id: u64, doc_id: Option<u32>) -> Ec
                 let _ = deliver_error(vm, id, false, "EventSource connection failed".to_owned());
             }
             Ok(js_undef())
-        }))?;
+        }
+        let cb =
+            vm.alloc_host_fn_with_data(run_es_fallback, Box::new(EsFallbackData(id)), "", 0)?;
         let _ = push_host_timer(
             vm,
             TimerEntry {
