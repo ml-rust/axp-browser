@@ -630,10 +630,7 @@ fn set_by_spec(
                 }
             }
             state.dom.bump_mutation_epoch();
-            if spec.attr.eq_ignore_ascii_case("id")
-                || spec.attr.eq_ignore_ascii_case("name")
-                || spec.attr.eq_ignore_ascii_case("form")
-            {
+            if is_form_named_attr(spec.attr) {
                 state.dom.bump_form_named_epoch();
             }
             state.dom_mutated = true;
@@ -648,6 +645,12 @@ fn set_by_spec(
         super::image_data::schedule_image_data_url_load(vm, this, handle, url)?;
     }
     Ok(js_undef())
+}
+
+fn is_form_named_attr(attr: &str) -> bool {
+    attr.eq_ignore_ascii_case("id")
+        || attr.eq_ignore_ascii_case("name")
+        || attr.eq_ignore_ascii_case("form")
 }
 
 fn read_element_tag(vm: &Vm, handle: &ElementHandle) -> EcmaResult<Option<String>> {

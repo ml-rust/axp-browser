@@ -112,6 +112,7 @@ fn cleanup_child_frame_state_inner(vm: &mut Vm, doc_id: u32, keep_window_proxy: 
     evict_doc_media_queries(vm, doc_id);
     evict_doc_canvas_contexts(vm, doc_id);
     evict_doc_form_control_state(vm, doc_id);
+    crate::js::select_proxy::evict_doc_select_state(vm, doc_id);
     evict_doc_blobs(vm, doc_id);
     evict_doc_focus(vm, doc_id);
     evict_doc_selection(vm, doc_id);

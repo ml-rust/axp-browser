@@ -93,6 +93,7 @@ pub(crate) mod remote_window;
 #[cfg(feature = "site-replay")]
 pub(crate) mod replay_env;
 mod runtime;
+mod select_proxy;
 mod shadow;
 mod stop_timer;
 mod streams;

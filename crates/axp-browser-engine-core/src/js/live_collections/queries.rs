@@ -633,23 +633,13 @@ pub(super) fn select_selected_index(vm: &mut Vm, spec: &LiveCollectionSpec) -> E
         if !has_tag_ci(&state.dom, spec.slot, "select") {
             return -1;
         }
-        let multiple = state
-            .dom
-            .get(spec.slot)
-            .is_some_and(|n| n.attr("multiple").is_some());
+        let sel = ElementHandle {
+            slot: spec.slot,
+            generation: spec.generation,
+            doc_id: spec.doc_id,
+        };
         let opts = collect_select_options(&state.dom, spec.slot, spec.doc_id);
-        if opts.is_empty() {
-            return -1;
-        }
-        opts.iter()
-            .position(|h| {
-                state
-                    .dom
-                    .get_checked(h.slot, h.generation)
-                    .is_some_and(|n| n.attr("selected").is_some())
-            })
-            .and_then(|i| i32::try_from(i).ok())
-            .unwrap_or(if multiple { -1 } else { 0 })
+        crate::js::select_proxy::resolve_select_selected_index(vm, &state.dom, &sel, &opts)
     })
 }
 
@@ -683,46 +673,12 @@ pub(super) fn select_set_option_at(
     idx: usize,
     opt: Option<ElementHandle>,
 ) -> EcmaResult<bool> {
-    with_doc_dom(vm, spec.doc_id, |state| {
-        if !has_tag_ci(&state.dom, spec.slot, "select") {
-            return false;
-        }
-        let opts = collect_select_options(&state.dom, spec.slot, spec.doc_id);
-        match opt {
-            None => {
-                if let Some(target) = opts.get(idx) {
-                    state.dom.detach(target.slot);
-                    state.dom_mutated = true;
-                }
-                true
-            }
-            Some(opt_h) => {
-                let is_opt = state
-                    .dom
-                    .get_checked(opt_h.slot, opt_h.generation)
-                    .is_some_and(|n| n.tag().is_some_and(|t| t.eq_ignore_ascii_case("option")));
-                if !is_opt {
-                    return false;
-                }
-                if let Some(old) = opts.get(idx) {
-                    if old.slot == opt_h.slot {
-                        return true;
-                    }
-                    let parent = state.dom.get(old.slot).map(|n| n.parent);
-                    state.dom.detach(opt_h.slot);
-                    if let Some(p) = parent {
-                        let _ = state.dom.insert_before(p, opt_h.slot, old.slot);
-                        state.dom.detach(old.slot);
-                    }
-                } else {
-                    state.dom.detach(opt_h.slot);
-                    state.dom.append_child(spec.slot, opt_h.slot);
-                }
-                state.dom_mutated = true;
-                true
-            }
-        }
-    })
+    let sel = ElementHandle {
+        slot: spec.slot,
+        generation: spec.generation,
+        doc_id: spec.doc_id,
+    };
+    crate::js::select_proxy::select_set_option_at_handle(vm, &sel, idx, opt)
 }
 
 /// Set `select.options.length = target_len`, truncating or appending empty `<option>` elements.
@@ -731,34 +687,12 @@ pub(super) fn select_set_options_length(
     spec: &LiveCollectionSpec,
     raw_len: f64,
 ) -> EcmaResult<()> {
-    let target = if raw_len.is_finite() && raw_len >= 0.0 {
-        (raw_len.trunc() as usize).min(10_000)
-    } else {
-        0
+    let sel = ElementHandle {
+        slot: spec.slot,
+        generation: spec.generation,
+        doc_id: spec.doc_id,
     };
-    with_doc_dom(vm, spec.doc_id, |state| {
-        if !has_tag_ci(&state.dom, spec.slot, "select") {
-            return;
-        }
-        let opts = collect_select_options(&state.dom, spec.slot, spec.doc_id);
-        if target < opts.len() {
-            for oh in &opts[target..] {
-                state.dom.detach(oh.slot);
-            }
-            state.dom_mutated = true;
-        } else if target > opts.len() {
-            for _ in opts.len()..target {
-                let opt = state.dom.alloc_slot(
-                    NodeKind::Element {
-                        tag: "option".to_owned(),
-                    },
-                    Vec::new(),
-                );
-                state.dom.append_child(spec.slot, opt);
-            }
-            state.dom_mutated = true;
-        }
-    })
+    crate::js::select_proxy::select_set_options_length_handle(vm, &sel, raw_len)
 }
 
 /// Update `selectedIndex` for a `<select>` element (used by `select.options.selectedIndex = n`).
@@ -767,21 +701,10 @@ pub(super) fn set_select_selected_index(
     spec: &LiveCollectionSpec,
     raw_idx: f64,
 ) -> EcmaResult<()> {
-    let target = (raw_idx.is_finite() && raw_idx >= 0.0).then_some(raw_idx.trunc() as usize);
-    with_doc_dom(vm, spec.doc_id, |state| {
-        if !has_tag_ci(&state.dom, spec.slot, "select") {
-            return;
-        }
-        let opts = collect_select_options(&state.dom, spec.slot, spec.doc_id);
-        for (i, h) in opts.into_iter().enumerate() {
-            if let Some(node) = state
-                .dom
-                .get_mut(h.slot)
-                .filter(|n| n.generation == h.generation)
-            {
-                crate::js::element::set_presence_attr(node, "selected", target == Some(i));
-            }
-        }
-        state.dom_mutated = true;
-    })
+    let sel = ElementHandle {
+        slot: spec.slot,
+        generation: spec.generation,
+        doc_id: spec.doc_id,
+    };
+    crate::js::select_proxy::set_select_selected_index_handle(vm, &sel, raw_idx)
 }

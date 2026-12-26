@@ -103,19 +103,8 @@ fn select_state(vm: &mut Vm, this: JsValue) -> EcmaResult<Option<(Vec<ElementHan
         if !has_tag(node, "select") {
             return None;
         }
-        let multiple = node.attr("multiple").is_some();
         let opts = collect_select_options(dom, handle.slot, handle.doc_id);
-        let sel = if opts.is_empty() {
-            -1
-        } else {
-            opts.iter()
-                .position(|h| {
-                    dom.get_checked(h.slot, h.generation)
-                        .is_some_and(|n| n.attr("selected").is_some())
-                })
-                .and_then(|i| i32::try_from(i).ok())
-                .unwrap_or(if multiple { -1 } else { 0 })
-        };
+        let sel = crate::js::select_proxy::resolve_select_selected_index(vm, dom, &handle, &opts);
         Some((opts, sel))
     })
 }
@@ -154,24 +143,32 @@ pub(super) fn element_set_selected_index(
 ) -> EcmaResult<JsValue> {
     let raw = arg_f64(vm, args, 0).unwrap_or(-1.0);
     let target = (raw.is_finite() && raw >= 0.0).then_some(raw.trunc() as usize);
-    let ok = with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
+    let (ok, sel_update) = with_live_node_mut(vm, this, |dom, mutated, _, _, handle| {
         if !dom
             .get_checked(handle.slot, handle.generation)
             .is_some_and(|n| has_tag(n, "select"))
         {
-            return false;
+            return (false, None);
         }
+        let mut chosen = None;
         for (i, h) in collect_select_options(dom, handle.slot, handle.doc_id)
             .into_iter()
             .enumerate()
         {
+            let is_match = target == Some(i);
             if let Some(node) = dom.get_mut(h.slot).filter(|n| n.generation == h.generation) {
-                set_presence_attr(node, "selected", target == Some(i));
+                set_presence_attr(node, "selected", is_match);
+            }
+            if is_match {
+                chosen = Some(h);
             }
         }
         *mutated = true;
-        true
+        (true, Some((handle, chosen)))
     })?;
+    if let Some((sel_h, chosen)) = sel_update {
+        crate::js::select_proxy::set_select_selected_option(vm, &sel_h, chosen);
+    }
     if !ok {
         return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
     }
@@ -199,18 +196,26 @@ pub(super) fn set_bool_attr(
     attr: &str,
 ) -> EcmaResult<JsValue> {
     let on = arg_bool(vm, args, 0);
-    let ok = with_live_node_mut(vm, this, |dom, mutated, _, _, h| {
+    let (ok, changed_opt) = with_live_node_mut(vm, this, |dom, mutated, _, _, h| {
         let Some(n) = dom.get_mut(h.slot) else {
-            return false;
+            return (false, None);
         };
         if n.generation != h.generation || !has_tag(n, tag) {
-            return false;
+            return (false, None);
         }
+        let mut changed = false;
         if n.attr(attr).is_some() != on {
-            *mutated |= set_presence_attr(n, attr, on);
+            changed = set_presence_attr(n, attr, on);
+            *mutated |= changed;
         }
-        true
+        (
+            true,
+            (changed && tag == "option" && attr == "selected").then_some(h),
+        )
     })?;
+    if let Some(opt_h) = changed_opt {
+        crate::js::select_proxy::sync_option_selected_attr_change(vm, &opt_h, on);
+    }
     if !ok {
         return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
     }

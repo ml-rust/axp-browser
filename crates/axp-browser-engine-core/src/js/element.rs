@@ -77,6 +77,8 @@ pub(crate) fn wrap_new_html_element(
     vm.set_host_data(obj, Box::new(handle))?;
     let wrapped = if tag.eq_ignore_ascii_case("form") {
         super::element_proto::wrap_form_proxy(vm, obj)?
+    } else if tag.eq_ignore_ascii_case("select") {
+        super::select_proxy::wrap_select_proxy(vm, obj)?
     } else {
         obj
     };
@@ -154,13 +156,14 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
     vm.set_host_data(obj, Box::new(handle))?;
-    let wrapped = if matches!(
-        kind,
-        NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Form)
-    ) {
-        super::element_proto::wrap_form_proxy(vm, obj)?
-    } else {
-        obj
+    let wrapped = match kind {
+        NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Form) => {
+            super::element_proto::wrap_form_proxy(vm, obj)?
+        }
+        NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Select) => {
+            super::select_proxy::wrap_select_proxy(vm, obj)?
+        }
+        _ => obj,
     };
 
     if connected {
@@ -569,7 +572,16 @@ pub(super) fn element_get_value(
             ));
         }
         if tag.eq_ignore_ascii_case("select") {
-            return Some(crate::js::element_select::select_value_string(dom, h.slot));
+            let chosen = crate::js::select_proxy::resolve_select_selected_option(vm, dom, &h);
+            let out = chosen
+                .and_then(|oh| {
+                    let n = dom.get_checked(oh.slot, oh.generation)?;
+                    Some(crate::js::element_select::option_value_string(
+                        dom, oh.slot, n,
+                    ))
+                })
+                .unwrap_or_default();
+            return Some(out);
         }
         is_value_tag(tag).then(raw)
     })?
@@ -583,25 +595,34 @@ pub(super) fn element_set_value(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let value = arg_str(vm, args, 0);
-    let ok = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
+    let (ok, select_update) = with_live_node_mut(vm, this, |dom, mutated, limits, _, handle| {
         check_string_limit(&value, limits.max_string_bytes, "value")?;
         let Some(node) = dom.get_checked(handle.slot, handle.generation) else {
-            return EcmaResult::Ok(false);
+            return EcmaResult::Ok((false, None));
         };
         if !is_value_element(node) {
-            return EcmaResult::Ok(false);
+            return EcmaResult::Ok((false, None));
         }
         if has_tag(node, "select") {
             if super::element_select::set_select_value(dom, handle.slot, &value) {
                 *mutated = true;
             }
-            return EcmaResult::Ok(true);
+            let matched = collect_select_options(dom, handle.slot, handle.doc_id)
+                .into_iter()
+                .find(|oh| {
+                    dom.get_checked(oh.slot, oh.generation)
+                        .is_some_and(|n| n.attr("selected").is_some())
+                });
+            return EcmaResult::Ok((true, Some((handle, matched))));
         }
         if dom.set_value(handle.slot, value) {
             *mutated = true;
         }
-        EcmaResult::Ok(true)
+        EcmaResult::Ok((true, None))
     })??;
+    if let Some((sel_h, matched_opt)) = select_update {
+        crate::js::select_proxy::set_select_selected_option(vm, &sel_h, matched_opt);
+    }
     if !ok {
         return Err(type_error("Illegal invocation"));
     }

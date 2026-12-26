@@ -669,14 +669,17 @@ fn select_set_length(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
     } else {
         0
     };
-    with_doc_dom(vm, h.doc_id, |state| {
+    crate::js::select_proxy::capture_select_selected_before_mutation(vm, &h);
+    let detached = with_doc_dom(vm, h.doc_id, |state| {
         if !has_tag_ci(&state.dom, h.slot, "select") {
-            return;
+            return Vec::new();
         }
         let opts = collect_select_options(&state.dom, h.slot, h.doc_id);
+        let mut removed = Vec::new();
         if target < opts.len() {
             for oh in &opts[target..] {
                 state.dom.detach(oh.slot);
+                removed.push(oh.slot);
             }
             state.dom_mutated = true;
         } else if target > opts.len() {
@@ -691,7 +694,11 @@ fn select_set_length(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
             }
             state.dom_mutated = true;
         }
+        removed
     })?;
+    if !detached.is_empty() {
+        crate::js::select_proxy::clear_select_selected_if_in(vm, &h, &detached);
+    }
     Ok(js_undef())
 }
 

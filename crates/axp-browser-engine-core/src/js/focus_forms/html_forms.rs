@@ -255,6 +255,7 @@ fn select_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         .as_number()
         .filter(|n| n.is_finite())
         .map(|n| n.trunc() as isize);
+    crate::js::select_proxy::capture_select_selected_before_mutation(vm, &handle);
     let ok = with_doc_dom(vm, handle.doc_id, |state| {
         if !has_tag(&state.dom, handle.slot, "select") {
             return false;
@@ -292,6 +293,7 @@ fn select_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     if !ok {
         return Err(type_error("Illegal invocation"));
     }
+    crate::js::select_proxy::maybe_select_inserted_option(vm, &handle, &elem);
     Ok(js_undef())
 }
 
@@ -308,13 +310,20 @@ fn select_or_element_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     }
     let idx =
         arg_f64(vm, args, 0).map_or(0, |n| if n.is_finite() { n.trunc() as isize } else { 0 });
-    with_doc_dom(vm, handle.doc_id, |state| {
+    crate::js::select_proxy::capture_select_selected_before_mutation(vm, &handle);
+    let removed = with_doc_dom(vm, handle.doc_id, |state| {
         let opts = collect_select_options(&state.dom, handle.slot, handle.doc_id);
         if idx >= 0 && (idx as usize) < opts.len() {
-            state.dom.detach(opts[idx as usize].slot);
+            let slot = opts[idx as usize].slot;
+            state.dom.detach(slot);
             state.dom_mutated = true;
+            return Some(slot);
         }
+        None
     })?;
+    if let Some(slot) = removed {
+        crate::js::select_proxy::clear_select_selected_if_matches(vm, &handle, slot);
+    }
     Ok(js_undef())
 }
 
