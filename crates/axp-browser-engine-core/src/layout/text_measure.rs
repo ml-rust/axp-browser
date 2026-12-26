@@ -9,14 +9,15 @@ use crate::line_break::{WhiteSpaceMode, wrap_with_uax14};
 use crate::opentype_shaper::shape_run_opentype;
 use crate::shaping_metrics::{VariableAxisConfig, measure_shaped_width};
 use crate::text_shaping::{
-    ScriptKind, ShapedRun, TextDirection, detect_base_direction, estimate_char_advance,
-    needs_shaping, shape_paragraph,
+    ScriptKind, ShapedRun, TextDirection, detect_base_direction, needs_shaping, shape_paragraph,
 };
 
 /// Fallback horizontal advance multiplier when a glyph metric is unavailable.
 const FALLBACK_ADVANCE_FACTOR: f32 = 0.5;
 /// Fallback line height multiplier when font metrics are unavailable.
 const FALLBACK_LINE_HEIGHT_FACTOR: f32 = 1.25;
+/// Subpixel tolerance applied during line wrapping so shaped widths never false-overflow.
+const WRAP_SUBPIXEL_EPSILON: f64 = 0.5;
 
 /// Measure the advance width of a single character in CSS pixels.
 #[must_use]
@@ -181,23 +182,6 @@ fn wrap_text_lines_with_widths<'a>(
     lines
 }
 
-fn char_advance_for_wrap(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> f32 {
-    if !font_px.is_finite() || font_px <= 0.0 {
-        return 0.0;
-    }
-    if !ch.is_ascii() {
-        let mut buf = [0u8; 4];
-        let s = ch.encode_utf8(&mut buf);
-        if needs_shaping(s) {
-            let missing = font.is_none_or(|f| f.charmap().map(ch).is_none_or(|g| g.to_u32() == 0));
-            if missing {
-                return estimate_char_advance(ch, font_px);
-            }
-        }
-    }
-    char_advance(font, ch, font_px)
-}
-
 fn wrap_paragraph<'a>(
     font: Option<&FontRef<'_>>,
     para: &'a str,
@@ -205,77 +189,121 @@ fn wrap_paragraph<'a>(
     max_width: f64,
     out: &mut Vec<(&'a str, f32)>,
 ) {
+    let trimmed_full = para.trim_end();
+    if trimmed_full.is_empty() {
+        return;
+    }
+    let effective_max = max_width + WRAP_SUBPIXEL_EPSILON;
+    let full_w = measure_line_width(font, trimmed_full, font_px);
+    if f64::from(full_w) <= effective_max {
+        out.push((trimmed_full, full_w));
+        return;
+    }
+
     let mut line_start = 0usize;
-    let mut line_width = 0.0f64;
-    let mut non_ws_width = 0.0f64;
-    let mut last_break_end: Option<usize> = None;
-    let mut last_break_next: Option<usize> = None;
-    let mut last_break_width = 0.0f64;
-    let iter = para.char_indices().peekable();
+    let mut line_end = 0usize;
+    let mut line_w = 0.0f32;
+    let mut idx = 0usize;
+    let bytes = trimmed_full.as_bytes();
 
-    for (byte_idx, ch) in iter {
-        let ch_len = ch.len_utf8();
-        let adv = f64::from(char_advance_for_wrap(font, ch, font_px));
+    while idx < trimmed_full.len() {
+        while idx < trimmed_full.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= trimmed_full.len() {
+            break;
+        }
+        let word_start = idx;
+        while idx < trimmed_full.len() && !bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let word_end = idx;
 
-        if line_width + adv > max_width && byte_idx > line_start {
-            if let (Some(brk_end), Some(brk_next)) = (last_break_end, last_break_next) {
-                let slice = para[line_start..brk_end].trim_end();
-                if !slice.is_empty() {
-                    out.push((slice, last_break_width as f32));
-                }
-                line_start = brk_next;
-                line_width = f64::from(measure_line_width(
+        if line_end == line_start {
+            let start = if line_start == 0 { 0 } else { word_start };
+            let w = measure_line_width(font, &trimmed_full[start..word_end], font_px);
+            if f64::from(w) <= effective_max {
+                line_start = start;
+                line_end = word_end;
+                line_w = w;
+            } else {
+                let (s, e, tail_w) = split_long_word(
                     font,
-                    &para[line_start..byte_idx],
+                    trimmed_full,
+                    word_start,
+                    word_end,
                     font_px,
-                ));
-                last_break_end = None;
-                last_break_next = None;
-                if ch.is_ascii_whitespace() {
-                    line_start = byte_idx + ch_len;
-                    line_width = 0.0;
-                    non_ws_width = 0.0;
-                    continue;
-                }
-                if line_width + adv > max_width && byte_idx > line_start {
-                    out.push((&para[line_start..byte_idx], line_width as f32));
-                    line_start = byte_idx;
-                    line_width = adv;
-                    non_ws_width = adv;
-                } else {
-                    line_width += adv;
-                    non_ws_width = line_width;
-                }
-                continue;
+                    effective_max,
+                    out,
+                );
+                line_start = s;
+                line_end = e;
+                line_w = tail_w;
             }
-            out.push((&para[line_start..byte_idx], line_width as f32));
-            line_start = byte_idx;
-            line_width = adv;
-            non_ws_width = if ch.is_ascii_whitespace() { 0.0 } else { adv };
-            last_break_end = None;
-            last_break_next = None;
             continue;
         }
 
-        if ch.is_ascii_whitespace() {
-            if last_break_end.is_none() || line_width > 0.0 {
-                last_break_end = Some(byte_idx);
-                last_break_next = Some(byte_idx + ch_len);
-                last_break_width = non_ws_width;
-            }
-            line_width += adv;
+        let cand_w = measure_line_width(font, &trimmed_full[line_start..word_end], font_px);
+        if f64::from(cand_w) <= effective_max {
+            line_end = word_end;
+            line_w = cand_w;
+            continue;
+        }
+
+        out.push((&trimmed_full[line_start..line_end], line_w));
+        let word_w = measure_line_width(font, &trimmed_full[word_start..word_end], font_px);
+        if f64::from(word_w) <= effective_max {
+            line_start = word_start;
+            line_end = word_end;
+            line_w = word_w;
         } else {
-            line_width += adv;
-            non_ws_width = line_width;
+            let (s, e, tail_w) = split_long_word(
+                font,
+                trimmed_full,
+                word_start,
+                word_end,
+                font_px,
+                effective_max,
+                out,
+            );
+            line_start = s;
+            line_end = e;
+            line_w = tail_w;
         }
     }
 
-    if line_start < para.len() {
-        let tail = para[line_start..].trim_end();
-        if !tail.is_empty() {
-            out.push((tail, non_ws_width as f32));
+    if line_end > line_start {
+        out.push((&trimmed_full[line_start..line_end], line_w));
+    }
+}
+
+fn split_long_word<'a>(
+    font: Option<&FontRef<'_>>,
+    para: &'a str,
+    word_start: usize,
+    word_end: usize,
+    font_px: f32,
+    effective_max: f64,
+    out: &mut Vec<(&'a str, f32)>,
+) -> (usize, usize, f32) {
+    let mut seg_start = word_start;
+    let mut prev_end = word_start;
+    let mut prev_w = 0.0f32;
+    for (rel_idx, ch) in para[word_start..word_end].char_indices() {
+        let abs_idx = word_start + rel_idx;
+        let next_end = abs_idx + ch.len_utf8();
+        let w = measure_line_width(font, &para[seg_start..next_end], font_px);
+        if f64::from(w) > effective_max && prev_end > seg_start {
+            out.push((&para[seg_start..prev_end], prev_w));
+            seg_start = abs_idx;
+            prev_end = next_end;
+            prev_w = measure_line_width(font, &para[seg_start..next_end], font_px);
+        } else {
+            prev_end = next_end;
+            prev_w = w;
         }
     }
+    (seg_start, prev_end, prev_w)
 }
 
 /// Render a wrapped line by stripping soft hyphens (`\u{00AD}`) and appending `'-'`
@@ -311,6 +339,23 @@ pub fn wrap_text_lines_with_mode<'a>(
     })
 }
 
+/// Compute the `min-content` width in CSS pixels: the maximum shaped width of any
+/// unbreakable whitespace-delimited word in `text`.
+#[must_use]
+pub(crate) fn measure_min_content_width(
+    font: Option<&FontRef<'_>>,
+    text: &str,
+    font_px: f32,
+) -> f32 {
+    if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
+        return 0.0;
+    }
+    text.split_whitespace()
+        .map(|word| measure_line_width(font, word, font_px))
+        .fold(0.0f32, f32::max)
+        .ceil()
+}
+
 /// Measure `(width, height)` in CSS pixels for a text block under optional `max_width`.
 #[must_use]
 pub fn measure_text_block(
@@ -331,7 +376,33 @@ pub fn measure_text_block(
     if lines.is_empty() {
         return (0.0, lh);
     }
-    let width = lines.iter().map(|(_, w)| *w).fold(0.0f32, f32::max);
+    let width = lines.iter().map(|(_, w)| *w).fold(0.0f32, f32::max).ceil();
     let height = (lines.len() as f32) * lh;
     (width, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fonts::resolve_bundled_orlo_font;
+
+    use super::*;
+
+    #[test]
+    fn wrap_text_lines_does_not_split_images_word_at_measured_width() {
+        let font = FontRef::new(resolve_bundled_orlo_font(None, 400, false)).ok();
+        for font_px in [13.0f32, 14.0, 16.0] {
+            let (measured_w, _) = measure_text_block(font.as_ref(), "Images", font_px, None);
+            let lines = wrap_text_lines(font.as_ref(), "Images", font_px, f64::from(measured_w));
+            assert_eq!(
+                lines,
+                vec!["Images"],
+                "font_px={font_px}, measured_w={measured_w}"
+            );
+            let min_w = measure_min_content_width(font.as_ref(), "Images", font_px);
+            assert!(
+                min_w >= measured_w - 1.0,
+                "min_content ({min_w}) must preserve full word width ({measured_w})"
+            );
+        }
+    }
 }

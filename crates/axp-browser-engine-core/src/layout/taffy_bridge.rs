@@ -18,9 +18,11 @@ use crate::css::{
 };
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::fonts::resolve_bundled_orlo_font;
+use crate::images::DecodedImageCache;
 
 use super::block_fast::{compute_block_fast_layout, uses_flex_or_grid};
-use super::text_measure::measure_text_block;
+use super::intrinsic::intrinsic_media_size;
+use super::text_measure::{measure_min_content_width, measure_text_block};
 use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 pub(super) const MAX_LAYOUT_DEPTH: usize = 256;
@@ -54,6 +56,8 @@ pub(super) struct ExtractCtx {
 struct Bridge<'a> {
     dom: &'a SlabDom,
     styles: &'a StyleMap,
+    images: Option<&'a DecodedImageCache>,
+    base_url: Option<&'a str>,
     viewport: Viewport,
     taffy: TaffyTree<u32>,
     boxes: Vec<LayoutBox>,
@@ -70,6 +74,19 @@ pub(super) fn cached_default_font() -> Option<&'static FontRef<'static>> {
 /// Compute a paint-ordered `LayoutTree` over `dom` using `taffy` for Block, Flexbox, and Grid.
 #[must_use]
 pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> LayoutTree {
+    compute_layout_with_images(dom, styles, viewport, None, None)
+}
+
+/// Compute a paint-ordered `LayoutTree` over `dom`, resolving intrinsic `<img>` dimensions
+/// from `images` when `width`/`height` HTML attributes are omitted.
+#[must_use]
+pub fn compute_layout_with_images(
+    dom: &SlabDom,
+    styles: &StyleMap,
+    viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+) -> LayoutTree {
     let vp_w = finite_or(viewport.width, 1.0).max(1.0);
     let vp_h = finite_or(viewport.height, 1.0).max(1.0);
     let safe_viewport = Viewport {
@@ -80,12 +97,14 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
     };
 
     if !uses_flex_or_grid(styles) {
-        return compute_block_fast_layout(dom, styles, safe_viewport);
+        return compute_block_fast_layout(dom, styles, safe_viewport, images, base_url);
     }
 
     let mut bridge = Bridge {
         dom,
         styles,
+        images,
+        base_url,
         viewport: safe_viewport,
         taffy: TaffyTree::new(),
         boxes: Vec::with_capacity(dom.len()),
@@ -124,15 +143,22 @@ pub fn compute_layout(dom: &SlabDom, styles: &StyleMap, viewport: Viewport) -> L
                 return taffy::LayoutOutput::from_outer_size(fallback);
             }
             let font_px = styles.get(&slot_idx).map_or(16.0, |s| s.font_size.max(6.0));
-            let max_w = inputs
-                .known_dimensions
-                .width
-                .or(match inputs.available_space.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    AvailableSpace::MinContent => Some(1.0),
-                    AvailableSpace::MaxContent => None,
-                });
-            let (measured_w, measured_h) = measure_text_block(default_font, text, font_px, max_w);
+            let (measured_w, measured_h) = if inputs.known_dimensions.width.is_none()
+                && matches!(inputs.available_space.width, AvailableSpace::MinContent)
+            {
+                let min_w = measure_min_content_width(default_font, text, font_px);
+                let (_, h) = measure_text_block(default_font, text, font_px, Some(min_w.max(1.0)));
+                (min_w, h)
+            } else {
+                let max_w = inputs
+                    .known_dimensions
+                    .width
+                    .or(match inputs.available_space.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
+                    });
+                measure_text_block(default_font, text, font_px, max_w)
+            };
             taffy::LayoutOutput::from_outer_size(Size {
                 width: inputs.known_dimensions.width.unwrap_or(measured_w),
                 height: inputs.known_dimensions.height.unwrap_or(measured_h),
@@ -198,7 +224,14 @@ impl Bridge<'_> {
 
         let default_style = ComputedStyle::default();
         let style = self.styles.get(&slot_idx).unwrap_or(&default_style);
-        let taffy_style = translate_style(slot, style, parent_display, self.viewport);
+        let taffy_style = translate_style(
+            slot,
+            style,
+            parent_display,
+            self.viewport,
+            self.images,
+            self.base_url,
+        );
         let next_depth = depth.saturating_add(1);
 
         let mut child_ids = Vec::new();
@@ -344,6 +377,8 @@ fn translate_style(
     style: &ComputedStyle,
     parent_display: Option<Display>,
     viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
 ) -> taffy::Style {
     let display = match style.display {
         Display::None => taffy::Display::None,
@@ -379,8 +414,8 @@ fn translate_style(
         position,
         inset,
         size: Size {
-            width: resolve_taffy_width(slot, style, viewport),
-            height: resolve_taffy_height(slot, style),
+            width: resolve_taffy_width(slot, style, viewport, images, base_url),
+            height: resolve_taffy_height(slot, style, images, base_url),
         },
         min_size: Size {
             width: to_lpa(style.min_width),
@@ -504,7 +539,13 @@ fn map_align_items(value: AlignItems) -> taffy::AlignItems {
     }
 }
 
-fn resolve_taffy_width(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewport) -> Dimension {
+fn resolve_taffy_width(
+    slot: &NodeSlot,
+    style: &ComputedStyle,
+    viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+) -> Dimension {
     match style.width {
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
@@ -512,7 +553,7 @@ fn resolve_taffy_width(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpor
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
                 Dimension::length(viewport.width.max(1.0))
-            } else if let Some((w, _)) = intrinsic_media_size(slot) {
+            } else if let Some((w, _)) = intrinsic_media_size(slot, images, base_url) {
                 Dimension::length(w)
             } else if style.display == Display::Inline && is_form_control(slot) {
                 Dimension::length(DEFAULT_CONTROL_WIDTH)
@@ -523,15 +564,22 @@ fn resolve_taffy_width(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpor
     }
 }
 
-fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle) -> Dimension {
+fn resolve_taffy_height(
+    slot: &NodeSlot,
+    style: &ComputedStyle,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
+) -> Dimension {
     match style.height {
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
         Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
         Length::Auto => match &slot.kind {
             NodeKind::Text(_) => Dimension::auto(),
-            NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
-                Dimension::length(intrinsic_media_size(slot).map_or(0.0, |(_, h)| h))
+            NodeKind::Element { .. } if intrinsic_media_size(slot, images, base_url).is_some() => {
+                Dimension::length(
+                    intrinsic_media_size(slot, images, base_url).map_or(0.0, |(_, h)| h),
+                )
             }
             NodeKind::Element { .. } if is_form_control(slot) => {
                 Dimension::length(DEFAULT_CONTROL_HEIGHT)
@@ -707,34 +755,6 @@ pub(super) fn is_open_dialog_slot(slot: &NodeSlot) -> bool {
 
 pub(super) fn is_form_control(slot: &NodeSlot) -> bool {
     matches!(slot.tag(), Some("button" | "input" | "textarea" | "select"))
-}
-
-pub(super) fn intrinsic_media_size(slot: &NodeSlot) -> Option<(f32, f32)> {
-    let tag = slot.tag()?;
-    if tag.eq_ignore_ascii_case("video") || tag.eq_ignore_ascii_case("canvas") {
-        let w = parse_media_dim(slot.attr("width"), DEFAULT_VIDEO_WIDTH);
-        let h = parse_media_dim(slot.attr("height"), DEFAULT_VIDEO_HEIGHT);
-        return Some((w, h));
-    }
-    if tag.eq_ignore_ascii_case("iframe") {
-        let w = parse_media_dim(slot.attr("width"), DEFAULT_IFRAME_WIDTH);
-        let h = parse_media_dim(slot.attr("height"), DEFAULT_IFRAME_HEIGHT);
-        return Some((w, h));
-    }
-    if tag.eq_ignore_ascii_case("audio") {
-        return if slot.attr("controls").is_some() {
-            Some((DEFAULT_AUDIO_WIDTH, DEFAULT_AUDIO_HEIGHT))
-        } else {
-            Some((0.0, 0.0))
-        };
-    }
-    None
-}
-
-fn parse_media_dim(raw: Option<&str>, fallback: f32) -> f32 {
-    raw.and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(fallback)
 }
 
 pub(super) fn is_sensitive_slot(slot: &NodeSlot) -> bool {

@@ -2,11 +2,13 @@
 
 use crate::css::{ComputedStyle, Display, Length, Position, StyleMap, Visibility};
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
+use crate::images::DecodedImageCache;
 
+use super::intrinsic::intrinsic_media_size;
 use super::taffy_bridge::{
     DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx,
-    MAX_LAYOUT_DEPTH, build_child_ctx, cached_default_font, finite_or, intrinsic_media_size,
-    is_form_control, is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
+    MAX_LAYOUT_DEPTH, build_child_ctx, cached_default_font, finite_or, is_form_control,
+    is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
     resolve_viewport_origin, should_skip_slot,
 };
 use super::text_measure::measure_text_block;
@@ -26,6 +28,8 @@ pub(super) fn uses_flex_or_grid(styles: &StyleMap) -> bool {
 struct FastLayouter<'a> {
     dom: &'a SlabDom,
     styles: &'a StyleMap,
+    images: Option<&'a DecodedImageCache>,
+    base_url: Option<&'a str>,
     default_style: &'a ComputedStyle,
     viewport: Viewport,
     visiting: Vec<bool>,
@@ -39,11 +43,15 @@ pub(super) fn compute_block_fast_layout(
     dom: &SlabDom,
     styles: &StyleMap,
     safe_viewport: Viewport,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
 ) -> LayoutTree {
     let default_style = ComputedStyle::default();
     let mut layouter = FastLayouter {
         dom,
         styles,
+        images,
+        base_url,
         default_style: &default_style,
         viewport: safe_viewport,
         visiting: vec![false; dom.len().saturating_add(1)],
@@ -147,9 +155,23 @@ impl<'a> FastLayouter<'a> {
         let y = finite_or(raw_y, 0.0);
 
         let width = forced_width.unwrap_or_else(|| {
-            resolve_fast_width(slot, style, ctx.container_w, self.viewport.width)
+            resolve_fast_width(
+                slot,
+                style,
+                ctx.container_w,
+                self.viewport.width,
+                self.images,
+                self.base_url,
+            )
         });
-        let explicit_h = resolve_fast_height(slot, style, ctx.container_h, width);
+        let explicit_h = resolve_fast_height(
+            slot,
+            style,
+            ctx.container_h,
+            width,
+            self.images,
+            self.base_url,
+        );
         let min_h = if is_open_dialog && style.position == Position::Static {
             self.viewport.height
         } else {
@@ -375,6 +397,8 @@ fn resolve_fast_width(
     style: &ComputedStyle,
     container_w: f32,
     viewport_w: f32,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
 ) -> f32 {
     match style.width {
         Length::Px(px) => finite_or(px, 0.0).max(0.0),
@@ -383,7 +407,7 @@ fn resolve_fast_width(
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
                 viewport_w.max(1.0)
-            } else if let Some((w, _)) = intrinsic_media_size(slot) {
+            } else if let Some((w, _)) = intrinsic_media_size(slot, images, base_url) {
                 w
             } else if style.display == Display::Inline && is_form_control(slot) {
                 DEFAULT_CONTROL_WIDTH
@@ -400,6 +424,8 @@ fn resolve_fast_height(
     style: &ComputedStyle,
     container_h: f32,
     avail_w: f32,
+    images: Option<&DecodedImageCache>,
+    base_url: Option<&str>,
 ) -> Option<f32> {
     match style.height {
         Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
@@ -412,8 +438,8 @@ fn resolve_fast_height(
                 let (_, measured_h) = measure_text_block(cached_default_font(), t, font_px, max_w);
                 Some(finite_or(measured_h, 0.0).max(0.0))
             }
-            NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
-                intrinsic_media_size(slot).map(|(_, h)| h)
+            NodeKind::Element { .. } if intrinsic_media_size(slot, images, base_url).is_some() => {
+                intrinsic_media_size(slot, images, base_url).map(|(_, h)| h)
             }
             NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
             _ if slot.children.is_empty()
