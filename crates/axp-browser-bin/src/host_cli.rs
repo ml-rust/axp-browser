@@ -144,6 +144,17 @@ impl EphemeralHost {
         })
     }
 
+    /// Configure authoritative window-independent UI presentation state before capture.
+    pub(crate) fn configure_ui_presentation(
+        &self,
+        theme_dark: bool,
+        sidebar_mode: axp_browser_ui::SidebarMode,
+        devtools_open: bool,
+    ) {
+        self.state
+            .configure_ui_presentation(theme_dark, sidebar_mode, devtools_open);
+    }
+
     /// Dispatch a `browser.*` capability directly through the authoritative host handler.
     pub(crate) async fn call(&self, capability: &str, params: &Value) -> Result<Value, String> {
         Box::pin(dispatch_browser_capability(&self.state, capability, params))

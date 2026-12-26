@@ -7,6 +7,7 @@ mod bench_core;
 mod bench_url;
 mod bench_url_diag;
 mod cli;
+mod cli_dispatch;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
@@ -52,7 +53,10 @@ pub use attach::{resolve_attach_socket_path, run_attach, validate_session_id};
 pub use bench_core::{BenchFixture, BenchSummary, parse_fixture, run_bench_core};
 pub use bench_url::{BenchUrlOptions, BenchUrlReport, bench_url_async, run_bench_url};
 pub use bench_url_diag::FrameTimeoutDiagnostic;
-pub use cli::{Cli, Command, ExtractFormat, ScreenshotTarget, run, run_from};
+pub use cli::{
+    Cli, Command, ExtractFormat, ScreenshotSidebar, ScreenshotTarget, ScreenshotTheme, run,
+    run_from,
+};
 #[cfg(feature = "desktop")]
 pub use desktop::run_desktop;
 #[cfg(feature = "desktop")]
@@ -76,8 +80,9 @@ pub use panic_hook::{default_crashes_dir, format_panic_json_stack, install_host_
 pub use profile_storage::{ProfileStorageLayout, prepare_profile_storage};
 pub use renderer_child::run_renderer_child;
 pub use screenshot::{
-    ScreenshotFormat, ScreenshotSummary, detect_screenshot_format, run_screenshot,
-    screenshot_async, screenshot_async_with_options,
+    ScreenshotFormat, ScreenshotOptions, ScreenshotSummary, detect_screenshot_format,
+    run_screenshot, run_screenshot_with_options, screenshot_async, screenshot_async_configured,
+    screenshot_async_with_options,
 };
 pub use serve::{resolve_socket_path, run_serve};
 #[cfg(feature = "sync")]

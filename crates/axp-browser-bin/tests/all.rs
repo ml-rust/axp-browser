@@ -5233,6 +5233,109 @@ async fn screenshot_masks_password_input_sensitive_rects() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
+#[tokio::test(flavor = "multi_thread")]
+async fn screenshot_scale_theme_sidebar_devtools_and_settings_sections() -> TestResult {
+    use axp_browser_bin::{
+        ScreenshotFormat, ScreenshotOptions, ScreenshotSidebar, ScreenshotTarget, ScreenshotTheme,
+        screenshot_async_configured,
+    };
+
+    let dir = std::env::temp_dir().join(format!("axp-shot-gallery-opts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let dark_hidpi_path = dir.join("dark-hidpi-top-devtools.png");
+    let dark_sum = screenshot_async_configured(
+        "browsr://home",
+        &dark_hidpi_path,
+        ScreenshotFormat::Png,
+        &ScreenshotOptions {
+            target: ScreenshotTarget::Window,
+            theme: ScreenshotTheme::Dark,
+            scale: 2.0,
+            sidebar: ScreenshotSidebar::Top,
+            devtools: true,
+            width: 1280,
+            height: 800,
+            ..ScreenshotOptions::default()
+        },
+    )
+    .await?;
+    assert_eq!((dark_sum.width, dark_sum.height), (2560, 1600));
+    let dark_img = image::open(&dark_hidpi_path)?.to_rgba8();
+    assert_eq!(dark_img.dimensions(), (2560, 1600));
+
+    let light_hidpi_path = dir.join("light-hidpi-top-devtools.png");
+    let light_sum = screenshot_async_configured(
+        "browsr://home",
+        &light_hidpi_path,
+        ScreenshotFormat::Png,
+        &ScreenshotOptions {
+            target: ScreenshotTarget::Window,
+            theme: ScreenshotTheme::Light,
+            scale: 2.0,
+            sidebar: ScreenshotSidebar::Top,
+            devtools: true,
+            width: 1280,
+            height: 800,
+            ..ScreenshotOptions::default()
+        },
+    )
+    .await?;
+    assert_eq!((light_sum.width, light_sum.height), (2560, 1600));
+    let light_img = image::open(&light_hidpi_path)?.to_rgba8();
+    assert_ne!(
+        dark_img.as_raw(),
+        light_img.as_raw(),
+        "dark and light themes must render distinct pixels"
+    );
+
+    let privacy_path = dir.join("settings-privacy.png");
+    let sync_path = dir.join("settings-sync.png");
+    let tabs_path = dir.join("settings-tabs.png");
+    let opts = ScreenshotOptions {
+        target: ScreenshotTarget::Window,
+        theme: ScreenshotTheme::Light,
+        scale: 1.0,
+        sidebar: ScreenshotSidebar::Vertical,
+        devtools: false,
+        width: 1280,
+        height: 800,
+        ..ScreenshotOptions::default()
+    };
+    screenshot_async_configured(
+        "browsr://settings?section=privacy",
+        &privacy_path,
+        ScreenshotFormat::Png,
+        &opts,
+    )
+    .await?;
+    screenshot_async_configured(
+        "browsr://settings?section=sync",
+        &sync_path,
+        ScreenshotFormat::Png,
+        &opts,
+    )
+    .await?;
+    screenshot_async_configured(
+        "browsr://settings?section=tabs",
+        &tabs_path,
+        ScreenshotFormat::Png,
+        &opts,
+    )
+    .await?;
+    let privacy_bytes = std::fs::read(&privacy_path)?;
+    let sync_bytes = std::fs::read(&sync_path)?;
+    let tabs_bytes = std::fs::read(&tabs_path)?;
+    assert_ne!(privacy_bytes, sync_bytes);
+    assert_ne!(privacy_bytes, tabs_bytes);
+    assert_ne!(sync_bytes, tabs_bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 #[cfg(feature = "sync")]
 #[test]
 fn sync_cli_parses_and_roundtrips_local_dir() -> TestResult {
