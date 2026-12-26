@@ -95,15 +95,7 @@ impl HostCollection for LiveCollectionSpec {
         true
     }
 
-    fn indexed_writable(&self) -> bool {
-        false
-    }
-
     fn supports_named(&self) -> bool {
-        false
-    }
-
-    fn has_named_properties(&self) -> bool {
         false
     }
 
