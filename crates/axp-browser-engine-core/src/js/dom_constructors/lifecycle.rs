@@ -7,8 +7,8 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_readonly_prop, get_prop, get_vm_data, get_vm_data_mut,
-    js_bool, js_str, js_undef, pin_internal_gc_root, range_error, type_error,
+    arg, arg_str, get_prop, get_vm_data, get_vm_data_mut, js_bool, js_undef, pin_internal_gc_root,
+    range_error, type_error,
 };
 use crate::js::element::ElementHandle;
 use crate::js::events::{add_handle_listener, remove_handle_listener};
@@ -438,15 +438,23 @@ fn dispatch_to_target(
     let event_obj = match custom_event {
         Some(ev) => ev,
         None => {
-            let ev = alloc_object(vm)?;
-            let name_val = js_str(vm, event_name)?;
-            define_readonly_prop(vm, ev, "type", name_val)?;
-            define_readonly_prop(vm, ev, "target", target_obj)?;
+            let ev = crate::js::event_ctors::build_event_object(
+                vm, event_name, false, false, None, target_obj,
+            )?;
             JsValue::from_handle(ev)
         }
     };
     if let Some(ev_h) = event_obj.as_handle() {
         crate::js::event_ctors::set_event_dispatching(vm, ev_h, true);
+        crate::js::event_ctors::set_event_composed_path(
+            vm,
+            ev_h,
+            vec![crate::js::event_ctors::EventPathEntry {
+                target: target_obj,
+                closed_depth: 0,
+            }],
+        );
+        crate::js::event_ctors::set_event_cursor(vm, ev_h, 2, target_obj);
     }
 
     let mut call_result = Ok(());
@@ -463,6 +471,13 @@ fn dispatch_to_target(
         .as_handle()
         .is_some_and(|ev_h| crate::js::event_ctors::event_flags(vm, ev_h).2);
     if let Some(ev_h) = event_obj.as_handle() {
+        crate::js::event_ctors::clear_event_composed_path(vm, ev_h);
+        crate::js::event_ctors::set_event_cursor(
+            vm,
+            ev_h,
+            crate::js::event_ctors::EVENT_PHASE_NONE,
+            JsValue::null(),
+        );
         crate::js::event_ctors::set_event_dispatching(vm, ev_h, false);
     }
     let _ = with_bridge(vm, |state| {

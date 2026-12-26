@@ -4,15 +4,16 @@ use std::borrow::Cow;
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use crate::dom::NO_NODE;
+use crate::dom::{NO_NODE, NodeKind, ShadowMode};
 use crate::js::dom_bridge::{get_cached_element_wrapper, with_bridge};
 use crate::js::ecmar_rt::{get_prop, get_vm_data, js_bool, js_null};
 use crate::js::element::{
     ElementHandle, make_element_object, read_element_handle, require_live_handle,
 };
 use crate::js::event_ctors::{
-    EVENT_PHASE_NONE, build_dispatched_event_object, event_flags, finalize_in_place_event,
-    has_event_state, prepare_in_place_event, set_event_cursor, set_event_dispatching,
+    EVENT_PHASE_NONE, EventPathEntry, build_dispatched_event_object, clear_event_composed_path,
+    event_flags, finalize_in_place_event, has_event_state, prepare_in_place_event,
+    set_event_composed_path, set_event_cursor, set_event_dispatching,
     set_event_in_passive_listener, sync_source_event,
 };
 use crate::js::events_plain::plain_dispatch_event;
@@ -283,6 +284,133 @@ pub(crate) fn dispatch_event_with_options(
     Ok(js_bool(!default_prevented))
 }
 
+enum RawPathNode {
+    Element(ElementHandle),
+    Document,
+}
+
+fn collect_composed_path_nodes(
+    handle: &ElementHandle,
+    composed: bool,
+    vm: &Vm,
+) -> EcmaResult<(Vec<(RawPathNode, usize)>, bool)> {
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let Some(start) = state.dom.get_checked(handle.slot, handle.generation) else {
+            return (Vec::new(), false);
+        };
+        let doc_slot = state.dom.document_slot();
+        let mut chain: Vec<(RawPathNode, bool)> = Vec::new();
+        let mut cur = start.slot_index;
+        let mut reached_doc = false;
+        let mut hops = 0usize;
+        while cur != NO_NODE && hops < MAX_PARENT_HOPS {
+            let Some(node) = state.dom.get(cur) else {
+                break;
+            };
+            if node.slot_index == doc_slot || matches!(node.kind, NodeKind::Document) {
+                chain.push((RawPathNode::Document, false));
+                reached_doc = true;
+                break;
+            }
+            let is_closed_root = matches!(node.kind, NodeKind::ShadowRoot(ShadowMode::Closed));
+            chain.push((
+                RawPathNode::Element(ElementHandle {
+                    slot: node.slot_index,
+                    generation: node.generation,
+                    doc_id: handle.doc_id,
+                }),
+                is_closed_root,
+            ));
+            cur = if node.parent != NO_NODE {
+                node.parent
+            } else if composed {
+                node.shadow_host.unwrap_or(NO_NODE)
+            } else {
+                NO_NODE
+            };
+            hops = hops.saturating_add(1);
+        }
+        chain.reverse();
+        let mut closed_depth = 0usize;
+        let mut out = Vec::with_capacity(chain.len());
+        for (raw, is_closed_root) in chain {
+            if is_closed_root {
+                closed_depth = closed_depth.saturating_add(1);
+            }
+            out.push((raw, closed_depth));
+        }
+        out.reverse();
+        (out, reached_doc)
+    })
+}
+
+fn resolve_doc_and_window(
+    vm: &mut Vm,
+    doc_id: Option<u32>,
+) -> EcmaResult<(Option<JsValue>, Option<JsValue>)> {
+    if let Some(id) = doc_id {
+        let frame_gen =
+            with_bridge(vm, |s| s.child_frames.get(&id).map(|c| c.generation))?.unwrap_or(0);
+        let child_doc = get_or_create_child_document(vm, id, frame_gen)?;
+        let child_win = get_or_create_child_window(vm, id, frame_gen)?;
+        let child_win_proxy = wrap_frame_window_proxy(vm, child_win, Some(id))?;
+        Ok((Some(JsValue::from_handle(child_doc)), Some(child_win_proxy)))
+    } else if let Some((p_win, p_doc, _)) = crate::js::iframe_globals::parent_window_handles(vm) {
+        Ok((Some(p_doc), Some(p_win)))
+    } else {
+        Ok((vm.get_global("document"), vm.get_global("window")))
+    }
+}
+
+fn build_composed_path(
+    handle: &ElementHandle,
+    composed: bool,
+    vm: &mut Vm,
+) -> EcmaResult<Vec<EventPathEntry>> {
+    let (raw_nodes, reached_doc) = collect_composed_path_nodes(handle, composed, vm)?;
+    if raw_nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mark = save_gc_roots(vm);
+    let result = (|| -> EcmaResult<Vec<EventPathEntry>> {
+        let (doc_val, win_val) = if reached_doc {
+            resolve_doc_and_window(vm, handle.doc_id)?
+        } else {
+            (None, None)
+        };
+        if let Some(d) = doc_val {
+            push_gc_root(vm, d);
+        }
+        if let Some(w) = win_val {
+            push_gc_root(vm, w);
+        }
+        let mut path = Vec::with_capacity(raw_nodes.len() + usize::from(win_val.is_some()));
+        for (raw, closed_depth) in raw_nodes {
+            let target = match raw {
+                RawPathNode::Element(h) => JsValue::from_handle(make_element_object(h, vm)?),
+                RawPathNode::Document => match doc_val {
+                    Some(d) => d,
+                    None => continue,
+                },
+            };
+            push_gc_root(vm, target);
+            path.push(EventPathEntry {
+                target,
+                closed_depth,
+            });
+        }
+        if reached_doc && let Some(win) = win_val {
+            path.push(EventPathEntry {
+                target: win,
+                closed_depth: 0,
+            });
+        }
+        Ok(path)
+    })();
+    restore_gc_roots(vm, mark);
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_three_phase(
     handle: ElementHandle,
@@ -295,6 +423,7 @@ fn dispatch_three_phase(
     vm: &mut Vm,
 ) -> EcmaResult<bool> {
     let ancestors = collect_ancestors_root_to_parent(handle.clone(), bubbles, composed, vm)?;
+    let composed_path = build_composed_path(&handle, composed, vm)?;
     let target_obj = JsValue::from_handle(make_element_object(handle.clone(), vm)?);
     let (event_obj, in_place) = match source_obj.filter(|&s| has_event_state(vm, s)) {
         Some(src) => {
@@ -308,6 +437,7 @@ fn dispatch_three_phase(
             false,
         ),
     };
+    set_event_composed_path(vm, event_obj, composed_path);
 
     let mark = save_gc_roots(vm);
     push_gc_root(vm, target_obj);
@@ -354,6 +484,7 @@ fn dispatch_three_phase(
         if in_place {
             finalize_in_place_event(vm, event_obj);
         } else {
+            clear_event_composed_path(vm, event_obj);
             set_event_dispatching(vm, event_obj, false);
             set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
             sync_source_event(vm, source_obj, event_obj, target_obj);
@@ -450,4 +581,212 @@ pub(crate) fn element_dispatch_event(
     );
     exit_dispatch(vm);
     Ok(js_bool(!result?))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::{SlabDom, parse_html_chunked};
+    use crate::js::backend::JsLimits;
+    use crate::js::realm::FrameJsRealm;
+
+    fn text_by_id(dom: &SlabDom, id: &str) -> String {
+        let slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some(id))
+            .expect("element with id");
+        dom.text_content(slot.slot_index)
+    }
+
+    fn run_script(dom: &mut SlabDom, script: &str) {
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval script");
+    }
+
+    #[test]
+    fn composed_path_exists_on_event_ctors_and_click() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="d"></div><div id="out"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const protoOk = typeof Event.prototype.composedPath === 'function';
+            const evOk = typeof new Event('x').composedPath === 'function';
+            const mouseOk = typeof new MouseEvent('x').composedPath === 'function';
+            const customOk = typeof new CustomEvent('x').composedPath === 'function';
+            const d = document.getElementById('d');
+            let clickOk = false;
+            d.addEventListener('click', e => {
+                clickOk = typeof e.composedPath === 'function' && e.composedPath().length === 5;
+            });
+            d.click();
+            document.getElementById('out').textContent =
+                [protoOk, evOk, mouseOk, customOk, clickOk].join(',');
+        "#,
+        );
+        assert_eq!(text_by_id(&dom, "out"), "true,true,true,true,true");
+    }
+
+    #[test]
+    fn composed_path_empty_before_and_after_dispatch() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="d"></div><div id="out"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const d = document.getElementById('d');
+            const ev = new Event('q', { bubbles: true });
+            const beforeLen = ev.composedPath().length;
+            let duringLen = -1;
+            d.addEventListener('q', e => {
+                const p1 = e.composedPath();
+                const p2 = e.composedPath();
+                duringLen = (p1 !== p2) ? p1.length : -2;
+            });
+            d.dispatchEvent(ev);
+            const afterLen = ev.composedPath().length;
+            document.getElementById('out').textContent = [beforeLen, duringLen, afterLen].join(',');
+        "#,
+        );
+        assert_eq!(text_by_id(&dom, "out"), "0,5,0");
+    }
+
+    #[test]
+    fn composed_path_div_and_form_proxy_match_five_node_chain() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="d"></div><form id="f"><input name="a"></form><div id="out"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const d = document.getElementById('d');
+            const f = document.getElementById('f');
+            let dRes = '';
+            let fRes = '';
+            d.addEventListener('q', e => {
+                const p = e.composedPath();
+                dRes = [
+                    p.length,
+                    p[0] === d,
+                    p[1] === document.body,
+                    p[2] === document.documentElement,
+                    p[3] === document,
+                    p[4] === window,
+                ].join(':');
+            });
+            f.addEventListener('q', e => {
+                const p = e.composedPath();
+                fRes = [
+                    p.length,
+                    p[0] === f,
+                    p[1] === document.body,
+                    p[2] === document.documentElement,
+                    p[3] === document,
+                    p[4] === window,
+                ].join(':');
+            });
+            d.dispatchEvent(new Event('q', { bubbles: true }));
+            f.dispatchEvent(new Event('q', { bubbles: true }));
+            document.getElementById('out').textContent = dRes + '|' + fRes;
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "out"),
+            "5:true:true:true:true:true|5:true:true:true:true:true"
+        );
+    }
+
+    #[test]
+    fn composed_path_open_shadow_root_respects_composed_flag() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const host = document.getElementById('host');
+            const root = host.attachShadow({ mode: 'open' });
+            const inner = document.createElement('span');
+            inner.id = 'inner';
+            root.appendChild(inner);
+
+            let innerTrue = '';
+            let hostTrue = '';
+            let innerFalse = '';
+            let hostFalseCount = 0;
+
+            inner.addEventListener('open-true', e => {
+                const p = e.composedPath();
+                innerTrue = [p.length, p[0] === inner, p[1] === root, p[2] === host, p[5] === document, p[6] === window].join(':');
+            });
+            host.addEventListener('open-true', e => {
+                const p = e.composedPath();
+                hostTrue = [p.length, p[0] === inner, p[1] === root, p[2] === host, p[5] === document, p[6] === window].join(':');
+            });
+            inner.addEventListener('open-false', e => {
+                const p = e.composedPath();
+                innerFalse = [p.length, p[0] === inner, p[1] === root].join(':');
+            });
+            host.addEventListener('open-false', () => { hostFalseCount++; });
+
+            inner.dispatchEvent(new Event('open-true', { bubbles: true, composed: true }));
+            inner.dispatchEvent(new Event('open-false', { bubbles: true, composed: false }));
+            document.getElementById('out').textContent = [innerTrue, hostTrue, innerFalse, hostFalseCount].join('|');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "out"),
+            "7:true:true:true:true:true|7:true:true:true:true:true|2:true:true|0"
+        );
+    }
+
+    #[test]
+    fn composed_path_closed_shadow_root_hides_shadow_nodes_outside() {
+        let mut dom = parse_html_chunked(
+            r#"<html><body><div id="host"></div><div id="out"></div></body></html>"#,
+        );
+        run_script(
+            &mut dom,
+            r#"
+            const host = document.getElementById('host');
+            const root = host.attachShadow({ mode: 'closed' });
+            const inner = document.createElement('span');
+            inner.id = 'inner';
+            root.appendChild(inner);
+
+            let innerRes = '';
+            let rootRes = '';
+            let hostRes = '';
+            let bodyRes = '';
+
+            inner.addEventListener('closed-ev', e => {
+                const p = e.composedPath();
+                innerRes = [p.length, p[0] === inner, p[1] === root, p[2] === host, p[5] === document, p[6] === window].join(':');
+            });
+            root.addEventListener('closed-ev', e => {
+                const p = e.composedPath();
+                rootRes = [p.length, p[0] === inner, p[1] === root, p[2] === host].join(':');
+            });
+            host.addEventListener('closed-ev', e => {
+                const p = e.composedPath();
+                hostRes = [p.length, p[0] === host, p[1] === document.body, p[3] === document, p[4] === window].join(':');
+            });
+            document.body.addEventListener('closed-ev', e => {
+                const p = e.composedPath();
+                bodyRes = [p.length, p[0] === host, p[1] === document.body].join(':');
+            });
+
+            inner.dispatchEvent(new Event('closed-ev', { bubbles: true, composed: true }));
+            document.getElementById('out').textContent = [innerRes, rootRes, hostRes, bodyRes].join('|');
+        "#,
+        );
+        assert_eq!(
+            text_by_id(&dom, "out"),
+            "7:true:true:true:true:true|7:true:true:true|5:true:true:true:true|5:true:true"
+        );
+    }
 }

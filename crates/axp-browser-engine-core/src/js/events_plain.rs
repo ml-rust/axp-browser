@@ -7,8 +7,9 @@ use ecmar::{EcmaResult, Handle, HeapKind, HostData, JsValue, Vm};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{arg, js_bool, js_null, js_undef, range_error, type_error};
 use crate::js::event_ctors::{
-    EVENT_PHASE_NONE, build_dispatched_event_object, event_flags, finalize_in_place_event,
-    has_event_state, prepare_in_place_event, set_event_cursor, set_event_dispatching,
+    EVENT_PHASE_NONE, EventPathEntry, build_dispatched_event_object, clear_event_composed_path,
+    event_flags, finalize_in_place_event, has_event_state, prepare_in_place_event,
+    set_event_composed_path, set_event_cursor, set_event_dispatching,
     set_event_in_passive_listener, sync_source_event,
 };
 use crate::js::events::{
@@ -235,6 +236,14 @@ pub(crate) fn plain_dispatch_event(
         if !in_place {
             set_event_dispatching(vm, event_obj, true);
         }
+        set_event_composed_path(
+            vm,
+            event_obj,
+            vec![EventPathEntry {
+                target: this,
+                closed_depth: 0,
+            }],
+        );
         set_event_cursor(vm, event_obj, EVENT_PHASE_AT_TARGET, this);
         let call_result = match listeners {
             PlainListenerSnapshot::Empty => Ok(()),
@@ -269,6 +278,7 @@ pub(crate) fn plain_dispatch_event(
         if in_place {
             finalize_in_place_event(vm, event_obj);
         } else {
+            clear_event_composed_path(vm, event_obj);
             set_event_dispatching(vm, event_obj, false);
             set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
             sync_source_event(vm, source_obj, event_obj, this);
