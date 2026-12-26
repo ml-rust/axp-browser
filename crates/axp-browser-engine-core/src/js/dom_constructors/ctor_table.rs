@@ -132,6 +132,7 @@ pub(super) const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("HTMLUnknownElement", Some("HTMLElement")),
     ("HTMLUserMediaElement", Some("HTMLElement")),
     ("NodeList", None),
+    ("RadioNodeList", Some("NodeList")),
     ("HTMLCollection", None),
     ("DOMTokenList", None),
     ("CSSStyleDeclaration", None),

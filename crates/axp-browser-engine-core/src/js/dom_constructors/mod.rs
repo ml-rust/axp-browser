@@ -3,6 +3,7 @@
 mod ctor_table;
 mod html_protos;
 mod interfaces;
+mod option_ctor;
 mod registry;
 mod types;
 

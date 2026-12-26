@@ -64,5 +64,7 @@ pub(crate) use range_spec::{
 pub(crate) use range_static::{
     install_abstract_range_proto, static_range_ctor, store_static_range_proto,
 };
-pub(crate) use reflect_attrs::{mark_script_force_async, resolve_url_attr};
+pub(crate) use reflect_attrs::{
+    mark_script_force_async, read_dirty_checked, resolve_url_attr, set_dirty_checked,
+};
 pub(crate) use window_env::{cancel_doc_idle_callbacks, install_section5_apis};

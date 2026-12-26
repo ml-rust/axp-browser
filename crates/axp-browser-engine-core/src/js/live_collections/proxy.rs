@@ -11,18 +11,21 @@ use crate::js::ecmar_rt::{
     alloc_array, alloc_object, alloc_object_with_proto, arg, arg_str, define_stateless_method,
     js_bool, js_num, js_str, js_undef, set_prop,
 };
-use crate::js::element::{ElementHandle, make_element_object, require_live_handle};
+use crate::js::element::{
+    ElementHandle, make_element_object, read_element_handle, require_live_handle,
+};
 use crate::js::iframe::read_doc_id;
 
 use super::cache::{get_cached, insert_cached};
 use super::fast_queries::{fast_item_count, fast_nth_item};
 use super::protos::{
-    collection_html_collection_proto, collection_node_list_proto, collection_shared_handler,
-    is_symbol_value, symbol_key_from_value,
+    collection_html_collection_proto, collection_node_list_proto, collection_radio_node_list_proto,
+    collection_shared_handler, is_symbol_value, symbol_key_from_value,
 };
 use super::queries::{
     DocCollectionKind, LiveCollectionKind, LiveCollectionSlot, collect_named_keys,
-    find_named_handle, select_selected_index, set_select_selected_index, snapshot_handles,
+    find_named_form_controls, find_named_handle, select_selected_index, select_set_option_at,
+    select_set_options_length, set_select_selected_index, snapshot_handles,
 };
 
 /// Backing specification stored as [`HostData`] on a live collection proxy's target object.
@@ -203,6 +206,24 @@ fn trap_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         return Ok(from_target);
     }
     if is_html_collection && let Some(spec) = spec_from_target(vm, target) {
+        if matches!(spec.kind, LiveCollectionKind::FormElements) {
+            let matches = find_named_form_controls(vm, &spec, &prop_owned)?;
+            return match matches.as_slice() {
+                [] => Ok(js_undef()),
+                [only] => Ok(JsValue::from_handle(make_element_object(only.clone(), vm)?)),
+                _ => {
+                    let rnl_spec = LiveCollectionSpec::new(
+                        spec.doc_id,
+                        spec.slot,
+                        spec.generation,
+                        LiveCollectionKind::FormNamedControls(prop_owned),
+                    );
+                    Ok(JsValue::from_handle(make_live_collection_proxy(
+                        vm, rnl_spec,
+                    )?))
+                }
+            };
+        }
         return match find_named_handle(vm, &spec, &prop_owned)? {
             Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
             None => Ok(js_undef()),
@@ -226,13 +247,32 @@ fn trap_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         return Ok(js_bool(false));
     };
     let prop = arg_str(vm, args, 1);
+    if matches!(spec.kind, LiveCollectionKind::SelectOptions) {
+        if prop == "length" {
+            let n = vm.to_number(value);
+            select_set_options_length(vm, &spec, n)?;
+            return Ok(js_bool(true));
+        }
+        if prop == "selectedIndex" {
+            let n = vm.to_number(value);
+            set_select_selected_index(vm, &spec, n)?;
+            return Ok(js_bool(true));
+        }
+        if let Some(idx) = parse_canonical_index(&prop) {
+            let opt = if value.is_null() || value.is_undefined() {
+                None
+            } else {
+                let Some(h) = read_element_handle(vm, value) else {
+                    return Ok(js_bool(false));
+                };
+                Some(h)
+            };
+            let ok = select_set_option_at(vm, &spec, idx, opt)?;
+            return Ok(js_bool(ok));
+        }
+    }
     if prop == "length" || parse_canonical_index(&prop).is_some() {
         return Ok(js_bool(false));
-    }
-    if matches!(spec.kind, LiveCollectionKind::SelectOptions) && prop == "selectedIndex" {
-        let n = vm.to_number(value);
-        set_select_selected_index(vm, &spec, n)?;
-        return Ok(js_bool(true));
     }
     vm.set_property(target, &prop, value)?;
     record_expando_on_target(vm, target, &prop);
@@ -297,8 +337,12 @@ fn trap_delete_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
         return Ok(js_bool(false));
     };
     let prop = arg_str(vm, args, 1);
-    if prop == "length" || parse_canonical_index(&prop).is_some() {
+    if prop == "length" {
         return Ok(js_bool(false));
+    }
+    if let Some(idx) = parse_canonical_index(&prop) {
+        let len = snapshot_handles(vm, &spec)?.len();
+        return Ok(js_bool(idx >= len));
     }
     if has_own_prop(vm, target_h, &prop) {
         let ok = vm.heap.remove_property(target_h, &prop, &mut vm.shapes)?;
@@ -443,7 +487,9 @@ pub(crate) fn make_live_collection_proxy(
     vm: &mut Vm,
     spec: LiveCollectionSpec,
 ) -> EcmaResult<Handle> {
-    let proto = if spec.kind.is_html_collection() {
+    let proto = if matches!(spec.kind, LiveCollectionKind::FormNamedControls(_)) {
+        collection_radio_node_list_proto(vm)
+    } else if spec.kind.is_html_collection() {
         collection_html_collection_proto(vm)
     } else {
         collection_node_list_proto(vm)

@@ -315,13 +315,22 @@ fn require_tag(vm: &Vm, handle: &ElementHandle, expected: &str) -> EcmaResult<()
     Ok(())
 }
 
+pub(crate) fn read_dirty_checked(vm: &Vm, handle: &ElementHandle) -> Option<bool> {
+    let key = key_of(handle);
+    crate::js::ecmar_rt::get_vm_data::<ReflectState>(vm)
+        .and_then(|s| s.dirty_checked.get(&key).copied())
+}
+
+pub(crate) fn set_dirty_checked(vm: &mut Vm, handle: &ElementHandle, val: bool) {
+    if let Some(st) = get_vm_data_mut::<ReflectState>(vm) {
+        st.dirty_checked.insert(key_of(handle), val);
+    }
+}
+
 fn el_get_dirty_checked(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     require_tag(vm, &handle, "input")?;
-    let key = key_of(&handle);
-    if let Some(&val) =
-        crate::js::ecmar_rt::get_vm_data::<ReflectState>(vm).and_then(|s| s.dirty_checked.get(&key))
-    {
+    if let Some(val) = read_dirty_checked(vm, &handle) {
         return Ok(js_bool(val));
     }
     get_bool_attr_any(vm, this, "checked")
@@ -331,9 +340,7 @@ fn el_set_dirty_checked(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let handle = require_live_handle(vm, this)?;
     require_tag(vm, &handle, "input")?;
     let val = arg_bool(vm, args, 0);
-    if let Some(st) = get_vm_data_mut::<ReflectState>(vm) {
-        st.dirty_checked.insert(key_of(&handle), val);
-    }
+    set_dirty_checked(vm, &handle, val);
     Ok(js_undef())
 }
 

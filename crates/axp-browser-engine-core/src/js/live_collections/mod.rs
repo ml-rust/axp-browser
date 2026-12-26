@@ -14,6 +14,8 @@ mod tests;
 
 pub(crate) use protos::{
     alloc_js_values_iterator, alloc_static_html_collection, alloc_static_node_list,
+    collection_array_entries, collection_array_for_each, collection_array_keys,
+    collection_array_values, collection_sym_iterator_key, collection_sym_to_string_tag_key,
     install_collection_protos,
 };
 pub(crate) use proxy::{

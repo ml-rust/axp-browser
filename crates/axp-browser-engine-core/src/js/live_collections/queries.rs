@@ -96,6 +96,8 @@ pub(crate) enum LiveCollectionKind {
     DocByName(String),
     /// `form.elements` / `fieldset.elements` (`HTMLCollection`).
     FormElements,
+    /// `form.elements.<name>` when multiple controls share a name or id (`RadioNodeList`).
+    FormNamedControls(String),
     /// `select.options` (`HTMLCollection`).
     SelectOptions,
     /// `select.selectedOptions` (`HTMLCollection`).
@@ -113,7 +115,10 @@ pub(crate) enum LiveCollectionKind {
 impl LiveCollectionKind {
     /// Return `true` for `HTMLCollection` kinds, `false` for `NodeList` kinds.
     pub(crate) fn is_html_collection(&self) -> bool {
-        !matches!(self, Self::ChildNodes | Self::DocByName(_))
+        !matches!(
+            self,
+            Self::ChildNodes | Self::DocByName(_) | Self::FormNamedControls(_)
+        )
     }
 }
 
@@ -508,6 +513,19 @@ pub(super) fn snapshot_handles(
                 .collect()
         }
         LiveCollectionKind::FormElements => Vec::new(),
+        LiveCollectionKind::FormNamedControls(name)
+            if has_tag_ci(&state.dom, spec.slot, "form") =>
+        {
+            collect_listed_form_controls(&state.dom, spec.slot, doc_id)
+                .into_iter()
+                .filter(|(_, ctrl_name, ctrl_id)| {
+                    ctrl_name.as_deref() == Some(name.as_str())
+                        || ctrl_id.as_deref() == Some(name.as_str())
+                })
+                .map(|(h, _, _)| h)
+                .collect()
+        }
+        LiveCollectionKind::FormNamedControls(_) => Vec::new(),
         LiveCollectionKind::SelectOptions if has_tag_ci(&state.dom, spec.slot, "select") => {
             collect_select_options(&state.dom, spec.slot, doc_id)
         }
@@ -622,6 +640,114 @@ pub(super) fn select_selected_index(vm: &mut Vm, spec: &LiveCollectionSpec) -> E
             })
             .and_then(|i| i32::try_from(i).ok())
             .unwrap_or(if multiple { -1 } else { 0 })
+    })
+}
+
+/// Find all listed form controls matching `name` by `id` or `name`.
+pub(super) fn find_named_form_controls(
+    vm: &mut Vm,
+    spec: &LiveCollectionSpec,
+    name: &str,
+) -> EcmaResult<Vec<ElementHandle>> {
+    if name.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_doc_dom(vm, spec.doc_id, |state| {
+        if !has_tag_ci(&state.dom, spec.slot, "form") {
+            return Vec::new();
+        }
+        collect_listed_form_controls(&state.dom, spec.slot, spec.doc_id)
+            .into_iter()
+            .filter(|(_, ctrl_name, ctrl_id)| {
+                ctrl_name.as_deref() == Some(name) || ctrl_id.as_deref() == Some(name)
+            })
+            .map(|(h, _, _)| h)
+            .collect()
+    })
+}
+
+/// Replace or append an `<option>` at `idx` in `select.options`, or remove when `opt` is `None`.
+pub(super) fn select_set_option_at(
+    vm: &mut Vm,
+    spec: &LiveCollectionSpec,
+    idx: usize,
+    opt: Option<ElementHandle>,
+) -> EcmaResult<bool> {
+    with_doc_dom(vm, spec.doc_id, |state| {
+        if !has_tag_ci(&state.dom, spec.slot, "select") {
+            return false;
+        }
+        let opts = collect_select_options(&state.dom, spec.slot, spec.doc_id);
+        match opt {
+            None => {
+                if let Some(target) = opts.get(idx) {
+                    state.dom.detach(target.slot);
+                    state.dom_mutated = true;
+                }
+                true
+            }
+            Some(opt_h) => {
+                let is_opt = state
+                    .dom
+                    .get_checked(opt_h.slot, opt_h.generation)
+                    .is_some_and(|n| n.tag().is_some_and(|t| t.eq_ignore_ascii_case("option")));
+                if !is_opt {
+                    return false;
+                }
+                if let Some(old) = opts.get(idx) {
+                    if old.slot == opt_h.slot {
+                        return true;
+                    }
+                    let parent = state.dom.get(old.slot).map(|n| n.parent);
+                    state.dom.detach(opt_h.slot);
+                    if let Some(p) = parent {
+                        let _ = state.dom.insert_before(p, opt_h.slot, old.slot);
+                        state.dom.detach(old.slot);
+                    }
+                } else {
+                    state.dom.detach(opt_h.slot);
+                    state.dom.append_child(spec.slot, opt_h.slot);
+                }
+                state.dom_mutated = true;
+                true
+            }
+        }
+    })
+}
+
+/// Set `select.options.length = target_len`, truncating or appending empty `<option>` elements.
+pub(super) fn select_set_options_length(
+    vm: &mut Vm,
+    spec: &LiveCollectionSpec,
+    raw_len: f64,
+) -> EcmaResult<()> {
+    let target = if raw_len.is_finite() && raw_len >= 0.0 {
+        (raw_len.trunc() as usize).min(10_000)
+    } else {
+        0
+    };
+    with_doc_dom(vm, spec.doc_id, |state| {
+        if !has_tag_ci(&state.dom, spec.slot, "select") {
+            return;
+        }
+        let opts = collect_select_options(&state.dom, spec.slot, spec.doc_id);
+        if target < opts.len() {
+            for oh in &opts[target..] {
+                state.dom.detach(oh.slot);
+            }
+            state.dom_mutated = true;
+        } else if target > opts.len() {
+            for _ in opts.len()..target {
+                let opt = state.dom.alloc_slot(
+                    NodeKind::Element {
+                        tag: "option".to_owned(),
+                    },
+                    Vec::new(),
+                );
+                state.dom.append_child(spec.slot, opt);
+            }
+            state.dom_mutated = true;
+        }
     })
 }
 

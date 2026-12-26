@@ -25,6 +25,7 @@ pub(crate) struct DomInterfaceProtos {
     pub(crate) doc_fragment_proto: Option<Handle>,
     pub(crate) doc_type_proto: Option<Handle>,
     pub(crate) node_list_proto: Option<Handle>,
+    pub(crate) radio_node_list_proto: Option<Handle>,
     pub(crate) html_collection_proto: Option<Handle>,
 }
 
@@ -40,6 +41,7 @@ pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
     let _ = crate::js::live_collections::install_collection_protos(
         vm,
         protos.node_list_proto,
+        protos.radio_node_list_proto,
         protos.html_collection_proto,
     );
     for h in [
@@ -52,6 +54,7 @@ pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
         protos.doc_fragment_proto,
         protos.doc_type_proto,
         protos.node_list_proto,
+        protos.radio_node_list_proto,
         protos.html_collection_proto,
     ]
     .into_iter()

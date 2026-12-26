@@ -25,11 +25,17 @@ const SYMBOL_KEY_PREFIX: &str = "\u{0001}__sym_";
 /// `Symbol`, `Reflect`, `NodeList`, or `HTMLCollection` cannot break collections.
 pub(super) struct CollectionIntrinsics {
     pub(super) node_list_proto: Handle,
+    pub(super) radio_node_list_proto: Handle,
     pub(super) html_collection_proto: Handle,
     pub(super) shared_handler: Handle,
     pub(super) sym_iterator_val: Option<JsValue>,
     pub(super) sym_iterator_key: Option<String>,
     pub(super) sym_to_string_tag_val: Option<JsValue>,
+    pub(super) sym_to_string_tag_key: Option<String>,
+    pub(super) array_for_each: Option<JsValue>,
+    pub(super) array_keys: Option<JsValue>,
+    pub(super) array_values: Option<JsValue>,
+    pub(super) array_entries: Option<JsValue>,
 }
 
 impl HostData for CollectionIntrinsics {
@@ -43,12 +49,20 @@ impl HostData for CollectionIntrinsics {
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         visitor(JsValue::from_handle(self.node_list_proto));
+        visitor(JsValue::from_handle(self.radio_node_list_proto));
         visitor(JsValue::from_handle(self.html_collection_proto));
         visitor(JsValue::from_handle(self.shared_handler));
-        if let Some(v) = self.sym_iterator_val {
-            visitor(v);
-        }
-        if let Some(v) = self.sym_to_string_tag_val {
+        for v in [
+            self.sym_iterator_val,
+            self.sym_to_string_tag_val,
+            self.array_for_each,
+            self.array_keys,
+            self.array_values,
+            self.array_entries,
+        ]
+        .into_iter()
+        .flatten()
+        {
             visitor(v);
         }
     }
@@ -80,12 +94,47 @@ pub(super) fn collection_node_list_proto(vm: &Vm) -> Option<Handle> {
     collection_intrinsics(vm).map(|i| i.node_list_proto)
 }
 
+pub(super) fn collection_radio_node_list_proto(vm: &Vm) -> Option<Handle> {
+    collection_intrinsics(vm).map(|i| i.radio_node_list_proto)
+}
+
 pub(super) fn collection_html_collection_proto(vm: &Vm) -> Option<Handle> {
     collection_intrinsics(vm).map(|i| i.html_collection_proto)
 }
 
 pub(super) fn collection_shared_handler(vm: &Vm) -> Option<Handle> {
     collection_intrinsics(vm).map(|i| i.shared_handler)
+}
+
+pub(crate) fn collection_sym_iterator_key(vm: &Vm) -> Option<String> {
+    collection_intrinsics(vm).and_then(|i| i.sym_iterator_key.clone())
+}
+
+pub(crate) fn collection_sym_to_string_tag_key(vm: &Vm) -> Option<String> {
+    collection_intrinsics(vm).and_then(|i| i.sym_to_string_tag_key.clone())
+}
+
+pub(crate) fn collection_array_for_each(vm: &Vm) -> Option<JsValue> {
+    collection_intrinsics(vm).and_then(|i| i.array_for_each)
+}
+
+pub(crate) fn collection_array_keys(vm: &Vm) -> Option<JsValue> {
+    collection_intrinsics(vm).and_then(|i| i.array_keys)
+}
+
+pub(crate) fn collection_array_values(vm: &Vm) -> Option<JsValue> {
+    collection_intrinsics(vm).and_then(|i| i.array_values)
+}
+
+pub(crate) fn collection_array_entries(vm: &Vm) -> Option<JsValue> {
+    collection_intrinsics(vm).and_then(|i| i.array_entries)
+}
+
+fn capture_array_proto_method(vm: &mut Vm, name: &str) -> Option<JsValue> {
+    let array_ctor = vm.get_global("Array")?;
+    let array_proto = vm.get_property(array_ctor, "prototype").ok()?;
+    let val = vm.get_property(array_proto, name).ok()?;
+    is_callable(val).then_some(val)
 }
 
 fn capture_well_known_symbol(vm: &mut Vm, name: &str) -> (Option<JsValue>, Option<String>) {
@@ -285,17 +334,128 @@ fn proto_node_list_entries(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecm
     alloc_js_values_iterator(vm, pairs)
 }
 
+fn proto_collection_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(spec) = get_this_data::<LiveCollectionSpec>(vm, this).cloned() {
+        let len = match super::fast_queries::fast_item_count(
+            vm,
+            spec.doc_id,
+            spec.slot,
+            spec.generation,
+            &spec.kind,
+        ) {
+            Some(res) => res?,
+            None => snapshot_handles(vm, &spec)?.len(),
+        };
+        return Ok(js_num(len as f64));
+    }
+    Ok(js_num(0.0))
+}
+
+fn proto_radio_node_list_get_value(
+    vm: &mut Vm,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let Some(spec) = get_this_data::<LiveCollectionSpec>(vm, this).cloned() else {
+        return js_str(vm, "");
+    };
+    let handles = snapshot_handles(vm, &spec)?;
+    for h in handles {
+        let dirty = crate::js::focus_forms::read_dirty_checked(vm, &h);
+        let found = crate::js::iframe::with_doc_dom(vm, h.doc_id, |state| {
+            let n = state.dom.get_checked(h.slot, h.generation)?;
+            let is_radio = n.tag().is_some_and(|t| t.eq_ignore_ascii_case("input"))
+                && n.attr("type")
+                    .is_some_and(|ty| ty.eq_ignore_ascii_case("radio"));
+            if !is_radio {
+                return None;
+            }
+            let checked = dirty.unwrap_or_else(|| n.attr("checked").is_some());
+            if !checked {
+                return None;
+            }
+            Some(
+                n.value
+                    .as_deref()
+                    .or_else(|| n.attr("value"))
+                    .unwrap_or("on")
+                    .to_owned(),
+            )
+        })?;
+        if let Some(val) = found {
+            return js_str(vm, &val);
+        }
+    }
+    js_str(vm, "")
+}
+
+fn proto_radio_node_list_set_value(
+    vm: &mut Vm,
+    this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let Some(spec) = get_this_data::<LiveCollectionSpec>(vm, this).cloned() else {
+        return Ok(js_undef());
+    };
+    let target = arg_str(vm, args, 0);
+    let handles = snapshot_handles(vm, &spec)?;
+    let mut radios = Vec::new();
+    for h in handles {
+        let match_val = crate::js::iframe::with_doc_dom(vm, h.doc_id, |state| {
+            let n = state.dom.get_checked(h.slot, h.generation)?;
+            let is_radio = n.tag().is_some_and(|t| t.eq_ignore_ascii_case("input"))
+                && n.attr("type")
+                    .is_some_and(|ty| ty.eq_ignore_ascii_case("radio"));
+            if !is_radio {
+                return None;
+            }
+            let v = n
+                .value
+                .as_deref()
+                .or_else(|| n.attr("value"))
+                .unwrap_or("on");
+            Some(v == target)
+        })?;
+        if let Some(is_match) = match_val {
+            radios.push((h, is_match));
+        }
+    }
+    for (h, is_match) in radios {
+        crate::js::focus_forms::set_dirty_checked(vm, &h, is_match);
+    }
+    Ok(js_undef())
+}
+
 fn install_node_list_proto_members(
     vm: &mut Vm,
     proto: Handle,
     sym_iter_key: Option<&str>,
     sym_tag_key: Option<&str>,
+    array_methods: (
+        Option<JsValue>,
+        Option<JsValue>,
+        Option<JsValue>,
+        Option<JsValue>,
+    ),
 ) -> EcmaResult<()> {
+    let (arr_for_each, arr_keys, arr_values, arr_entries) = array_methods;
     let item_fn = vm.alloc_stateless_method(proto_collection_item)?;
-    let for_each_fn = vm.alloc_stateless_method(proto_node_list_for_each)?;
-    let keys_fn = vm.alloc_stateless_method(proto_node_list_keys)?;
-    let values_fn = vm.alloc_stateless_method(proto_collection_values)?;
-    let entries_fn = vm.alloc_stateless_method(proto_node_list_entries)?;
+    let for_each_fn = match arr_for_each {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(proto_node_list_for_each)?,
+    };
+    let keys_fn = match arr_keys {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(proto_node_list_keys)?,
+    };
+    let values_fn = match arr_values {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(proto_collection_values)?,
+    };
+    let entries_fn = match arr_entries {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(proto_node_list_entries)?,
+    };
     let method_attrs = PropertyAttributes::new(true, false, true);
     vm.define_property(proto, "item", item_fn, method_attrs)?;
     vm.define_property(proto, "forEach", for_each_fn, method_attrs)?;
@@ -313,20 +473,58 @@ fn install_node_list_proto_members(
     Ok(())
 }
 
+fn install_radio_node_list_proto_members(
+    vm: &mut Vm,
+    proto: Handle,
+    sym_tag_key: Option<&str>,
+) -> EcmaResult<()> {
+    let getter = vm.alloc_stateless_method(proto_radio_node_list_get_value)?;
+    let setter = vm.alloc_stateless_method(proto_radio_node_list_set_value)?;
+    vm.define_accessor(
+        proto,
+        "value",
+        Some(getter),
+        Some(setter),
+        PropertyAttributes::new(false, true, true),
+    )?;
+    if let Some(key) = sym_tag_key {
+        let tag = js_str(vm, "RadioNodeList")?;
+        vm.define_property(proto, key, tag, PropertyAttributes::new(false, false, true))?;
+    }
+    Ok(())
+}
+
 fn install_html_collection_proto_members(
     vm: &mut Vm,
     proto: Handle,
     sym_iter_key: Option<&str>,
     sym_tag_key: Option<&str>,
+    arr_values: Option<JsValue>,
 ) -> EcmaResult<()> {
+    let len_getter = vm.alloc_stateless_method(proto_collection_length)?;
     let item_fn = vm.alloc_stateless_method(proto_collection_item)?;
     let named_item_fn = vm.alloc_stateless_method(proto_html_collection_named_item)?;
-    let iter_fn = vm.alloc_stateless_method(proto_collection_values)?;
-    let method_attrs = PropertyAttributes::new(true, false, true);
+    let iter_fn = match arr_values {
+        Some(v) => v,
+        None => vm.alloc_stateless_method(proto_collection_values)?,
+    };
+    let method_attrs = PropertyAttributes::new(true, true, true);
+    vm.define_accessor(
+        proto,
+        "length",
+        Some(len_getter),
+        None,
+        PropertyAttributes::new(false, true, true),
+    )?;
     vm.define_property(proto, "item", item_fn, method_attrs)?;
     vm.define_property(proto, "namedItem", named_item_fn, method_attrs)?;
     if let Some(key) = sym_iter_key {
-        vm.define_property(proto, key, iter_fn, method_attrs)?;
+        vm.define_property(
+            proto,
+            key,
+            iter_fn,
+            PropertyAttributes::new(true, false, true),
+        )?;
     }
     if let Some(key) = sym_tag_key {
         let tag = js_str(vm, "HTMLCollection")?;
@@ -335,17 +533,23 @@ fn install_html_collection_proto_members(
     Ok(())
 }
 
-/// Configure `NodeList.prototype` and `HTMLCollection.prototype`, capture realm
-/// intrinsics (including `Symbol.iterator` and `Symbol.toStringTag`), and build
-/// the single shared proxy handler used by all live collections.
+/// Configure `NodeList.prototype`, `RadioNodeList.prototype`, and `HTMLCollection.prototype`,
+/// capture realm intrinsics (including `Array.prototype.{forEach,keys,values,entries}`,
+/// `Symbol.iterator`, and `Symbol.toStringTag`), and build the single shared proxy handler
+/// used by all live collections.
 pub(crate) fn install_collection_protos(
     vm: &mut Vm,
     node_list_proto: Option<Handle>,
+    radio_node_list_proto: Option<Handle>,
     html_collection_proto: Option<Handle>,
 ) -> EcmaResult<()> {
     let nl_proto = match node_list_proto {
         Some(h) => h,
         None => alloc_object(vm)?,
+    };
+    let rnl_proto = match radio_node_list_proto {
+        Some(h) => h,
+        None => alloc_object_with_proto(vm, Some(nl_proto))?,
     };
     let hc_proto = match html_collection_proto {
         Some(h) => h,
@@ -354,17 +558,24 @@ pub(crate) fn install_collection_protos(
     let (sym_iterator_val, sym_iterator_key) = capture_well_known_symbol(vm, "iterator");
     let (sym_to_string_tag_val, sym_to_string_tag_key) =
         capture_well_known_symbol(vm, "toStringTag");
+    let array_for_each = capture_array_proto_method(vm, "forEach");
+    let array_keys = capture_array_proto_method(vm, "keys");
+    let array_values = capture_array_proto_method(vm, "values");
+    let array_entries = capture_array_proto_method(vm, "entries");
     install_node_list_proto_members(
         vm,
         nl_proto,
         sym_iterator_key.as_deref(),
         sym_to_string_tag_key.as_deref(),
+        (array_for_each, array_keys, array_values, array_entries),
     )?;
+    install_radio_node_list_proto_members(vm, rnl_proto, sym_to_string_tag_key.as_deref())?;
     install_html_collection_proto_members(
         vm,
         hc_proto,
         sym_iterator_key.as_deref(),
         sym_to_string_tag_key.as_deref(),
+        array_values,
     )?;
     let shared_handler = super::proxy::build_shared_handler(vm)?;
     let holder = install_host_data_object(
@@ -372,11 +583,17 @@ pub(crate) fn install_collection_protos(
         None,
         CollectionIntrinsics {
             node_list_proto: nl_proto,
+            radio_node_list_proto: rnl_proto,
             html_collection_proto: hc_proto,
             shared_handler,
             sym_iterator_val,
             sym_iterator_key,
             sym_to_string_tag_val,
+            sym_to_string_tag_key,
+            array_for_each,
+            array_keys,
+            array_values,
+            array_entries,
         },
     )?;
     pin_internal_gc_root(vm, holder);
