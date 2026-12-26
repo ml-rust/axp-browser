@@ -964,6 +964,36 @@ def print_audit_summary(report: Dict[str, object], top_n: int) -> None:
             print(f"  - {entry['name']} ({entry['totalMissing']}): {'; '.join(parts)}")
 
 
+def format_rust_table(interfaces: Dict[str, InterfaceDef]) -> str:
+    """Emit a compact sorted Rust lookup table of Window-exposed IDL interfaces."""
+    entries: List[Tuple[str, int]] = []
+    for name, iface in sorted(interfaces.items()):
+        if iface.exposed_on_window is True:
+            ctor_len = min(max(iface.expected_ctor_length, 0), 255)
+            entries.append((name, ctor_len))
+
+    lines: List[str] = [
+        "//! Generated Web IDL Window-exposed interface constructor metadata.",
+        "//!",
+        "//! Regenerate with:",
+        "//! `python3 scripts/idl-audit.py --emit-rust crates/axp-browser-engine-core/src/js/idl_ctor_meta.rs`",
+        "",
+        "/// Sorted `(interface_name, expected_ctor_length)` pairs for Window-exposed Web IDL interfaces.",
+        "#[rustfmt::skip]",
+        "pub(crate) const IDL_WINDOW_INTERFACES: &[(&str, u8)] = &[",
+    ]
+
+    chunk_size = 4
+    for idx in range(0, len(entries), chunk_size):
+        chunk = entries[idx : idx + chunk_size]
+        row = ", ".join(f'("{name}", {length})' for name, length in chunk)
+        lines.append(f"    {row},")
+
+    lines.append("];")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Audit axp-browser Web IDL conformance.")
     parser.add_argument(
@@ -998,6 +1028,11 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         action="store_true",
         help="Parse IDL files and print summary statistics without launching the browser.",
     )
+    parser.add_argument(
+        "--emit-rust",
+        default=None,
+        help="Write a sorted Rust lookup table of Window-exposed interfaces to this path.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1012,6 +1047,14 @@ def main(argv: List[str]) -> int:
 
     if args.parse_only:
         print_parse_stats(idl_dir, stats)
+        return 0
+
+    if args.emit_rust:
+        out_path = Path(args.emit_rust)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(format_rust_table(interfaces), encoding="utf-8")
+        window_count = sum(1 for iface in interfaces.values() if iface.exposed_on_window is True)
+        print(f"Wrote {window_count} Window-exposed interfaces to {out_path}")
         return 0
 
     bin_path = Path(args.bin)

@@ -112,6 +112,7 @@ pub(crate) fn install_dom_globals(
     install_custom_elements_api(vm, window_obj)?;
     install_window_extras(vm, window_obj)?;
     install_extended_web_apis(vm, window_obj, document_obj)?;
+    crate::js::idl_ctor_apply::apply_idl_ctor_metadata(vm, window_obj)?;
     if let Some(obj_proto) = vm.object_proto() {
         for name in [
             "hasOwnProperty",

@@ -90,7 +90,11 @@ pub(super) fn idb_protos(vm: &Vm) -> Option<IdbProtos> {
     get_vm_data::<IdbProtos>(vm).copied()
 }
 
-fn illegal_idb_ctor(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(super) fn illegal_idb_ctor(
+    _vm: &mut Vm,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     Err(type_error("Illegal constructor"))
 }
 

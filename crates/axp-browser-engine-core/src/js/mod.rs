@@ -60,6 +60,8 @@ mod frame_promise;
 pub(crate) mod gc_roots;
 mod history;
 pub(crate) mod http_cache;
+mod idl_ctor_apply;
+mod idl_ctor_meta;
 mod iframe;
 pub(crate) mod iframe_globals;
 #[cfg(debug_assertions)]
