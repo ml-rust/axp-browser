@@ -111,14 +111,27 @@ fn remove_expando_on_target(vm: &Vm, target: JsValue, key: &str) {
     }
 }
 
+#[inline]
 fn parse_canonical_index(prop: &str) -> Option<usize> {
-    if prop.is_empty() || !prop.bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = prop.as_bytes();
+    let &first = bytes.first()?;
+    if !first.is_ascii_digit() {
         return None;
     }
-    if prop.len() > 1 && prop.starts_with('0') {
+    if bytes.len() == 1 {
+        return Some((first - b'0') as usize);
+    }
+    if first == b'0' {
         return None;
     }
-    prop.parse::<usize>().ok()
+    let mut acc = (first - b'0') as usize;
+    for &b in &bytes[1..] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    Some(acc)
 }
 
 fn has_own_prop(vm: &Vm, obj: Handle, key: &str) -> bool {
@@ -141,6 +154,30 @@ fn has_prop_in_chain(vm: &Vm, mut cur: Handle, key: &str) -> bool {
     false
 }
 
+fn trap_get_index(vm: &mut Vm, target_h: Handle, idx: usize) -> EcmaResult<JsValue> {
+    let Some(spec_ref) = vm.host_data::<LiveCollectionSpec>(target_h) else {
+        return Ok(js_undef());
+    };
+    let found = match fast_nth_item(
+        vm,
+        spec_ref.doc_id,
+        spec_ref.slot,
+        spec_ref.generation,
+        &spec_ref.kind,
+        idx,
+    ) {
+        Some(res) => res?,
+        None => {
+            let spec = spec_ref.clone();
+            snapshot_handles(vm, &spec)?.get(idx).cloned()
+        }
+    };
+    match found {
+        Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
+        None => Ok(js_undef()),
+    }
+}
+
 fn trap_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg(args, 0);
     let key_val = arg(args, 1);
@@ -153,6 +190,14 @@ fn trap_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     let Some(target_h) = target.as_handle() else {
         return Ok(js_undef());
     };
+    if let Some(n) = key_val.as_number()
+        && n.is_finite()
+        && n >= 0.0
+        && n.fract() == 0.0
+        && n <= 4_294_967_294.0
+    {
+        return trap_get_index(vm, target_h, n as usize);
+    }
     let Some(spec_ref) = vm.host_data::<LiveCollectionSpec>(target_h) else {
         return Ok(js_undef());
     };
@@ -180,24 +225,7 @@ fn trap_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         return Ok(js_num(f64::from(idx)));
     }
     if let Some(idx) = parse_canonical_index(prop) {
-        let found = match fast_nth_item(
-            vm,
-            spec_ref.doc_id,
-            spec_ref.slot,
-            spec_ref.generation,
-            &spec_ref.kind,
-            idx,
-        ) {
-            Some(res) => res?,
-            None => {
-                let spec = spec_ref.clone();
-                snapshot_handles(vm, &spec)?.get(idx).cloned()
-            }
-        };
-        return match found {
-            Some(h) => Ok(JsValue::from_handle(make_element_object(h, vm)?)),
-            None => Ok(js_undef()),
-        };
+        return trap_get_index(vm, target_h, idx);
     }
     let prop_owned = prop_cow.into_owned();
     let is_html_collection = spec_ref.kind.is_html_collection();

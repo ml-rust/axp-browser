@@ -6,7 +6,6 @@
 //! collection proxy automatically.
 
 use std::any::Any;
-use std::collections::HashMap;
 
 use ecmar::heap::{HeapObject, JsWeakMap};
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
@@ -17,9 +16,16 @@ use crate::js::ecmar_rt::{
 
 use super::queries::LiveCollectionSlot;
 
-#[derive(Default)]
 struct LiveCollectionWeakCache {
-    maps: HashMap<LiveCollectionSlot, Handle>,
+    maps: [Option<Handle>; LiveCollectionSlot::COUNT],
+}
+
+impl Default for LiveCollectionWeakCache {
+    fn default() -> Self {
+        Self {
+            maps: [None; LiveCollectionSlot::COUNT],
+        }
+    }
 }
 
 impl HostData for LiveCollectionWeakCache {
@@ -32,7 +38,7 @@ impl HostData for LiveCollectionWeakCache {
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &wm_handle in self.maps.values() {
+        for wm_handle in self.maps.into_iter().flatten() {
             visitor(JsValue::from_handle(wm_handle));
         }
     }
@@ -55,26 +61,23 @@ fn ensure_weak_map(vm: &mut Vm, slot: LiveCollectionSlot) -> EcmaResult<Handle> 
     let root = ensure_cache_root(vm)?;
     if let Some(wm) = vm
         .host_data::<LiveCollectionWeakCache>(root)
-        .and_then(|c| c.maps.get(&slot).copied())
+        .and_then(|c| c.maps[slot.index()])
     {
         return Ok(wm);
     }
     let wm = vm.heap.alloc(HeapObject::WeakMap(JsWeakMap::default()))?;
     if let Some(cache) = vm.host_data_mut::<LiveCollectionWeakCache>(root) {
-        cache.maps.insert(slot, wm);
+        cache.maps[slot.index()] = Some(wm);
     }
     Ok(wm)
 }
 
 /// Look up a cached live collection proxy for `(owner, slot)` without keeping
 /// `owner` alive across GC.
+#[inline]
 pub(super) fn get_cached(vm: &Vm, owner: Handle, slot: LiveCollectionSlot) -> Option<Handle> {
     let root = get_vm_data::<LiveCollectionWeakCacheRoot>(vm)?.0;
-    let wm_handle = vm
-        .host_data::<LiveCollectionWeakCache>(root)?
-        .maps
-        .get(&slot)
-        .copied()?;
+    let wm_handle = vm.host_data::<LiveCollectionWeakCache>(root)?.maps[slot.index()]?;
     let wm = vm.heap.weak_map(wm_handle)?;
     wm.entries.get(&owner)?.as_handle()
 }

@@ -54,21 +54,31 @@ impl DocCollectionKind {
 
 /// Cache slot key for parameter-free per-owner live collections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub(crate) enum LiveCollectionSlot {
-    ChildNodes,
-    Children,
-    FormElements,
-    SelectOptions,
-    SelectSelectedOptions,
-    TableRows,
-    TableTBodies,
-    TrCells,
-    DocImages,
-    DocEmbeds,
-    DocLinks,
-    DocForms,
-    DocScripts,
-    DocAnchors,
+    ChildNodes = 0,
+    Children = 1,
+    FormElements = 2,
+    SelectOptions = 3,
+    SelectSelectedOptions = 4,
+    TableRows = 5,
+    TableTBodies = 6,
+    TrCells = 7,
+    DocImages = 8,
+    DocEmbeds = 9,
+    DocLinks = 10,
+    DocForms = 11,
+    DocScripts = 12,
+    DocAnchors = 13,
+}
+
+impl LiveCollectionSlot {
+    pub(crate) const COUNT: usize = 14;
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// Query definition backing a live `NodeList` or `HTMLCollection` proxy.

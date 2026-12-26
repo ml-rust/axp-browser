@@ -417,9 +417,13 @@ pub(super) fn el_get_node_name(
     this: JsValue,
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    let name = with_live_handle(vm, this, |st, h, n| {
-        let is_xml = st.xml_docs.contains(&h.doc_id);
-        match &n.kind {
+    let handle = crate::js::element::read_element_handle(vm, this)
+        .ok_or_else(|| type_error("invalid DOM element handle"))?;
+    let name = crate::js::dom_bridge::with_bridge(vm, |st| {
+        let dom = st.dom_for(handle.doc_id)?;
+        let n = dom.get_checked(handle.slot, handle.generation)?;
+        let is_xml = !st.xml_docs.is_empty() && st.xml_docs.contains(&handle.doc_id);
+        Some(match &n.kind {
             NodeKind::Element { tag } if tag == "#fragment" => Cow::Borrowed("#document-fragment"),
             NodeKind::Element { tag } if tag == "#doctype" => {
                 Cow::Owned(n.attr("name").unwrap_or("").to_owned())
@@ -434,8 +438,9 @@ pub(super) fn el_get_node_name(
             NodeKind::Document => Cow::Borrowed("#document"),
             NodeKind::ShadowRoot(_) => Cow::Borrowed("#document-fragment"),
             _ => Cow::Borrowed("#comment"),
-        }
-    })?;
+        })
+    })?
+    .ok_or_else(|| type_error("stale or removed DOM element handle"))?;
     js_str(vm, &name)
 }
 

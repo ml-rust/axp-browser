@@ -4,7 +4,7 @@ use ecmar::{EcmaResult, Vm};
 
 use crate::dom::{NodeKind, SlabDom};
 use crate::js::element::ElementHandle;
-use crate::js::iframe::with_doc_dom;
+use crate::js::iframe::with_target_dom;
 
 use super::queries::LiveCollectionKind;
 
@@ -247,35 +247,35 @@ pub(super) fn fast_item_count(
     kind: &LiveCollectionKind,
 ) -> Option<EcmaResult<usize>> {
     match kind {
-        LiveCollectionKind::ChildNodes => Some(with_doc_dom(vm, doc_id, |state| {
-            count_direct_children(&state.dom, slot, Some(generation), 0)
+        LiveCollectionKind::ChildNodes => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            count_direct_children(dom, slot, Some(generation), 0)
         })),
-        LiveCollectionKind::Children => Some(with_doc_dom(vm, doc_id, |state| {
-            count_direct_children(&state.dom, slot, Some(generation), 1)
+        LiveCollectionKind::Children => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            count_direct_children(dom, slot, Some(generation), 1)
         })),
-        LiveCollectionKind::DocumentChildren => Some(with_doc_dom(vm, doc_id, |state| {
-            let doc_slot = state.dom.document_slot();
-            count_direct_children(&state.dom, doc_slot, None, 2)
+        LiveCollectionKind::DocumentChildren => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            let doc_slot = dom.document_slot();
+            count_direct_children(dom, doc_slot, None, 2)
         })),
-        LiveCollectionKind::TableRows => Some(with_doc_dom(vm, doc_id, |state| {
-            if has_tag_ci(&state.dom, slot, "table") {
-                table_rows_count(&state.dom, slot)
+        LiveCollectionKind::TableRows => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            if has_tag_ci(dom, slot, "table") {
+                table_rows_count(dom, slot)
             } else {
-                direct_children_pred_count(&state.dom, slot, |t| t.eq_ignore_ascii_case("tr"))
+                direct_children_pred_count(dom, slot, |t| t.eq_ignore_ascii_case("tr"))
             }
         })),
-        LiveCollectionKind::TrCells => Some(with_doc_dom(vm, doc_id, |state| {
-            if has_tag_ci(&state.dom, slot, "tr") {
-                direct_children_pred_count(&state.dom, slot, |t| {
+        LiveCollectionKind::TrCells => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            if has_tag_ci(dom, slot, "tr") {
+                direct_children_pred_count(dom, slot, |t| {
                     t.eq_ignore_ascii_case("td") || t.eq_ignore_ascii_case("th")
                 })
             } else {
                 0
             }
         })),
-        LiveCollectionKind::SelectOptions => Some(with_doc_dom(vm, doc_id, |state| {
-            if has_tag_ci(&state.dom, slot, "select") {
-                select_options_visit(&state.dom, slot, doc_id, None).0
+        LiveCollectionKind::SelectOptions => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            if has_tag_ci(dom, slot, "select") {
+                select_options_visit(dom, slot, doc_id, None).0
             } else {
                 0
             }
@@ -294,33 +294,27 @@ pub(super) fn fast_nth_item(
     idx: usize,
 ) -> Option<EcmaResult<Option<ElementHandle>>> {
     match kind {
-        LiveCollectionKind::ChildNodes => Some(with_doc_dom(vm, doc_id, |state| {
-            nth_direct_child(&state.dom, slot, Some(generation), doc_id, 0, idx)
+        LiveCollectionKind::ChildNodes => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            nth_direct_child(dom, slot, Some(generation), doc_id, 0, idx)
         })),
-        LiveCollectionKind::Children => Some(with_doc_dom(vm, doc_id, |state| {
-            nth_direct_child(&state.dom, slot, Some(generation), doc_id, 1, idx)
+        LiveCollectionKind::Children => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            nth_direct_child(dom, slot, Some(generation), doc_id, 1, idx)
         })),
-        LiveCollectionKind::DocumentChildren => Some(with_doc_dom(vm, doc_id, |state| {
-            let doc_slot = state.dom.document_slot();
-            nth_direct_child(&state.dom, doc_slot, None, doc_id, 2, idx)
+        LiveCollectionKind::DocumentChildren => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            let doc_slot = dom.document_slot();
+            nth_direct_child(dom, doc_slot, None, doc_id, 2, idx)
         })),
-        LiveCollectionKind::TableRows => Some(with_doc_dom(vm, doc_id, |state| {
-            if has_tag_ci(&state.dom, slot, "table") {
-                table_rows_nth(&state.dom, slot, doc_id, idx)
+        LiveCollectionKind::TableRows => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            if has_tag_ci(dom, slot, "table") {
+                table_rows_nth(dom, slot, doc_id, idx)
             } else {
-                direct_children_pred_nth(
-                    &state.dom,
-                    slot,
-                    doc_id,
-                    |t| t.eq_ignore_ascii_case("tr"),
-                    idx,
-                )
+                direct_children_pred_nth(dom, slot, doc_id, |t| t.eq_ignore_ascii_case("tr"), idx)
             }
         })),
-        LiveCollectionKind::TrCells => Some(with_doc_dom(vm, doc_id, |state| {
-            if has_tag_ci(&state.dom, slot, "tr") {
+        LiveCollectionKind::TrCells => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            if has_tag_ci(dom, slot, "tr") {
                 direct_children_pred_nth(
-                    &state.dom,
+                    dom,
                     slot,
                     doc_id,
                     |t| t.eq_ignore_ascii_case("td") || t.eq_ignore_ascii_case("th"),
@@ -330,9 +324,9 @@ pub(super) fn fast_nth_item(
                 None
             }
         })),
-        LiveCollectionKind::SelectOptions => Some(with_doc_dom(vm, doc_id, |state| {
-            if has_tag_ci(&state.dom, slot, "select") {
-                select_options_visit(&state.dom, slot, doc_id, Some(idx)).1
+        LiveCollectionKind::SelectOptions => Some(with_target_dom(vm, doc_id, |dom, _, _| {
+            if has_tag_ci(dom, slot, "select") {
+                select_options_visit(dom, slot, doc_id, Some(idx)).1
             } else {
                 None
             }

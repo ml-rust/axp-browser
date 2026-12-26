@@ -124,6 +124,42 @@ impl SlabDom {
         self.index_tracker.epoch
     }
 
+    /// Return `true` when the incremental index tracker already fell back to full rebuild.
+    #[must_use]
+    pub(crate) fn is_index_full_dirty(&self) -> bool {
+        self.index_tracker.full_dirty
+    }
+}
+
+impl NodeSlot {
+    /// Insert or replace an attribute value from a borrowed `&str`, reusing the
+    /// existing `String` buffer when the attribute is already present.
+    pub fn set_attr_str(&mut self, name: &str, value: &str) {
+        if name.eq_ignore_ascii_case("disabled") {
+            self.disabled = true;
+        }
+        if name.eq_ignore_ascii_case("value") && self.value.is_none() {
+            self.value = Some(value.to_owned());
+        }
+        if let Some((_, existing)) = self
+            .attrs
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            existing.clear();
+            existing.push_str(value);
+        } else {
+            let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            self.attrs.push((key, value.to_owned()));
+        }
+    }
+}
+
+impl SlabDom {
     /// Return `true` when `slot` is reachable from `document_slot()` via direct
     /// parent links without crossing a closed shadow root.
     pub(crate) fn is_index_connected(&self, slot: u32) -> bool {

@@ -552,41 +552,7 @@ pub(super) fn element_set_text(
     Ok(JsValue::undefined())
 }
 
-fn is_value_element(node: &NodeSlot) -> bool {
-    node.tag().is_some_and(|t| {
-        matches!(
-            t.to_ascii_lowercase().as_str(),
-            "input"
-                | "select"
-                | "textarea"
-                | "button"
-                | "option"
-                | "output"
-                | "progress"
-                | "meter"
-                | "li"
-                | "data"
-                | "param"
-        )
-    })
-}
-
-fn is_disabled_element(node: &NodeSlot) -> bool {
-    node.tag().is_some_and(|t| {
-        matches!(
-            t.to_ascii_lowercase().as_str(),
-            "input"
-                | "select"
-                | "textarea"
-                | "button"
-                | "option"
-                | "optgroup"
-                | "fieldset"
-                | "link"
-                | "style"
-        )
-    })
-}
+use super::element_select::{is_disabled_element, is_value_element, is_value_tag};
 
 pub(super) fn element_get_value(
     vm: &mut Vm,
@@ -594,10 +560,26 @@ pub(super) fn element_get_value(
     _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let val = with_live_node(vm, this, |dom, h, n| {
-        if !is_value_element(n) {
-            return None;
+        let tag = n.tag()?;
+        let raw = || {
+            n.value
+                .as_deref()
+                .or_else(|| n.attr("value"))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if tag == "input" || tag.eq_ignore_ascii_case("input") {
+            return Some(raw());
         }
-        Some(crate::js::focus_forms::node_value_string(dom, &h))
+        if tag.eq_ignore_ascii_case("option") {
+            return Some(crate::js::element_select::option_value_string(
+                dom, h.slot, n,
+            ));
+        }
+        if tag.eq_ignore_ascii_case("select") {
+            return Some(crate::js::element_select::select_value_string(dom, h.slot));
+        }
+        is_value_tag(tag).then(raw)
     })?
     .ok_or_else(|| type_error("Illegal invocation"))?;
     js_str(vm, &val)

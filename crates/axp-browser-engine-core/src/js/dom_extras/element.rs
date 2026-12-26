@@ -301,28 +301,36 @@ fn element_get_class_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
 }
 
 fn element_set_class_name(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let value = crate::js::ecmar_rt::to_dom_string(vm, arg(args, 0))?;
-    check_string_limit(&value, max_bytes, "className")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get(handle.slot)
-            && node.generation == handle.generation
-            && node.attr("class") == Some(value.as_str())
-        {
-            return;
+    let handle = crate::js::element::read_element_handle(vm, this)
+        .ok_or_else(|| type_error("invalid DOM element handle"))?;
+    let val_arg = arg(args, 0);
+    let value_cow: std::borrow::Cow<'_, str> = if let Some(s) = vm.heap.as_str(val_arg) {
+        s
+    } else {
+        std::borrow::Cow::Owned(crate::js::ecmar_rt::to_dom_string(vm, val_arg)?)
+    };
+    crate::js::iframe::with_target_dom_mut(vm, handle.doc_id, |dom, mutated, limits, _| {
+        check_string_limit(value_cow.as_ref(), limits.max_string_bytes, "className")?;
+        let track_index = !dom.is_index_full_dirty();
+        let Some(node) = dom.get_mut(handle.slot) else {
+            return Err(type_error("stale or removed DOM element handle"));
+        };
+        if node.generation != handle.generation {
+            return Err(type_error("stale or removed DOM element handle"));
         }
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
+        if node.attr("class") == Some(value_cow.as_ref()) {
+            return Ok(());
+        }
+        if track_index {
             let old_val = node.attr("class").map(str::to_owned);
-            node.set_attr("class", value.clone());
-            state
-                .dom
-                .note_index_attr_change(handle.slot, "class", old_val, Some(value));
-            state.dom_mutated = true;
+            node.set_attr_str("class", value_cow.as_ref());
+            dom.note_index_attr_change(handle.slot, "class", old_val, Some(value_cow.into_owned()));
+        } else {
+            node.set_attr_str("class", value_cow.as_ref());
         }
-    })?;
+        *mutated = true;
+        Ok(())
+    })??;
     Ok(js_undef())
 }
 

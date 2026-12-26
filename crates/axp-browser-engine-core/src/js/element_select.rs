@@ -10,6 +10,30 @@ use super::element::{
     with_live_node_mut,
 };
 
+const VALUE_TAGS: &[&str] = &[
+    "input", "select", "textarea", "button", "option", "output", "progress", "meter", "li", "data",
+    "param",
+];
+const DISABLED_TAGS: &[&str] = &[
+    "input", "select", "textarea", "button", "option", "optgroup", "fieldset", "link", "style",
+];
+
+#[inline]
+pub(super) fn is_value_tag(tag: &str) -> bool {
+    VALUE_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
+}
+
+#[inline]
+pub(super) fn is_value_element(node: &NodeSlot) -> bool {
+    node.tag().is_some_and(is_value_tag)
+}
+
+#[inline]
+pub(super) fn is_disabled_element(node: &NodeSlot) -> bool {
+    node.tag()
+        .is_some_and(|tag| DISABLED_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t)))
+}
+
 fn collapse_ascii_whitespace(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_ws = false;
