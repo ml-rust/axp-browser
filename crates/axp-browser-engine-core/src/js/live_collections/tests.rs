@@ -279,3 +279,121 @@ fn weak_map_cache_reclaims_200k_churned_elements() {
         "live heap exceeded 32 MiB after 200k churn: {after_live} bytes (before {before_live} bytes)"
     );
 }
+
+#[test]
+fn collections_and_iframes_repro_zero_bad_lines() {
+    let html = r#"<!doctype html><body><div id=d><p id=p1 class=k>a</p><b id=5 class=k>b</b></div><form id=f><input name=a value=1><input type=radio name=r value=x><input type=radio name=r value=y checked></form><table id=t><tr><td>1<td>2</table><select id=se multiple><option>1<option selected value=q>2<option selected>3 <b>x</b></select><canvas id=cv width=8 height=8></canvas><div id=z></div><div id=out></div></body>"#;
+    let mut dom = parse_html_chunked(html);
+    let mut realm = FrameJsRealm::new(1);
+    let cache = FetchCacheMap::default();
+    realm
+        .eval_script(
+            &mut dom,
+            r#"
+var R=[],D=document,$=x=>D.getElementById(x);function t(n,f,e){var v;try{v=f()}catch(x){v='THROW '+x.name+': '+x.message}v=String(v);R.push((v===String(e)?'ok   ':'BAD  ')+n+' = '+v.slice(0,200)+(v===String(e)?'':'   expected '+e))}
+var k=D.getElementsByClassName('k');
+t('names',()=>Object.getOwnPropertyNames(k).join(),'0,1,p1,5');
+t('named get',()=>k.p1===$('p1'),true);
+t('numeric id',()=>k['5']===undefined,true);
+t('namedItem 5',()=>k.namedItem('5')===$('5'),true);
+t('named not enumerable',()=>{var s=[];for(var i in k)s.push(i);return s.join()},'0,1,length,item,namedItem');
+t('desc',()=>JSON.stringify(Object.getOwnPropertyDescriptor(k,'p1'),(q,v)=>v instanceof Node?'N':v),'{"value":"N","writable":false,"enumerable":false,"configurable":true}');
+t('desc idx',()=>JSON.stringify(Object.getOwnPropertyDescriptor($('d').childNodes,0),(q,v)=>v instanceof Node?'N':v),'{"value":"N","writable":false,"enumerable":true,"configurable":true}');
+t('filter.call',()=>[].filter.call(k,e=>e.id=='5').length,1);
+t('map.call',()=>[].map.call(k,e=>e.id).join(),'p1,5');
+t('forEach.call',()=>{var s='';[].forEach.call(k,e=>s+=e.id);return s},'p15');
+t('indexOf.call',()=>[].indexOf.call($('d').children,$('5')),1);
+t('some/reduce',()=>[].some.call(k,e=>e.id=='5')+''+[].reduce.call(k,(a,e)=>a+e.id,''),'truep15');
+t('concat',()=>[].concat.apply([],k).length,2);
+t('includes',()=>[].includes.call(k,$('p1')),true);
+t('NL forEach is Array',()=>NodeList.prototype.forEach===Array.prototype.forEach,true);
+t('NL keys is Array',()=>NodeList.prototype.keys===Array.prototype.keys,true);
+t('NL values is Array',()=>NodeList.prototype.values===Array.prototype.values,true);
+t('NL entries is Array',()=>NodeList.prototype.entries===Array.prototype.entries,true);
+t('NL iter is Array values',()=>NodeList.prototype[Symbol.iterator]===Array.prototype.values,true);
+t('iter is Array values',()=>HTMLCollection.prototype[Symbol.iterator]===Array.prototype.values,true);
+t('delete idx',()=>{'use strict';try{delete k[0];return 'del'}catch(e){return e.name}},'TypeError');
+t('delete 9',()=>delete k[9],true);
+t('freeze',()=>{try{Object.freeze(k);return 'frozen'}catch(e){return e.name}},'TypeError');
+t('length write',()=>{'use strict';try{k.length=0;return 'set'}catch(e){return e.name}},'TypeError');
+t('live iterate remove',()=>{var z=$('z');z.innerHTML='<i></i><i></i><i></i><i></i>';for(var e of z.children)e.remove();return z.children.length},2);
+t('while firstChild',()=>{var z=$('z');while(z.childNodes[0])z.removeChild(z.childNodes[0]);return z.childNodes.length},0);
+t('radio',()=>{var r=$('f').elements.r;return Object.prototype.toString.call(r)+r.value+r.length},'[object RadioNodeList]y2');
+t('radio set',()=>{var r=$('f').elements.r;r.value='x';return r.value+r[0].checked+r[1].checked},'xtruefalse');
+t('form index',()=>$('f')[0].name+$('f').length+($('f').a===$('f')[0]),'a3true');
+t('form for of',()=>[...$('f')].length,3);
+t('rows',()=>$('t').rows[0].cells.length+$('t').tBodies.length,3);
+t('selectedOptions',()=>[...$('se').selectedOptions].map(o=>o.value).join('|'),'q|3 x');
+t('options add',()=>{$('se').options[3]=new Option('n','v');return $('se').options.length+$('se').options[3].value},'4v');
+t('options length=',()=>{$('se').options.length=1;return $('se').length},1);
+t('dataset',()=>{var x=$('z');x.dataset.fooBar=1;return x.getAttribute('data-foo-bar')+Object.keys(x.dataset)+('fooBar' in x.dataset)+(delete x.dataset.fooBar)+x.hasAttribute('data-foo-bar')},'1fooBartruetruefalse');
+t('attributes',()=>{var a=$('p1').attributes;return a.length+a[0].name+a['class'].value+a.getNamedItem('id').value+Object.keys(a)},'2idkp10,1');
+t('classList',()=>{var c=$('p1').classList;c.add('m');return c.length+c[1]+[...c]+c.contains('m')+c.toggle('m')},'2mk,mtruefalse');
+t('storage',()=>{localStorage.clear();localStorage.a=1;localStorage.setItem('b','2');var s=Object.keys(localStorage).sort()+localStorage.length+localStorage.a+('b' in localStorage);delete localStorage.a;return s+localStorage.length},'a,b21true1');
+t('jpeg decodable',()=>{var x=$('cv').getContext('2d');x.fillStyle='red';x.fillRect(0,0,8,8);var b=atob($('cv').toDataURL('image/jpeg',.5).split(',')[1]);return b.charCodeAt(0)+','+b.charCodeAt(1)+','+b.charCodeAt(b.length-1)},'255,216,217');
+t('window named',()=>window.f===$('f')&&window.p1===$('p1'),true);
+t('dpr',()=>typeof devicePixelRatio+('devicePixelRatio' in window),'numbertrue');
+t('svg innerHTML',()=>{var z=$('z');z.innerHTML='<svg><title>x</title><a></a><script><\/script></svg><title>y</title><a></a>';return z.querySelector('svg a').constructor.name+z.querySelector('svg title').constructor.name+z.lastChild.constructor.name+z.childNodes[1].constructor.name},'SVGAElementSVGTitleElementHTMLAnchorElementHTMLTitleElement');
+t('svg ns',()=>D.createElementNS('http://www.w3.org/2000/svg','foo').constructor.name+D.createElementNS('http://www.w3.org/2000/svg','path').getTotalLength,'SVGElement'+(typeof SVGGeometryElement!='undefined'?SVGGeometryElement.prototype.getTotalLength:''));
+t('svg className',()=>{var s=D.createElementNS('http://www.w3.org/2000/svg','g');s.setAttribute('class','q');var b=s.className.baseVal;s.className.baseVal='w';return b+s.getAttribute('class')},'qw');
+$('out').textContent=R.join('\n');
+            "#,
+            JsLimits::default(),
+            Some("https://example.test/"),
+            None,
+            &cache,
+        )
+        .expect("eval collections-and-iframes repro");
+    let out = dom
+        .iter_slots()
+        .find(|s| s.attr("id") == Some("out"))
+        .expect("out div");
+    let text = dom.text_content(out.slot_index);
+    let bad: Vec<&str> = text.lines().filter(|l| l.starts_with("BAD")).collect();
+    assert!(
+        bad.is_empty(),
+        "unexpected BAD lines:\n{}\n\nfull output:\n{text}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn array_methods_on_collections_including_class_list() {
+    let html = r#"<!doctype html><body><form id=f><input name=a><input name=b></form><p class=k>1</p><p class=k>2</p><div id=out></div></body>"#;
+    let mut dom = parse_html_chunked(html);
+    let mut realm = FrameJsRealm::new(1);
+    let cache = FetchCacheMap::default();
+    realm
+        .eval_script(
+            &mut dom,
+            r#"
+var R=[],D=document,A=Array.prototype,o={qsa:D.querySelectorAll('p'),byTag:D.getElementsByTagName('p'),byClass:D.getElementsByClassName('k'),children:D.body.children,childNodes:D.body.childNodes,elements:f.elements,forms:D.forms,attributes:D.querySelector('p').attributes,all:D.all,classList:D.querySelector('p').classList,scripts:D.scripts};
+for(var n in o){var c=o[n],r;try{var s=0;A.forEach.call(c,()=>s++);r='len '+c.length+' forEach '+s+' map '+A.map.call(c,x=>x).filter(x=>x).length+' slice '+A.slice.call(c).length+' filter '+A.filter.call(c,x=>1).length+' indexOf '+A.indexOf.call(c,c[0])}catch(e){r=e.message}R.push(n+': '+r)}
+D.getElementById('out').textContent=R.join('\n');
+            "#,
+            JsLimits::default(),
+            Some("https://example.test/"),
+            None,
+            &cache,
+        )
+        .expect("eval array-methods-on-collections repro");
+    let out = dom
+        .iter_slots()
+        .find(|s| s.attr("id") == Some("out"))
+        .expect("out div");
+    let text = dom.text_content(out.slot_index);
+    let class_list_line = text
+        .lines()
+        .find(|l| l.starts_with("classList:"))
+        .expect("classList line");
+    assert_eq!(
+        class_list_line, "classList: len 1 forEach 1 map 1 slice 1 filter 1 indexOf 0",
+        "full output:\n{text}"
+    );
+    for line in text.lines() {
+        assert!(
+            line.contains(" forEach ") && line.contains(" map ") && line.contains(" indexOf "),
+            "unexpected line: {line}\nfull output:\n{text}"
+        );
+    }
+}
