@@ -21,8 +21,8 @@ use super::path2d::{extract_path2d_commands, push_rect_on_canvas, replay_command
 
 const MAX_CANVAS_SURFACES: usize = 32;
 const MAX_LINE_DASH_SEGMENTS: usize = 256;
-const DEFAULT_CANVAS_WIDTH: u32 = 300;
-const DEFAULT_CANVAS_HEIGHT: u32 = 150;
+pub(super) const DEFAULT_CANVAS_WIDTH: u32 = 300;
+pub(super) const DEFAULT_CANVAS_HEIGHT: u32 = 150;
 const IDENTITY_TRANSFORM: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 struct CanvasCtxCacheRoot(Handle);
@@ -91,7 +91,18 @@ pub(crate) fn evict_doc_canvas_contexts(vm: &mut Vm, doc_id: u32) {
     if let Some(store) = get_vm_data_mut::<CanvasStore>(vm) {
         store.surfaces.retain(|&(d, _, _), _| d != Some(doc_id));
     }
+    super::canvas_export::evict_doc_to_blob_tasks(vm, doc_id);
     super::webgl2::evict_doc_webgl2_contexts(vm, doc_id);
+}
+
+pub(super) fn with_surface_mut<R>(
+    vm: &mut Vm,
+    key: (Option<u32>, u32, u32),
+    f: impl FnOnce(&mut Canvas2D) -> R,
+) -> Option<R> {
+    let store = get_vm_data_mut::<CanvasStore>(vm)?;
+    let surface = store.surfaces.get_mut(&key)?;
+    Some(f(surface))
 }
 
 /// Snapshot all allocated `<canvas>` 2D and WebGL2 RGBA8 buffers keyed by DOM slot index.
@@ -108,48 +119,6 @@ pub(crate) fn snapshot_canvas_frames(vm: &mut Vm) -> HashMap<u32, (u32, u32, Vec
     }
     frames.extend(super::webgl2::snapshot_webgl2_frames(vm));
     frames
-}
-
-/// Implementation of `canvas.toDataURL(type?, quality?)` wired on `HTMLCanvasElement.prototype`.
-pub(crate) fn element_to_data_url(
-    vm: &mut Vm,
-    this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let dims = with_doc_dom(vm, handle.doc_id, |state| {
-        let node = state.dom.get_checked(handle.slot, handle.generation)?;
-        if !node.tag().is_some_and(|t| t.eq_ignore_ascii_case("canvas")) {
-            return None;
-        }
-        let width = parse_canvas_dim(node.attr("width"), DEFAULT_CANVAS_WIDTH);
-        let height = parse_canvas_dim(node.attr("height"), DEFAULT_CANVAS_HEIGHT);
-        Some((width, height))
-    })?;
-    let Some((width, height)) = dims else {
-        return Err(type_error("toDataURL requires an HTMLCanvasElement"));
-    };
-    if width == 0 || height == 0 {
-        return js_str(vm, "data:,");
-    }
-    if !arg(args, 0).is_undefined() {
-        let _ = arg_str(vm, args, 0);
-    }
-    // Per HTML spec, unsupported MIME types fall back to `image/png`.
-    let mime = "image/png";
-    let key = (handle.doc_id, handle.slot, handle.generation);
-    let url = if let Some(store) = get_vm_data_mut::<CanvasStore>(vm)
-        && let Some(surface) = store.surfaces.get_mut(&key)
-    {
-        surface
-            .to_data_url(mime)
-            .map_err(|e| type_error(&e.to_string()))?
-    } else {
-        let mut temp = Canvas2D::new(width, height).map_err(|e| range_error(&e.to_string()))?;
-        temp.to_data_url(mime)
-            .map_err(|e| type_error(&e.to_string()))?
-    };
-    js_str(vm, &url)
 }
 
 /// Implementation of `canvas.getContext(contextId)` wired on `ElementHandle`.
@@ -259,7 +228,7 @@ fn ensure_canvas_ctx_proto(vm: &mut Vm) -> EcmaResult<Handle> {
     Ok(proto)
 }
 
-fn parse_canvas_dim(raw: Option<&str>, default: u32) -> u32 {
+pub(super) fn parse_canvas_dim(raw: Option<&str>, default: u32) -> u32 {
     raw.and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(default)
 }

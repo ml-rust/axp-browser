@@ -8,6 +8,7 @@ mod paint;
 mod text;
 mod types;
 
+pub(crate) use color::encode_base64;
 pub use context::Canvas2D;
 pub use types::{
     CanvasCompositeOp, CanvasGradient, CanvasImageData, CanvasPaintStyle, CanvasPattern,

@@ -481,6 +481,28 @@ fn schedule_timer(
     Ok(js_num(id as f64))
 }
 
+/// Queue a zero-delay macrotask callback on the realm timer queue.
+pub(crate) fn queue_timer_task(vm: &mut Vm, callback: JsValue) -> EcmaResult<()> {
+    let (id, max_timers, doc_id) = with_bridge(vm, |state| {
+        let next = state.next_timer_id;
+        state.next_timer_id = state.next_timer_id.saturating_add(1);
+        (next, state.limits.max_timers, state.active_doc)
+    })?;
+    let store = timer_store_mut(vm)?;
+    if store.entries.len() >= max_timers {
+        return Err(range_error("maximum pending timers exceeded"));
+    }
+    store.entries.push(TimerEntry {
+        id,
+        delay_ms: 0,
+        interval_ms: None,
+        nesting_level: 0,
+        doc_id,
+        callback,
+    });
+    Ok(())
+}
+
 fn global_set_timeout(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     schedule_timer(vm, args, false, "setTimeout")
 }

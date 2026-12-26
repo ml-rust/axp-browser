@@ -1,6 +1,7 @@
 //! CSS color parsing/formatting and PNG data-URL encoding for `Canvas2D`.
 
 use image::ImageEncoder;
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use vello_cpu::color::{AlphaColor, Srgb};
 
@@ -133,7 +134,51 @@ fn parse_named_color(name: &str) -> Option<[u8; 4]> {
     Some(rgba)
 }
 
-/// Encode RGBA8 pixels into a `data:image/png;base64,...` data URL.
+fn normalize_jpeg_quality(quality: Option<f64>) -> u8 {
+    let q = match quality {
+        Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+        _ => 0.92,
+    };
+    (q * 100.0).round().clamp(1.0, 100.0) as u8
+}
+
+fn rgba_to_rgb_on_black(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        rgb.push(((u16::from(px[0]) * a + 127) / 255) as u8);
+        rgb.push(((u16::from(px[1]) * a + 127) / 255) as u8);
+        rgb.push(((u16::from(px[2]) * a + 127) / 255) as u8);
+    }
+    rgb
+}
+
+/// Encode RGBA8 pixels into PNG or JPEG bytes.
+pub(crate) fn encode_rgba_bytes(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    mime_type: &str,
+    quality: Option<f64>,
+) -> Result<(Vec<u8>, &'static str), CoreEngineError> {
+    let normalized = mime_type.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    if normalized == "image/jpeg" {
+        let rgb = rgba_to_rgb_on_black(rgba);
+        let encoder = JpegEncoder::new_with_quality(&mut out, normalize_jpeg_quality(quality));
+        encoder
+            .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
+            .map_err(|err| CoreEngineError::Paint(format!("JPEG encode error: {err}")))?;
+        return Ok((out, "image/jpeg"));
+    }
+    let encoder = PngEncoder::new(&mut out);
+    encoder
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|err| CoreEngineError::Paint(format!("PNG encode error: {err}")))?;
+    Ok((out, "image/png"))
+}
+
+/// Encode RGBA8 pixels into a `data:image/png;base64,...` or `data:image/jpeg;base64,...` data URL.
 pub(crate) fn encode_rgba_png_data_url(
     rgba: &[u8],
     width: u32,
@@ -141,18 +186,14 @@ pub(crate) fn encode_rgba_png_data_url(
     mime_type: &str,
 ) -> Result<String, CoreEngineError> {
     let normalized = mime_type.trim().to_ascii_lowercase();
-    if !normalized.is_empty() && normalized != "image/png" {
+    if !normalized.is_empty() && normalized != "image/png" && normalized != "image/jpeg" {
         return Err(CoreEngineError::Paint(format!(
             "unsupported canvas toDataURL mime type '{mime_type}'"
         )));
     }
-    let mut png_bytes = Vec::new();
-    let encoder = PngEncoder::new(&mut png_bytes);
-    encoder
-        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
-        .map_err(|err| CoreEngineError::Paint(format!("PNG encode error: {err}")))?;
-    let b64 = encode_base64(&png_bytes);
-    Ok(format!("data:image/png;base64,{b64}"))
+    let (bytes, actual_mime) = encode_rgba_bytes(rgba, width, height, &normalized, None)?;
+    let b64 = encode_base64(&bytes);
+    Ok(format!("data:{actual_mime};base64,{b64}"))
 }
 
 /// Encode bytes using standard RFC 4648 base64 alphabet with `=` padding.

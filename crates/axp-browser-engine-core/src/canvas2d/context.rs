@@ -4,7 +4,7 @@ use vello_cpu::kurbo::BezPath;
 
 use crate::error::CoreEngineError;
 
-use super::color::{encode_rgba_png_data_url, format_css_color};
+use super::color::{encode_rgba_bytes, encode_rgba_png_data_url, format_css_color};
 use super::helpers::{
     append_arc_subpath, blit_region_rgba, checked_canvas_bytes, copy_region_rgba, normalize_rect,
     normalize_signed_span,
@@ -635,20 +635,33 @@ impl Canvas2D {
         self.snapshot_rgba()
     }
 
-    /// Encode the current canvas RGBA8 pixels to a `data:image/png;base64,...` data URL.
-    pub fn to_data_url(&mut self, mime_type: &str) -> Result<String, CoreEngineError> {
+    fn clean_pixels(&mut self) -> Result<&[u8], CoreEngineError> {
+        self.require_origin_clean()?;
+        self.flush_pending();
+        self.ensure_pixel_buffer();
+        self.pixels
+            .as_deref()
+            .ok_or_else(|| CoreEngineError::Paint("canvas backing buffer unavailable".into()))
+    }
+
+    /// Encode canvas RGBA8 pixels to PNG or JPEG bytes with optional quality.
+    pub fn to_encoded_bytes(
+        &mut self,
+        mime: &str,
+        quality: Option<f64>,
+    ) -> Result<(Vec<u8>, &'static str), CoreEngineError> {
+        let (w, h) = (self.width, self.height);
+        encode_rgba_bytes(self.clean_pixels()?, w, h, mime, quality)
+    }
+
+    /// Encode canvas RGBA8 pixels to a PNG or JPEG data URL.
+    pub fn to_data_url(&mut self, mime: &str) -> Result<String, CoreEngineError> {
         self.require_origin_clean()?;
         if self.width == 0 || self.height == 0 {
             return Ok("data:,".to_owned());
         }
-        self.flush_pending();
-        self.ensure_pixel_buffer();
-        let Some(pixels) = self.pixels.as_deref() else {
-            return Err(CoreEngineError::Paint(
-                "canvas backing buffer unavailable".to_owned(),
-            ));
-        };
-        encode_rgba_png_data_url(pixels, self.width, self.height, mime_type)
+        let (w, h) = (self.width, self.height);
+        encode_rgba_png_data_url(self.clean_pixels()?, w, h, mime)
     }
 
     /// Read back an RGBA8 pixel rectangle, failing closed if the canvas is origin-tainted.
