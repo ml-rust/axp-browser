@@ -27,7 +27,6 @@ pub(super) struct CollectionIntrinsics {
     pub(super) node_list_proto: Handle,
     pub(super) radio_node_list_proto: Handle,
     pub(super) html_collection_proto: Handle,
-    pub(super) shared_handler: Handle,
     pub(super) sym_iterator_val: Option<JsValue>,
     pub(super) sym_iterator_key: Option<String>,
     pub(super) sym_to_string_tag_val: Option<JsValue>,
@@ -51,7 +50,6 @@ impl HostData for CollectionIntrinsics {
         visitor(JsValue::from_handle(self.node_list_proto));
         visitor(JsValue::from_handle(self.radio_node_list_proto));
         visitor(JsValue::from_handle(self.html_collection_proto));
-        visitor(JsValue::from_handle(self.shared_handler));
         for v in [
             self.sym_iterator_val,
             self.sym_to_string_tag_val,
@@ -80,11 +78,6 @@ pub(super) fn symbol_key_from_value(vm: &Vm, val: JsValue) -> Option<String> {
     Some(format!("{SYMBOL_KEY_PREFIX}{}", sym.id))
 }
 
-pub(super) fn is_symbol_value(val: JsValue) -> bool {
-    val.as_handle()
-        .is_some_and(|h| h.kind() == HeapKind::Symbol)
-}
-
 pub(super) fn collection_intrinsics(vm: &Vm) -> Option<&CollectionIntrinsics> {
     let root = get_vm_data::<CollectionIntrinsicsRoot>(vm)?.0;
     vm.host_data::<CollectionIntrinsics>(root)
@@ -100,10 +93,6 @@ pub(super) fn collection_radio_node_list_proto(vm: &Vm) -> Option<Handle> {
 
 pub(super) fn collection_html_collection_proto(vm: &Vm) -> Option<Handle> {
     collection_intrinsics(vm).map(|i| i.html_collection_proto)
-}
-
-pub(super) fn collection_shared_handler(vm: &Vm) -> Option<Handle> {
-    collection_intrinsics(vm).map(|i| i.shared_handler)
 }
 
 pub(crate) fn collection_sym_iterator_key(vm: &Vm) -> Option<String> {
@@ -585,7 +574,6 @@ pub(crate) fn install_collection_protos(
         sym_to_string_tag_key.as_deref(),
         array_values,
     )?;
-    let shared_handler = super::proxy::build_shared_handler(vm)?;
     let holder = install_host_data_object(
         vm,
         None,
@@ -593,7 +581,6 @@ pub(crate) fn install_collection_protos(
             node_list_proto: nl_proto,
             radio_node_list_proto: rnl_proto,
             html_collection_proto: hc_proto,
-            shared_handler,
             sym_iterator_val,
             sym_iterator_key,
             sym_to_string_tag_val,

@@ -2,18 +2,16 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use ecmar::heap::{HeapObject, JsProxy};
-use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, PropertyKind, Vm};
+use ecmar::{EcmaResult, Handle, HostCollection, HostData, JsValue, PropertyAttributes, Vm};
 
 use crate::js::dom_bridge::{
     DomBridgeState, check_string_limit, dispatch_window_event_obj, with_bridge,
 };
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_f64, arg_str, define_readonly_prop,
-    define_stateless_method, find_property_in_chain, get_this_data, install_host_data_object,
-    js_bool, js_null, js_num, js_str, js_undef, pin_internal_gc_root, set_prop,
-    throw_dom_exception, type_error,
+    alloc_object, arg_f64, arg_str, define_readonly_prop, get_this_data, js_null, js_num, js_str,
+    js_undef, pin_internal_gc_root, set_prop, throw_dom_exception, type_error,
 };
 use crate::js::web_apis::arg_str_cow;
 
@@ -33,6 +31,122 @@ impl HostData for StorageKind {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+impl HostCollection for StorageKind {
+    fn supports_indexed(&self) -> bool {
+        false
+    }
+
+    fn length(&self, _vm: &mut Vm, _this: Handle) -> EcmaResult<u32> {
+        Ok(0)
+    }
+
+    fn get_index(&self, _vm: &mut Vm, _this: Handle, _index: u32) -> EcmaResult<Option<JsValue>> {
+        Ok(None)
+    }
+
+    fn supports_named(&self) -> bool {
+        true
+    }
+
+    fn named_writable(&self) -> bool {
+        true
+    }
+
+    fn named_enumerable(&self) -> bool {
+        true
+    }
+
+    fn supported_names(&self, vm: &mut Vm, _this: Handle) -> EcmaResult<Vec<String>> {
+        let is_local = *self == StorageKind::Local;
+        let lookup = with_bridge(vm, |state| {
+            if state.active_doc_is_opaque() {
+                return Err(());
+            }
+            Ok(state
+                .storage_map_ref(is_local)
+                .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default())
+        })?;
+        lookup.map_err(|()| {
+            throw_dom_exception(
+                vm,
+                "SecurityError",
+                "Access to storage is denied for an opaque-origin document.",
+            )
+        })
+    }
+
+    fn get_named(&self, vm: &mut Vm, _this: Handle, name: &str) -> EcmaResult<Option<JsValue>> {
+        let is_local = *self == StorageKind::Local;
+        let lookup = with_bridge(vm, |state| {
+            if state.active_doc_is_opaque() {
+                return Err(());
+            }
+            Ok(state
+                .storage_map_ref(is_local)
+                .and_then(|m| m.get(name))
+                .cloned())
+        })?;
+        let val = lookup.map_err(|()| {
+            throw_dom_exception(
+                vm,
+                "SecurityError",
+                "Access to storage is denied for an opaque-origin document.",
+            )
+        })?;
+        match val {
+            Some(v) => Ok(Some(js_str(vm, &v)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn set_named(
+        &self,
+        vm: &mut Vm,
+        this: Handle,
+        name: &str,
+        value: JsValue,
+    ) -> EcmaResult<Option<bool>> {
+        let is_local = *self == StorageKind::Local;
+        let target = JsValue::from_handle(this);
+        let area = if is_local {
+            vm.get_global("localStorage").unwrap_or(target)
+        } else {
+            target
+        };
+        let val_str = vm.format_value(value);
+        storage_write_kv(vm, area, is_local, name, &val_str)?;
+        Ok(Some(true))
+    }
+
+    fn delete_named(&self, vm: &mut Vm, this: Handle, name: &str) -> EcmaResult<Option<bool>> {
+        let is_local = *self == StorageKind::Local;
+        let (removed, url) = with_bridge(vm, |state| {
+            if state.active_doc_is_opaque() {
+                return Err(());
+            }
+            let url = current_document_url(state);
+            let removed = storage_map_mut(state, self).remove(name);
+            Ok((removed, url))
+        })?
+        .map_err(|()| {
+            throw_dom_exception(
+                vm,
+                "SecurityError",
+                "Access to storage is denied for an opaque-origin document.",
+            )
+        })?;
+        if let Some(old) = removed
+            && is_local
+        {
+            let target = JsValue::from_handle(this);
+            let area = vm.get_global("localStorage").unwrap_or(target);
+            dispatch_storage_event(vm, Some(name), Some(&old), None, &url, area)?;
+        }
+        Ok(Some(true))
     }
 }
 
@@ -77,10 +191,8 @@ pub(crate) fn install_web_storage(vm: &mut Vm, window_obj: Handle) -> EcmaResult
     set_prop(vm, window_obj, "Storage", storage_ctor_val)?;
     vm.set_global("Storage", storage_ctor_val);
 
-    let handler = build_storage_handler(vm)?;
-    pin_internal_gc_root(vm, handler);
-    let local_obj = build_storage_object(vm, storage_proto, handler, StorageKind::Local)?;
-    let session_obj = build_storage_object(vm, storage_proto, handler, StorageKind::Session)?;
+    let local_obj = build_storage_object(vm, storage_proto, StorageKind::Local)?;
+    let session_obj = build_storage_object(vm, storage_proto, StorageKind::Session)?;
     let local_val = JsValue::from_handle(local_obj);
     let session_val = JsValue::from_handle(session_obj);
     set_prop(vm, window_obj, "localStorage", local_val)?;
@@ -90,262 +202,20 @@ pub(crate) fn install_web_storage(vm: &mut Vm, window_obj: Handle) -> EcmaResult
     Ok(())
 }
 
-fn storage_is_symbol(val: JsValue) -> bool {
-    val.as_handle()
-        .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
+fn build_storage_object(vm: &mut Vm, proto: Handle, kind: StorageKind) -> EcmaResult<Handle> {
+    let obj = vm.heap.alloc_object(Some(proto))?;
+    let coll: Rc<dyn HostCollection> = Rc::new(kind);
+    vm.set_host_collection(obj, coll)?;
+    Ok(obj)
 }
 
-fn storage_symbol_key(vm: &Vm, val: JsValue) -> Option<String> {
-    let h = val.as_handle()?;
-    let sym = vm.heap.symbol(h)?;
-    Some(format!("\u{0001}__sym_{}", sym.id))
-}
-
-fn storage_has_in_chain(vm: &Vm, cur: Handle, key: &str) -> bool {
-    find_property_in_chain(vm, cur, key).is_some()
-}
-
-fn storage_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = arg(args, 0);
-    let key_val = arg(args, 1);
-    let receiver = args.get(2).copied().unwrap_or(target);
-    let Some(target_h) = target.as_handle() else {
-        return Ok(js_undef());
-    };
-    if storage_is_symbol(key_val) {
-        let Some(sym_key) = storage_symbol_key(vm, key_val) else {
-            return Ok(js_undef());
-        };
-        return crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &sym_key, receiver);
-    }
-    let prop_cow = arg_str_cow(vm, args, 1);
-    let prop = prop_cow.as_ref();
-    if let Some((val, desc)) = find_property_in_chain(vm, target_h, prop) {
-        match desc.kind {
-            PropertyKind::Data => {
-                if !val.is_undefined() {
-                    return Ok(val);
-                }
-            }
-            PropertyKind::Accessor {
-                getter: Some(g), ..
-            } => {
-                drop(prop_cow);
-                let res = vm.call_value(g, receiver, &[])?;
-                if !res.is_undefined() {
-                    return Ok(res);
-                }
-                let kind = read_storage_kind(vm, target)?;
-                let key = arg_str_cow(vm, args, 1);
-                let val = with_bridge(vm, |state| {
-                    state
-                        .storage_map_ref(kind == StorageKind::Local)
-                        .and_then(|m| m.get(key.as_ref()))
-                        .cloned()
-                })?;
-                drop(key);
-                return match val {
-                    Some(v) => js_str(vm, &v),
-                    None => Ok(js_undef()),
-                };
-            }
-            PropertyKind::Accessor { getter: None, .. } => {}
-        }
-    }
-    let Some(is_local) = get_this_data::<StorageKind>(vm, target).map(|k| *k == StorageKind::Local)
-    else {
-        drop(prop_cow);
-        return Err(type_error("invalid Storage receiver"));
-    };
-    let lookup = with_bridge(vm, |state| {
-        if state.active_doc_is_opaque() {
-            return Err(());
-        }
-        Ok(state
-            .storage_map_ref(is_local)
-            .and_then(|m| m.get(prop))
-            .cloned())
-    })?;
-    drop(prop_cow);
-    let val = lookup.map_err(|()| {
-        throw_dom_exception(
-            vm,
-            "SecurityError",
-            "Access to storage is denied for an opaque-origin document.",
-        )
-    })?;
-    match val {
-        Some(v) => js_str(vm, &v),
-        None => Ok(js_undef()),
-    }
-}
-
-fn storage_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = arg(args, 0);
-    let key_val = arg(args, 1);
-    let value = arg(args, 2);
-    if storage_is_symbol(key_val) {
-        let Some(sym_key) = storage_symbol_key(vm, key_val) else {
-            return Ok(js_bool(false));
-        };
-        vm.set_property(target, &sym_key, value)?;
-        return Ok(js_bool(true));
-    }
-    let Some(is_local) = get_this_data::<StorageKind>(vm, target).map(|k| *k == StorageKind::Local)
-    else {
-        return Err(type_error("invalid Storage receiver"));
-    };
-    let area = if is_local {
-        vm.get_global("localStorage").unwrap_or(target)
-    } else {
-        target
-    };
-    storage_write_args(vm, area, is_local, args, 1, 2)?;
-    Ok(js_bool(true))
-}
-
-fn storage_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = arg(args, 0);
-    let key_val = arg(args, 1);
-    let Some(target_h) = target.as_handle() else {
-        return Ok(js_bool(false));
-    };
-    if storage_is_symbol(key_val) {
-        let Some(sym_key) = storage_symbol_key(vm, key_val) else {
-            return Ok(js_bool(false));
-        };
-        return Ok(js_bool(storage_has_in_chain(vm, target_h, &sym_key)));
-    }
-    let prop_cow = arg_str_cow(vm, args, 1);
-    let prop = prop_cow.as_ref();
-    if storage_has_in_chain(vm, target_h, prop) {
-        return Ok(js_bool(true));
-    }
-    let Some(is_local) = get_this_data::<StorageKind>(vm, target).map(|k| *k == StorageKind::Local)
-    else {
-        drop(prop_cow);
-        return Err(type_error("invalid Storage receiver"));
-    };
-    let lookup = with_bridge(vm, |state| {
-        if state.active_doc_is_opaque() {
-            return Err(());
-        }
-        Ok(state
-            .storage_map_ref(is_local)
-            .is_some_and(|m| m.contains_key(prop)))
-    })?;
-    drop(prop_cow);
-    let exists = lookup.map_err(|()| {
-        throw_dom_exception(
-            vm,
-            "SecurityError",
-            "Access to storage is denied for an opaque-origin document.",
-        )
-    })?;
-    Ok(js_bool(exists))
-}
-
-fn storage_proxy_delete(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = arg(args, 0);
-    let key = arg_str(vm, args, 1);
-    let kind = read_storage_kind(vm, target)?;
-    let (removed, url) = with_bridge(vm, |state| {
-        let url = current_document_url(state);
-        let removed = storage_map_mut(state, &kind).remove(&key);
-        (removed, url)
-    })?;
-    if let Some(old) = removed
-        && kind == StorageKind::Local
-    {
-        let area = vm.get_global("localStorage").unwrap_or(target);
-        dispatch_storage_event(vm, Some(&key), Some(&old), None, &url, area)?;
-    }
-    Ok(js_bool(true))
-}
-
-fn storage_proxy_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let target = arg(args, 0);
-    let kind = read_storage_kind(vm, target)?;
-    let keys = with_bridge(vm, |state| {
-        storage_map_mut(state, &kind)
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>()
-    })?;
-    let mut vals = Vec::with_capacity(keys.len());
-    for k in keys {
-        vals.push(js_str(vm, &k)?);
-    }
-    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
-}
-
-fn storage_proxy_get_own_prop_desc(
-    vm: &mut Vm,
-    _this: JsValue,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let target = arg(args, 0);
-    let prop = arg_str(vm, args, 1);
-    let kind = read_storage_kind(vm, target)?;
-    let val = with_bridge(vm, |state| {
-        storage_map_mut(state, &kind).get(&prop).cloned()
-    })?;
-    let Some(v) = val else {
-        return Ok(js_undef());
-    };
-    let desc = alloc_object(vm)?;
-    let js_v = js_str(vm, &v)?;
-    set_prop(vm, desc, "value", js_v)?;
-    set_prop(vm, desc, "writable", js_bool(true))?;
-    set_prop(vm, desc, "enumerable", js_bool(true))?;
-    set_prop(vm, desc, "configurable", js_bool(true))?;
-    Ok(JsValue::from_handle(desc))
-}
-
-fn build_storage_handler(vm: &mut Vm) -> EcmaResult<Handle> {
-    let handler = alloc_object(vm)?;
-    define_stateless_method(vm, handler, "get", storage_proxy_get)?;
-    define_stateless_method(vm, handler, "set", storage_proxy_set)?;
-    define_stateless_method(vm, handler, "has", storage_proxy_has)?;
-    define_stateless_method(vm, handler, "deleteProperty", storage_proxy_delete)?;
-    define_stateless_method(vm, handler, "ownKeys", storage_proxy_own_keys)?;
-    define_stateless_method(
-        vm,
-        handler,
-        "getOwnPropertyDescriptor",
-        storage_proxy_get_own_prop_desc,
-    )?;
-    Ok(handler)
-}
-
-fn build_storage_object(
-    vm: &mut Vm,
-    proto: Handle,
-    handler: Handle,
-    kind: StorageKind,
-) -> EcmaResult<Handle> {
-    let target = install_host_data_object(vm, Some(proto), kind)?;
-    vm.heap.alloc(HeapObject::Proxy(JsProxy {
-        target: JsValue::from_handle(target),
-        handler: JsValue::from_handle(handler),
-        revoked: false,
-        callable: false,
-        private_bag: None,
-    }))
-}
-
-fn storage_write_args(
+fn storage_write_kv(
     vm: &mut Vm,
     storage_area: JsValue,
     is_local: bool,
-    args: &[JsValue],
-    key_idx: usize,
-    val_idx: usize,
+    key: &str,
+    val: &str,
 ) -> EcmaResult<()> {
-    let key_cow = arg_str_cow(vm, args, key_idx);
-    let val_cow = arg_str_cow(vm, args, val_idx);
-    let key = key_cow.as_ref();
-    let val = val_cow.as_ref();
     check_string_limit(key, MAX_STORAGE_VALUE_BYTES, "storage key")?;
     check_string_limit(val, MAX_STORAGE_VALUE_BYTES, "storage value")?;
     let outcome = with_bridge(vm, |state| {
@@ -371,8 +241,6 @@ fn storage_write_args(
     let outcome = match outcome {
         Ok(o) => o,
         Err(()) => {
-            drop(val_cow);
-            drop(key_cow);
             return Err(throw_dom_exception(
                 vm,
                 "SecurityError",
@@ -381,8 +249,6 @@ fn storage_write_args(
         }
     };
     let Some((changed, old)) = outcome else {
-        drop(val_cow);
-        drop(key_cow);
         return Err(throw_dom_exception(
             vm,
             "QuotaExceededError",
@@ -390,19 +256,23 @@ fn storage_write_args(
         ));
     };
     if changed && is_local {
-        let key_owned = key_cow.into_owned();
-        let val_owned = val_cow.into_owned();
         let url = with_bridge(vm, |state| current_document_url(state))?;
-        dispatch_storage_event(
-            vm,
-            Some(&key_owned),
-            old.as_deref(),
-            Some(&val_owned),
-            &url,
-            storage_area,
-        )?;
+        dispatch_storage_event(vm, Some(key), old.as_deref(), Some(val), &url, storage_area)?;
     }
     Ok(())
+}
+
+fn storage_write_args(
+    vm: &mut Vm,
+    storage_area: JsValue,
+    is_local: bool,
+    args: &[JsValue],
+    key_idx: usize,
+    val_idx: usize,
+) -> EcmaResult<()> {
+    let key = arg_str_cow(vm, args, key_idx).into_owned();
+    let val = arg_str_cow(vm, args, val_idx).into_owned();
+    storage_write_kv(vm, storage_area, is_local, &key, &val)
 }
 
 fn read_storage_kind(vm: &mut Vm, this: JsValue) -> EcmaResult<StorageKind> {
