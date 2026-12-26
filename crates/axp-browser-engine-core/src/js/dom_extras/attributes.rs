@@ -363,7 +363,7 @@ pub(in crate::js::dom_extras) fn record_attr_ns(
         owner.doc_id,
         owner.slot,
         owner.generation,
-        attr_name.to_owned(),
+        attr_name.to_ascii_lowercase(),
     );
     if let Some(store) = get_vm_data_mut::<AttrNamespaceStore>(vm) {
         match ns {
@@ -391,7 +391,7 @@ pub(in crate::js::dom_extras) fn lookup_attr_ns(
         owner.doc_id,
         owner.slot,
         owner.generation,
-        attr_name.to_owned(),
+        attr_name.to_ascii_lowercase(),
     );
     get_vm_data::<AttrNamespaceStore>(vm).and_then(|s| s.entries.get(&key).cloned())
 }
@@ -864,5 +864,40 @@ mod tests {
             dom.text_content(out_slot.slot_index),
             "id:id:id:null:null:2|0"
         );
+    }
+
+    #[test]
+    fn get_attribute_ns_matches_uppercase_prefix_and_unicode_local_names() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var el = document.createElement("div");
+                el.setAttributeNS("http://FOO", "ABC:abc", "v1");
+                el.setAttributeNS("http://FOO", "Abc:ä", "v2");
+                el.setAttributeNS("http://FOO", "ABC:Ä", "v3");
+                document.getElementById("out").textContent = [
+                    el.getAttributeNS("http://FOO", "abc"),
+                    el.getAttributeNS("http://FOO", "ä"),
+                    el.getAttributeNS("http://FOO", "Ä"),
+                    el.hasAttributeNS("http://FOO", "abc"),
+                    el.hasAttributeNS("http://BAR", "abc"),
+                ].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval getAttributeNS case");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out_slot.slot_index), "v1|v2|v3|true|false");
     }
 }
