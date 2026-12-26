@@ -247,10 +247,19 @@ pub(super) fn dispatch_idb_event(
     request: Handle,
     handler_prop: &str,
     event_type: &str,
+    version_change: Option<(u64, Option<u64>)>,
 ) -> EcmaResult<()> {
     let req_val = JsValue::from_handle(request);
     let cancelable = event_type == "error";
     let ev = build_event_object(vm, event_type, false, cancelable, None, req_val)?;
+    if let Some((old_version, new_version)) = version_change {
+        define_readonly_prop(vm, ev, "oldVersion", js_num(old_version as f64))?;
+        let new_val = match new_version {
+            Some(v) => js_num(v as f64),
+            None => js_null(),
+        };
+        define_readonly_prop(vm, ev, "newVersion", new_val)?;
+    }
     let ev_val = JsValue::from_handle(ev);
     let mark = save_gc_roots(vm);
     push_gc_root(vm, req_val);

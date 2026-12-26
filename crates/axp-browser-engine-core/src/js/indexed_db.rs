@@ -78,6 +78,7 @@ struct PendingIdbResolution {
     error: JsValue,
     is_upgrade: bool,
     is_error: bool,
+    version_change: Option<(u64, Option<u64>)>,
 }
 
 #[derive(Default)]
@@ -201,16 +202,6 @@ fn build_open_request_object(vm: &mut Vm) -> EcmaResult<Handle> {
     build_request_with_proto(vm, proto, true)
 }
 
-fn invoke_handler(
-    vm: &mut Vm,
-    doc_id: Option<u32>,
-    request: Handle,
-    handler_prop: &str,
-    event_type: &str,
-) -> EcmaResult<()> {
-    dispatch_idb_event(vm, doc_id, request, handler_prop, event_type)
-}
-
 fn schedule_request_resolution(
     vm: &mut Vm,
     request: Handle,
@@ -218,6 +209,18 @@ fn schedule_request_resolution(
     error: JsValue,
     is_upgrade: bool,
     is_error: bool,
+) -> EcmaResult<()> {
+    schedule_request_resolution_with_version(vm, request, result, error, is_upgrade, is_error, None)
+}
+
+fn schedule_request_resolution_with_version(
+    vm: &mut Vm,
+    request: Handle,
+    result: JsValue,
+    error: JsValue,
+    is_upgrade: bool,
+    is_error: bool,
+    version_change: Option<(u64, Option<u64>)>,
 ) -> EcmaResult<()> {
     let doc_id = active_doc_id(vm);
     let root = ensure_idb_queue(vm)?;
@@ -229,6 +232,7 @@ fn schedule_request_resolution(
             error,
             is_upgrade,
             is_error,
+            version_change,
         });
     }
     let cb = vm.alloc_host_method(Box::new(fire_next_idb_callback))?;
@@ -256,7 +260,7 @@ fn fire_next_idb_callback(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> Ecm
     if item.is_error {
         let done = js_str(vm, "done")?;
         set_prop(vm, item.request, "readyState", done)?;
-        invoke_handler(vm, item.doc_id, item.request, "onerror", "error")?;
+        dispatch_idb_event(vm, item.doc_id, item.request, "onerror", "error", None)?;
         return Ok(js_undef());
     }
     if item.is_upgrade {
@@ -274,17 +278,18 @@ fn fire_next_idb_callback(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> Ecm
                 JsValue::from_handle(tx_obj),
             )?;
         }
-        invoke_handler(
+        dispatch_idb_event(
             vm,
             item.doc_id,
             item.request,
             "onupgradeneeded",
             "upgradeneeded",
+            item.version_change,
         )?;
     }
     let done = js_str(vm, "done")?;
     set_prop(vm, item.request, "readyState", done)?;
-    invoke_handler(vm, item.doc_id, item.request, "onsuccess", "success")?;
+    dispatch_idb_event(vm, item.doc_id, item.request, "onsuccess", "success", None)?;
     Ok(js_undef())
 }
 
@@ -335,19 +340,20 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     };
 
     let db_key = (origin, name.clone());
-    let (db_rc, is_upgrade) = {
+    let (db_rc, is_upgrade, old_version) = {
         let store = get_vm_data_mut::<IndexedDbStore>(vm)
             .ok_or_else(|| type_error("indexedDB store missing"))?;
         if let Some(existing) = store.dbs.get(&db_key).cloned() {
             let mut guard = existing
                 .try_borrow_mut()
                 .map_err(|_| type_error("indexedDB re-entrancy error"))?;
-            let upgrade = requested_version > guard.version;
+            let prev_version = guard.version;
+            let upgrade = requested_version > prev_version;
             if upgrade {
                 guard.version = requested_version;
             }
             drop(guard);
-            (existing, upgrade)
+            (existing, upgrade, prev_version)
         } else {
             if store.dbs.len() >= MAX_DATABASES {
                 return Err(range_error("maximum indexedDB databases exceeded"));
@@ -358,7 +364,7 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 stores: BTreeMap::new(),
             }));
             store.dbs.insert(db_key, Rc::clone(&created));
-            (created, true)
+            (created, true, 0)
         }
     };
 
@@ -372,13 +378,15 @@ fn idb_open(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
     }
     let request = build_open_request_object(vm)?;
     let db_obj = build_db_object(vm, db_rc)?;
-    schedule_request_resolution(
+    let version_change = is_upgrade.then_some((old_version, Some(requested_version)));
+    schedule_request_resolution_with_version(
         vm,
         request,
         JsValue::from_handle(db_obj),
         js_null(),
         is_upgrade,
         false,
+        version_change,
     )?;
     Ok(JsValue::from_handle(request))
 }
@@ -876,6 +884,55 @@ mod tests {
         assert_eq!(
             dom.text_content(out.slot_index),
             "et:true|req:true|open:true|upg:true:pending:versionchange|suc:true:done:true"
+        );
+    }
+
+    #[test]
+    fn idb_upgradeneeded_event_exposes_old_and_new_version() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let script = r#"
+            const log = [];
+            const r1 = indexedDB.open('verdb', 2);
+            r1.onupgradeneeded = function(ev) {
+                log.push('r1:' + ev.oldVersion + '->' + ev.newVersion);
+                if (ev.oldVersion < 1) {
+                    ev.target.result.createObjectStore('s1');
+                }
+                if (ev.oldVersion < 2) {
+                    ev.target.result.createObjectStore('s2');
+                }
+            };
+            r1.onsuccess = function() {
+                const db1 = r1.result;
+                const names = Array.from(db1.objectStoreNames).join(',');
+                log.push('stores:' + names);
+                db1.close();
+                const r2 = indexedDB.open('verdb', 5);
+                r2.onupgradeneeded = function(ev) {
+                    log.push('r2:' + ev.oldVersion + '->' + ev.newVersion);
+                };
+                r2.onsuccess = function() {
+                    document.getElementById('out').textContent = log.join('|');
+                };
+                document.getElementById('out').textContent = log.join('|');
+            };
+        "#;
+        let (_out, err) = eval_script_on_dom_with_fetch(
+            &mut dom,
+            script,
+            Some("https://example.test/"),
+            JsLimits::default(),
+            &crate::js::FetchCacheMap::default(),
+            None,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "r1:0->2|stores:s1,s2|r2:2->5"
         );
     }
 }

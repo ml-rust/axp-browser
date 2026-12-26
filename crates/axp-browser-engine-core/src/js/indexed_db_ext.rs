@@ -11,7 +11,7 @@ use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
 use super::{
     DatabaseState, IndexedDbStore, MAX_DATABASES, MAX_RECORDS_PER_STORE, MAX_STORES_PER_DB,
-    MAX_TOTAL_IDB_BYTES, ObjectStoreState, build_request_object, entry_bytes, invoke_handler,
+    MAX_TOTAL_IDB_BYTES, ObjectStoreState, build_request_object, dispatch_idb_event, entry_bytes,
     parse_value, require_db, require_store, resolve_put_key, schedule_request_resolution,
     stringify_value, subtract_total_bytes,
 };
@@ -700,7 +700,7 @@ pub(super) fn tx_abort(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         .ok_or_else(|| type_error("invalid IDBTransaction receiver"))?;
     set_prop(vm, this_h, "__aborted", js_bool(true))?;
     let doc_id = active_doc_id(vm);
-    let _ = invoke_handler(vm, doc_id, this_h, "onabort", "abort");
+    let _ = dispatch_idb_event(vm, doc_id, this_h, "onabort", "abort", None);
     Ok(js_undef())
 }
 
@@ -712,7 +712,7 @@ pub(super) fn schedule_tx_complete(vm: &mut Vm, tx_obj: Handle) -> EcmaResult<()
             .ok()
             .is_some_and(|v| v.as_bool() == Some(true));
         if !aborted {
-            let _ = invoke_handler(vm, doc_id, tx_obj, "oncomplete", "complete");
+            let _ = dispatch_idb_event(vm, doc_id, tx_obj, "oncomplete", "complete", None);
         }
         Ok(js_undef())
     }))?;
