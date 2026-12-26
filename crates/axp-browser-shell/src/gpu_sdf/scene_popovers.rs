@@ -1,5 +1,6 @@
 //! GPU [`SceneDrawList`] (`DrawLayer::Overlay`) emitters for active popover menus and modal dialogs.
 
+use crate::interaction::UiInteractionState;
 use crate::model::ShellState;
 use crate::popovers::{DynamicMenuRowKind, DynamicMenuSpec};
 use crate::shell::control_hit::{
@@ -15,7 +16,38 @@ use crate::tokens::{ICON_STROKE_PX, POPOVER_RADIUS_PX, RADIUS_CONTROL_PX, RADIUS
 
 use super::context::GpuSharedContext;
 use super::draw_list::{DrawLayer, SceneDrawList};
-use super::scene_text::{emit_text_run_gpu, flush_vector_recorder_to_scene};
+use super::scene_text::{
+    emit_text_run_gpu, emit_text_run_gpu_clipped, flush_vector_recorder_to_scene,
+    flush_vector_recorder_to_scene_clipped,
+};
+
+/// Visual highlight state for one popover menu row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PopoverRowState {
+    Normal,
+    Hovered,
+    Pressed,
+    KeyboardSelected,
+}
+
+fn popover_row_state(
+    idx: usize,
+    selected: usize,
+    interaction: &UiInteractionState,
+) -> PopoverRowState {
+    if interaction.press_slot.popover_row == Some(idx) {
+        PopoverRowState::Pressed
+    } else if interaction.hover_slot.popover_row == Some(idx) {
+        PopoverRowState::Hovered
+    } else if interaction.hover_slot.popover_row.is_none()
+        && interaction.press_slot.popover_row.is_none()
+        && selected == idx
+    {
+        PopoverRowState::KeyboardSelected
+    } else {
+        PopoverRowState::Normal
+    }
+}
 
 /// Emit the active popover menu (background, row icons, chevrons, labels, shortcuts) into `scene`.
 #[allow(clippy::too_many_arguments)]
@@ -27,6 +59,7 @@ pub(super) fn emit_active_popover_gpu(
     layout: &ShellLayout,
     palette: &ShellPalette,
     accent: [u8; 4],
+    interaction: &UiInteractionState,
     s: f32,
 ) {
     let Some(spec) = crate::popovers::menu_spec_for_state(active_id, state) else {
@@ -43,17 +76,30 @@ pub(super) fn emit_active_popover_gpu(
     let inner_x = rect.x.saturating_add(POPOVER_PAD_PX);
     let inner_w = rect.width.saturating_sub(POPOVER_PAD_PX.saturating_mul(2));
     let is_switcher = matches!(spec.id, "profile" | "space");
-    let mut vp = VectorPainter::new_sdf_recorder(s);
-    vp.draw_shadow_stack(rect, f64::from(POPOVER_RADIUS_PX), 1.0);
-    vp.fill_rounded_rect(rect, f64::from(POPOVER_RADIUS_PX), palette.panel);
-    vp.stroke_rounded_rect(rect, f64::from(POPOVER_RADIUS_PX), 1.0, palette.divider);
+    let rect_bottom = rect.y.saturating_add(rect.height);
+    let clip_phys = [
+        scale_u32(rect.x, s) as f32,
+        scale_u32(rect.y, s) as f32,
+        scale_u32(rect.width, s) as f32,
+        scale_u32(rect.height, s) as f32,
+    ];
 
+    let mut frame_vp = VectorPainter::new_sdf_recorder(s);
+    frame_vp.draw_shadow_stack(rect, f64::from(POPOVER_RADIUS_PX), 1.0);
+    frame_vp.fill_rounded_rect(rect, f64::from(POPOVER_RADIUS_PX), palette.panel);
+    frame_vp.stroke_rounded_rect(rect, f64::from(POPOVER_RADIUS_PX), 1.0, palette.divider);
+    flush_vector_recorder_to_scene(frame_vp, scene, DrawLayer::Overlay, shared_gpu, s);
+
+    let mut rows_vp = VectorPainter::new_sdf_recorder(s);
     let selected = state.popovers.selected_idx();
     let mut cy = rect
         .y
         .saturating_add(POPOVER_PAD_PX)
         .saturating_add(header_h);
     for (idx, row) in spec.rows.iter().enumerate() {
+        if cy >= rect_bottom {
+            break;
+        }
         match row {
             DynamicMenuRowKind::Action { icon, submenu, .. } => {
                 let rr = PixelRect {
@@ -63,11 +109,11 @@ pub(super) fn emit_active_popover_gpu(
                     height: POPOVER_ROW_H_PX,
                 };
                 emit_popover_action_row_gpu(
-                    &mut vp,
+                    &mut rows_vp,
                     rr,
                     *icon,
                     *submenu,
-                    selected == idx,
+                    popover_row_state(idx, selected, interaction),
                     is_switcher,
                     palette,
                     accent,
@@ -75,7 +121,7 @@ pub(super) fn emit_active_popover_gpu(
                 cy = cy.saturating_add(POPOVER_ROW_H_PX);
             }
             DynamicMenuRowKind::Separator => {
-                vp.fill_rounded_rect(
+                rows_vp.fill_rounded_rect(
                     PixelRect {
                         x: inner_x,
                         y: cy.saturating_add(4),
@@ -89,14 +135,23 @@ pub(super) fn emit_active_popover_gpu(
             }
         }
     }
-    flush_vector_recorder_to_scene(vp, scene, DrawLayer::Overlay, shared_gpu, s);
+    flush_vector_recorder_to_scene_clipped(
+        rows_vp,
+        scene,
+        DrawLayer::Overlay,
+        shared_gpu,
+        s,
+        clip_phys,
+    );
     emit_popover_labels_gpu(
         scene,
         shared_gpu,
         rect,
+        clip_phys,
         header_h,
         &spec,
         selected,
+        interaction,
         is_switcher,
         palette,
         accent,
@@ -110,26 +165,45 @@ fn emit_popover_action_row_gpu(
     rr: PixelRect,
     icon: UiIcon,
     submenu: bool,
-    is_sel: bool,
+    row_state: PopoverRowState,
     is_switcher: bool,
     palette: &ShellPalette,
     accent: [u8; 4],
 ) {
     let row_cy = f64::from(rr.y) + f64::from(rr.height) * 0.5;
-    let fg = if is_sel {
-        let fill = if is_switcher {
-            palette.tint
-        } else {
-            palette.panel
-        };
-        vp.fill_rounded_rect(rr, f64::from(RADIUS_CONTROL_PX), fill);
-        vp.stroke_rounded_rect(rr, f64::from(RADIUS_CONTROL_PX), 1.5, accent);
+    let highlighted = row_state != PopoverRowState::Normal;
+    match row_state {
+        PopoverRowState::Pressed => {
+            vp.fill_rounded_rect(rr, f64::from(RADIUS_CONTROL_PX), palette.press_bg);
+        }
+        PopoverRowState::Hovered => {
+            let fill = if is_switcher {
+                palette.tint
+            } else {
+                palette.hover_bg
+            };
+            vp.fill_rounded_rect(rr, f64::from(RADIUS_CONTROL_PX), fill);
+        }
+        PopoverRowState::KeyboardSelected => {
+            let fill = if is_switcher {
+                palette.tint
+            } else {
+                palette.hover_bg
+            };
+            vp.fill_rounded_rect(rr, f64::from(RADIUS_CONTROL_PX), fill);
+            vp.stroke_rounded_rect(rr, f64::from(RADIUS_CONTROL_PX), 1.5, accent);
+        }
+        PopoverRowState::Normal => {}
+    }
+    let fg = if highlighted {
         if is_switcher { accent } else { palette.text }
     } else {
         palette.text_muted
     };
-    let icon_col = if is_sel && is_switcher {
+    let icon_col = if highlighted && is_switcher {
         accent
+    } else if highlighted {
+        palette.text
     } else {
         palette.text_muted
     };
@@ -160,9 +234,11 @@ fn emit_popover_labels_gpu(
     scene: &mut SceneDrawList,
     shared_gpu: &GpuSharedContext,
     rect: PixelRect,
+    clip_phys: [f32; 4],
     header_h: u32,
     spec: &DynamicMenuSpec,
     selected: usize,
+    interaction: &UiInteractionState,
     is_switcher: bool,
     palette: &ShellPalette,
     accent: [u8; 4],
@@ -170,6 +246,7 @@ fn emit_popover_labels_gpu(
 ) {
     let inner_x = rect.x.saturating_add(POPOVER_PAD_PX);
     let inner_w = rect.width.saturating_sub(POPOVER_PAD_PX.saturating_mul(2));
+    let rect_bottom = rect.y.saturating_add(rect.height);
     if header_h > 0 {
         let hy = vertical_center_text_y(
             scale_u32(rect.y.saturating_add(POPOVER_PAD_PX), s),
@@ -177,7 +254,7 @@ fn emit_popover_labels_gpu(
             13.5 * s,
             UiFont::Bold,
         );
-        emit_text_run_gpu(
+        emit_text_run_gpu_clipped(
             scene,
             DrawLayer::Overlay,
             shared_gpu,
@@ -189,6 +266,7 @@ fn emit_popover_labels_gpu(
             palette.text,
             &spec.title,
             s,
+            clip_phys,
         );
     }
     let mut cy = rect
@@ -196,6 +274,9 @@ fn emit_popover_labels_gpu(
         .saturating_add(POPOVER_PAD_PX)
         .saturating_add(header_h);
     for (idx, row) in spec.rows.iter().enumerate() {
+        if cy >= rect_bottom {
+            break;
+        }
         let DynamicMenuRowKind::Action {
             label,
             shortcut,
@@ -206,7 +287,7 @@ fn emit_popover_labels_gpu(
             cy = cy.saturating_add(POPOVER_SEP_H_PX);
             continue;
         };
-        let is_sel = selected == idx;
+        let is_sel = popover_row_state(idx, selected, interaction) != PopoverRowState::Normal;
         let row_y_phys = scale_u32(cy, s);
         let row_h_phys = scale_u32(POPOVER_ROW_H_PX, s);
         let sc_w_opt = shortcut
@@ -215,7 +296,7 @@ fn emit_popover_labels_gpu(
         let trail_reserve = if *submenu { 24u32 } else { 12u32 }
             .saturating_add(sc_w_opt.map_or(0, |w| w.saturating_add(16)));
         let ty = vertical_center_text_y(row_y_phys, row_h_phys, 13.0 * s, UiFont::Regular);
-        emit_text_run_gpu(
+        emit_text_run_gpu_clipped(
             scene,
             DrawLayer::Overlay,
             shared_gpu,
@@ -231,6 +312,7 @@ fn emit_popover_labels_gpu(
             },
             label,
             s,
+            clip_phys,
         );
         if let (Some(sc), Some(sc_w)) = (shortcut.as_deref(), sc_w_opt) {
             let sc_x = inner_x
@@ -238,7 +320,7 @@ fn emit_popover_labels_gpu(
                 .saturating_sub(12)
                 .saturating_sub(sc_w);
             let sc_y = vertical_center_text_y(row_y_phys, row_h_phys, 11.5 * s, UiFont::Mono);
-            emit_text_run_gpu(
+            emit_text_run_gpu_clipped(
                 scene,
                 DrawLayer::Overlay,
                 shared_gpu,
@@ -250,6 +332,7 @@ fn emit_popover_labels_gpu(
                 palette.text_muted,
                 sc,
                 s,
+                clip_phys,
             );
         }
         cy = cy.saturating_add(POPOVER_ROW_H_PX);

@@ -471,8 +471,10 @@ pub(crate) fn apply_content_left_press(
         );
         commands = cmds;
         redraw |= r;
-    } else if state.custom_rule_editor_focused {
+    } else if state.custom_rule_editor_focused || state.home_search.focused {
         state.custom_rule_editor_focused = false;
+        state.home_search.focused = false;
+        state.home_search.input.clear_preedit();
         redraw = true;
     }
     ContentLeftPressOutcome { redraw, commands }
@@ -505,8 +507,10 @@ pub(crate) fn apply_internal_page_click(
     host_revision: u64,
 ) -> (bool, Vec<ShellControlCommand>) {
     let Some(content) = content else {
-        let redraw = state.custom_rule_editor_focused;
+        let redraw = state.custom_rule_editor_focused || state.home_search.focused;
         state.custom_rule_editor_focused = false;
+        state.home_search.focused = false;
+        state.home_search.input.clear_preedit();
         return (redraw, Vec::new());
     };
     let cached_target = match hit_map.hit_test(cx, cy) {
@@ -524,8 +528,10 @@ pub(crate) fn apply_internal_page_click(
         None
     };
     let Some(target) = target else {
-        let redraw = state.custom_rule_editor_focused;
+        let redraw = state.custom_rule_editor_focused || state.home_search.focused;
         state.custom_rule_editor_focused = false;
+        state.home_search.focused = false;
+        state.home_search.input.clear_preedit();
         return (redraw, Vec::new());
     };
     let pick_dir = matches!(target, InternalHitTarget::ChangeDownloadDir);

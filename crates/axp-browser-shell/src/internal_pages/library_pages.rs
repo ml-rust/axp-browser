@@ -2,12 +2,15 @@
 
 use crate::model::ShellState;
 use crate::shell::font_vector::{UiFont, measure_text_styled, vertical_center_text_y};
-use crate::shell::icons::{UiIcon, draw_icon};
+use crate::shell::icons::draw_icon;
 use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::VectorPainter;
 
 use super::actions::InternalHitTarget;
+use super::library_controls::{
+    draw_downloads_clear_button, draw_row_trailing_control, draw_shortcut_row,
+};
 pub use super::library_data::{
     LIBRARY_ROUTES, LibraryRow, VirtualSlice, build_library_rows, compute_virtual_slice,
 };
@@ -16,15 +19,13 @@ use super::library_data::{
 };
 use super::manager_ui::{
     BP_COMPACT, BP_MEDIUM, CARD_RADIUS, FILTER_MARGIN_Y, HEADER_TOP_Y, LIBRARY_MAX_W,
-    NAV_COMPACT_H, NAV_ICON_SIZE, NAV_ICON_STROKE, NAV_MEDIUM_W, NAV_WIDE_W, PILL_RADIUS, ROW_H,
-    ROW_PAD_X, SMALL_RADIUS, SWITCH_H, SWITCH_W, StyledLabel, draw_rail_brand_header, emit_text,
-    emit_text_centered, paint_filter_bar,
+    NAV_COMPACT_H, NAV_ICON_SIZE, NAV_ICON_STROKE, NAV_MEDIUM_W, NAV_WIDE_W, ROW_H, ROW_PAD_X,
+    SMALL_RADIUS, StyledLabel, draw_rail_brand_header, emit_text, paint_filter_bar,
 };
 use super::widgets::PageScene;
 
 const BP_COMPACT_PX: u32 = 700;
 const NAV_ITEM_H_PX: u32 = 38;
-const KBD_RADIUS: f64 = 6.0;
 
 /// Responsive layout geometry for a `.manager` library screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,6 +62,7 @@ pub(super) fn build_library_page_styled(
         &mut styled,
         layout,
         route_id,
+        state.internal_nav_scroll_y,
         palette,
         accent,
     );
@@ -82,6 +84,17 @@ pub(super) fn build_library_page_styled(
         palette.text,
         title,
     );
+    if route_id == "downloads" && !state.downloads.is_empty() {
+        draw_downloads_clear_button(
+            painter.as_deref_mut(),
+            &mut scene,
+            &mut styled,
+            inner_x,
+            header_y,
+            inner_w,
+            palette,
+        );
+    }
 
     let mut y = header_y.saturating_add(header_h.saturating_add(FILTER_MARGIN_Y));
     y = paint_filter_bar(
@@ -93,7 +106,9 @@ pub(super) fn build_library_page_styled(
         inner_w,
         filter,
         filter_placeholder(route_id),
+        state.internal_page_filter_focused,
         palette,
+        accent,
     );
 
     let bottom = layout
@@ -296,6 +311,7 @@ fn draw_nav_labels(
     styled: &mut Vec<StyledLabel>,
     layout: ManagerLayout,
     active_id: &str,
+    nav_scroll_y: f32,
     palette: &ShellPalette,
     accent: [u8; 4],
 ) {
@@ -306,7 +322,7 @@ fn draw_nav_labels(
 
     let x = layout.nav_rect.x.saturating_add(10);
     let item_w = layout.nav_rect.width.saturating_sub(20);
-    let mut y = draw_rail_brand_header(
+    let list_top = draw_rail_brand_header(
         painter.as_deref_mut(),
         scene,
         styled,
@@ -316,8 +332,21 @@ fn draw_nav_labels(
         accent,
     );
     let bottom = layout.nav_rect.y.saturating_add(layout.nav_rect.height);
+    let avail_h = bottom.saturating_sub(list_top);
+    let total_h = (LIBRARY_ROUTES.len() as u32).saturating_mul(NAV_ITEM_H_PX);
+    let max_scroll = total_h.saturating_sub(avail_h);
+    let scroll_px = if nav_scroll_y.is_finite() && nav_scroll_y > 0.0 {
+        (nav_scroll_y.round() as u32).min(max_scroll)
+    } else {
+        0
+    };
 
-    for (id, label) in LIBRARY_ROUTES {
+    for (idx, (id, label)) in LIBRARY_ROUTES.iter().enumerate() {
+        let item_top = (idx as u32).saturating_mul(NAV_ITEM_H_PX);
+        if item_top < scroll_px {
+            continue;
+        }
+        let y = list_top.saturating_add(item_top.saturating_sub(scroll_px));
         if y.saturating_add(NAV_ITEM_H_PX) > bottom {
             break;
         }
@@ -364,7 +393,6 @@ fn draw_nav_labels(
                 title: (*label).to_owned(),
             },
         );
-        y = y.saturating_add(NAV_ITEM_H_PX);
     }
 }
 
@@ -409,8 +437,12 @@ fn draw_virtual_rows(
         return;
     }
 
-    let slice = compute_virtual_slice(rows.len(), list_h, ROW_H, scroll_y);
-    let visible = &rows[slice.start..slice.end];
+    let total_h = (rows.len() as u32).saturating_mul(ROW_H);
+    let clamped_scroll = scroll_y.min(total_h.saturating_sub(list_h));
+    let slice = compute_virtual_slice(rows.len(), list_h, ROW_H, clamped_scroll);
+    let max_fit = (list_h / ROW_H).max(1) as usize;
+    let end = slice.start.saturating_add(max_fit).min(rows.len());
+    let visible = &rows[slice.start..end];
     if visible.is_empty() {
         return;
     }
@@ -427,9 +459,7 @@ fn draw_virtual_rows(
     }
     let last_idx = visible.len().saturating_sub(1);
     for (offset_idx, row) in visible.iter().enumerate() {
-        let raw_y = (offset_idx as u32)
-            .saturating_mul(ROW_H)
-            .saturating_sub(slice.first_row_y_offset);
+        let raw_y = (offset_idx as u32).saturating_mul(ROW_H);
         let row_rect = PixelRect {
             x,
             y: y.saturating_add(raw_y),
@@ -471,244 +501,6 @@ fn draw_virtual_rows(
     }
 }
 
-fn draw_shortcut_row(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    styled: &mut Vec<StyledLabel>,
-    card: PixelRect,
-    row: &LibraryRow,
-    palette: &ShellPalette,
-) {
-    if let Some(p) = painter.as_deref_mut() {
-        draw_icon(
-            p,
-            UiIcon::Keyboard,
-            f64::from(card.x.saturating_add(ROW_PAD_X + 9)),
-            f64::from(card.y) + f64::from(card.height) * 0.5,
-            18.0,
-            1.8,
-            palette.text,
-        );
-    }
-    let mut rx = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
-    let chip_h = 24u32;
-    let chip_y = card
-        .y
-        .saturating_add(card.height.saturating_sub(chip_h) / 2);
-    for token in row.subtitle.split_whitespace().rev() {
-        let chip_w = measure_text_styled(12.0, UiFont::Mono, token).saturating_add(16);
-        if rx < card.x.saturating_add(chip_w.saturating_add(160)) {
-            break;
-        }
-        rx = rx.saturating_sub(chip_w);
-        let chip = PixelRect {
-            x: rx,
-            y: chip_y,
-            width: chip_w,
-            height: chip_h,
-        };
-        if let Some(p) = painter.as_deref_mut() {
-            let bezel = PixelRect {
-                x: chip.x,
-                y: chip.y.saturating_add(1),
-                width: chip.width,
-                height: chip.height,
-            };
-            p.fill_rounded_rect(bezel, KBD_RADIUS, palette.divider);
-            p.fill_rounded_rect(chip, KBD_RADIUS, palette.raised);
-            p.stroke_rounded_rect(chip, KBD_RADIUS, 1.0, palette.divider);
-        }
-        emit_text_centered(scene, styled, chip, 12.0, UiFont::Mono, palette.text, token);
-        rx = rx.saturating_sub(6);
-    }
-    let title_x = card.x.saturating_add(ROW_PAD_X + 30);
-    let title_y = vertical_center_text_y(card.y, card.height, 14.0, UiFont::Regular);
-    let title_w = rx.saturating_sub(title_x.saturating_add(12));
-    emit_text(
-        scene,
-        styled,
-        title_x,
-        title_y,
-        title_w,
-        14.0,
-        UiFont::Regular,
-        palette.text,
-        &row.title,
-    );
-}
-
-fn draw_row_trailing_control(
-    mut painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    styled: &mut Vec<StyledLabel>,
-    route_id: &str,
-    card: PixelRect,
-    row: &LibraryRow,
-    style: (&ShellPalette, [u8; 4]),
-) -> u32 {
-    let (palette, accent) = style;
-    let right_edge = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
-    if route_id == "extensions" {
-        let on = row.subtitle.contains("Enabled");
-        let rm_w = measure_text_styled(11.5, UiFont::Medium, "Remove").saturating_add(16);
-        let rm_rect = PixelRect {
-            x: right_edge.saturating_sub(rm_w),
-            y: card.y.saturating_add(card.height.saturating_sub(24) / 2),
-            width: rm_w,
-            height: 24,
-        };
-        let sw = PixelRect {
-            x: rm_rect.x.saturating_sub(SWITCH_W + 10),
-            y: card
-                .y
-                .saturating_add(card.height.saturating_sub(SWITCH_H) / 2),
-            width: SWITCH_W,
-            height: SWITCH_H,
-        };
-        if let Some(p) = painter.as_deref_mut() {
-            p.fill_rounded_rect(rm_rect, PILL_RADIUS, palette.raised);
-            p.stroke_rounded_rect(rm_rect, PILL_RADIUS, 1.0, palette.divider);
-            let track = if on { accent } else { palette.divider };
-            p.fill_rounded_rect(sw, PILL_RADIUS, track);
-            let knob_x = if on {
-                sw.x.saturating_add(sw.width).saturating_sub(10)
-            } else {
-                sw.x.saturating_add(10)
-            };
-            let knob = if on { palette.on_accent } else { palette.text };
-            p.fill_circle(
-                f64::from(knob_x),
-                f64::from(sw.y) + f64::from(sw.height) * 0.5,
-                7.5,
-                knob,
-            );
-        }
-        emit_text_centered(
-            scene,
-            styled,
-            rm_rect,
-            11.5,
-            UiFont::Medium,
-            palette.text_muted,
-            "Remove",
-        );
-        if let Some(idx) = row.entry_id.map(|id| id as usize) {
-            scene.hit(sw, InternalHitTarget::ToggleExtensionEnabled(idx));
-            scene.hit(rm_rect, InternalHitTarget::RemoveExtension(idx));
-        }
-        return SWITCH_W
-            .saturating_add(rm_w)
-            .saturating_add(ROW_PAD_X * 2 + 54);
-    }
-    if route_id == "bookmarks" {
-        let rm_w = measure_text_styled(11.5, UiFont::Medium, "Delete").saturating_add(16);
-        let rm_rect = PixelRect {
-            x: right_edge.saturating_sub(rm_w),
-            y: card.y.saturating_add(card.height.saturating_sub(24) / 2),
-            width: rm_w,
-            height: 24,
-        };
-        if let Some(p) = painter {
-            p.fill_rounded_rect(rm_rect, PILL_RADIUS, palette.raised);
-            p.stroke_rounded_rect(rm_rect, PILL_RADIUS, 1.0, palette.divider);
-        }
-        emit_text_centered(
-            scene,
-            styled,
-            rm_rect,
-            11.5,
-            UiFont::Medium,
-            palette.text_muted,
-            "Delete",
-        );
-        if let Some(idx) = row.entry_id.map(|id| id as usize) {
-            scene.hit(rm_rect, InternalHitTarget::RemoveBookmark(idx));
-        }
-        return rm_w.saturating_add(ROW_PAD_X * 2 + 44);
-    }
-    if route_id == "downloads" {
-        return draw_download_badge(painter, scene, styled, card, row, style);
-    }
-    ROW_PAD_X * 2 + 30
-}
-
-fn draw_download_badge(
-    painter: Option<&mut VectorPainter>,
-    scene: &mut PageScene,
-    styled: &mut Vec<StyledLabel>,
-    card: PixelRect,
-    row: &LibraryRow,
-    style: (&ShellPalette, [u8; 4]),
-) -> u32 {
-    let (palette, accent) = style;
-    let text_x = card.x.saturating_add(ROW_PAD_X + 30);
-    let right_edge = card.x.saturating_add(card.width).saturating_sub(ROW_PAD_X);
-    let active = row.target_route == "download-progress";
-    let failed = row.target_route == "download-error";
-    let badge_label = if active {
-        "Cancel"
-    } else if failed {
-        "Retry"
-    } else {
-        "Open"
-    };
-    let (bg, fg) = if active || failed {
-        (palette.raised, palette.text_muted)
-    } else {
-        (palette.tint, accent)
-    };
-    let bw = measure_text_styled(11.5, UiFont::SemiBold, badge_label).saturating_add(18);
-    let by = card.y.saturating_add(card.height.saturating_sub(22) / 2);
-    let badge = PixelRect {
-        x: right_edge.saturating_sub(bw),
-        y: by,
-        width: bw,
-        height: 22,
-    };
-    if let Some(p) = painter {
-        p.fill_rounded_rect(badge, PILL_RADIUS, bg);
-        if active {
-            p.stroke_rounded_rect(badge, PILL_RADIUS, 1.0, palette.divider);
-            let bar_w = badge.x.saturating_sub(text_x.saturating_add(16));
-            let bar = PixelRect {
-                x: text_x,
-                y: card.y.saturating_add(card.height.saturating_sub(11)),
-                width: bar_w,
-                height: 4,
-            };
-            p.fill_rounded_rect(bar, PILL_RADIUS, palette.divider);
-            let pct = u32::from(row.progress_pct.unwrap_or(0).min(100));
-            let fill = PixelRect {
-                width: (bar.width.saturating_mul(pct)) / 100,
-                ..bar
-            };
-            if fill.width > 0 {
-                p.fill_rounded_rect(fill, PILL_RADIUS, accent);
-            }
-        }
-    }
-    emit_text_centered(
-        scene,
-        styled,
-        badge,
-        11.5,
-        UiFont::SemiBold,
-        fg,
-        badge_label,
-    );
-    if let Some(dl_id) = row.entry_id {
-        let hit_target = if active {
-            InternalHitTarget::CancelDownload(dl_id)
-        } else if failed {
-            InternalHitTarget::RetryDownload(dl_id)
-        } else {
-            InternalHitTarget::OpenDownloadFolder(dl_id)
-        };
-        scene.hit(badge, hit_target);
-    }
-    bw.saturating_add(ROW_PAD_X * 2 + 44)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_standard_row(
     mut painter: Option<&mut VectorPainter>,
@@ -744,7 +536,11 @@ fn draw_standard_row(
         (palette, accent),
     );
     let text_w = card.width.saturating_sub(right_pad);
-    let is_active_download = route_id == "downloads" && row.target_route == "download-progress";
+    let is_active_download = route_id == "downloads"
+        && matches!(
+            row.target_route.as_str(),
+            "download-progress" | "download-paused"
+        );
     let (title_y, sub_y) = if is_active_download {
         (card.y.saturating_add(8), card.y.saturating_add(26))
     } else {
@@ -1044,5 +840,123 @@ mod tests {
                 .iter()
                 .any(|h| h.target == InternalHitTarget::RemoveExtension(0))
         );
+    }
+
+    fn state_with_multi_profiles_and_downloads() -> ShellState {
+        let mut state = ShellState::new("default", None);
+        state.add_profile(
+            crate::model::ProfileMeta::preset(
+                "work",
+                "Work",
+                "WK",
+                [16, 128, 224],
+                [220, 235, 250],
+                false,
+            ),
+            crate::model::Workspace {
+                id: "main".to_owned(),
+                name: "Main".to_owned(),
+                tabs: Vec::new(),
+                active_tab_id: None,
+                split_layout: None,
+            },
+        );
+        if let Some(p) = state.active_profile_mut() {
+            p.workspaces.push(crate::model::Workspace {
+                id: "research".to_owned(),
+                name: "Research".to_owned(),
+                tabs: Vec::new(),
+                active_tab_id: None,
+                split_layout: None,
+            });
+        }
+        state.apply_host_tab_sync(
+            &[(99, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(99),
+        );
+        for (id, name, status, dl_state) in [
+            (
+                7,
+                "a.bin",
+                "In Progress",
+                axp_browser_proto::DownloadState::InProgress,
+            ),
+            (
+                8,
+                "b.bin",
+                "Paused",
+                axp_browser_proto::DownloadState::Paused,
+            ),
+        ] {
+            state.downloads.push(crate::daily_data::DownloadEntry {
+                id,
+                filename: name.to_owned(),
+                dest_path: format!("/tmp/{name}"),
+                url: format!("https://example.org/{name}"),
+                status: status.to_owned(),
+                bytes_received: 50,
+                total_bytes: Some(100),
+                speed_bps: 0,
+                state: dl_state,
+            });
+        }
+        state
+    }
+
+    #[test]
+    fn downloads_profiles_spaces_and_tasks_emit_interactive_hit_targets() {
+        let state = state_with_multi_profiles_and_downloads();
+        let palette = theme_palette(ThemeMode::Light);
+        let accent = [0x4e, 0xf7, 0xcf, 0xff];
+
+        let dl_scene = build_library_page_scene(
+            "downloads",
+            &state,
+            "",
+            0,
+            rect(1280, 720),
+            &palette,
+            None,
+            accent,
+        );
+        assert!(
+            dl_scene
+                .hits
+                .iter()
+                .any(|h| h.target == InternalHitTarget::PauseDownload(7))
+        );
+        assert!(
+            dl_scene
+                .hits
+                .iter()
+                .any(|h| h.target == InternalHitTarget::ResumeDownload(8))
+        );
+        assert!(
+            dl_scene
+                .hits
+                .iter()
+                .any(|h| h.target == InternalHitTarget::ClearFinishedDownloads)
+        );
+
+        for (route, expected) in [
+            ("profiles", InternalHitTarget::SwitchProfile(1)),
+            ("spaces", InternalHitTarget::SwitchWorkspace(1)),
+            ("tasks", InternalHitTarget::CloseTab(99)),
+        ] {
+            let scene = build_library_page_scene(
+                route,
+                &state,
+                "",
+                0,
+                rect(1280, 720),
+                &palette,
+                None,
+                accent,
+            );
+            assert!(
+                scene.hits.iter().any(|h| h.target == expected),
+                "missing expected hit target on {route}"
+            );
+        }
     }
 }

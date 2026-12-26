@@ -6,6 +6,7 @@ use crate::shell::layout::PixelRect;
 use crate::shell::paint::ShellPalette;
 use crate::shell::vector::VectorPainter;
 
+use super::actions::InternalHitTarget;
 use super::widgets::PageScene;
 
 pub(super) const NAV_WIDE_W: u32 = 230;
@@ -152,7 +153,9 @@ pub(super) fn paint_filter_bar(
     width: u32,
     filter: &str,
     placeholder: &str,
+    focused: bool,
     palette: &ShellPalette,
+    accent: [u8; 4],
 ) -> u32 {
     let filter_box = PixelRect {
         x,
@@ -160,9 +163,15 @@ pub(super) fn paint_filter_bar(
         width,
         height: FILTER_H,
     };
+    scene.hit(filter_box, InternalHitTarget::FocusFilterInput);
     if let Some(p) = painter {
         p.fill_rounded_rect(filter_box, FILTER_RADIUS, palette.bg);
-        p.stroke_rounded_rect(filter_box, FILTER_RADIUS, 1.0, palette.divider);
+        let (border_w, border_color) = if focused {
+            (2.0, accent)
+        } else {
+            (1.0, palette.divider)
+        };
+        p.stroke_rounded_rect(filter_box, FILTER_RADIUS, border_w, border_color);
         draw_icon(
             p,
             UiIcon::Search,
@@ -170,7 +179,7 @@ pub(super) fn paint_filter_bar(
             f64::from(y) + f64::from(FILTER_H) * 0.5,
             16.0,
             1.8,
-            palette.text_muted,
+            if focused { accent } else { palette.text_muted },
         );
     }
     let trimmed = filter.trim();

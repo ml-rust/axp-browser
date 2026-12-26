@@ -41,14 +41,6 @@ const MENU_ICON_OFFSET_X: u32 = 18;
 const MENU_LABEL_OFFSET_X: u32 = 36;
 const MENU_TRAIL_PAD_X: u32 = 24;
 
-fn menu_header_height(spec: &MenuSpec) -> u32 {
-    if spec.title.is_empty() || spec.id == "tooltip" {
-        0
-    } else {
-        MENU_HEADER_H_PX
-    }
-}
-
 fn is_dark_palette(palette: &ShellPalette) -> bool {
     let luma = 0.2126 * f32::from(palette.bg[0])
         + 0.7152 * f32::from(palette.bg[1])
@@ -319,6 +311,19 @@ impl PopoverStack {
         self.levels.last().map_or(0, |l| l.selected_idx)
     }
 
+    /// Update the selected row index on the active menu (for pointer hover sync).
+    pub fn set_selected_idx(&mut self, idx: usize) -> bool {
+        let Some(top) = self.levels.last_mut() else {
+            return false;
+        };
+        if top.selected_idx != idx {
+            top.selected_idx = idx;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Return the number of open menu levels (`0`, `1`, or `2`).
     #[must_use]
     pub fn depth(&self) -> usize {
@@ -353,6 +358,36 @@ impl PopoverStack {
         }
     }
 
+    /// Move selection on the active live state-bound menu by `delta`, skipping separators.
+    pub fn move_selection_for_state(&mut self, state: &crate::model::ShellState, delta: isize) {
+        let Some(top) = self.levels.last_mut() else {
+            return;
+        };
+        let Some(spec) = menu_spec_for_state(top.menu_id, state) else {
+            return;
+        };
+        let actionable: Vec<usize> = spec
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                matches!(row, DynamicMenuRowKind::Action { .. }).then_some(idx)
+            })
+            .collect();
+        if actionable.is_empty() {
+            return;
+        }
+        let pos = actionable
+            .iter()
+            .position(|&idx| idx == top.selected_idx)
+            .unwrap_or(0) as isize;
+        let len = actionable.len() as isize;
+        let next = (pos + delta).rem_euclid(len) as usize;
+        if let Some(&row_idx) = actionable.get(next) {
+            top.selected_idx = row_idx;
+        }
+    }
+
     /// Return the target action/submenu ID of the currently selected row on the active menu.
     #[must_use]
     pub fn selected_target(&self) -> Option<&'static str> {
@@ -361,6 +396,17 @@ impl PopoverStack {
         match spec.rows.get(top.selected_idx)? {
             MenuRowKind::Action { target, .. } => Some(target),
             MenuRowKind::Separator => None,
+        }
+    }
+
+    /// Return the target action/submenu ID of the selected row on the live state-bound menu.
+    #[must_use]
+    pub fn selected_target_for_state(&self, state: &crate::model::ShellState) -> Option<String> {
+        let top = self.levels.last()?;
+        let spec = menu_spec_for_state(top.menu_id, state)?;
+        match spec.rows.get(top.selected_idx)? {
+            DynamicMenuRowKind::Action { target, .. } => Some(target.clone()),
+            DynamicMenuRowKind::Separator => None,
         }
     }
 }
@@ -392,20 +438,6 @@ pub(crate) fn measure_dynamic_menu(spec: &DynamicMenuSpec) -> (u32, u32) {
         h = h.saturating_add(match row {
             DynamicMenuRowKind::Action { .. } => MENU_ROW_H_PX,
             DynamicMenuRowKind::Separator => MENU_SEP_H_PX,
-        });
-    }
-    (POPOVER_MIN_W_PX, h)
-}
-
-/// Compute logical `(width, height)` for a popover menu from its declarative [`MenuSpec`].
-pub(crate) fn measure_menu(spec: &MenuSpec) -> (u32, u32) {
-    let mut h = MENU_PAD_PX
-        .saturating_mul(2)
-        .saturating_add(menu_header_height(spec));
-    for row in spec.rows {
-        h = h.saturating_add(match row {
-            MenuRowKind::Action { .. } => MENU_ROW_H_PX,
-            MenuRowKind::Separator => MENU_SEP_H_PX,
         });
     }
     (POPOVER_MIN_W_PX, h)

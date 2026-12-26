@@ -1,6 +1,8 @@
 //! `wgpu` `sample_count: 1` premultiplied-alpha render pipelines for SDF chrome/overlays,
 //! `R8Unorm` glyph/icon quads, premultiplied `Rgba8UnormSrgb` icons, and SDF-clipped content.
 
+use std::ops::Range;
+
 use super::draw_list::{
     GLYPH_INSTANCE_STRIDE, GlyphQuadInstance, LayerDrawList, RGBA_ICON_INSTANCE_STRIDE,
     RgbaIconQuadInstance, SDF_RECT_INSTANCE_STRIDE, SdfRectInstance,
@@ -241,13 +243,29 @@ impl SdfChromePipeline {
         viewport_bg: &'a wgpu::BindGroup,
         instances: &'a InstanceBuffer,
     ) {
+        self.draw_range(pass, viewport_bg, instances, 0..instances.count());
+    }
+
+    /// Draw a contiguous range of uploaded [`SdfRectInstance`] quads into `pass`.
+    pub fn draw_range<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        viewport_bg: &'a wgpu::BindGroup,
+        instances: &'a InstanceBuffer,
+        range: Range<u32>,
+    ) {
+        let start = range.start.min(instances.count());
+        let end = range.end.min(instances.count());
+        if start >= end {
+            return;
+        }
         let Some(slice) = instances.slice() else {
             return;
         };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, viewport_bg, &[]);
         pass.set_vertex_buffer(0, slice);
-        pass.draw(0..6, 0..instances.count());
+        pass.draw(0..6, start..end);
     }
 }
 
@@ -337,13 +355,29 @@ impl GlyphAtlasPipeline {
         bind_group: &'a wgpu::BindGroup,
         instances: &'a InstanceBuffer,
     ) {
+        self.draw_range(pass, bind_group, instances, 0..instances.count());
+    }
+
+    /// Draw a contiguous range of uploaded [`GlyphQuadInstance`] quads into `pass`.
+    pub fn draw_range<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        bind_group: &'a wgpu::BindGroup,
+        instances: &'a InstanceBuffer,
+        range: Range<u32>,
+    ) {
+        let start = range.start.min(instances.count());
+        let end = range.end.min(instances.count());
+        if start >= end {
+            return;
+        }
         let Some(slice) = instances.slice() else {
             return;
         };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_vertex_buffer(0, slice);
-        pass.draw(0..6, 0..instances.count());
+        pass.draw(0..6, start..end);
     }
 }
 
@@ -432,13 +466,29 @@ impl RgbaIconPipeline {
         bind_group: &'a wgpu::BindGroup,
         instances: &'a InstanceBuffer,
     ) {
+        self.draw_range(pass, bind_group, instances, 0..instances.count());
+    }
+
+    /// Draw a contiguous range of uploaded [`RgbaIconQuadInstance`] quads into `pass`.
+    pub fn draw_range<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        bind_group: &'a wgpu::BindGroup,
+        instances: &'a InstanceBuffer,
+        range: Range<u32>,
+    ) {
+        let start = range.start.min(instances.count());
+        let end = range.end.min(instances.count());
+        if start >= end {
+            return;
+        }
         let Some(slice) = instances.slice() else {
             return;
         };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_vertex_buffer(0, slice);
-        pass.draw(0..6, 0..instances.count());
+        pass.draw(0..6, start..end);
     }
 }
 

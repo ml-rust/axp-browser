@@ -2,7 +2,8 @@
 
 pub use crate::dialog_fields::{DynamicDialogField, DynamicDialogSpec, dialog_spec_for_state};
 use crate::dialog_fields::{default_field_value, field_options};
-pub(crate) use crate::dialog_paint::paint_modal_dialog;
+#[cfg(test)]
+use crate::dialog_paint::paint_modal_dialog;
 pub use crate::dialog_specs::{
     DIALOG_IDS, DialogFieldKind, DialogFieldSpec, DialogSafety, DialogSpec, dialog_spec,
 };
@@ -421,6 +422,7 @@ pub(crate) struct DialogLayout {
     pub(crate) body_lines: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn compute_dialog_layout(
     viewport: PixelRect,
     spec: &DialogSpec,

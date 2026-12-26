@@ -37,6 +37,7 @@ pub(crate) struct RecordedBrandLogo {
 #[derive(Debug, Default)]
 pub(crate) struct SdfRecorder {
     scale: f32,
+    clip_rect: [f32; 4],
     rects: Vec<SdfRectInstance>,
     icons: Vec<RecordedIcon>,
     logos: Vec<RecordedBrandLogo>,
@@ -52,10 +53,23 @@ impl SdfRecorder {
             } else {
                 1.0
             },
+            clip_rect: [0.0; 4],
             rects: Vec::new(),
             icons: Vec::new(),
             logos: Vec::new(),
         }
+    }
+
+    /// Set a physical-pixel scissor clip rectangle applied to recorded primitives.
+    #[allow(dead_code)]
+    pub(crate) fn set_clip_rect(&mut self, clip_rect: [f32; 4]) {
+        self.clip_rect = clip_rect;
+    }
+
+    /// Return the physical-pixel scissor clip rectangle (`[0.0; 4]` = unclipped).
+    #[must_use]
+    pub(crate) const fn clip_rect(&self) -> [f32; 4] {
+        self.clip_rect
     }
 
     /// Update the uniform coordinate scale applied to subsequent recorded primitives.
@@ -98,11 +112,10 @@ impl SdfRecorder {
             (h * s) as f32,
         ];
         let r = (radius.max(0.0) * s) as f32;
-        self.rects.push(SdfRectInstance::rounded_rect(
-            rect,
-            r,
-            srgb_rgba_to_linear(rgba),
-        ));
+        self.rects.push(
+            SdfRectInstance::rounded_rect(rect, r, srgb_rgba_to_linear(rgba))
+                .with_clip(self.clip_rect),
+        );
     }
 
     /// Record a filled rounded rectangle with independent corner radii `(tl, tr, br, bl)`.
@@ -131,7 +144,7 @@ impl SdfRecorder {
             ],
             fill_color: srgb_rgba_to_linear(rgba),
             border_color: [0.0; 4],
-            clip_rect: [0.0; 4],
+            clip_rect: self.clip_rect,
             params: [0.0; 4],
         };
         self.rects.push(inst);
@@ -159,7 +172,8 @@ impl SdfRecorder {
             (radius.max(0.0) as f32) * s,
             [0.0; 4],
         )
-        .with_border((stroke_w as f32) * s, srgb_rgba_to_linear(rgba));
+        .with_border((stroke_w as f32) * s, srgb_rgba_to_linear(rgba))
+        .with_clip(self.clip_rect);
         self.rects.push(inst);
     }
 
@@ -186,7 +200,8 @@ impl SdfRecorder {
             (radius.max(0.0) as f32) * s,
             srgb_rgba_to_linear(rgba),
         )
-        .with_shadow((blur as f32) * s, 0.0, (y_offset as f32) * s);
+        .with_shadow((blur as f32) * s, 0.0, (y_offset as f32) * s)
+        .with_clip(self.clip_rect);
         self.rects.push(inst);
     }
 
@@ -214,7 +229,8 @@ impl SdfRecorder {
             (r as f32) * s,
             [0.0; 4],
         )
-        .with_border((stroke_w as f32) * s, srgb_rgba_to_linear(rgba));
+        .with_border((stroke_w as f32) * s, srgb_rgba_to_linear(rgba))
+        .with_clip(self.clip_rect);
         self.rects.push(inst);
     }
 

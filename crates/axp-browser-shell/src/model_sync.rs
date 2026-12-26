@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use axp_browser_proto::{
-    BrokenSiteCategory, BrowserSettings, DownloadProgressEvent, LastTabCloseBehavior,
-    SettingsCategory, ShellControlCommand, ThemePreference,
+    BrokenSiteCategory, BrowserSettings, DownloadProgressEvent, SettingsCategory,
+    ShellControlCommand, ThemePreference,
 };
 use serde_json::Value;
 
@@ -185,12 +185,14 @@ impl ShellState {
             sidebar_mode: SidebarMode::default(),
             theme_mode: ThemeMode::default(),
             omnibox: OmniboxState::default(),
+            home_search: crate::model::HomeSearchState::default(),
             find_bar: FindBarState::default(),
             devtools: DevToolsState::default(),
             command_palette: CommandPalette::default(),
             glance: None,
             profile_switcher: ProfileSwitcherState::default(),
             settings,
+            extra_settings: crate::model::DesktopExtraSettings::default(),
             data_dir: None,
             active_settings_category: SettingsCategory::Appearance,
             custom_rule_input: String::new(),
@@ -221,6 +223,9 @@ impl ShellState {
             route_nav: RouteNavState::default(),
             last_copied_url: None,
             internal_page_scroll_y: 0,
+            internal_nav_scroll_y: 0.0,
+            internal_page_filter: String::new(),
+            internal_page_filter_focused: false,
             wheel_pixel_accum: 0.0,
             host_backed: true,
             pending_control_commands: Vec::new(),
@@ -242,7 +247,9 @@ impl ShellState {
 
     /// Open `browsr://home` in a new tab with an empty, auto-focused omnibox.
     pub fn open_new_home_tab(&mut self) {
-        self.internal_page_scroll_y = 0;
+        self.reset_internal_page_view_state();
+        self.home_search.focused = false;
+        self.home_search.input.clear_preedit();
         self.omnibox.text.clear();
         self.omnibox.input.set_text(String::new());
         self.omnibox.focused = true;
@@ -262,7 +269,9 @@ impl ShellState {
                 })
             });
             if let Some(tab_id) = existing_id {
-                self.internal_page_scroll_y = 0;
+                self.reset_internal_page_view_state();
+                self.home_search.focused = false;
+                self.home_search.input.clear_preedit();
                 if let Some(ws) = self.active_workspace_mut() {
                     ws.active_tab_id = Some(tab_id);
                     if let Some(tab) = ws.tabs.iter_mut().find(|t| t.tab_id == tab_id)
@@ -357,7 +366,14 @@ impl ShellState {
         if let Some(next_url) = &synced_url
             && self.omnibox.text != omnibox_display_url(next_url)
         {
-            self.internal_page_scroll_y = 0;
+            self.reset_internal_page_view_state();
+        }
+        if !synced_url
+            .as_deref()
+            .is_some_and(|u| u.trim().eq_ignore_ascii_case("browsr://home"))
+        {
+            self.home_search.focused = false;
+            self.home_search.input.clear_preedit();
         }
         if !self.omnibox.focused {
             let next = synced_url
@@ -439,6 +455,11 @@ impl ShellState {
             }
             "state://browser/workspaces" => self.apply_workspaces_snapshot(&value),
             "state://browser/downloads" => self.apply_downloads_snapshot(&value),
+            "state://browser/extensions" => {
+                if let Some(exts) = crate::internal_pages::parse_extensions_snapshot(&value) {
+                    self.extensions = exts;
+                }
+            }
             "state://browser/settings" => self.apply_settings_snapshot(&value),
             "state://browser/ui" => self.apply_ui_snapshot(&value),
             "state://browser/profiles" => self.apply_profiles_snapshot(&value),
@@ -598,6 +619,7 @@ impl ShellState {
     }
 
     fn apply_settings_snapshot(&mut self, value: &Value) {
+        crate::internal_pages::reconcile_extra_settings(&mut self.extra_settings, value);
         if let Some(settings_val) = value.get("settings")
             && settings_val.is_object()
             && let Ok(settings) = serde_json::from_value::<BrowserSettings>(settings_val.clone())
@@ -618,48 +640,7 @@ impl ShellState {
             };
         }
         if let Some(entries) = value.get("settings").and_then(Value::as_array) {
-            for entry in entries {
-                let Some(key) = entry.get("key").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(val) = entry.get("value") else {
-                    continue;
-                };
-                match key {
-                    "default_zoom_percent" => {
-                        if let Some(z) = val.as_u64().and_then(|v| u16::try_from(v).ok()) {
-                            self.settings.default_zoom_percent = z;
-                        }
-                    }
-                    "show_home_button" => {
-                        if let Some(b) = val.as_bool() {
-                            self.settings.show_home_button = b;
-                        }
-                    }
-                    "home_url" => {
-                        if let Some(s) = val.as_str() {
-                            self.settings.home_url = s.to_owned();
-                        }
-                    }
-                    "ask_download_location" => {
-                        if let Some(b) = val.as_bool() {
-                            self.settings.ask_download_location = b;
-                        }
-                    }
-                    "last_tab_close_behavior" => {
-                        if let Some(s) = val.as_str() {
-                            self.settings.last_tab_close_behavior =
-                                match s.trim().to_ascii_lowercase().as_str() {
-                                    "close_window" | "closewindow" => {
-                                        LastTabCloseBehavior::CloseWindow
-                                    }
-                                    _ => LastTabCloseBehavior::ShowHomePage,
-                                };
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            crate::internal_pages::apply_settings_entries(&mut self.settings, entries);
         }
     }
 
@@ -752,6 +733,14 @@ impl ShellState {
                 active_workspace_id: "main".to_owned(),
             });
         }
+    }
+
+    /// Clear internal-page scroll and filter state on route transition.
+    pub(crate) fn reset_internal_page_view_state(&mut self) {
+        self.internal_page_scroll_y = 0;
+        self.internal_nav_scroll_y = 0.0;
+        self.internal_page_filter.clear();
+        self.internal_page_filter_focused = false;
     }
 
     fn apply_sync_snapshot(&mut self, revision: u64, value: &Value) {
@@ -1078,5 +1067,62 @@ mod tests {
             None,
         );
         assert_eq!(state.active_tab().map(|t| t.tab_id), Some(2));
+    }
+
+    #[test]
+    fn reconcile_settings_and_extensions_snapshots_sync_extra_settings_and_clears_filter_on_nav() {
+        let mut state = ShellState::new_host_backed();
+        state.internal_page_filter = "zoom".to_owned();
+        state.internal_page_filter_focused = true;
+        state.internal_nav_scroll_y = 120.0;
+
+        let settings_payload = serde_json::json!({
+            "settings": {
+                "open_on_startup": "continue_session",
+                "confirm_before_closing": false,
+                "toolbar_density": "compact",
+                "bookmarks_bar": true,
+                "show_tab_previews": false,
+                "restore_pinned_tabs": false,
+            },
+            "open_on_startup": "continue_session",
+            "confirm_before_closing": false,
+            "toolbar_density": "compact",
+            "bookmarks_bar": true,
+            "show_tab_previews": false,
+            "restore_pinned_tabs": false,
+        })
+        .to_string();
+        state.reconcile_state_snapshot("state://browser/settings", 20, &settings_payload);
+        assert_eq!(state.extra_settings.open_on_startup, "continue_session");
+        assert!(!state.extra_settings.confirm_before_closing);
+        assert_eq!(state.extra_settings.toolbar_density, "compact");
+        assert!(state.extra_settings.bookmarks_bar);
+        assert!(!state.extra_settings.show_tab_previews);
+        assert!(!state.extra_settings.restore_pinned_tabs);
+
+        let ext_payload = serde_json::json!({
+            "revision": 21,
+            "extensions": [
+                {"id": "ublock", "name": "uBlock", "version": "1.2.3", "enabled": false, "permissions": ["tabs"]},
+                {"id": "minimal", "name": "Minimal", "enabled": true}
+            ]
+        })
+        .to_string();
+        state.reconcile_state_snapshot("state://browser/extensions", 21, &ext_payload);
+        assert_eq!(state.extensions.len(), 2);
+        assert_eq!(state.extensions[0].id, "ublock");
+        assert!(!state.extensions[0].enabled);
+        assert_eq!(state.extensions[1].id, "minimal");
+        assert!(state.extensions[1].enabled);
+
+        // Route change clears internal page filter and nav scroll.
+        state.reconcile_host_tabs(
+            &[(1, "Bookmarks".to_owned(), "browsr://bookmarks".to_owned())],
+            Some(1),
+        );
+        assert!(state.internal_page_filter.is_empty());
+        assert!(!state.internal_page_filter_focused);
+        assert_eq!(state.internal_nav_scroll_y, 0.0);
     }
 }

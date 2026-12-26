@@ -72,13 +72,13 @@ const ROUTING_ROWS: &[MenuRowKind] = &[act(UiIcon::Settings, "Link rules", "rout
 
 const MENU_ROWS: &[MenuRowKind] = &[
     act(UiIcon::NewTab, "New tab", "new", Some("Ctrl T")),
-    act(UiIcon::AppWindow, "New window", "home", None),
+    act(UiIcon::AppWindow, "New window", "new-window", None),
     act(UiIcon::Moon, "Private window", "private", None),
     SEP,
     sub(UiIcon::Clock, "History", "history-pop"),
     act(UiIcon::Download, "Downloads", "downloads", None),
     sub(UiIcon::Star, "Bookmarks", "bookmark-menu"),
-    act(UiIcon::Puzzle, "Extensions", "extensions-pop", None),
+    sub(UiIcon::Puzzle, "Extensions", "extensions-pop"),
     sub(UiIcon::ZoomIn, "Zoom", "zoom"),
     act(UiIcon::FileText, "Print", "print", None),
     act(UiIcon::Search, "Find in page", "find", Some("Ctrl F")),

@@ -139,7 +139,9 @@ pub fn settings_section_spec(route_id: &str, state: &ShellState) -> Option<Setti
 }
 
 fn section_items(route_id: &str, state: &ShellState) -> Option<Vec<SettingControl>> {
-    section_items_core(route_id, state).or_else(|| section_items_system(route_id, state))
+    section_items_core(route_id, state)
+        .or_else(|| section_items_privacy(route_id, state))
+        .or_else(|| section_items_system(route_id, state))
 }
 
 fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingControl>> {
@@ -148,10 +150,13 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
             select(
                 "Open on startup",
                 &["New tab", "Continue session", "Home page"],
-                0,
+                open_on_startup_index(state),
             ),
             drill("Default browser", "default"),
-            toggle("Confirm before closing", true),
+            toggle(
+                "Confirm before closing",
+                state.extra_settings.confirm_before_closing,
+            ),
             drill("Keyboard shortcuts", "shortcuts"),
             drill("Version & updates", "about"),
         ],
@@ -161,9 +166,9 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
             select(
                 "Toolbar density",
                 &["Standard", "Compact", "Comfortable"],
-                0,
+                toolbar_density_index(state),
             ),
-            toggle("Show bookmarks bar", false),
+            toggle("Show bookmarks bar", state.extra_settings.bookmarks_bar),
             drill("Customize new tab", "wallpaper"),
         ],
         "tabs-settings" => vec![
@@ -183,8 +188,11 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
                 &["Off", "12 hours", "24 hours", "7 days"],
                 0,
             ),
-            toggle("Show tab previews", true),
-            toggle("Restore pinned tabs", true),
+            toggle("Show tab previews", state.extra_settings.show_tab_previews),
+            toggle(
+                "Restore pinned tabs",
+                state.extra_settings.restore_pinned_tabs,
+            ),
             drill("Tab groups", "groups"),
         ],
         "profile-settings" => vec![
@@ -204,6 +212,13 @@ fn section_items_core(route_id: &str, state: &ShellState) -> Option<Vec<SettingC
             toggle("Include history", true),
             drill("Add engine", "add-engine"),
         ],
+        _ => return None,
+    };
+    Some(items)
+}
+
+fn section_items_privacy(route_id: &str, state: &ShellState) -> Option<Vec<SettingControl>> {
+    let items = match route_id {
         "privacy" => vec![
             select(
                 "Tracker protection",
@@ -336,6 +351,22 @@ fn section_items_system(route_id: &str, state: &ShellState) -> Option<Vec<Settin
         _ => return None,
     };
     Some(items)
+}
+
+fn open_on_startup_index(state: &ShellState) -> usize {
+    match state.extra_settings.open_on_startup.as_str() {
+        "continue_session" => 1,
+        "home_page" => 2,
+        _ => 0,
+    }
+}
+
+fn toolbar_density_index(state: &ShellState) -> usize {
+    match state.extra_settings.toolbar_density.as_str() {
+        "compact" => 1,
+        "comfortable" => 2,
+        _ => 0,
+    }
 }
 
 fn theme_index(state: &ShellState) -> usize {
@@ -682,6 +713,36 @@ pub fn apply_settings_change(state: &mut ShellState, key: &str, value: &str) -> 
             .is_some(),
         "Sync backend" => parse_sync_backend(value)
             .map(|backend| state.sync_ui.backend = backend)
+            .is_some(),
+        _ => apply_extra_settings_change(state, key, value),
+    }
+}
+
+fn apply_extra_settings_change(state: &mut ShellState, key: &str, value: &str) -> bool {
+    match key {
+        "Open on startup" | "open_on_startup" => {
+            let norm = value.trim().to_ascii_lowercase().replace(' ', "_");
+            matches!(norm.as_str(), "new_tab" | "continue_session" | "home_page")
+                .then(|| state.extra_settings.open_on_startup = norm)
+                .is_some()
+        }
+        "Confirm before closing" | "confirm_before_closing" => parse_bool(value)
+            .map(|on| state.extra_settings.confirm_before_closing = on)
+            .is_some(),
+        "Toolbar density" | "toolbar_density" => {
+            let norm = value.trim().to_ascii_lowercase();
+            matches!(norm.as_str(), "standard" | "compact" | "comfortable")
+                .then(|| state.extra_settings.toolbar_density = norm)
+                .is_some()
+        }
+        "Show bookmarks bar" | "bookmarks_bar" => parse_bool(value)
+            .map(|on| state.extra_settings.bookmarks_bar = on)
+            .is_some(),
+        "Show tab previews" | "show_tab_previews" => parse_bool(value)
+            .map(|on| state.extra_settings.show_tab_previews = on)
+            .is_some(),
+        "Restore pinned tabs" | "restore_pinned_tabs" => parse_bool(value)
+            .map(|on| state.extra_settings.restore_pinned_tabs = on)
             .is_some(),
         _ => false,
     }

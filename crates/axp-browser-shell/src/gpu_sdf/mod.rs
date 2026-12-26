@@ -7,6 +7,7 @@ mod damage;
 mod draw_list;
 mod icon_atlas;
 mod pipelines;
+mod scene_devtools_find;
 mod scene_emit;
 mod scene_overlays;
 mod scene_popovers;
@@ -23,9 +24,9 @@ pub use damage::{
     repack_subrect_into_scratch, select_alpha_mode, select_present_mode, select_surface_format,
 };
 pub use draw_list::{
-    ContentClipRect, DrawLayer, GLYPH_INSTANCE_STRIDE, GlyphQuadInstance, LayerDrawList,
-    RGBA_ICON_INSTANCE_STRIDE, RgbaIconQuadInstance, SDF_RECT_INSTANCE_STRIDE, SceneDrawList,
-    SdfRectInstance, srgb_rgba_to_linear, stem_darkening_gamma,
+    ContentClipRect, DrawLayer, GLYPH_INSTANCE_STRIDE, GlyphQuadInstance, LayerBatch,
+    LayerDrawList, RGBA_ICON_INSTANCE_STRIDE, RgbaIconQuadInstance, SDF_RECT_INSTANCE_STRIDE,
+    SceneDrawList, SdfRectInstance, intersect_clip_rect, srgb_rgba_to_linear, stem_darkening_gamma,
 };
 pub use icon_atlas::{
     DEFAULT_RGBA_ICON_ATLAS_DIM, MAX_RGBA_ICON_CACHE_BYTES, MAX_RGBA_ICON_ENTRIES, RgbaIconAtlas,

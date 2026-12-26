@@ -120,8 +120,8 @@ pub use internal_pages::{
     settings_section_spec,
 };
 pub use model::{
-    FindBarState, GlanceModal, OmniboxState, PaneRect, ProfileContainer, ProfileMeta, ShellState,
-    SidebarMode, SplitAxis, SplitNode, TabItem, ThemeMode, Workspace,
+    FindBarState, GlanceModal, HomeSearchState, OmniboxState, PaneRect, ProfileContainer,
+    ProfileMeta, ShellState, SidebarMode, SplitAxis, SplitNode, TabItem, ThemeMode, Workspace,
 };
 pub use omnibox::{
     DEFAULT_SEARCH_ENGINES, OmniMode, OmniSuggestion, OmniSuggestionKind, SearchEngine,

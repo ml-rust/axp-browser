@@ -328,9 +328,8 @@ fn download_rows(state: &ShellState) -> Vec<LibraryRow> {
                 ),
             };
             let target = match entry.state {
-                DownloadState::InProgress | DownloadState::Queued | DownloadState::Paused => {
-                    "download-progress"
-                }
+                DownloadState::InProgress | DownloadState::Queued => "download-progress",
+                DownloadState::Paused => "download-paused",
                 DownloadState::Failed { .. } | DownloadState::Canceled => "download-error",
                 DownloadState::Completed => "file-info",
             };
@@ -477,12 +476,14 @@ fn task_rows(state: &ShellState) -> Vec<LibraryRow> {
                 } else {
                     tab.title.as_str()
                 };
-                rows.push(make_row(
-                    format!("task:tab:{}", tab.tab_id),
-                    title,
-                    format!("{} \u{00b7} {}", ws.name, tab.url),
-                    "process",
-                ));
+                rows.push(LibraryRow {
+                    key: format!("task:tab:{}", tab.tab_id),
+                    title: title.to_owned(),
+                    subtitle: format!("{} \u{00b7} {}", ws.name, tab.url),
+                    target_route: "process".to_owned(),
+                    progress_pct: None,
+                    entry_id: Some(tab.tab_id),
+                });
             }
         }
     }
@@ -562,13 +563,22 @@ pub(super) fn library_row_hit_target(
         }
         "downloads" => row.entry_id.map(|dl_id| {
             if row.target_route == "download-progress" {
-                InternalHitTarget::CancelDownload(dl_id)
+                InternalHitTarget::PauseDownload(dl_id)
+            } else if row.target_route == "download-paused" {
+                InternalHitTarget::ResumeDownload(dl_id)
             } else if row.target_route == "download-error" {
                 InternalHitTarget::RetryDownload(dl_id)
             } else {
                 InternalHitTarget::OpenDownloadFolder(dl_id)
             }
         }),
+        "profiles" if row.target_route.starts_with("profile") => row
+            .entry_id
+            .map(|idx| InternalHitTarget::SwitchProfile(idx as usize)),
+        "spaces" if row.target_route.starts_with("space") => row
+            .entry_id
+            .map(|idx| InternalHitTarget::SwitchWorkspace(idx as usize)),
+        "tasks" => row.entry_id.map(InternalHitTarget::CloseTab),
         "extensions" => row
             .entry_id
             .map(|id| InternalHitTarget::ToggleExtensionEnabled(id as usize)),

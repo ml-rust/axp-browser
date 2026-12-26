@@ -495,78 +495,6 @@ fn draw_profile_footer(
     );
 }
 
-fn popover_anchor_for_menu(active_id: &str, layout: &ShellLayout) -> (PixelRect, bool, bool) {
-    let non_empty = |r: PixelRect| r.width > 0 && r.height > 0;
-    let right_toolbar_btn = if non_empty(layout.omnibox) {
-        PixelRect {
-            x: layout.window_w.saturating_sub(42),
-            y: layout.omnibox.y.saturating_add(8),
-            width: 30,
-            height: layout.omnibox.height.saturating_sub(16).max(20),
-        }
-    } else if non_empty(layout.settings_button) {
-        layout.settings_button
-    } else {
-        layout.content
-    };
-    let sidebar_header = layout.sidebar.map(|sb| PixelRect {
-        x: sb.x.saturating_add(8),
-        y: sb.y.saturating_add(8),
-        width: sb.width.saturating_sub(16).max(1),
-        height: 32,
-    });
-    match active_id {
-        "profile" | "profilekey" | "routing" => {
-            let anchor = if non_empty(layout.profile_button) {
-                layout.profile_button
-            } else {
-                right_toolbar_btn
-            };
-            (anchor, layout.sidebar.is_some(), false)
-        }
-        "space" => {
-            let anchor = layout
-                .sidebar
-                .and_then(|sb| axp_browser_ui::sidebar_space_switcher_rect(sb, layout.window_w))
-                .or(sidebar_header)
-                .or_else(|| non_empty(layout.new_tab_button).then_some(layout.new_tab_button))
-                .unwrap_or(right_toolbar_btn);
-            (anchor, false, false)
-        }
-        "move" | "folder-menu" | "tab-menu" | "tab-hover" => {
-            let anchor = sidebar_header
-                .or_else(|| non_empty(layout.new_tab_button).then_some(layout.new_tab_button))
-                .unwrap_or(right_toolbar_btn);
-            (anchor, false, false)
-        }
-        "extensions-pop" => {
-            let anchor = if non_empty(layout.layout_toggle_button) {
-                layout.layout_toggle_button
-            } else {
-                right_toolbar_btn
-            };
-            (anchor, false, true)
-        }
-        "identity" | "permission" | "autofill" | "search-options" | "tooltip" => {
-            let anchor = layout
-                .home_button
-                .filter(|&r| non_empty(r))
-                .unwrap_or_else(|| PixelRect {
-                    x: layout.omnibox.x.saturating_add(12),
-                    y: layout.omnibox.y.saturating_add(8),
-                    width: 28,
-                    height: layout.omnibox.height.saturating_sub(16).max(20),
-                });
-            (anchor, false, false)
-        }
-        "menu" | "window-menu" | "submenu" | "page-menu" | "history-pop" | "downloads-pop"
-        | "bookmark-menu" | "zoom" | "share" | "translate" | "agent-pop" => {
-            (right_toolbar_btn, false, true)
-        }
-        _ => (right_toolbar_btn, false, true),
-    }
-}
-
 pub(crate) fn paint_active_popover(
     buf: &mut [u8],
     phys_w: u32,
@@ -578,7 +506,8 @@ pub(crate) fn paint_active_popover(
         && let Some(active_id) = ctx.state.popovers.active_id()
         && let Some(spec) = crate::popovers::menu_spec_for_state(active_id, ctx.state)
     {
-        let (anchor_rect, open_upward, align_right) = popover_anchor_for_menu(active_id, layout);
+        let (anchor_rect, open_upward, align_right) =
+            crate::shell::control_hit::popover_anchor_for_id(active_id, layout);
         let anchor = crate::popovers::PopoverAnchor {
             x: anchor_rect.x,
             y: anchor_rect.y,
@@ -621,13 +550,13 @@ pub(crate) fn paint_modal_and_toast(
         height: ctx.layout.window_h,
     };
     if ctx.state.modal_dialog.is_open() {
-        crate::dialogs::paint_modal_dialog(
+        crate::dialog_paint::paint_modal_dialog_for_state(
             buf,
             phys_w,
             phys_h,
             viewport,
             ctx.scale,
-            &ctx.state.modal_dialog,
+            ctx.state,
             ctx.palette,
         );
     }

@@ -116,6 +116,7 @@ fn populate_nav(
     nav: PixelRect,
     horizontal: bool,
     active_id: &str,
+    nav_scroll_y: f32,
     palette: &ShellPalette,
     accent: [u8; 4],
 ) {
@@ -142,7 +143,7 @@ fn populate_nav(
         populate_nav_horizontal(painter, scene, styled, nav, active_id, palette, accent);
         return;
     }
-    let mut cy = draw_rail_brand_header(
+    let nav_list_top = draw_rail_brand_header(
         painter.as_deref_mut(),
         scene,
         styled,
@@ -152,8 +153,21 @@ fn populate_nav(
         accent,
     );
     let max_y = nav.y.saturating_add(nav.height);
+    let avail_h = max_y.saturating_sub(nav_list_top);
+    let total_h = (SETTINGS_ROUTES.len() as u32).saturating_mul(NAV_ITEM_H);
+    let max_scroll = total_h.saturating_sub(avail_h);
+    let scroll_px = if nav_scroll_y.is_finite() && nav_scroll_y > 0.0 {
+        (nav_scroll_y.round() as u32).min(max_scroll)
+    } else {
+        0
+    };
     let item_w = nav.width.saturating_sub(NAV_PAD_X.saturating_mul(2));
-    for &(id, title) in SETTINGS_ROUTES {
+    for (idx, &(id, title)) in SETTINGS_ROUTES.iter().enumerate() {
+        let item_top = (idx as u32).saturating_mul(NAV_ITEM_H);
+        if item_top < scroll_px {
+            continue;
+        }
+        let cy = nav_list_top.saturating_add(item_top.saturating_sub(scroll_px));
         if cy.saturating_add(NAV_ITEM_H) > max_y {
             break;
         }
@@ -202,7 +216,6 @@ fn populate_nav(
                 title: title.to_owned(),
             },
         );
-        cy = cy.saturating_add(NAV_ITEM_H);
     }
 }
 
@@ -577,26 +590,6 @@ fn populate_range_control(
     );
 }
 
-/// Build the unified responsive [`PageScene`] for any of the 19 settings routes.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub(super) fn build_settings_route_scene(
-    route_id: &str,
-    state: &ShellState,
-    filter: &str,
-    scroll_y: u32,
-    rect: PixelRect,
-    palette: &ShellPalette,
-    painter: Option<&mut VectorPainter>,
-    accent: [u8; 4],
-) -> PageScene {
-    build_settings_route_styled(
-        route_id, state, filter, scroll_y, rect, palette, painter, accent,
-    )
-    .0
-}
-
 /// Build the unified responsive [`PageScene`] and styled Orlo text ops for a settings route.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
@@ -626,6 +619,7 @@ pub(super) fn build_settings_route_styled(
         nav_rect,
         horizontal_nav,
         spec.id,
+        state.internal_nav_scroll_y,
         palette,
         accent,
     );
@@ -646,6 +640,8 @@ pub(super) fn build_settings_route_styled(
             col_x,
             content_top,
             col_w,
+            content_bottom.saturating_sub(content_top),
+            scroll_y,
             palette,
             accent,
         );
@@ -666,7 +662,9 @@ pub(super) fn build_settings_route_styled(
         col_box,
         spec.title,
         trimmed,
+        state.internal_page_filter_focused,
         palette,
+        accent,
     );
 
     let needle = trimmed.to_ascii_lowercase();
@@ -675,20 +673,20 @@ pub(super) fn build_settings_route_styled(
         .iter()
         .filter(|i| control_matches_filter(i, &needle))
         .collect();
-    let mut skipped = 0u32;
+    let avail_h = content_bottom.saturating_sub(16).saturating_sub(card_top);
+    let total_h = (visible.len() as u32).saturating_mul(ROW_H);
+    let clamped_scroll = scroll_y.min(total_h.saturating_sub(avail_h));
     let mut drawn_rows: Vec<(u32, &SettingControl)> = Vec::new();
-    let mut cursor_y = card_top;
-    for item in visible {
-        if skipped.saturating_add(ROW_H) <= scroll_y {
-            skipped = skipped.saturating_add(ROW_H);
+    for (idx, item) in visible.into_iter().enumerate() {
+        let item_top = (idx as u32).saturating_mul(ROW_H);
+        if item_top < clamped_scroll {
             continue;
         }
-        let draw_y = cursor_y.saturating_sub(scroll_y.saturating_sub(skipped));
+        let draw_y = card_top.saturating_add(item_top.saturating_sub(clamped_scroll));
         if draw_y.saturating_add(ROW_H) > content_bottom.saturating_sub(16) {
             break;
         }
         drawn_rows.push((draw_y, item));
-        cursor_y = cursor_y.saturating_add(ROW_H);
     }
 
     if !drawn_rows.is_empty() {
@@ -705,6 +703,7 @@ pub(super) fn build_settings_route_styled(
     (scene, styled)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_settings_header_and_filter(
     painter: Option<&mut VectorPainter>,
     scene: &mut PageScene,
@@ -712,7 +711,9 @@ fn paint_settings_header_and_filter(
     col_box: PixelRect,
     title: &str,
     trimmed_filter: &str,
+    filter_focused: bool,
     palette: &ShellPalette,
+    accent: [u8; 4],
 ) -> u32 {
     emit_text(
         scene,
@@ -735,7 +736,9 @@ fn paint_settings_header_and_filter(
         col_box.width,
         trimmed_filter,
         "Filter these settings",
+        filter_focused,
         palette,
+        accent,
     )
 }
 
@@ -797,6 +800,23 @@ mod tests {
     use crate::internal_pages::settings_specs::apply_settings_change;
     use crate::internal_pages::widgets::theme_palette;
     use crate::model::ThemeMode;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_settings_route_scene(
+        route_id: &str,
+        state: &ShellState,
+        filter: &str,
+        scroll_y: u32,
+        rect: PixelRect,
+        palette: &ShellPalette,
+        painter: Option<&mut VectorPainter>,
+        accent: [u8; 4],
+    ) -> PageScene {
+        build_settings_route_styled(
+            route_id, state, filter, scroll_y, rect, palette, painter, accent,
+        )
+        .0
+    }
 
     fn test_state() -> ShellState {
         ShellState::new("personal", Some("browsr://settings"))
@@ -956,6 +976,87 @@ mod tests {
             &h.target,
             InternalHitTarget::UpdateSetting { key, value }
                 if key == "last_tab_close_behavior" && value == "close_window"
+        )));
+    }
+
+    #[test]
+    fn settings_nav_scroll_exposes_bottom_categories_and_reflects_extra_settings() {
+        let mut state = test_state();
+        state.extra_settings.open_on_startup = "home_page".to_owned();
+        state.extra_settings.confirm_before_closing = false;
+        state.extra_settings.toolbar_density = "comfortable".to_owned();
+        state.extra_settings.bookmarks_bar = true;
+        state.extra_settings.show_tab_previews = false;
+        state.extra_settings.restore_pinned_tabs = false;
+
+        let general = settings_section_spec("general", &state).expect("general");
+        assert!(general.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Select {
+                label: "Open on startup",
+                selected: 2,
+                ..
+            }
+        )));
+        assert!(general.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Toggle {
+                label: "Confirm before closing",
+                checked: false,
+                ..
+            }
+        )));
+        let appearance = settings_section_spec("appearance", &state).expect("appearance");
+        assert!(appearance.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Select {
+                label: "Toolbar density",
+                selected: 2,
+                ..
+            }
+        )));
+        assert!(appearance.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Toggle {
+                label: "Show bookmarks bar",
+                checked: true,
+                ..
+            }
+        )));
+        let tabs = settings_section_spec("tabs-settings", &state).expect("tabs");
+        assert!(tabs.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Toggle {
+                label: "Show tab previews",
+                checked: false,
+                ..
+            }
+        )));
+        assert!(tabs.items.iter().any(|c| matches!(
+            c,
+            SettingControl::Toggle {
+                label: "Restore pinned tabs",
+                checked: false,
+                ..
+            }
+        )));
+
+        // On a 720p viewport, scrolling the sidebar exposes bottom categories (`transfer`).
+        state.internal_nav_scroll_y = 240.0;
+        let palette = theme_palette(ThemeMode::Light);
+        let accent = [0x4e, 0xf7, 0xcf, 0xff];
+        let short_rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let scrolled = build_settings_route_scene(
+            "general", &state, "", 0, short_rect, &palette, None, accent,
+        );
+        assert!(scrolled.hits.iter().any(|h| matches!(
+            &h.target,
+            InternalHitTarget::NavigateUrl { url, .. } if url == "browsr://transfer"
         )));
     }
 }

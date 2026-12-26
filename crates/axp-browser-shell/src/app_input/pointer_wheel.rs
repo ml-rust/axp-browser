@@ -12,7 +12,8 @@ use crate::context_menu::ContextMenuAction;
 use crate::file_dialog::{FileDialogFilter, FileDialogMode, FileDialogRequest};
 use crate::interaction::{FrameHitTarget, SmoothScrollState};
 use crate::internal_pages::{
-    handle_internal_key, is_internal_url, open_or_focus_settings, toggle_theme_mode,
+    HOME_SEARCH_FONT_PX, handle_internal_key, home_search_text_origin_x, is_internal_url,
+    open_or_focus_settings, toggle_theme_mode,
 };
 use crate::model::ShellState;
 use crate::omnibox::{DEFAULT_SEARCH_ENGINES, classify_omnibox_input};
@@ -91,6 +92,8 @@ pub(crate) fn apply_omnibox_pointer_click(
     }
     let was_focused = state.omnibox.focused;
     state.custom_rule_editor_focused = false;
+    state.home_search.focused = false;
+    state.home_search.input.clear_preedit();
     state.omnibox.focused = true;
     let byte_idx = omnibox_byte_index_at_x(&state.omnibox.input, cx, layout);
     if !was_focused && !state.omnibox.text.trim().is_empty() {
@@ -113,10 +116,94 @@ pub(crate) fn apply_omnibox_pointer_click(
     }
 }
 
+/// Compute the exact UTF-8 byte boundary in `state.home_search.input` for pointer `cx`.
+#[must_use]
+pub(crate) fn home_search_byte_index_at_x(
+    input: &TextInputState,
+    cx: f32,
+    content_rect: PixelRect,
+) -> usize {
+    let origin_x = home_search_text_origin_x(content_rect).unwrap_or(content_rect.x as f32);
+    let local_x = cx - origin_x;
+    input.byte_index_from_x(local_x, |prefix| {
+        measure_text_styled(HOME_SEARCH_FONT_PX, UiFont::Regular, prefix) as f32
+    })
+}
+
+/// Handle a left-click inside the centered `browsr://home` search box: focus it (blurring the
+/// top omnibox), place caret at `cx`, double-click word select, or triple-click select-all.
+/// Returns `true` when pointer drag selection starts.
+pub(crate) fn apply_home_search_pointer_click(
+    state: &mut ShellState,
+    content_rect: PixelRect,
+    cx: f32,
+    click_count: u8,
+    shift: bool,
+) -> bool {
+    state.omnibox.focused = false;
+    state.omnibox.input.clear_preedit();
+    state.custom_rule_editor_focused = false;
+    state.home_search.focused = true;
+    let byte_idx = home_search_byte_index_at_x(&state.home_search.input, cx, content_rect);
+    match click_count {
+        2 => {
+            state.home_search.input.select_word_at(byte_idx);
+            false
+        }
+        3.. => {
+            state.home_search.input.select_all();
+            false
+        }
+        _ => {
+            state.home_search.input.set_caret(byte_idx, shift);
+            true
+        }
+    }
+}
+
 /// Handle a pointer button press for the right-click context menu.
 ///
 /// Right-click opens the omnibox editing menu when over the omnibox, or the page context menu
 /// otherwise. Left-click dispatches the hit action (or closes the menu when clicking outside).
+fn open_context_menu_on_right_press(
+    state: &mut ShellState,
+    layout: Option<&ShellLayout>,
+    x: f32,
+    y: f32,
+) -> ContextMenuPointerOutcome {
+    if state.modal_dialog.is_open() {
+        return ContextMenuPointerOutcome::Ignored;
+    }
+    state.popovers.dismiss_all();
+    state.context_menu.viewport = layout.map(|l| (l.window_w, l.window_h));
+    if let Some(l) = layout
+        && let ShellHitTarget::Tab(tab_id) = hit_test_shell(l, x, y)
+    {
+        let profile_id = state.active_profile_id.clone();
+        if let Some(ws_id) = state.active_workspace().map(|ws| ws.id.clone()) {
+            let _ = state.switch_to(&profile_id, &ws_id, Some(tab_id));
+        }
+        state.context_menu.close();
+        state.popovers.open("tab-menu");
+        return ContextMenuPointerOutcome::Command(ShellControlCommand::ActivateTab { tab_id });
+    }
+    let on_omnibox_pill = layout.is_some_and(|l| {
+        let pill = crate::shell::control_hit::omnibox_pill_rect(l);
+        pill.contains(x, y) && hit_test_shell_control(l, x, y).is_none()
+    });
+    if on_omnibox_pill {
+        if state.omnibox.input.text() != state.omnibox.text {
+            state.omnibox.input.set_text(state.omnibox.text.clone());
+        }
+        state.home_search.focused = false;
+        state.omnibox.focused = true;
+        state.context_menu.open_omnibox_at(x, y);
+    } else {
+        state.context_menu.open_at(x, y, None);
+    }
+    ContextMenuPointerOutcome::Redraw
+}
+
 pub(crate) fn apply_context_menu_pointer(
     state: &mut ShellState,
     layout: Option<&ShellLayout>,
@@ -127,18 +214,7 @@ pub(crate) fn apply_context_menu_pointer(
     is_left_press: bool,
 ) -> ContextMenuPointerOutcome {
     if is_right_press {
-        let on_omnibox =
-            layout.is_some_and(|l| matches!(hit_test_shell(l, x, y), ShellHitTarget::Omnibox));
-        if on_omnibox {
-            if state.omnibox.input.text() != state.omnibox.text {
-                state.omnibox.input.set_text(state.omnibox.text.clone());
-            }
-            state.omnibox.focused = true;
-            state.context_menu.open_omnibox_at(x, y);
-        } else {
-            state.context_menu.open_at(x, y, None);
-        }
-        return ContextMenuPointerOutcome::Redraw;
+        return open_context_menu_on_right_press(state, layout, x, y);
     }
     if is_left_press && state.context_menu.open {
         if let Some(action) = state.context_menu.hit_test(x, y) {
@@ -147,7 +223,8 @@ pub(crate) fn apply_context_menu_pointer(
                 return outcome;
             }
             let active_tab_id = state.active_workspace().and_then(|w| w.active_tab_id);
-            let nav_cmd = match (&action, active_tab_id) {
+            let active_url = state.active_tab().map(|t| t.url.clone());
+            let direct_cmd = match (&action, active_tab_id) {
                 (ContextMenuAction::Back, Some(tab_id)) => {
                     Some(ShellControlCommand::Back { tab_id })
                 }
@@ -157,17 +234,49 @@ pub(crate) fn apply_context_menu_pointer(
                 (ContextMenuAction::Reload, Some(tab_id)) => {
                     Some(ShellControlCommand::Reload { tab_id })
                 }
+                (ContextMenuAction::InspectElement, _) => {
+                    state.devtools.open = true;
+                    state
+                        .devtools
+                        .set_active_tab(crate::devtools::DevToolsTab::Dom);
+                    Some(ShellControlCommand::SetDevToolsOpen { open: true })
+                }
+                (ContextMenuAction::ViewSource, _) => active_url.map(|url| {
+                    let src_url = if url
+                        .get(..12)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("view-source:"))
+                    {
+                        url
+                    } else {
+                        format!("view-source:{url}")
+                    };
+                    ShellControlCommand::CreateTab { url: Some(src_url) }
+                }),
+                (ContextMenuAction::OpenLinkInNewTab(url), _) => {
+                    let trimmed = url.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    let safe = !trimmed.is_empty()
+                        && !trimmed.chars().any(char::is_control)
+                        && (lower.starts_with("http://")
+                            || lower.starts_with("https://")
+                            || lower.starts_with("axp://")
+                            || lower.starts_with("browsr://"));
+                    safe.then(|| ShellControlCommand::CreateTab {
+                        url: Some(trimmed.to_owned()),
+                    })
+                }
                 _ => None,
             };
             let is_save = matches!(action, ContextMenuAction::SavePage);
+            if let Some(cmd) = direct_cmd {
+                state.context_menu.close();
+                return ContextMenuPointerOutcome::Command(cmd);
+            }
             if let Some(copied) = crate::context_menu::ContextMenuState::apply_action(state, action)
             {
                 let clean = strip_url_credentials(&copied);
                 clipboard.set_text(&clean);
                 state.last_copied_url = Some(clean);
-            }
-            if let Some(cmd) = nav_cmd {
-                return ContextMenuPointerOutcome::Command(cmd);
             }
             return if is_save {
                 ContextMenuPointerOutcome::SavePage
@@ -404,6 +513,8 @@ pub(crate) fn apply_chrome_left_click(
     match hit {
         ShellHitTarget::Tab(tab_id) => {
             state.custom_rule_editor_focused = false;
+            state.home_search.focused = false;
+            state.home_search.input.clear_preedit();
             state.internal_page_scroll_y = 0;
             let profile_id = state.active_profile_id.clone();
             if let Some(ws_id) = state.active_workspace().map(|ws| ws.id.clone()) {
@@ -413,6 +524,8 @@ pub(crate) fn apply_chrome_left_click(
         }
         ShellHitTarget::Omnibox => {
             state.custom_rule_editor_focused = false;
+            state.home_search.focused = false;
+            state.home_search.input.clear_preedit();
             state.omnibox.focused = true;
             ChromeClickOutcome::Redraw
         }
@@ -504,7 +617,24 @@ pub(crate) fn apply_chrome_left_click_with_layout(
     if let Some(ctrl_hit) = layout.and_then(|l| hit_test_shell_control(l, cx, cy)) {
         return apply_chrome_control_click(state, ctrl_hit);
     }
-    match apply_chrome_left_click(state, hit) {
+    let effective_hit = match hit {
+        ShellHitTarget::ThemeToggle
+        | ShellHitTarget::SettingsButton
+        | ShellHitTarget::Home
+        | ShellHitTarget::LayoutToggle
+            if layout.is_some_and(|l| {
+                crate::shell::control_hit::omnibox_pill_rect(l).contains(cx, cy)
+            }) =>
+        {
+            ShellHitTarget::Omnibox
+        }
+        ShellHitTarget::ThemeToggle
+        | ShellHitTarget::SettingsButton
+        | ShellHitTarget::Home
+        | ShellHitTarget::LayoutToggle => ShellHitTarget::ChromeBackground,
+        other => other,
+    };
+    match apply_chrome_left_click(state, effective_hit) {
         ChromeClickOutcome::None => ChromeControlOutcome::None,
         ChromeClickOutcome::Redraw => ChromeControlOutcome::Redraw,
         ChromeClickOutcome::Command(cmd) => ChromeControlOutcome::Command(cmd),
@@ -790,6 +920,131 @@ mod tests {
         assert_eq!(
             state.last_copied_url.as_deref(),
             Some("https://example.com/page")
+        );
+    }
+
+    #[test]
+    fn home_search_click_edit_and_enter_navigates_without_focusing_omnibox() {
+        let mut state = ShellState::new("default", Some("browsr://home"));
+        state.apply_host_tab_sync(
+            &[(7, "Home".to_owned(), "browsr://home".to_owned())],
+            Some(7),
+        );
+        state.omnibox.focused = true;
+        let layout = compute_shell_layout(&state, 1280, 800);
+        let pill = crate::internal_pages::home_search_pill_rect(layout.content)
+            .expect("home search pill rect");
+        let cx = (pill.x + pill.width / 2) as f32;
+
+        // Clicking the centered home search pill focuses home_search and blurs the top omnibox.
+        let drag = apply_home_search_pointer_click(&mut state, layout.content, cx, 1, false);
+        assert!(drag);
+        assert!(state.home_search.focused);
+        assert!(
+            !state.omnibox.focused,
+            "clicking centered home search must NOT focus top omnibox"
+        );
+
+        // Typing, moving caret, selecting, and submitting via Enter navigates via search engine.
+        state.home_search.input.insert_text("rust lang");
+        assert_eq!(state.home_search.input.text(), "rust lang");
+        state.home_search.input.move_left(true, true);
+        assert_eq!(state.home_search.input.selected_text(), Some("lang"));
+        state.home_search.input.insert_text("browser");
+        assert_eq!(state.home_search.input.text(), "rust browser");
+
+        let outcome = crate::omnibox::submit_home_search(&mut state);
+        assert!(!state.home_search.focused);
+        assert!(state.home_search.input.text().is_empty());
+        assert!(!state.omnibox.focused);
+        assert_eq!(
+            outcome,
+            crate::omnibox::OmniboxKeyOutcome::Navigate {
+                tab_id: 7,
+                url: "https://duckduckgo.com/?q=rust%20browser".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn page_context_menu_dispatches_every_item_and_closes_menu() {
+        let mut state = ShellState::new("default", Some("https://example.com/article"));
+        state.apply_host_tab_sync(
+            &[(
+                42,
+                "Article".to_owned(),
+                "https://example.com/article".to_owned(),
+            )],
+            Some(42),
+        );
+        let layout = compute_shell_layout(&state, 1280, 800);
+        let mut clip = MemoryClipboard::new();
+        let px = (layout.content.x + 120) as f32;
+        let py = (layout.content.y + 120) as f32;
+
+        let click_action =
+            |st: &mut ShellState, cl: &mut MemoryClipboard, expected: ContextMenuAction| {
+                let open = apply_context_menu_pointer(st, Some(&layout), cl, px, py, true, false);
+                assert_eq!(open, ContextMenuPointerOutcome::Redraw);
+                assert!(st.context_menu.open);
+                // Divider separates Reload from Inspect element.
+                let inspect_idx = st
+                    .context_menu
+                    .items
+                    .iter()
+                    .position(|a| matches!(a, ContextMenuAction::InspectElement))
+                    .expect("InspectElement item");
+                assert!(st.context_menu.divider_y(inspect_idx).is_some());
+                let idx = st
+                    .context_menu
+                    .items
+                    .iter()
+                    .position(|a| *a == expected)
+                    .expect("target action");
+                let rect = st.context_menu.item_rect(idx).expect("item rect");
+                let out = apply_context_menu_pointer(
+                    st,
+                    Some(&layout),
+                    cl,
+                    (rect.x + rect.width / 2) as f32,
+                    (rect.y + rect.height / 2) as f32,
+                    false,
+                    true,
+                );
+                assert!(
+                    !st.context_menu.open,
+                    "context menu must close after clicking {expected:?}"
+                );
+                out
+            };
+
+        assert_eq!(
+            click_action(&mut state, &mut clip, ContextMenuAction::Back),
+            ContextMenuPointerOutcome::Command(ShellControlCommand::Back { tab_id: 42 })
+        );
+        assert_eq!(
+            click_action(&mut state, &mut clip, ContextMenuAction::Forward),
+            ContextMenuPointerOutcome::Command(ShellControlCommand::Forward { tab_id: 42 })
+        );
+        assert_eq!(
+            click_action(&mut state, &mut clip, ContextMenuAction::Reload),
+            ContextMenuPointerOutcome::Command(ShellControlCommand::Reload { tab_id: 42 })
+        );
+        assert_eq!(
+            click_action(&mut state, &mut clip, ContextMenuAction::InspectElement),
+            ContextMenuPointerOutcome::Command(ShellControlCommand::SetDevToolsOpen { open: true })
+        );
+        assert!(state.devtools.open);
+        assert_eq!(state.devtools.active_tab, crate::devtools::DevToolsTab::Dom);
+        assert_eq!(
+            click_action(&mut state, &mut clip, ContextMenuAction::ViewSource),
+            ContextMenuPointerOutcome::Command(ShellControlCommand::CreateTab {
+                url: Some("view-source:https://example.com/article".to_owned()),
+            })
+        );
+        assert_eq!(
+            click_action(&mut state, &mut clip, ContextMenuAction::SavePage),
+            ContextMenuPointerOutcome::SavePage
         );
     }
 }

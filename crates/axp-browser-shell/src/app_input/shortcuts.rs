@@ -9,7 +9,10 @@ use crate::dialogs::DialogOutcome;
 use crate::internal_pages::{enqueue_settings_write, open_or_focus_settings};
 use crate::model::{ShellState, SidebarMode};
 use crate::palette::execute_selected_palette_entry;
-use crate::shell::control_hit::{ChromeControlOutcome, PopoverAction, dispatch_popover_action};
+use crate::shell::control_hit::{
+    ChromeControlOutcome, PopoverAction, apply_modal_dialog_confirm,
+    dispatch_dynamic_popover_target, dispatch_popover_action,
+};
 use crate::text_input::{ClipboardBackend, strip_url_credentials};
 
 /// Return `true` when `mods` has the OS-native primary accelerator pressed (`Cmd` on macOS,
@@ -75,7 +78,9 @@ pub(crate) fn apply_primary_shortcut(
             state.devtools.set_active_tab(DevToolsTab::Network);
         }
         state.custom_rule_editor_focused = false;
-        return PrimaryShortcutOutcome::Redraw;
+        return PrimaryShortcutOutcome::Command(ShellControlCommand::SetDevToolsOpen {
+            open: state.devtools.open,
+        });
     }
     if !cfg!(target_os = "macos")
         && modifiers.alt_key()
@@ -157,7 +162,27 @@ fn apply_omnibox_clipboard_shortcut(
     key: &str,
     clipboard: &mut dyn ClipboardBackend,
 ) -> Option<PrimaryShortcutOutcome> {
-    if !state.omnibox.focused || modifiers.shift_key() {
+    if modifiers.shift_key() {
+        return None;
+    }
+    if state.home_search.focused {
+        return match key {
+            "c" => {
+                state.home_search.input.copy_to(clipboard);
+                Some(PrimaryShortcutOutcome::Redraw)
+            }
+            "x" => {
+                state.home_search.input.cut_to(clipboard);
+                Some(PrimaryShortcutOutcome::Redraw)
+            }
+            "v" => {
+                state.home_search.input.paste_from(clipboard);
+                Some(PrimaryShortcutOutcome::Redraw)
+            }
+            _ => None,
+        };
+    }
+    if !state.omnibox.focused {
         return None;
     }
     if state.omnibox.input.text() != state.omnibox.text {
@@ -273,6 +298,8 @@ fn apply_primary_char_shortcut(
     };
     if !matches!(outcome, PrimaryShortcutOutcome::None) {
         state.custom_rule_editor_focused = false;
+        state.home_search.focused = false;
+        state.home_search.input.clear_preedit();
     }
     outcome
 }
@@ -310,7 +337,11 @@ pub(crate) fn apply_escape_dismiss(state: &mut ShellState) -> bool {
         state.close_find_bar();
     } else if state.glance.is_some() {
         state.close_glance();
+    } else if state.home_search.focused {
+        state.home_search.input.clear_preedit();
+        state.home_search.focused = false;
     } else if state.omnibox.focused {
+        crate::omnibox::restore_omnibox_url_from_active_tab(state);
         state.omnibox.input.clear_preedit();
         state.omnibox.focused = false;
     } else {
@@ -348,11 +379,9 @@ pub(crate) fn apply_modal_dialog_key(
         }
         Key::Named(NamedKey::Enter) => {
             let outcome = state.modal_dialog.handle_enter();
-            if let Some(DialogOutcome::Confirmed { target_route, .. }) = outcome
-                && let Some(action) = PopoverAction::parse(&target_route)
-            {
+            if matches!(outcome, Some(DialogOutcome::Confirmed { .. })) {
                 let prev_copied = state.last_copied_url.take();
-                let ctrl = dispatch_popover_action(state, action);
+                let ctrl = apply_modal_dialog_confirm(state);
                 if let Some(ref url) = state.last_copied_url {
                     clipboard.set_text(url);
                 } else {
@@ -397,12 +426,25 @@ pub(crate) fn apply_popover_key(
     }
     match &event.logical_key {
         Key::Named(NamedKey::ArrowUp) => {
-            state.popovers.move_selection(-1);
+            let mut stack = std::mem::take(&mut state.popovers);
+            stack.move_selection_for_state(state, -1);
+            state.popovers = stack;
             Some(ChromeControlOutcome::Redraw)
         }
         Key::Named(NamedKey::ArrowDown) => {
-            state.popovers.move_selection(1);
+            let mut stack = std::mem::take(&mut state.popovers);
+            stack.move_selection_for_state(state, 1);
+            state.popovers = stack;
             Some(ChromeControlOutcome::Redraw)
+        }
+        Key::Named(NamedKey::ArrowRight) => {
+            if let Some(target_id) = state.popovers.selected_target_for_state(state)
+                && let Some(static_id) = crate::popovers::menu_spec(&target_id).map(|s| s.id)
+            {
+                state.popovers.open_submenu(static_id);
+                return Some(ChromeControlOutcome::Redraw);
+            }
+            None
         }
         Key::Named(NamedKey::ArrowLeft) => {
             if state.popovers.close_level() {
@@ -416,22 +458,23 @@ pub(crate) fn apply_popover_key(
             Some(ChromeControlOutcome::Redraw)
         }
         Key::Named(NamedKey::Enter) => {
-            let Some(target_id) = state.popovers.selected_target() else {
+            let Some(target_id) = state.popovers.selected_target_for_state(state) else {
                 state.popovers.dismiss_all();
                 return Some(ChromeControlOutcome::Redraw);
             };
-            if crate::popovers::menu_spec(target_id).is_some() {
-                state.popovers.open_submenu(target_id);
+            if let Some(static_id) = crate::popovers::menu_spec(&target_id).map(|s| s.id) {
+                state.popovers.open_submenu(static_id);
                 return Some(ChromeControlOutcome::Redraw);
             }
             state.popovers.dismiss_all();
-            if crate::dialog_specs::dialog_spec(target_id).is_some() {
-                let mut dlg = std::mem::take(&mut state.modal_dialog);
-                let _ = dlg.open_for_state(target_id, state);
-                state.modal_dialog = dlg;
+            if let Some(outcome) = dispatch_dynamic_popover_target(state, &target_id) {
+                return Some(outcome);
+            }
+            if let Some(spec) = crate::dialogs::dialog_spec_for_state(&target_id, state) {
+                state.modal_dialog.open_from_spec(spec);
                 return Some(ChromeControlOutcome::Redraw);
             }
-            if let Some(action) = PopoverAction::parse(target_id) {
+            if let Some(action) = PopoverAction::parse(&target_id) {
                 let prev_copied = state.last_copied_url.take();
                 let ctrl = dispatch_popover_action(state, action);
                 if let Some(ref url) = state.last_copied_url {

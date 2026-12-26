@@ -87,6 +87,41 @@ fn centered_btn_rect(cx: u32, cy: u32, size: u32) -> PixelRect {
     }
 }
 
+/// Compute the inner omnibox pill rect (excluding Back/Forward/Reload and right toolbar buttons).
+#[must_use]
+pub fn omnibox_pill_rect(layout: &ShellLayout) -> PixelRect {
+    let bar = layout.omnibox;
+    if bar.width == 0 || bar.height == 0 {
+        return PixelRect::default();
+    }
+    let pad_x = 12u32.min(bar.width / 4);
+    let pad_y = 10u32.min(bar.height / 4);
+    let nav_offset = if bar.width >= 420 {
+        TOOLBAR_NAV_GROUP_W
+    } else {
+        0
+    };
+    let show_top_profile = layout.sidebar.is_none() && layout.profile_button.is_non_empty();
+    let right_anchor = if show_top_profile {
+        layout.profile_button.x.saturating_sub(8)
+    } else {
+        bar.x.saturating_add(bar.width).saturating_sub(pad_x)
+    };
+    let right_reserved = if bar.width >= 320 {
+        TOOLBAR_RIGHT_GROUP_W
+    } else {
+        0
+    };
+    let box_x = bar.x.saturating_add(pad_x).saturating_add(nav_offset);
+    let right_limit = right_anchor.saturating_sub(right_reserved).max(box_x);
+    PixelRect {
+        x: box_x,
+        y: bar.y.saturating_add(pad_y),
+        width: right_limit.saturating_sub(box_x),
+        height: bar.height.saturating_sub(pad_y.saturating_mul(2)),
+    }
+}
+
 /// Compute hit rectangles matching the icon buttons painted by `toolbar.rs` and `sidebar.rs`.
 #[must_use]
 pub fn toolbar_control_rects(layout: &ShellLayout) -> ToolbarControlRects {
@@ -331,6 +366,24 @@ pub fn popover_anchor_for_id(active_id: &str, layout: &ShellLayout) -> (PixelRec
                 .unwrap_or(right_toolbar_btn);
             (anchor, false, false)
         }
+        "bookmark-menu" => {
+            let controls = toolbar_control_rects(layout);
+            if let Some(sb_bm) = controls.sidebar_bookmarks.filter(|&r| non_empty(r)) {
+                (sb_bm, true, false)
+            } else if let Some(star) = controls.bookmark_star.filter(|&r| non_empty(r)) {
+                (star, false, true)
+            } else {
+                (right_toolbar_btn, false, true)
+            }
+        }
+        "downloads-pop" => {
+            let controls = toolbar_control_rects(layout);
+            if let Some(sb_dl) = controls.sidebar_downloads.filter(|&r| non_empty(r)) {
+                (sb_dl, true, false)
+            } else {
+                (right_toolbar_btn, false, true)
+            }
+        }
         "extensions-pop" => {
             let anchor = toolbar_control_rects(layout)
                 .extensions
@@ -339,14 +392,17 @@ pub fn popover_anchor_for_id(active_id: &str, layout: &ShellLayout) -> (PixelRec
             (anchor, false, true)
         }
         "identity" | "permission" | "autofill" | "search-options" | "tooltip" => {
-            let anchor = layout
-                .home_button
+            let anchor = toolbar_control_rects(layout)
+                .site_identity
                 .filter(|&r| non_empty(r))
-                .unwrap_or_else(|| PixelRect {
-                    x: layout.omnibox.x.saturating_add(12),
-                    y: layout.omnibox.y.saturating_add(8),
-                    width: 28,
-                    height: layout.omnibox.height.saturating_sub(16).max(20),
+                .unwrap_or_else(|| {
+                    let pill = omnibox_pill_rect(layout);
+                    PixelRect {
+                        x: pill.x,
+                        y: pill.y,
+                        width: 28.min(pill.width),
+                        height: pill.height.max(20),
+                    }
                 });
             (anchor, false, false)
         }
@@ -443,29 +499,6 @@ pub fn hit_test_popover_for_state(
         }
     }
     None
-}
-
-/// Compute the rendered logical rectangle for `active_id` when it names a known popover menu.
-#[must_use]
-pub fn active_popover_rect(active_id: &str, layout: &ShellLayout) -> Option<PixelRect> {
-    let spec = crate::popovers::menu_spec(active_id)?;
-    let (anchor_rect, open_upward, align_right) = popover_anchor_for_id(active_id, layout);
-    let anchor = crate::popovers::PopoverAnchor {
-        x: anchor_rect.x,
-        y: anchor_rect.y,
-        w: anchor_rect.width,
-        h: anchor_rect.height,
-    };
-    let (pop_w, pop_h) = crate::popovers::measure_menu(&spec);
-    Some(crate::popovers::position_popover_aligned(
-        anchor,
-        pop_w,
-        pop_h,
-        layout.window_w,
-        layout.window_h,
-        open_upward,
-        align_right,
-    ))
 }
 
 /// Hit target inside an open modal dialog surface.

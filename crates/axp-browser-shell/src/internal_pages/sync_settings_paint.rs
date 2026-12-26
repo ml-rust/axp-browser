@@ -70,6 +70,8 @@ pub(super) fn rect(x: u32, y: u32, width: u32, height: u32) -> PixelRect {
     }
 }
 
+const SYNC_PANEL_TOTAL_H: u32 = 720;
+
 /// Build the vector scene for `SettingsCategory::Sync` / `browsr://settings#sync`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_sync_panel(
@@ -78,11 +80,15 @@ pub(super) fn build_sync_panel(
     st: &mut Vec<StyledLabel>,
     state: &ShellState,
     x: u32,
-    mut y: u32,
+    y_top: u32,
     w: u32,
+    viewport_h: u32,
+    scroll_y: u32,
     pal: &ShellPalette,
     acc: [u8; 4],
 ) {
+    let clamped_scroll = scroll_y.min(SYNC_PANEL_TOTAL_H.saturating_sub(viewport_h));
+    let mut y = y_top.saturating_sub(clamped_scroll);
     let sync = &state.sync_ui;
     y = build_sync_header(p.as_deref_mut(), sc, st, sync.enabled, x, y, w, pal, acc);
     y = build_encryption_card(p.as_deref_mut(), sc, st, sync.enabled, x, y, w, pal, acc);

@@ -13,6 +13,92 @@ const FIND_BAR_H: u32 = 38;
 const HIGHLIGHT_ALPHA: u8 = 72;
 const ACTIVE_HIGHLIGHT_ALPHA: u8 = 128;
 
+/// Logical-CSS layout rectangles for the floating Find-in-Page bar and its action buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindBarLayout {
+    /// Outer floating card rect.
+    pub card: PixelRect,
+    /// Query text input region inside `card`.
+    pub input: PixelRect,
+    /// Previous match (`<`) button rect.
+    pub prev_btn: PixelRect,
+    /// Next match (`>`) button rect.
+    pub next_btn: PixelRect,
+    /// Close (`×`) button rect.
+    pub close_btn: PixelRect,
+}
+
+/// Compute shared logical-CSS rectangles for the floating Find-in-Page bar inside `content`.
+#[must_use]
+pub fn find_bar_layout(content: PixelRect) -> Option<FindBarLayout> {
+    if content.width == 0 || content.height == 0 {
+        return None;
+    }
+    let w = FIND_BAR_W.min(content.width.saturating_sub(16));
+    let h = FIND_BAR_H.min(content.height.saturating_sub(8));
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let card = PixelRect {
+        x: content
+            .x
+            .saturating_add(content.width)
+            .saturating_sub(w)
+            .saturating_sub(12.min(content.width.saturating_sub(w))),
+        y: content
+            .y
+            .saturating_add(56.min(content.height.saturating_sub(h))),
+        width: w,
+        height: h,
+    };
+    let btn_w = 20u32;
+    let btn_h = h.saturating_sub(8).max(1);
+    let btn_y = card.y.saturating_add((h.saturating_sub(btn_h)) / 2);
+    let (prev_btn, next_btn, close_btn, input_w) = if card.width > 120 {
+        let close_x = card.x.saturating_add(card.width).saturating_sub(24);
+        let next_x = close_x.saturating_sub(btn_w);
+        let prev_x = next_x.saturating_sub(btn_w);
+        let input_w = prev_x.saturating_sub(card.x).saturating_sub(4);
+        (
+            PixelRect {
+                x: prev_x,
+                y: btn_y,
+                width: btn_w,
+                height: btn_h,
+            },
+            PixelRect {
+                x: next_x,
+                y: btn_y,
+                width: btn_w,
+                height: btn_h,
+            },
+            PixelRect {
+                x: close_x,
+                y: btn_y,
+                width: btn_w,
+                height: btn_h,
+            },
+            input_w,
+        )
+    } else {
+        let empty = PixelRect::default();
+        (empty, empty, empty, card.width)
+    };
+    let input = PixelRect {
+        x: card.x,
+        y: card.y,
+        width: input_w,
+        height: card.height,
+    };
+    Some(FindBarLayout {
+        card,
+        input,
+        prev_btn,
+        next_btn,
+        close_btn,
+    })
+}
+
 /// Render Find-in-Page highlight rects over `content` and the floating vector Find bar.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_find_bar_and_highlights(
@@ -33,24 +119,11 @@ pub(crate) fn draw_find_bar_and_highlights(
     painter.set_scale(s);
     paint_highlights(&mut painter, state, content, accent);
 
-    let w = FIND_BAR_W.min(content.width.saturating_sub(16));
-    let h = FIND_BAR_H.min(content.height.saturating_sub(8));
-    if w == 0 || h == 0 {
+    let Some(fb) = find_bar_layout(content) else {
         painter.render_into_rgba(buf, cw, ch);
         return;
-    }
-    let card = PixelRect {
-        x: content
-            .x
-            .saturating_add(content.width)
-            .saturating_sub(w)
-            .saturating_sub(12.min(content.width.saturating_sub(w))),
-        y: content
-            .y
-            .saturating_add(56.min(content.height.saturating_sub(h))),
-        width: w,
-        height: h,
     };
+    let card = fb.card;
 
     painter.fill_rounded_rect(card, FIND_BAR_RADIUS, palette.overlay_bg);
     painter.stroke_rounded_rect(card, FIND_BAR_RADIUS, 1.0, palette.overlay_border);

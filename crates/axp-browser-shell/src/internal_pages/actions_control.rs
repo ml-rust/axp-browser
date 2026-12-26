@@ -79,7 +79,19 @@ pub fn control_command_for_internal_target(
                 enabled: false,
             })
         }
-        InternalHitTarget::OpenDialog(_) | InternalHitTarget::RemoveBookmark(_) => None,
+        InternalHitTarget::RemoveBookmark(idx) => {
+            let bm = state.bookmarks.get(*idx)?;
+            Some(ShellControlCommand::SettingsUpdate {
+                key: "bookmark.remove".to_owned(),
+                value: bm.url.clone(),
+            })
+        }
+        InternalHitTarget::SwitchProfile(idx) => switch_profile_cmd(state, *idx),
+        InternalHitTarget::SwitchWorkspace(idx) => switch_workspace_cmd(state, *idx),
+        InternalHitTarget::CloseTab(tab_id) => {
+            Some(ShellControlCommand::CloseTab { tab_id: *tab_id })
+        }
+        InternalHitTarget::OpenDialog(_) | InternalHitTarget::FocusFilterInput => None,
         InternalHitTarget::NavigateUrl { url, .. } => {
             let tab_id = state.active_workspace().and_then(|w| w.active_tab_id)?;
             Some(ShellControlCommand::Navigate {
@@ -100,6 +112,29 @@ pub fn control_command_for_internal_target(
         InternalHitTarget::OnboardingNext => onboarding_next_control_command(state),
         other => settings_control_command_for_target(state, other),
     }
+}
+
+fn switch_profile_cmd(state: &ShellState, idx: usize) -> Option<ShellControlCommand> {
+    let profile = state.profiles.get(idx)?;
+    let workspace_id = state
+        .route_nav
+        .last_space_for(&profile.meta.id)
+        .filter(|sid| profile.workspaces.iter().any(|w| w.id == *sid))
+        .map_or_else(|| profile.active_workspace_id.clone(), str::to_owned);
+    Some(ShellControlCommand::SwitchWorkspace {
+        profile_id: profile.meta.id.clone(),
+        workspace_id,
+        tab_id: None,
+    })
+}
+
+fn switch_workspace_cmd(state: &ShellState, idx: usize) -> Option<ShellControlCommand> {
+    let ws = state.active_profile()?.workspaces.get(idx)?;
+    Some(ShellControlCommand::SwitchWorkspace {
+        profile_id: state.active_profile_id.clone(),
+        workspace_id: ws.id.clone(),
+        tab_id: ws.active_tab_id,
+    })
 }
 
 fn onboarding_next_control_command(state: &ShellState) -> Option<ShellControlCommand> {
@@ -339,4 +374,98 @@ pub(super) fn apply_sync_action(state: &mut ShellState, target: InternalHitTarge
         }
         _ => {}
     }
+}
+
+pub(super) fn apply_library_local_action(
+    state: &mut ShellState,
+    target: InternalHitTarget,
+) -> Option<bool> {
+    match target {
+        InternalHitTarget::ToggleExtensionEnabled(idx) => {
+            state.extensions.get_mut(idx)?.enabled = !state.extensions[idx].enabled;
+            Some(true)
+        }
+        InternalHitTarget::OpenDialog(id) => {
+            if let Some(spec) = crate::dialogs::dialog_spec_for_state(&id, state) {
+                state.modal_dialog.open_from_spec(spec);
+            }
+            Some(false)
+        }
+        InternalHitTarget::RemoveBookmark(idx) => (idx < state.bookmarks.len()).then(|| {
+            state.bookmarks.remove(idx);
+            false
+        }),
+        InternalHitTarget::RemoveExtension(idx) => (idx < state.extensions.len()).then(|| {
+            state.extensions.remove(idx);
+            false
+        }),
+        InternalHitTarget::OpenDevTools => {
+            state.devtools.open = true;
+            Some(false)
+        }
+        InternalHitTarget::SwitchProfile(idx) => Some(state.switch_profile_index(idx) && false),
+        InternalHitTarget::SwitchWorkspace(idx) => {
+            let (profile_id, ws_id, tab_id) = {
+                let profile = state.active_profile()?;
+                let ws = profile.workspaces.get(idx)?;
+                (profile.meta.id.clone(), ws.id.clone(), ws.active_tab_id)
+            };
+            let _ = state.switch_to(&profile_id, &ws_id, tab_id);
+            Some(false)
+        }
+        InternalHitTarget::CloseTab(tab_id) => {
+            let _ = state.close_tab(tab_id);
+            Some(false)
+        }
+        InternalHitTarget::UpdateSetting { key, value } => {
+            let _ = super::settings_specs::apply_settings_change(state, &key, &value);
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn commit_custom_rule(state: &mut ShellState) -> bool {
+    let trimmed = state.custom_rule_input.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    state
+        .settings
+        .content_blocking
+        .custom_rules
+        .push(trimmed.to_owned());
+    state.custom_rule_input.clear();
+    true
+}
+
+pub(super) fn apply_onboarding_local(state: &mut ShellState, target: InternalHitTarget) -> bool {
+    match target {
+        InternalHitTarget::StartBrowsing | InternalHitTarget::OnboardingSkip => {
+            state.settings.onboarding_completed = true;
+            super::actions::navigate_active_tab(state, "browsr://home", "Home");
+            true
+        }
+        InternalHitTarget::OnboardingNext => {
+            state.onboarding.step_index = current_onboarding_index(state);
+            let next = state.onboarding.advance();
+            if next == "home" {
+                state.settings.onboarding_completed = true;
+                super::actions::navigate_active_tab(state, "browsr://home", "Home");
+                true
+            } else {
+                super::actions::navigate_active_tab(state, &format!("browsr://{next}"), "Welcome");
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn current_onboarding_index(state: &ShellState) -> usize {
+    state
+        .active_tab()
+        .and_then(|t| super::actions::normalize_internal_route(&t.url))
+        .and_then(super::onboarding::onboarding_step)
+        .map_or(state.onboarding.step_index, |spec| spec.index)
 }

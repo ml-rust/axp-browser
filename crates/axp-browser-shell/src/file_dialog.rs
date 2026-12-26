@@ -372,6 +372,54 @@ impl FileDialogBackend for MockFileDialogBackend {
 /// Maximum size permitted when persisting a saved page snapshot (16 MiB).
 const MAX_SAVED_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Build an HTML document for saving the active page, preferring live DOM snapshot nodes when present.
+#[must_use]
+pub(crate) fn build_saved_page_html(
+    title: &str,
+    url: &str,
+    snapshot: &axp_browser_proto::DevToolsSnapshot,
+) -> String {
+    if snapshot.dom.is_empty() {
+        return build_fallback_page_html(title, url);
+    }
+    let resolved_title = if snapshot.title.trim().is_empty() {
+        title
+    } else {
+        snapshot.title.as_str()
+    };
+    let resolved_url = if snapshot.url.trim().is_empty() {
+        url
+    } else {
+        snapshot.url.as_str()
+    };
+    let mut out = String::from("<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>");
+    out.push_str(&escape_html(resolved_title));
+    out.push_str("</title><!-- saved from ");
+    out.push_str(&escape_html(resolved_url));
+    out.push_str(" --></head>\n<body>\n");
+    for node in &snapshot.dom {
+        let indent = "  ".repeat(usize::from(node.depth.min(8)));
+        let tag = node
+            .tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect::<String>();
+        let safe_tag = if tag.is_empty() { "div" } else { tag.as_str() };
+        out.push_str(&indent);
+        out.push('<');
+        out.push_str(safe_tag);
+        out.push('>');
+        if !node.text_preview.is_empty() {
+            out.push_str(&escape_html(&node.text_preview));
+        }
+        out.push_str("</");
+        out.push_str(safe_tag);
+        out.push_str(">\n");
+    }
+    out.push_str("</body></html>\n");
+    out
+}
+
 /// Build a minimal HTML fallback document for the active tab when no raw HTML is cached.
 #[must_use]
 pub(crate) fn build_fallback_page_html(title: &str, url: &str) -> String {

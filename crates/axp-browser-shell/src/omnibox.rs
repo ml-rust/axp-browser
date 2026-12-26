@@ -185,6 +185,15 @@ pub(crate) enum OmniboxKeyOutcome {
     Navigate { tab_id: u64, url: String },
 }
 
+/// Restore `state.omnibox.text` and `state.omnibox.input` to the active tab's display URL.
+pub(crate) fn restore_omnibox_url_from_active_tab(state: &mut ShellState) {
+    if let Some(tab) = state.active_tab() {
+        let display = crate::model_sync::omnibox_display_url(&tab.url).to_owned();
+        state.omnibox.text = display.clone();
+        state.omnibox.input.set_text(display);
+    }
+}
+
 /// Sync `state.omnibox.input` from `state.omnibox.text` when an external caller mutated `text`.
 fn sync_omnibox_input_from_text(state: &mut ShellState) {
     if state.omnibox.input.text() != state.omnibox.text {
@@ -203,6 +212,7 @@ pub(crate) fn handle_omnibox_key(
     let shift = modifiers.shift_key();
     match &event.logical_key {
         Key::Named(NamedKey::Escape) => {
+            restore_omnibox_url_from_active_tab(state);
             state.omnibox.input.clear_preedit();
             state.omnibox.focused = false;
             OmniboxKeyOutcome::Redraw
@@ -283,6 +293,149 @@ pub(crate) fn handle_omnibox_key(
     }
 }
 
+/// Apply a pressed keyboard event to `state.home_search` when focused.
+pub(crate) fn handle_home_search_key(
+    state: &mut ShellState,
+    modifiers: ModifiersState,
+    event: &KeyEvent,
+) -> OmniboxKeyOutcome {
+    let primary = modifiers.control_key() || modifiers.super_key();
+    let shift = modifiers.shift_key();
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => {
+            state.home_search.input.clear_preedit();
+            state.home_search.focused = false;
+            OmniboxKeyOutcome::Redraw
+        }
+        Key::Named(NamedKey::Backspace) => {
+            let before = state.home_search.input.text().len();
+            let had_sel = state.home_search.input.selection_range().is_some();
+            state.home_search.input.delete_backward();
+            if had_sel || state.home_search.input.text().len() != before {
+                OmniboxKeyOutcome::Redraw
+            } else {
+                OmniboxKeyOutcome::None
+            }
+        }
+        Key::Named(NamedKey::Delete) => {
+            let before = state.home_search.input.text().len();
+            let had_sel = state.home_search.input.selection_range().is_some();
+            state.home_search.input.delete_forward();
+            if had_sel || state.home_search.input.text().len() != before {
+                OmniboxKeyOutcome::Redraw
+            } else {
+                OmniboxKeyOutcome::None
+            }
+        }
+        Key::Named(NamedKey::ArrowLeft) => {
+            state.home_search.input.move_left(shift, primary);
+            OmniboxKeyOutcome::Redraw
+        }
+        Key::Named(NamedKey::ArrowRight) => {
+            state.home_search.input.move_right(shift, primary);
+            OmniboxKeyOutcome::Redraw
+        }
+        Key::Named(NamedKey::Home) => {
+            state.home_search.input.move_home(shift);
+            OmniboxKeyOutcome::Redraw
+        }
+        Key::Named(NamedKey::End) => {
+            state.home_search.input.move_end(shift);
+            OmniboxKeyOutcome::Redraw
+        }
+        Key::Named(NamedKey::Enter) => submit_home_search(state),
+        Key::Character(ch) if primary && !modifiers.alt_key() => {
+            match ch.to_ascii_lowercase().as_str() {
+                "a" => {
+                    state.home_search.input.select_all();
+                    OmniboxKeyOutcome::Redraw
+                }
+                "z" if shift => {
+                    if state.home_search.input.redo() {
+                        OmniboxKeyOutcome::Redraw
+                    } else {
+                        OmniboxKeyOutcome::None
+                    }
+                }
+                "z" => {
+                    if state.home_search.input.undo() {
+                        OmniboxKeyOutcome::Redraw
+                    } else {
+                        OmniboxKeyOutcome::None
+                    }
+                }
+                "y" => {
+                    if state.home_search.input.redo() {
+                        OmniboxKeyOutcome::Redraw
+                    } else {
+                        OmniboxKeyOutcome::None
+                    }
+                }
+                _ => OmniboxKeyOutcome::None,
+            }
+        }
+        _ => append_home_search_text(state, event),
+    }
+}
+
+fn append_home_search_text(state: &mut ShellState, event: &KeyEvent) -> OmniboxKeyOutcome {
+    let text = event.text.as_deref().or(match &event.logical_key {
+        Key::Character(s) => Some(s.as_str()),
+        _ => None,
+    });
+    let Some(text) = text else {
+        return OmniboxKeyOutcome::None;
+    };
+    let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+    if printable.is_empty() {
+        return OmniboxKeyOutcome::None;
+    }
+    state.home_search.input.insert_text(&printable);
+    OmniboxKeyOutcome::Redraw
+}
+
+/// Resolve raw omnibox / home-search input into a direct URL or configured search engine URL.
+pub(crate) fn resolve_omnibox_url(state: &ShellState, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if is_direct_url(trimmed) {
+        classify_omnibox_input(trimmed, &DEFAULT_SEARCH_ENGINES[0])
+    } else if let Some(search_url) = state.settings.search_engine.search_url(trimmed) {
+        search_url
+    } else {
+        classify_omnibox_input(trimmed, &DEFAULT_SEARCH_ENGINES[0])
+    };
+    Some(normalized)
+}
+
+pub(crate) fn submit_home_search(state: &mut ShellState) -> OmniboxKeyOutcome {
+    state.home_search.input.clear_preedit();
+    state.home_search.focused = false;
+    let raw = state.home_search.input.text().to_owned();
+    let Some(normalized) = resolve_omnibox_url(state, &raw) else {
+        return OmniboxKeyOutcome::Redraw;
+    };
+    state.home_search.input.set_text(String::new());
+    state.omnibox.input.set_text(normalized.clone());
+    state.omnibox.text = normalized.clone();
+    state.internal_page_scroll_y = 0;
+    let Some(ws) = state.active_workspace_mut() else {
+        return OmniboxKeyOutcome::Redraw;
+    };
+    let Some(active_id) = ws.active_tab_id else {
+        return OmniboxKeyOutcome::Redraw;
+    };
+    if let Some(tab) = ws.tabs.iter_mut().find(|t| t.tab_id == active_id) {
+        tab.url = normalized.clone();
+    }
+    OmniboxKeyOutcome::Navigate {
+        tab_id: active_id,
+        url: normalized,
+    }
+}
+
 /// Apply a named/character key action directly (used by unit tests and non-`winit` callers).
 #[cfg(test)]
 pub(crate) fn apply_omnibox_input(state: &mut ShellState, key: &str) -> OmniboxKeyOutcome {
@@ -331,16 +484,9 @@ fn append_omnibox_text(state: &mut ShellState, event: &KeyEvent) -> OmniboxKeyOu
 fn submit_omnibox(state: &mut ShellState) -> OmniboxKeyOutcome {
     state.omnibox.input.clear_preedit();
     state.omnibox.focused = false;
-    let raw = state.omnibox.text.trim();
-    if raw.is_empty() {
+    let raw = state.omnibox.text.clone();
+    let Some(normalized) = resolve_omnibox_url(state, &raw) else {
         return OmniboxKeyOutcome::Redraw;
-    }
-    let normalized = if is_direct_url(raw) {
-        classify_omnibox_input(raw, &DEFAULT_SEARCH_ENGINES[0])
-    } else if let Some(search_url) = state.settings.search_engine.search_url(raw) {
-        search_url
-    } else {
-        classify_omnibox_input(raw, &DEFAULT_SEARCH_ENGINES[0])
     };
     state.omnibox.input.set_text(normalized.clone());
     state.omnibox.text = normalized.clone();

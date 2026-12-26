@@ -14,7 +14,8 @@ use crate::shell::vector::VectorPainter;
 
 use super::context::GpuSharedContext;
 use super::draw_list::{
-    DrawLayer, GlyphQuadInstance, RgbaIconQuadInstance, SceneDrawList, srgb_rgba_to_linear,
+    DrawLayer, GlyphQuadInstance, RgbaIconQuadInstance, SceneDrawList, intersect_clip_rect,
+    srgb_rgba_to_linear,
 };
 use super::icon_atlas::RgbaIconKey;
 use super::sdf_recorder::{RecordedBrandLogo, RecordedIcon};
@@ -82,18 +83,39 @@ pub(crate) fn flush_vector_recorder_to_scene(
     shared_gpu: &GpuSharedContext,
     scale: f32,
 ) {
+    flush_vector_recorder_to_scene_clipped(painter, scene, layer, shared_gpu, scale, [0.0; 4]);
+}
+
+/// Flush all SDF rects, monochrome icons, and brand logos from `painter` into `scene`
+/// clipped to physical-pixel `clip_rect` (`[0.0; 4]` = unclipped).
+pub(crate) fn flush_vector_recorder_to_scene_clipped(
+    painter: VectorPainter,
+    scene: &mut SceneDrawList,
+    layer: DrawLayer,
+    shared_gpu: &GpuSharedContext,
+    scale: f32,
+    clip_rect: [f32; 4],
+) {
     let Some(rec) = painter.into_sdf_recorder() else {
         return;
     };
+    let rec_clip = rec.clip_rect();
+    let Some(effective_clip) = intersect_clip_rect(rec_clip, clip_rect) else {
+        return;
+    };
     let (rects, icons, logos) = rec.into_parts();
-    for rect in rects {
+    for mut rect in rects {
+        let Some(merged) = intersect_clip_rect(rect.clip_rect, effective_clip) else {
+            continue;
+        };
+        rect.clip_rect = merged;
         scene.push_sdf_rect(layer, rect);
     }
     for icon in icons {
-        emit_recorded_icon_gpu(scene, layer, shared_gpu, icon, scale);
+        emit_recorded_icon_gpu(scene, layer, shared_gpu, icon, scale, effective_clip);
     }
     for logo in logos {
-        emit_recorded_brand_logo_gpu(scene, layer, shared_gpu, logo, scale);
+        emit_recorded_brand_logo_gpu(scene, layer, shared_gpu, logo, scale, effective_clip);
     }
 }
 
@@ -104,6 +126,7 @@ fn emit_recorded_brand_logo_gpu(
     shared_gpu: &GpuSharedContext,
     logo: RecordedBrandLogo,
     scale: f32,
+    clip_rect: [f32; 4],
 ) {
     if logo.size <= 0.0 || !logo.size.is_finite() {
         return;
@@ -142,7 +165,7 @@ fn emit_recorded_brand_logo_gpu(
     ];
     scene.push_rgba_icon(
         layer,
-        RgbaIconQuadInstance::new(dst, entry.uv_rect, [0.0; 4], 1.0),
+        RgbaIconQuadInstance::new(dst, entry.uv_rect, clip_rect, 1.0),
     );
 }
 
@@ -153,6 +176,7 @@ pub(crate) fn emit_recorded_icon_gpu(
     shared_gpu: &GpuSharedContext,
     rec: RecordedIcon,
     scale: f32,
+    clip_rect: [f32; 4],
 ) {
     if rec.size <= 0.0 || rec.stroke_w <= 0.0 || rec.color[3] == 0 {
         return;
@@ -201,7 +225,7 @@ pub(crate) fn emit_recorded_icon_gpu(
         dst,
         entry.uv_rect,
         srgb_rgba_to_linear(rec.color),
-        [0.0; 4],
+        clip_rect,
         true,
     );
     scene.push_glyph_quad(layer, quad);
@@ -264,6 +288,28 @@ pub(crate) fn emit_text_run_gpu(
     text: &str,
     scale: f32,
 ) {
+    emit_text_run_gpu_clipped(
+        scene, layer, shared_gpu, x_px, y_px, max_w_px, font_px, font, color_srgb, text, scale,
+        [0.0; 4],
+    );
+}
+
+/// Emit a shaped text run clipped to physical-pixel `outer_clip` (`[0.0; 4]` = unclipped).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_text_run_gpu_clipped(
+    scene: &mut SceneDrawList,
+    layer: DrawLayer,
+    shared_gpu: &GpuSharedContext,
+    x_px: u32,
+    y_px: u32,
+    max_w_px: u32,
+    font_px: f32,
+    font: UiFont,
+    color_srgb: [u8; 4],
+    text: &str,
+    scale: f32,
+    outer_clip: [f32; 4],
+) {
     if text.is_empty() || max_w_px == 0 || color_srgb[3] == 0 {
         return;
     }
@@ -307,12 +353,15 @@ pub(crate) fn emit_text_run_gpu(
     };
 
     let linear = srgb_rgba_to_linear(color_srgb);
-    let clip_rect = [
+    let run_clip = [
         x_px as f32,
         y_px as f32,
         max_w_px as f32,
         (px * 1.6).ceil().max(16.0),
     ];
+    let Some(clip_rect) = intersect_clip_rect(run_clip, outer_clip) else {
+        return;
+    };
     let mut atlas = shared_gpu
         .glyph_atlas()
         .lock()

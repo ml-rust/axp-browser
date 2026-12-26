@@ -99,6 +99,8 @@ pub fn compute_shell_layout(state: &ShellState, width: u32, height: u32) -> Shel
                     };
                     layout.devtools_dock = Some(dock_rect);
                     layout.devtools_tab_rects = devtools_tabs_for_dock(dock_rect);
+                } else if let Some(dock_rect) = layout.devtools_dock {
+                    layout.devtools_tab_rects = devtools_tabs_for_dock(dock_rect);
                 }
             }
             crate::devtools_suite::DevToolsDock::Detached => {
@@ -140,7 +142,91 @@ pub fn compute_shell_layout(state: &ShellState, width: u32, height: u32) -> Shel
     {
         layout.panes = layout_split_panes(tree, pane_bounds);
     }
+    if state.sidebar_mode == crate::model::SidebarMode::TopTabStrip
+        && let Some(strip) = layout.top_tab_strip
+    {
+        clamp_top_tab_strip_rects(strip, &mut layout.tab_rects);
+    }
     layout
+}
+
+const MIN_TOP_TAB_W_PX: u32 = 72;
+const TOP_TAB_GAP_PX: u32 = 4;
+const TOP_NEW_TAB_RESERVE_PX: u32 = 36;
+
+fn clamp_top_tab_strip_rects(strip: PixelRect, tab_rects: &mut Vec<(u64, PixelRect)>) {
+    let count = tab_rects.len() as u32;
+    if count == 0 || strip.width <= TOP_NEW_TAB_RESERVE_PX {
+        return;
+    }
+    let max_x = strip
+        .x
+        .saturating_add(strip.width)
+        .saturating_sub(TOP_NEW_TAB_RESERVE_PX);
+    let pad_x = 8u32;
+    let start_x = strip.x.saturating_add(pad_x);
+    let usable_w = max_x.saturating_sub(start_x);
+    if usable_w == 0 {
+        tab_rects.clear();
+        return;
+    }
+    let total_gaps = TOP_TAB_GAP_PX.saturating_mul(count.saturating_sub(1));
+    let raw_w = usable_w.saturating_sub(total_gaps) / count;
+    let pill_w = raw_w.clamp(MIN_TOP_TAB_W_PX.min(usable_w), 220);
+    let mut x = start_x;
+    let mut kept = Vec::with_capacity(tab_rects.len());
+    for &(tab_id, orig) in tab_rects.iter() {
+        if x.saturating_add(pill_w) > max_x {
+            break;
+        }
+        kept.push((
+            tab_id,
+            PixelRect {
+                x,
+                y: orig.y,
+                width: pill_w,
+                height: orig.height,
+            },
+        ));
+        x = x.saturating_add(pill_w).saturating_add(TOP_TAB_GAP_PX);
+    }
+    *tab_rects = kept;
+}
+
+/// Logical-CSS hit rectangles for DevTools header action buttons (close and dock toggle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DevToolsHeaderRects {
+    /// Dock position toggle button (`Bottom -> Right -> Detached`).
+    pub dock_toggle: PixelRect,
+    /// Close DevTools (`×`) button.
+    pub close: PixelRect,
+}
+
+/// Compute hit rectangles for DevTools header action buttons matching `overlays.rs`.
+#[must_use]
+pub fn devtools_header_rects(dock: PixelRect) -> DevToolsHeaderRects {
+    if dock.width < 120 || dock.height == 0 {
+        return DevToolsHeaderRects::default();
+    }
+    let header_h = 34u32.min(dock.height);
+    let btn_size = 24u32.min(header_h);
+    let btn_y = dock
+        .y
+        .saturating_add((header_h.saturating_sub(btn_size)) / 2);
+    let right = dock.x.saturating_add(dock.width);
+    let close = PixelRect {
+        x: right.saturating_sub(20 + btn_size / 2),
+        y: btn_y,
+        width: btn_size,
+        height: btn_size,
+    };
+    let dock_toggle = PixelRect {
+        x: right.saturating_sub(48 + btn_size / 2),
+        y: btn_y,
+        width: btn_size,
+        height: btn_size,
+    };
+    DevToolsHeaderRects { dock_toggle, close }
 }
 
 fn devtools_tabs_for_dock(dock: PixelRect) -> Vec<(axp_browser_ui::DevToolsTab, PixelRect)> {
@@ -563,9 +649,10 @@ mod tests {
         assert_eq!(
             apply_popover_left_click(&mut state, &layout, nx, ny),
             ChromeControlOutcome::Command(axp_browser_proto::ShellControlCommand::CreateTab {
-                url: None,
+                url: Some("browsr://home".to_owned()),
             })
         );
+        assert!(state.omnibox.focused);
         assert!(!state.popovers.is_open());
 
         // Real extension row in extensions-pop emits ExtensionSetEnabled
@@ -631,13 +718,15 @@ mod tests {
         );
         assert!(!state.modal_dialog.is_open());
 
-        // Confirm click closes dialog and executes action
+        // Confirm click closes dialog and creates profile + emits SwitchWorkspace
         assert!(state.modal_dialog.open("create-profile"));
         let (px, py) = center(dlg.primary_btn);
-        assert_eq!(
+        assert!(matches!(
             apply_modal_dialog_left_click(&mut state, viewport, px, py),
-            ChromeControlOutcome::Redraw
-        );
+            ChromeControlOutcome::Command(
+                axp_browser_proto::ShellControlCommand::SwitchWorkspace { .. }
+            )
+        ));
         assert!(!state.modal_dialog.is_open());
     }
 }

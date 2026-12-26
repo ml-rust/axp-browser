@@ -9,6 +9,7 @@ use axp_browser_proto::{
     ShellControlCommand, WELCOME_URL,
 };
 
+pub use crate::internal_pages::DesktopExtraSettings;
 use crate::{
     ai_drawer::AiDrawerState,
     bookmarks::BookmarkEntry,
@@ -327,6 +328,15 @@ pub struct OmniboxState {
     pub input: crate::text_input::TextInputState,
 }
 
+/// Centered search input state for `browsr://home`, independent of the top omnibox.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HomeSearchState {
+    /// Editable UTF-8 text buffer with caret, selection, IME preedit, and undo/redo.
+    pub input: crate::text_input::TextInputState,
+    /// Whether the centered `browsr://home` search box currently holds keyboard focus.
+    pub focused: bool,
+}
+
 /// In-page find bar state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FindBarState {
@@ -366,6 +376,8 @@ pub struct ShellState {
     pub theme_mode: ThemeMode,
     /// Address bar state.
     pub omnibox: OmniboxState,
+    /// Centered `browsr://home` search box state.
+    pub home_search: HomeSearchState,
     /// Find bar state.
     pub find_bar: FindBarState,
     /// Developer tools drawer state.
@@ -378,6 +390,8 @@ pub struct ShellState {
     pub profile_switcher: ProfileSwitcherState,
     /// Persisted browser preferences.
     pub settings: BrowserSettings,
+    /// Extended desktop-shell preferences synchronized from `state://browser/settings`.
+    pub extra_settings: DesktopExtraSettings,
     /// Optional data directory for persisting `settings.json`.
     pub data_dir: Option<PathBuf>,
     /// Selected category on `browsr://settings`.
@@ -438,6 +452,12 @@ pub struct ShellState {
     pub last_copied_url: Option<String>,
     /// Vertical scroll offset in CSS pixels for internal pages (`axp://` / `browsr://`).
     pub internal_page_scroll_y: u32,
+    /// Vertical scroll offset in CSS pixels for Settings and Library navigation sidebars.
+    pub internal_nav_scroll_y: f32,
+    /// Active filter/search query on `browsr://` Settings and Library pages.
+    pub internal_page_filter: String,
+    /// Whether the internal-page filter/search input holds keyboard focus.
+    pub internal_page_filter_focused: bool,
     /// Fractional pixel wheel accumulator for smooth trackpad scrolling.
     pub wheel_pixel_accum: f64,
     pub(crate) host_backed: bool,
@@ -502,12 +522,14 @@ impl ShellState {
                 text: omnibox_text,
                 focused: false,
             },
+            home_search: HomeSearchState::default(),
             find_bar: FindBarState::default(),
             devtools: DevToolsState::default(),
             command_palette: CommandPalette::default(),
             glance: None,
             profile_switcher: ProfileSwitcherState::default(),
             settings,
+            extra_settings: DesktopExtraSettings::default(),
             data_dir,
             active_settings_category: SettingsCategory::Appearance,
             custom_rule_input: String::new(),
@@ -538,6 +560,9 @@ impl ShellState {
             route_nav: RouteNavState::default(),
             last_copied_url: None,
             internal_page_scroll_y: 0,
+            internal_nav_scroll_y: 0.0,
+            internal_page_filter: String::new(),
+            internal_page_filter_focused: false,
             wheel_pixel_accum: 0.0,
             host_backed: true,
             pending_control_commands: Vec::new(),

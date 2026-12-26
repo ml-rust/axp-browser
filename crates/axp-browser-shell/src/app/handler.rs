@@ -468,6 +468,8 @@ impl ShellApp {
             last_titlebar_click: None,
             last_omnibox_click: None,
             omnibox_dragging: false,
+            last_home_search_click: None,
+            home_search_dragging: false,
             pinch_delta_accum: 0.0,
             cached_scene: SceneDrawList::new(phys.width.max(1), phys.height.max(1)),
             window,
@@ -655,7 +657,9 @@ impl ApplicationHandler<ShellUserEvent> for ShellApp {
                     ctx.schedule_redraw();
                 }
             }
-        } else if self.state.omnibox.focused && self.windows.values().any(|c| c.focused) {
+        } else if (self.state.omnibox.focused || self.state.home_search.focused)
+            && self.windows.values().any(|c| c.focused)
+        {
             let now = Instant::now();
             let deadline = match self.next_caret_blink {
                 Some(dl) if now >= dl => {
@@ -728,7 +732,11 @@ impl ShellApp {
                     .active_tab()
                     .map(|tab| (tab.title.clone(), tab.url.clone()))
                     .unwrap_or_else(|| ("Saved Page".to_owned(), "about:blank".to_owned()));
-                let html = build_fallback_page_html(&title, &url);
+                let html = crate::file_dialog::build_saved_page_html(
+                    &title,
+                    &url,
+                    &self.state.devtools.snapshot,
+                );
                 let err_sink = Arc::clone(&self.settings_errors);
                 let wake = Arc::clone(&self.wake_proxy);
                 let _ = std::thread::Builder::new()

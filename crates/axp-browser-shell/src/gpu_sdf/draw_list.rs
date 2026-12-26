@@ -1,5 +1,7 @@
 //! Unified GPU primitive types and [`SceneDrawList`] emitted by chrome, overlays, and internal pages.
 
+use std::ops::Range;
+
 /// Byte stride of [`SdfRectInstance`] (6 x `vec4<f32>` = 96 bytes).
 pub const SDF_RECT_INSTANCE_STRIDE: u64 = 96;
 
@@ -283,6 +285,50 @@ impl RgbaIconQuadInstance {
     }
 }
 
+/// Intersect two physical-pixel scissor clip rectangles (`[0.0; 4]` means unclipped).
+///
+/// Returns `None` when both rectangles are active and their intersection is empty.
+#[must_use]
+pub fn intersect_clip_rect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let a_active = a[2] > 0.0 && a[3] > 0.0;
+    let b_active = b[2] > 0.0 && b[3] > 0.0;
+    match (a_active, b_active) {
+        (false, false) => Some([0.0; 4]),
+        (true, false) => Some(a),
+        (false, true) => Some(b),
+        (true, true) => {
+            let x0 = a[0].max(b[0]);
+            let y0 = a[1].max(b[1]);
+            let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+            let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+            if x1 <= x0 || y1 <= y0 {
+                None
+            } else {
+                Some([x0, y0, x1 - x0, y1 - y0])
+            }
+        }
+    }
+}
+
+/// Contiguous instance index ranges for one back-to-front draw batch within a layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayerBatch {
+    /// Range of instances in `sdf_rects` to draw first.
+    pub sdf_range: Range<u32>,
+    /// Range of instances in `glyph_quads` to draw second.
+    pub glyph_range: Range<u32>,
+    /// Range of instances in `rgba_icons` to draw third.
+    pub icon_range: Range<u32>,
+}
+
+impl LayerBatch {
+    /// Return `true` when every range in this batch is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sdf_range.is_empty() && self.glyph_range.is_empty() && self.icon_range.is_empty()
+    }
+}
+
 /// Batched GPU instances belonging to a single compositing layer (`Chrome` or `Overlay`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LayerDrawList {
@@ -321,12 +367,18 @@ pub struct SceneDrawList {
     pub clear_color_linear: [f64; 4],
     /// Chrome and internal-page primitives rendered beneath the web content pane.
     pub chrome: LayerDrawList,
+    /// Ordered back-to-front batches inside [`Self::chrome`].
+    pub chrome_batches: Vec<LayerBatch>,
     /// Rounded-corner SDF clip rectangle for the web content pane and video plane.
     pub content_clip: ContentClipRect,
     /// Whether the web content pane texture should be composited in this frame.
     pub draw_content: bool,
     /// Floating overlays (popovers, context menus, dialogs, toasts) rendered above content.
     pub overlay: LayerDrawList,
+    /// Ordered back-to-front batches inside [`Self::overlay`].
+    pub overlay_batches: Vec<LayerBatch>,
+    /// Optional active scissor clip applied automatically to subsequent pushed primitives.
+    active_clip: [f32; 4],
 }
 
 impl SceneDrawList {
@@ -338,9 +390,12 @@ impl SceneDrawList {
             viewport_height_px: viewport_height_px.max(1),
             clear_color_linear: [0.008, 0.009, 0.012, 1.0],
             chrome: LayerDrawList::default(),
+            chrome_batches: Vec::new(),
             content_clip: ContentClipRect::default(),
             draw_content: true,
             overlay: LayerDrawList::default(),
+            overlay_batches: Vec::new(),
+            active_clip: [0.0; 4],
         }
     }
 
@@ -349,9 +404,68 @@ impl SceneDrawList {
         self.viewport_width_px = viewport_width_px.max(1);
         self.viewport_height_px = viewport_height_px.max(1);
         self.chrome.clear();
+        self.chrome_batches.clear();
         self.overlay.clear();
+        self.overlay_batches.clear();
         self.content_clip = ContentClipRect::default();
         self.draw_content = true;
+        self.active_clip = [0.0; 4];
+    }
+
+    /// Apply a physical-pixel scissor clip rectangle to subsequent pushed primitives.
+    pub fn set_active_clip(&mut self, clip: [f32; 4]) {
+        self.active_clip = clip;
+    }
+
+    /// Clear the active scissor clip rectangle.
+    pub fn clear_active_clip(&mut self) {
+        self.active_clip = [0.0; 4];
+    }
+
+    /// Start recording a new back-to-front batch in [`Self::chrome`].
+    #[must_use]
+    pub fn begin_chrome_batch(&self) -> LayerBatch {
+        let s = u32::try_from(self.chrome.sdf_rects.len()).unwrap_or(u32::MAX);
+        let g = u32::try_from(self.chrome.glyph_quads.len()).unwrap_or(u32::MAX);
+        let i = u32::try_from(self.chrome.rgba_icons.len()).unwrap_or(u32::MAX);
+        LayerBatch {
+            sdf_range: s..s,
+            glyph_range: g..g,
+            icon_range: i..i,
+        }
+    }
+
+    /// Finish a chrome batch started by [`Self::begin_chrome_batch`] and record it if non-empty.
+    pub fn finish_chrome_batch(&mut self, mut batch: LayerBatch) {
+        batch.sdf_range.end = u32::try_from(self.chrome.sdf_rects.len()).unwrap_or(u32::MAX);
+        batch.glyph_range.end = u32::try_from(self.chrome.glyph_quads.len()).unwrap_or(u32::MAX);
+        batch.icon_range.end = u32::try_from(self.chrome.rgba_icons.len()).unwrap_or(u32::MAX);
+        if !batch.is_empty() {
+            self.chrome_batches.push(batch);
+        }
+    }
+
+    /// Start recording a new back-to-front batch in [`Self::overlay`].
+    #[must_use]
+    pub fn begin_overlay_batch(&self) -> LayerBatch {
+        let s = u32::try_from(self.overlay.sdf_rects.len()).unwrap_or(u32::MAX);
+        let g = u32::try_from(self.overlay.glyph_quads.len()).unwrap_or(u32::MAX);
+        let i = u32::try_from(self.overlay.rgba_icons.len()).unwrap_or(u32::MAX);
+        LayerBatch {
+            sdf_range: s..s,
+            glyph_range: g..g,
+            icon_range: i..i,
+        }
+    }
+
+    /// Finish an overlay batch started by [`Self::begin_overlay_batch`] and record it if non-empty.
+    pub fn finish_overlay_batch(&mut self, mut batch: LayerBatch) {
+        batch.sdf_range.end = u32::try_from(self.overlay.sdf_rects.len()).unwrap_or(u32::MAX);
+        batch.glyph_range.end = u32::try_from(self.overlay.glyph_quads.len()).unwrap_or(u32::MAX);
+        batch.icon_range.end = u32::try_from(self.overlay.rgba_icons.len()).unwrap_or(u32::MAX);
+        if !batch.is_empty() {
+            self.overlay_batches.push(batch);
+        }
     }
 
     /// Set the theme-matched clear color from sRGB `[r, g, b]` bytes.
@@ -366,17 +480,29 @@ impl SceneDrawList {
     }
 
     /// Push an SDF rounded rectangle into `layer`.
-    pub fn push_sdf_rect(&mut self, layer: DrawLayer, rect: SdfRectInstance) {
+    pub fn push_sdf_rect(&mut self, layer: DrawLayer, mut rect: SdfRectInstance) {
+        let Some(clip) = intersect_clip_rect(rect.clip_rect, self.active_clip) else {
+            return;
+        };
+        rect.clip_rect = clip;
         self.layer_mut(layer).sdf_rects.push(rect);
     }
 
     /// Push an `R8Unorm` glyph or monochrome icon quad into `layer`.
-    pub fn push_glyph_quad(&mut self, layer: DrawLayer, quad: GlyphQuadInstance) {
+    pub fn push_glyph_quad(&mut self, layer: DrawLayer, mut quad: GlyphQuadInstance) {
+        let Some(clip) = intersect_clip_rect(quad.clip_rect, self.active_clip) else {
+            return;
+        };
+        quad.clip_rect = clip;
         self.layer_mut(layer).glyph_quads.push(quad);
     }
 
     /// Push a premultiplied `Rgba8UnormSrgb` icon quad into `layer`.
-    pub fn push_rgba_icon(&mut self, layer: DrawLayer, quad: RgbaIconQuadInstance) {
+    pub fn push_rgba_icon(&mut self, layer: DrawLayer, mut quad: RgbaIconQuadInstance) {
+        let Some(clip) = intersect_clip_rect(quad.clip_rect, self.active_clip) else {
+            return;
+        };
+        quad.clip_rect = clip;
         self.layer_mut(layer).rgba_icons.push(quad);
     }
 
@@ -431,5 +557,72 @@ mod tests {
         assert!((stem_darkening_gamma([0.0, 0.0, 0.0], false) - 0.75).abs() < 1e-4);
         assert!((stem_darkening_gamma([1.0, 1.0, 1.0], false) - 1.15).abs() < 1e-4);
         assert!((stem_darkening_gamma([0.0, 0.0, 0.0], true) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn overlay_batches_track_separate_ranges_in_order() {
+        let mut scene = SceneDrawList::new(1280, 800);
+        let b1 = scene.begin_overlay_batch();
+        scene.push_sdf_rect(
+            DrawLayer::Overlay,
+            SdfRectInstance::rounded_rect([0.0, 0.0, 100.0, 40.0], 8.0, [0.1; 4]),
+        );
+        scene.push_glyph_quad(
+            DrawLayer::Overlay,
+            GlyphQuadInstance::new(
+                [10.0, 10.0, 8.0, 12.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0; 4],
+                [0.0; 4],
+                false,
+            ),
+        );
+        scene.finish_overlay_batch(b1);
+
+        let b2 = scene.begin_overlay_batch();
+        scene.push_sdf_rect(
+            DrawLayer::Overlay,
+            SdfRectInstance::rounded_rect([20.0, 20.0, 200.0, 120.0], 10.0, [0.2; 4]),
+        );
+        scene.finish_overlay_batch(b2);
+
+        assert_eq!(scene.overlay_batches.len(), 2);
+        assert_eq!(scene.overlay_batches[0].sdf_range, 0..1);
+        assert_eq!(scene.overlay_batches[0].glyph_range, 0..1);
+        assert_eq!(scene.overlay_batches[1].sdf_range, 1..2);
+        assert_eq!(scene.overlay_batches[1].glyph_range, 1..1);
+    }
+
+    #[test]
+    fn active_clip_intersects_and_culls_disjoint_primitives() {
+        let mut scene = SceneDrawList::new(1280, 800);
+        scene.set_active_clip([100.0, 56.0, 800.0, 600.0]);
+        scene.push_glyph_quad(
+            DrawLayer::Chrome,
+            GlyphQuadInstance::new(
+                [120.0, 40.0, 50.0, 20.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0; 4],
+                [120.0, 20.0, 50.0, 20.0],
+                false,
+            ),
+        );
+        assert!(scene.chrome.glyph_quads.is_empty());
+
+        scene.push_glyph_quad(
+            DrawLayer::Chrome,
+            GlyphQuadInstance::new(
+                [120.0, 60.0, 50.0, 20.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0; 4],
+                [80.0, 40.0, 100.0, 100.0],
+                false,
+            ),
+        );
+        assert_eq!(scene.chrome.glyph_quads.len(), 1);
+        assert_eq!(
+            scene.chrome.glyph_quads[0].clip_rect,
+            [100.0, 56.0, 80.0, 84.0]
+        );
     }
 }

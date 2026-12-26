@@ -1,10 +1,15 @@
 //! Painting routines for modal dialogs (backdrop scrim, card, fields, buttons, and text).
 
+use crate::dialog_fields::DynamicDialogSpec;
+#[cfg(test)]
+use crate::dialog_fields::{DynamicDialogField, default_field_value, field_options};
+#[cfg(test)]
+use crate::dialogs::CANCEL_LABEL;
 use crate::dialogs::{
-    BODY_FONT_PX, BODY_LINE_H_PX, BUTTON_FONT_PX, CANCEL_LABEL, DialogFieldKind, DialogFieldSpec,
-    DialogLayout, DialogSafety, DialogSpec, FIELD_INPUT_H_PX, FIELD_LABEL_H_PX, FIELD_ROW_GAP_PX,
-    LEADING_ICON_SIZE, ModalDialogState, TITLE_LINE_H_PX, TOGGLE_ROW_H_PX, TOP_ICON_Y_PX,
-    compute_dialog_layout, dialog_spec, field_row_height, is_dark_palette, resolve_tokens,
+    BODY_FONT_PX, BODY_LINE_H_PX, BUTTON_FONT_PX, DialogFieldKind, DialogLayout, DialogSafety,
+    FIELD_INPUT_H_PX, FIELD_LABEL_H_PX, FIELD_ROW_GAP_PX, LEADING_ICON_SIZE, ModalDialogState,
+    TITLE_LINE_H_PX, TOGGLE_ROW_H_PX, TOP_ICON_Y_PX, compute_dynamic_dialog_layout, dialog_spec,
+    field_row_height, is_dark_palette, resolve_tokens,
 };
 use crate::shell::font_vector::{
     UiFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
@@ -34,8 +39,35 @@ const DANGER_FILL_DARK: [u8; 4] = [0xf8, 0x71, 0x71, 0xff];
 const DANGER_INK_LIGHT: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
 const DANGER_INK_DARK: [u8; 4] = [0x1a, 0x06, 0x0a, 0xff];
 
+/// Paint the active modal dialog using live [`crate::model::ShellState`] values and dynamic labels.
+pub(crate) fn paint_modal_dialog_for_state(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    viewport: PixelRect,
+    scale: f32,
+    shell_state: &crate::model::ShellState,
+    palette: &ShellPalette,
+) {
+    let state = &shell_state.modal_dialog;
+    let Some(id) = state.active_id() else {
+        return;
+    };
+    let Some(base) = dialog_spec(id) else {
+        return;
+    };
+    let Some(dyn_spec) = crate::dialogs::dialog_spec_for_state(id, shell_state) else {
+        return;
+    };
+    let safety = state.effective_safety(&base);
+    paint_modal_dialog_inner(
+        buf, phys_w, phys_h, viewport, scale, state, &dyn_spec, safety, palette,
+    );
+}
+
 /// Paint the active modal dialog over `viewport` with a translucent scrim, centered card,
 /// form fields, Cancel button, and Primary action button.
+#[cfg(test)]
 pub(crate) fn paint_modal_dialog(
     buf: &mut [u8],
     phys_w: u32,
@@ -45,10 +77,6 @@ pub(crate) fn paint_modal_dialog(
     state: &ModalDialogState,
     palette: &ShellPalette,
 ) {
-    if !state.is_open() || viewport.width == 0 || viewport.height == 0 || phys_w == 0 || phys_h == 0
-    {
-        return;
-    }
     let Some(id) = state.active_id() else {
         return;
     };
@@ -56,9 +84,49 @@ pub(crate) fn paint_modal_dialog(
         return;
     };
     let safety = state.effective_safety(&spec);
+    let dyn_spec = DynamicDialogSpec {
+        id: spec.id,
+        title: spec.title.to_owned(),
+        body: spec.body.to_owned(),
+        primary_label: spec.primary_label.to_owned(),
+        cancel_label: CANCEL_LABEL.to_owned(),
+        target_route: spec.target_route.to_owned(),
+        safety: spec.safety,
+        fields: spec
+            .fields
+            .iter()
+            .map(|f| DynamicDialogField {
+                label: f.label.to_owned(),
+                kind: f.kind,
+                value: default_field_value(f),
+                options: field_options(f),
+            })
+            .collect(),
+    };
+    paint_modal_dialog_inner(
+        buf, phys_w, phys_h, viewport, scale, state, &dyn_spec, safety, palette,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_modal_dialog_inner(
+    buf: &mut [u8],
+    phys_w: u32,
+    phys_h: u32,
+    viewport: PixelRect,
+    scale: f32,
+    state: &ModalDialogState,
+    dyn_spec: &DynamicDialogSpec,
+    safety: DialogSafety,
+    palette: &ShellPalette,
+) {
+    if !state.is_open() || viewport.width == 0 || viewport.height == 0 || phys_w == 0 || phys_h == 0
+    {
+        return;
+    }
     let dark = is_dark_palette(palette);
     let tokens = resolve_tokens(palette);
-    let layout = compute_dialog_layout(viewport, &spec, safety);
+    let layout = compute_dynamic_dialog_layout(viewport, dyn_spec, safety);
     let s = clamp_scale_factor(scale);
 
     crate::shell::vector::blur_rgba_backdrop(
@@ -70,11 +138,8 @@ pub(crate) fn paint_modal_dialog(
 
     let mut painter = VectorPainter::new(phys_w, phys_h);
     painter.set_scale(s);
-
-    // Strong translucent backdrop scrim blocking parent interaction visually.
     painter.draw_backdrop_veil_rect(viewport, tokens.scrim);
 
-    // Centered 440px panel card with airy shadow stack and crisp 1px border.
     let shadow_intensity = if dark { 2.4 } else { 1.0 };
     painter.draw_shadow_stack(layout.card, DIALOG_CARD_RADIUS_PX, shadow_intensity);
     painter.fill_rounded_rect(layout.card, DIALOG_CARD_RADIUS_PX, palette.panel);
@@ -95,11 +160,11 @@ pub(crate) fn paint_modal_dialog(
         );
     }
 
-    paint_field_boxes(
+    paint_dynamic_field_boxes(
         &mut painter,
         &layout,
-        spec.fields,
-        state.focused_index(),
+        &dyn_spec.fields,
+        state,
         dark,
         palette,
         tokens,
@@ -107,7 +172,7 @@ pub(crate) fn paint_modal_dialog(
     paint_buttons(
         &mut painter,
         &layout,
-        spec.fields.len(),
+        dyn_spec.fields.len(),
         state.focused_index(),
         safety,
         dark,
@@ -122,112 +187,9 @@ pub(crate) fn paint_modal_dialog(
         phys_h,
         s,
     };
-    paint_dialog_text(&mut pb, &layout, &spec, safety, dark, palette, tokens);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_field_boxes(
-    painter: &mut VectorPainter,
-    layout: &DialogLayout,
-    fields: &[DialogFieldSpec],
-    focused_index: usize,
-    dark: bool,
-    palette: &ShellPalette,
-    tokens: &ThemeTokens,
-) {
-    let input_bg = if dark {
-        DARK_INPUT_BG
-    } else {
-        palette.omnibox_bg
-    };
-    let check_accent = if dark {
-        CHECK_ACCENT_DARK
-    } else {
-        CHECK_ACCENT_LIGHT
-    };
-    let mut y = layout.fields_y;
-    for (idx, field) in fields.iter().enumerate() {
-        if field.kind == DialogFieldKind::Toggle {
-            let is_on = field.default_value == "true";
-            let cb = PixelRect {
-                x: layout.inner_x,
-                y: y.saturating_add(TOGGLE_ROW_H_PX.saturating_sub(CHECKBOX_SIZE_PX) / 2),
-                width: CHECKBOX_SIZE_PX,
-                height: CHECKBOX_SIZE_PX,
-            };
-            if is_on {
-                painter.fill_rounded_rect(cb, CHECKBOX_RADIUS_PX, check_accent);
-                let cx = f64::from(cb.x) + f64::from(cb.width) * 0.5;
-                let cy = f64::from(cb.y) + f64::from(cb.height) * 0.5;
-                draw_icon(
-                    painter,
-                    UiIcon::Check,
-                    cx,
-                    cy,
-                    CHECKBOX_ICON_SIZE,
-                    f64::from(ICON_STROKE_PX),
-                    palette.on_accent,
-                );
-            } else {
-                let cb_border = if dark {
-                    palette.divider
-                } else {
-                    [0x94, 0xa3, 0xb8, 0xff]
-                };
-                painter.fill_rounded_rect(cb, CHECKBOX_RADIUS_PX, palette.omnibox_bg);
-                painter.stroke_rounded_rect(cb, CHECKBOX_RADIUS_PX, 1.25, cb_border);
-            }
-            if idx == focused_index {
-                painter.stroke_rounded_rect(
-                    PixelRect {
-                        x: cb.x.saturating_sub(2),
-                        y: cb.y.saturating_sub(2),
-                        width: cb.width.saturating_add(4),
-                        height: cb.height.saturating_add(4),
-                    },
-                    CHECKBOX_RADIUS_PX + 2.0,
-                    1.5,
-                    tokens.focus_ring,
-                );
-            }
-        } else {
-            let input_y = y.saturating_add(FIELD_LABEL_H_PX);
-            let input_rect = PixelRect {
-                x: layout.inner_x,
-                y: input_y,
-                width: layout.inner_w,
-                height: FIELD_INPUT_H_PX,
-            };
-            painter.fill_rounded_rect(input_rect, f64::from(RADIUS_CONTROL_PX), input_bg);
-            let (stroke_w, stroke_color) = if idx == focused_index {
-                (FOCUS_STROKE_PX, tokens.focus_ring)
-            } else {
-                (1.0, palette.divider)
-            };
-            painter.stroke_rounded_rect(
-                input_rect,
-                f64::from(RADIUS_CONTROL_PX),
-                stroke_w,
-                stroke_color,
-            );
-            if field.kind == DialogFieldKind::Select {
-                let cx = f64::from(input_rect.x.saturating_add(input_rect.width)) - 18.0;
-                let cy = f64::from(input_rect.y) + f64::from(input_rect.height) * 0.5;
-                draw_icon(
-                    painter,
-                    UiIcon::ChevronDown,
-                    cx,
-                    cy,
-                    SELECT_CHEVRON_SIZE,
-                    f64::from(ICON_STROKE_PX),
-                    palette.text_muted,
-                );
-            }
-        }
-        y = y
-            .saturating_add(field_row_height(field.kind))
-            .saturating_add(FIELD_ROW_GAP_PX);
-    }
+    paint_dynamic_dialog_text(
+        &mut pb, &layout, dyn_spec, state, safety, dark, palette, tokens,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,10 +345,111 @@ impl PaintBuf<'_> {
     }
 }
 
-fn paint_dialog_text(
+#[allow(clippy::too_many_arguments)]
+fn paint_dynamic_field_boxes(
+    painter: &mut VectorPainter,
+    layout: &DialogLayout,
+    fields: &[crate::dialogs::DynamicDialogField],
+    state: &ModalDialogState,
+    dark: bool,
+    palette: &ShellPalette,
+    tokens: &ThemeTokens,
+) {
+    let mut field_y = layout.fields_y;
+    let focused_index = state.focused_index();
+    let input_bg = if dark { DARK_INPUT_BG } else { palette.bg };
+    let check_accent = if dark {
+        CHECK_ACCENT_DARK
+    } else {
+        CHECK_ACCENT_LIGHT
+    };
+    let check_ink = if dark {
+        [0x08, 0x16, 0x14, 0xff]
+    } else {
+        [0xff, 0xff, 0xff, 0xff]
+    };
+
+    for (idx, field) in fields.iter().enumerate() {
+        let is_focused = focused_index == idx;
+        let current_val = state.field_value(idx).unwrap_or(field.value.as_str());
+        if field.kind == DialogFieldKind::Toggle {
+            let cb_y =
+                field_y.saturating_add((TOGGLE_ROW_H_PX.saturating_sub(CHECKBOX_SIZE_PX)) / 2);
+            let cb_rect = PixelRect {
+                x: layout.inner_x,
+                y: cb_y,
+                width: CHECKBOX_SIZE_PX,
+                height: CHECKBOX_SIZE_PX,
+            };
+            let checked = current_val == "true";
+            let fill = if checked { check_accent } else { input_bg };
+            painter.fill_rounded_rect(cb_rect, CHECKBOX_RADIUS_PX, fill);
+            let border = if is_focused {
+                tokens.focus_ring
+            } else if checked {
+                check_accent
+            } else {
+                palette.divider
+            };
+            painter.stroke_rounded_rect(
+                cb_rect,
+                CHECKBOX_RADIUS_PX,
+                if is_focused { FOCUS_STROKE_PX } else { 1.0 },
+                border,
+            );
+            if checked {
+                draw_icon(
+                    painter,
+                    UiIcon::Check,
+                    f64::from(cb_rect.x) + f64::from(cb_rect.width) * 0.5,
+                    f64::from(cb_rect.y) + f64::from(cb_rect.height) * 0.5,
+                    CHECKBOX_ICON_SIZE,
+                    1.8,
+                    check_ink,
+                );
+            }
+        } else {
+            let box_rect = PixelRect {
+                x: layout.inner_x,
+                y: field_y.saturating_add(FIELD_LABEL_H_PX),
+                width: layout.inner_w,
+                height: FIELD_INPUT_H_PX,
+            };
+            painter.fill_rounded_rect(box_rect, f64::from(RADIUS_CONTROL_PX), input_bg);
+            painter.stroke_rounded_rect(
+                box_rect,
+                f64::from(RADIUS_CONTROL_PX),
+                if is_focused { FOCUS_STROKE_PX } else { 1.0 },
+                if is_focused {
+                    tokens.focus_ring
+                } else {
+                    palette.divider
+                },
+            );
+            if field.kind == DialogFieldKind::Select {
+                draw_icon(
+                    painter,
+                    UiIcon::ChevronDown,
+                    f64::from(box_rect.x.saturating_add(box_rect.width).saturating_sub(18)),
+                    f64::from(box_rect.y) + f64::from(box_rect.height) * 0.5,
+                    SELECT_CHEVRON_SIZE,
+                    f64::from(ICON_STROKE_PX),
+                    palette.text_muted,
+                );
+            }
+        }
+        field_y = field_y
+            .saturating_add(field_row_height(field.kind))
+            .saturating_add(FIELD_ROW_GAP_PX);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dynamic_dialog_text(
     pb: &mut PaintBuf<'_>,
     layout: &DialogLayout,
-    spec: &DialogSpec,
+    spec: &crate::dialogs::DynamicDialogSpec,
+    state: &ModalDialogState,
     safety: DialogSafety,
     dark: bool,
     palette: &ShellPalette,
@@ -402,15 +465,15 @@ fn paint_dialog_text(
         TITLE_FONT_PX,
         UiFont::Bold,
         palette.text,
-        spec.title,
+        &spec.title,
     );
     for (idx, line) in layout.body_lines.iter().enumerate() {
-        let y = layout
+        let by = layout
             .body_y
             .saturating_add((idx as u32).saturating_mul(BODY_LINE_H_PX));
         pb.label(
             layout.inner_x,
-            y,
+            by,
             layout.inner_w,
             BODY_FONT_PX,
             UiFont::Regular,
@@ -418,53 +481,20 @@ fn paint_dialog_text(
             line,
         );
     }
-    paint_field_labels(pb, layout, spec.fields, palette);
-
-    pb.label_centered(
-        layout.cancel_btn,
-        BUTTON_FONT_PX,
-        UiFont::Regular,
-        palette.text,
-        CANCEL_LABEL,
-    );
-    let primary_ink = if safety == DialogSafety::Destructive {
-        if dark {
-            DANGER_INK_DARK
-        } else {
-            DANGER_INK_LIGHT
-        }
-    } else {
-        tokens.on_accent
-    };
-    pb.label_centered(
-        layout.primary_btn,
-        BUTTON_FONT_PX,
-        UiFont::Bold,
-        primary_ink,
-        spec.primary_label,
-    );
-}
-
-fn paint_field_labels(
-    pb: &mut PaintBuf<'_>,
-    layout: &DialogLayout,
-    fields: &[DialogFieldSpec],
-    palette: &ShellPalette,
-) {
     let mut field_y = layout.fields_y;
-    for field in fields {
+    for (idx, field) in spec.fields.iter().enumerate() {
+        let current_val = state.field_value(idx).unwrap_or(field.value.as_str());
         if field.kind == DialogFieldKind::Toggle {
             let label_offset = CHECKBOX_SIZE_PX.saturating_add(CHECKBOX_LABEL_GAP_PX);
-            let max_w = layout.inner_w.saturating_sub(label_offset);
             pb.label_vcentered(
                 layout.inner_x.saturating_add(label_offset),
                 field_y,
                 TOGGLE_ROW_H_PX,
-                max_w,
+                layout.inner_w.saturating_sub(label_offset),
                 TOGGLE_LABEL_FONT_PX,
                 UiFont::Regular,
                 palette.text,
-                field.label,
+                &field.label,
             );
         } else {
             pb.label(
@@ -474,16 +504,13 @@ fn paint_field_labels(
                 FIELD_LABEL_FONT_PX,
                 UiFont::Medium,
                 palette.text_muted,
-                field.label,
+                &field.label,
             );
             let value_text = match field.kind {
                 DialogFieldKind::Password => "••••••••",
-                DialogFieldKind::Select => field
-                    .default_value
-                    .split(',')
-                    .next()
-                    .unwrap_or(field.default_value),
-                DialogFieldKind::Text | DialogFieldKind::Toggle => field.default_value,
+                DialogFieldKind::Select | DialogFieldKind::Text | DialogFieldKind::Toggle => {
+                    current_val
+                }
             };
             let trail = if field.kind == DialogFieldKind::Select {
                 34
@@ -505,4 +532,27 @@ fn paint_field_labels(
             .saturating_add(field_row_height(field.kind))
             .saturating_add(FIELD_ROW_GAP_PX);
     }
+    pb.label_centered(
+        layout.cancel_btn,
+        BUTTON_FONT_PX,
+        UiFont::Medium,
+        palette.text,
+        &spec.cancel_label,
+    );
+    let primary_ink = if safety == DialogSafety::Destructive {
+        if dark {
+            DANGER_INK_DARK
+        } else {
+            DANGER_INK_LIGHT
+        }
+    } else {
+        tokens.on_accent
+    };
+    pb.label_centered(
+        layout.primary_btn,
+        BUTTON_FONT_PX,
+        UiFont::Bold,
+        primary_ink,
+        &spec.primary_label,
+    );
 }
