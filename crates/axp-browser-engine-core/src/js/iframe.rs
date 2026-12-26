@@ -131,8 +131,8 @@ pub(crate) fn is_iframe_tag(tag: &str) -> bool {
 
 /// Attach `iframe` accessors (`contentWindow`, `contentDocument`, `onload`, `onerror`, `src`, `srcdoc`).
 pub(crate) fn attach_iframe_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    type Getter = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
-    type Setter = Box<dyn FnMut(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
+    type Getter = Box<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
+    type Setter = Box<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
     let ro: [(&str, Getter); 2] = [
         ("contentWindow", Box::new(element_get_content_window)),
         ("contentDocument", Box::new(element_get_content_document)),
