@@ -331,6 +331,7 @@ fn layout_and_paint_skrifa_wrapped_text() {
         &PaintContext {
             font_bytes: Some(font_bytes),
             images: None,
+            base_url: None,
             video_frames: None,
             canvas_frames: None,
         },

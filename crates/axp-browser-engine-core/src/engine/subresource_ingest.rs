@@ -228,7 +228,9 @@ impl CoreRenderer {
                 super::bench_subresources::subresource_url_header(&completed.headers)
             && let Some(frame) = self.frames.get_mut(&frame_id)
         {
-            if !decoded_ok {
+            if decoded_ok {
+                frame.layout_dirty = true;
+            } else {
                 let ls_key = (
                     super::frame_state::schemeful_site(&frame.url),
                     normalized_origin(&frame.url),
@@ -273,12 +275,20 @@ impl CoreRenderer {
             return;
         };
         let url_opt = super::bench_subresources::subresource_url_header(&completed.headers);
+        let stylesheet_base_url = url_opt
+            .as_deref()
+            .map(|raw_url| resolve_url_against_base(&frame.url, raw_url))
+            .unwrap_or_else(|| frame.url.clone());
         let wrapped_css = url_opt
             .as_deref()
             .and_then(|raw_url| wrap_stylesheet_media_query(&frame.dom, &frame.url, raw_url, css));
         let effective_css = wrapped_css.as_deref().unwrap_or(css);
         append_external_stylesheet(&mut frame.dom, effective_css);
-        super::subresource_ingest_helpers::register_font_faces_from_css(frame, effective_css);
+        super::subresource_ingest_helpers::register_font_faces_from_css(
+            frame,
+            effective_css,
+            &stylesheet_base_url,
+        );
         let interaction = frame.interaction_state();
         frame.styles = compute_styles_with_state(
             &frame.dom,

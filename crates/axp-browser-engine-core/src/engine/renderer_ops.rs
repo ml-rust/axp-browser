@@ -106,14 +106,24 @@ impl CoreRenderer {
         max_height: u32,
     ) -> Result<RendererToHost, CoreEngineError> {
         if let Some(frame) = self.frames.get_mut(&frame_id) {
+            let needs_image_layout = frame.styles_dirty || frame.layout_dirty;
             frame.ensure_layout_fresh();
+            if needs_image_layout && !self.image_cache.is_empty() {
+                frame.layout = crate::layout::compute_layout_with_images(
+                    &frame.dom,
+                    &frame.styles,
+                    frame.viewport,
+                    Some(&self.image_cache),
+                    Some(&frame.url),
+                );
+            }
         }
         let frame = self
             .frames
             .get(&frame_id)
             .ok_or(CoreEngineError::UnknownFrame(frame_id))?;
         let doc_font_style = primary_document_font_style(&frame.dom);
-        let resolve_font = |fam: Option<&str>, weight: u16, italic: bool| {
+        let resolve_font = |fam: Option<&str>, weight: u16, italic: bool, text: Option<&str>| {
             let effective_fam = fam.or(doc_font_style.family.as_deref());
             if let Some(family_list) = effective_fam {
                 for raw in family_list.split(',') {
@@ -121,8 +131,13 @@ impl CoreRenderer {
                     if cand.is_empty() {
                         continue;
                     }
-                    if let Some(bytes) = frame.font_faces.resolve_style_bytes(cand, weight, italic)
-                    {
+                    let resolved = match text {
+                        Some(t) => frame
+                            .font_faces
+                            .resolve_bytes_for_text(cand, weight, italic, t),
+                        None => frame.font_faces.resolve_style_bytes(cand, weight, italic),
+                    };
+                    if let Some(bytes) = resolved {
                         return Some(bytes);
                     }
                 }
@@ -130,8 +145,9 @@ impl CoreRenderer {
             self.active_font_for_style(effective_fam, weight, italic)
         };
         let paint_ctx = PaintContext {
-            font_bytes: resolve_font(None, doc_font_style.weight, doc_font_style.italic),
+            font_bytes: resolve_font(None, doc_font_style.weight, doc_font_style.italic, None),
             images: Some(&self.image_cache),
+            base_url: Some(frame.url.as_str()),
             video_frames: Some(&frame.video_frames),
             canvas_frames: Some(&frame.canvas_frames),
         };

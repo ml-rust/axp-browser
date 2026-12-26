@@ -20,8 +20,8 @@ use crate::error::CoreEngineError;
 use crate::images::{DecodedImage, DecodedImageCache};
 use crate::layout::{LayoutBox, LayoutTree, Viewport};
 
-use super::scaled::{FontResolver, SceneResources, checked_byte_len, checked_target_dims};
-use super::text_paint::paint_text_with_font;
+use super::control_paint::{paint_form_control_text, paint_svg_box, paint_text_box};
+use super::scaled::{SceneResources, checked_byte_len, checked_target_dims};
 
 /// Maximum pixel width or height permitted for a software capture buffer.
 pub const MAX_CAPTURE_DIM: u32 = 4_096;
@@ -46,8 +46,10 @@ pub type VideoFrameMap = HashMap<u32, (u32, u32, Vec<u8>)>;
 pub struct PaintContext<'a> {
     /// Raw TrueType/OpenType font bytes (for example from a `SharedFontSlab`).
     pub font_bytes: Option<&'a [u8]>,
-    /// Optional cache of decoded RGBA8 images keyed by `<img>` `src` attribute.
+    /// Optional cache of decoded RGBA8 images keyed by `<img>` `src` attribute or resolved URL.
     pub images: Option<&'a DecodedImageCache>,
+    /// Optional document base URL used to resolve relative `<img>` `src` attributes.
+    pub base_url: Option<&'a str>,
     /// Optional decoded RGBA8 video frames keyed by DOM slot index.
     pub video_frames: Option<&'a VideoFrameMap>,
     /// Optional `<canvas>` 2D RGBA8 pixel buffers keyed by DOM slot index.
@@ -82,6 +84,31 @@ pub fn render_rgba_with_font_resolver<'f, F>(
 where
     F: Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>,
 {
+    render_rgba_with_text_font_resolver(
+        dom,
+        layout,
+        styles,
+        paint_ctx,
+        |fam, weight, italic, _text| resolve_font(fam, weight, italic),
+        max_width,
+        max_height,
+    )
+}
+
+/// Render `layout` over `dom` using `vello_cpu`, passing the text being painted to `resolve_font`
+/// so `@font-face` `unicode-range` subsets are selected accurately.
+pub(crate) fn render_rgba_with_text_font_resolver<'f, F>(
+    dom: &SlabDom,
+    layout: &LayoutTree,
+    styles: &StyleMap,
+    paint_ctx: &PaintContext<'_>,
+    resolve_font: F,
+    max_width: u32,
+    max_height: u32,
+) -> Result<RasterFrame, CoreEngineError>
+where
+    F: Fn(Option<&str>, u16, bool, Option<&str>) -> Option<&'f [u8]>,
+{
     let (width, height) = checked_target_dims(max_width, max_height)?;
     let font = match paint_ctx.font_bytes {
         Some(bytes) => FontRef::new(bytes).ok(),
@@ -93,6 +120,7 @@ where
         font: font.as_ref(),
         resolve_font: Some(&resolve_font),
         images: paint_ctx.images,
+        base_url: paint_ctx.base_url,
         video_frames: paint_ctx.video_frames,
         canvas_frames: paint_ctx.canvas_frames,
     };
@@ -156,6 +184,7 @@ pub(crate) fn render_boxes_rgba(
         font: None,
         resolve_font: None,
         images: None,
+        base_url: None,
         video_frames: None,
         canvas_frames: None,
     };
@@ -297,9 +326,16 @@ fn paint_single_box(
         && let Some(slot) = dom.get(b.slot_index)
         && slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("img"))
         && let Some(src) = slot.attr("src")
-        && let Some(decoded) = images.peek(src)
+        && let Some(decoded) = images.peek_resolved(resources.base_url, src)
     {
         draw_decoded_image(ctx, &decoded, rect, b.opacity);
+    }
+
+    if let Some(dom) = resources.dom
+        && let Some(slot) = dom.get(b.slot_index)
+        && slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("svg"))
+    {
+        paint_svg_box(ctx, dom, b.slot_index, rect, b.opacity);
     }
 
     if let Some(dom) = resources.dom
@@ -339,42 +375,16 @@ fn paint_single_box(
         }
     }
 
-    if b.is_text
-        && let Some(dom) = resources.dom
+    if let Some(dom) = resources.dom
         && let Some(slot) = dom.get(b.slot_index)
-        && let NodeKind::Text(ref text) = slot.kind
-        && !text.trim().is_empty()
     {
-        let text_style = resources.styles.and_then(|s| s.get(&b.slot_index));
-        let explicit_dir = text_style.and_then(|st| st.direction);
-        let weight = text_style.map_or(400, |st| st.font_weight);
-        let italic = text_style.is_some_and(|st| st.font_italic);
-        if let Some(ref elem_font) =
-            resolve_element_font(b.slot_index, resources.styles, resources.resolve_font)
+        if b.is_text
+            && let NodeKind::Text(ref text) = slot.kind
+            && !text.trim().is_empty()
         {
-            paint_text_with_font(
-                ctx,
-                elem_font,
-                text,
-                b,
-                rect,
-                scale_min,
-                explicit_dir,
-                weight,
-                italic,
-            );
-        } else if let Some(default_font) = resources.font {
-            paint_text_with_font(
-                ctx,
-                default_font,
-                text,
-                b,
-                rect,
-                scale_min,
-                explicit_dir,
-                weight,
-                italic,
-            );
+            paint_text_box(ctx, text, b, rect, scale_min, resources);
+        } else if !b.is_text {
+            paint_form_control_text(ctx, slot, b, rect, scale_min, resources);
         }
     }
 
@@ -520,21 +530,6 @@ fn paint_linear_gradient(
     fill_rect_or_rounded(ctx, rect, radii);
 }
 
-fn resolve_element_font<'f>(
-    slot_index: u32,
-    styles: Option<&StyleMap>,
-    resolve_font: Option<FontResolver<'_, 'f>>,
-) -> Option<FontRef<'f>> {
-    let resolver = resolve_font?;
-    let style = styles?.get(&slot_index)?;
-    let bytes = resolver(
-        style.font_family.as_deref(),
-        style.font_weight,
-        style.font_italic,
-    )?;
-    FontRef::new(bytes).ok()
-}
-
 fn fill_rect_or_rounded(ctx: &mut RenderContext, rect: KRect, radii: RoundedRectRadii) {
     if radii_is_nonzero(radii) {
         let rrect = RoundedRect::from_rect(rect, radii);
@@ -597,7 +592,7 @@ fn paint_video_box(
     }
 }
 
-fn draw_raw_rgba_frame(
+pub(super) fn draw_raw_rgba_frame(
     ctx: &mut RenderContext,
     width: u32,
     height: u32,
@@ -845,6 +840,7 @@ mod tests {
         let ctx = PaintContext {
             font_bytes: None,
             images: None,
+            base_url: None,
             video_frames: Some(&video_frames),
             canvas_frames: None,
         };

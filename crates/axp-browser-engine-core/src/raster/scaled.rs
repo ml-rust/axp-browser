@@ -12,7 +12,8 @@ use super::backend::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, PaintContext, RasterFrame, VideoFrameMap, render_scene,
 };
 
-pub(super) type FontResolver<'a, 'f> = &'a dyn Fn(Option<&str>, u16, bool) -> Option<&'f [u8]>;
+pub(super) type FontResolver<'a, 'f> =
+    &'a dyn Fn(Option<&str>, u16, bool, Option<&str>) -> Option<&'f [u8]>;
 
 pub(super) struct SceneResources<'a, 'b, 'f> {
     pub(super) dom: Option<&'a SlabDom>,
@@ -20,6 +21,7 @@ pub(super) struct SceneResources<'a, 'b, 'f> {
     pub(super) font: Option<&'a FontRef<'b>>,
     pub(super) resolve_font: Option<FontResolver<'a, 'f>>,
     pub(super) images: Option<&'a DecodedImageCache>,
+    pub(super) base_url: Option<&'a str>,
     pub(super) video_frames: Option<&'a VideoFrameMap>,
     pub(super) canvas_frames: Option<&'a VideoFrameMap>,
 }
@@ -73,13 +75,14 @@ pub fn render_rgba_with_resources_scaled(
         Some(bytes) => FontRef::new(bytes).ok(),
         None => None,
     };
-    let resolve_font = |_: Option<&str>, _: u16, _: bool| paint_ctx.font_bytes;
+    let resolve_font = |_: Option<&str>, _: u16, _: bool, _: Option<&str>| paint_ctx.font_bytes;
     let resources = SceneResources {
         dom: Some(dom),
         styles: Some(styles),
         font: font.as_ref(),
         resolve_font: Some(&resolve_font),
         images: paint_ctx.images,
+        base_url: paint_ctx.base_url,
         video_frames: paint_ctx.video_frames,
         canvas_frames: paint_ctx.canvas_frames,
     };
