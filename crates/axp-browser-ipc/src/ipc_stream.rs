@@ -3,11 +3,12 @@
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows_pipe {
+    use std::future::Future;
     use std::io;
     use std::os::windows::io::RawHandle;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, Waker};
 
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::net::windows::named_pipe::{
@@ -15,6 +16,18 @@ mod windows_pipe {
     };
 
     static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    pub(crate) fn connect_accepted_server(server: &NamedPipeServer) -> io::Result<()> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = std::pin::pin!(server.connect());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res,
+            Poll::Pending => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "named pipe server connect did not complete immediately after client open",
+            )),
+        }
+    }
 
     pub(super) enum WindowsPipeInner {
         Server(NamedPipeServer),
@@ -45,6 +58,7 @@ mod windows_pipe {
                 .reject_remote_clients(true)
                 .create(&pipe_name)?;
             let client = ClientOptions::new().open(&pipe_name)?;
+            connect_accepted_server(&server)?;
             Ok((Self::Server(server), Self::Client(client)))
         }
     }
@@ -95,6 +109,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[cfg(windows)]
+pub(crate) use windows_pipe::connect_accepted_server;
 
 /// Cross-OS bidirectional async IPC stream.
 ///
