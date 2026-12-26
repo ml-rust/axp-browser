@@ -42,7 +42,10 @@ pub(crate) fn install_html_form_control_apis(vm: &mut Vm, el_proto: Handle) -> E
         "HTMLObjectElement",
         "HTMLSourceElement",
         "HTMLOListElement",
+        "HTMLUListElement",
+        "HTMLLIElement",
         "HTMLEmbedElement",
+        "HTMLParamElement",
     ] {
         if let Some(proto) = html_proto_for_ctor(vm, ctor) {
             define_stateless_accessor(
@@ -54,7 +57,7 @@ pub(crate) fn install_html_form_control_apis(vm: &mut Vm, el_proto: Handle) -> E
             )?;
         }
     }
-    for ctor in ["HTMLLabelElement", "HTMLOutputElement"] {
+    for ctor in ["HTMLLabelElement", "HTMLOutputElement", "HTMLScriptElement"] {
         if let Some(proto) = html_proto_for_ctor(vm, ctor) {
             define_stateless_accessor(
                 vm,

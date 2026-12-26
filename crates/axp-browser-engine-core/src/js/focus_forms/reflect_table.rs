@@ -223,6 +223,7 @@ pub(super) const REFLECT_TABLE: &[ReflectSpec] = &[
     en(&[], "inputMode", "inputmode", INPUT_MODE_KW, "", ""),
     b(&[], "inert", "inert"),
     b(&[], "autofocus", "autofocus"),
+    s(&[], "nonce", "nonce"),
     // --- Shared URL attributes ---
     u(&["form"], "action", "action", true),
     u(&["button", "input"], "formAction", "formaction", true),
@@ -578,7 +579,6 @@ pub(super) const REFLECT_TABLE: &[ReflectSpec] = &[
     b(&["ol", "ul", "dl", "menu", "dir"], "compact", "compact"),
     // --- Metadata elements ---
     en(&["link"], "as", "as", LINK_AS_KW, "", ""),
-    s(&["link", "script", "style"], "nonce", "nonce"),
     s(&["link", "script"], "integrity", "integrity"),
     s(&["link", "script", "a"], "charset", "charset"),
     s(&["link", "a"], "rev", "rev"),
@@ -882,5 +882,34 @@ mod tests {
             "#,
         );
         assert_eq!(out, "false|true:|false:null");
+    }
+
+    #[test]
+    fn reflect_ul_li_param_type_script_html_for_and_global_nonce() {
+        let out = eval_js(
+            r#"
+            var ul = document.createElement('ul');
+            var li = document.createElement('li');
+            var param = document.createElement('param');
+            var script = document.createElement('script');
+            var div = document.createElement('div');
+            var init = [ul.type, li.type, param.type, script.htmlFor, div.nonce].join(',');
+            ul.type = 'disc';
+            li.type = 'square';
+            param.type = 'text/plain';
+            script.htmlFor = 'window';
+            div.nonce = 'abc123';
+            var got = [
+                ul.getAttribute('type'),
+                li.getAttribute('type'),
+                param.getAttribute('type'),
+                script.getAttribute('for'),
+                div.getAttribute('nonce'),
+                'nonce' in HTMLElement.prototype
+            ].join(',');
+            init + '|' + got;
+            "#,
+        );
+        assert_eq!(out, ",,,,|disc,square,text/plain,window,abc123,true");
     }
 }
