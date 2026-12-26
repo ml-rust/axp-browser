@@ -5,10 +5,11 @@ use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 
 use super::taffy_bridge::{
     DEFAULT_CONTROL_HEIGHT, DEFAULT_CONTROL_WIDTH, DEFAULT_TEXT_HEIGHT, ExtractCtx,
-    MAX_LAYOUT_DEPTH, build_child_ctx, finite_or, intrinsic_media_size, is_form_control,
-    is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
+    MAX_LAYOUT_DEPTH, build_child_ctx, cached_default_font, finite_or, intrinsic_media_size,
+    is_form_control, is_open_dialog_slot, is_sensitive_slot, resolve_length_px, resolve_stacking,
     resolve_viewport_origin, should_skip_slot,
 };
+use super::text_measure::measure_text_block;
 use super::tree::{BoxPaintEffects, HitLayer, LayoutBox, LayoutTree, Rect, Viewport};
 
 /// Return `true` when any styled node in `styles` uses Flexbox or Grid layout.
@@ -148,7 +149,7 @@ impl<'a> FastLayouter<'a> {
         let width = forced_width.unwrap_or_else(|| {
             resolve_fast_width(slot, style, ctx.container_w, self.viewport.width)
         });
-        let explicit_h = resolve_fast_height(slot, style, ctx.container_h);
+        let explicit_h = resolve_fast_height(slot, style, ctx.container_h, width);
         let min_h = if is_open_dialog && style.position == Position::Static {
             self.viewport.height
         } else {
@@ -394,20 +395,32 @@ fn resolve_fast_width(
     }
 }
 
-fn resolve_fast_height(slot: &NodeSlot, style: &ComputedStyle, container_h: f32) -> Option<f32> {
+fn resolve_fast_height(
+    slot: &NodeSlot,
+    style: &ComputedStyle,
+    container_h: f32,
+    avail_w: f32,
+) -> Option<f32> {
     match style.height {
         Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
         Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
         Length::Calc { px, pct } => Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0)),
         Length::Auto => match &slot.kind {
-            NodeKind::Text(t) if !t.trim().is_empty() => Some(DEFAULT_TEXT_HEIGHT),
+            NodeKind::Text(t) if !t.trim().is_empty() => {
+                let font_px = finite_or(style.font_size, 16.0).max(6.0);
+                let max_w = (avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
+                let (_, measured_h) = measure_text_block(cached_default_font(), t, font_px, max_w);
+                Some(finite_or(measured_h, 0.0).max(0.0))
+            }
             NodeKind::Element { .. } if intrinsic_media_size(slot).is_some() => {
                 intrinsic_media_size(slot).map(|(_, h)| h)
             }
             NodeKind::Element { .. } if is_form_control(slot) => Some(DEFAULT_CONTROL_HEIGHT),
-            _ if style.border_width > 0.0
-                || style.background.is_some()
-                || style.background_gradient.is_some() =>
+            _ if slot.children.is_empty()
+                && slot.shadow_root.is_none()
+                && (style.border_width > 0.0
+                    || style.background.is_some()
+                    || style.background_gradient.is_some()) =>
             {
                 Some(DEFAULT_TEXT_HEIGHT)
             }

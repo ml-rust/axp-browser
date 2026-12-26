@@ -60,7 +60,7 @@ struct Bridge<'a> {
     next_paint_order: u32,
 }
 
-fn cached_default_font() -> Option<&'static FontRef<'static>> {
+pub(super) fn cached_default_font() -> Option<&'static FontRef<'static>> {
     static DEFAULT_FONT: OnceLock<Option<FontRef<'static>>> = OnceLock::new();
     DEFAULT_FONT
         .get_or_init(|| FontRef::new(resolve_bundled_orlo_font(None, 400, false)).ok())
@@ -536,9 +536,11 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle) -> Dimension {
             NodeKind::Element { .. } if is_form_control(slot) => {
                 Dimension::length(DEFAULT_CONTROL_HEIGHT)
             }
-            _ if style.border_width > 0.0
-                || style.background.is_some()
-                || style.background_gradient.is_some() =>
+            _ if slot.children.is_empty()
+                && slot.shadow_root.is_none()
+                && (style.border_width > 0.0
+                    || style.background.is_some()
+                    || style.background_gradient.is_some()) =>
             {
                 Dimension::length(DEFAULT_TEXT_HEIGHT)
             }
@@ -799,6 +801,86 @@ mod tests {
                 .get(find_slot_by_id(&dom, "a-controls"))
                 .expect("a-controls box");
             assert_eq!((ac.bounds.width, ac.bounds.height), (300.0, 24.0));
+        }
+    }
+
+    #[test]
+    fn bordered_result_cards_expand_without_overlapping_fast_and_taffy() {
+        let viewport = Viewport {
+            width: 480.0,
+            height: 800.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        for container_style in [
+            "",
+            "max-width: 480px;",
+            "display: flex; flex-direction: column;",
+        ] {
+            let html = format!(
+                r#"<!doctype html><html><body style="background: #f5f5f5;">
+                <div class="results" style="background: #ffffff; border: 1px solid #e0e0e0; {container_style}">
+                    <div id="r0" class="result" style="background: #ffffff; border: 1px solid #cccccc; padding: 12px; margin-bottom: 10px;">
+                        <div id="b0" class="result__body" style="background: #fafafa; padding: 8px;">
+                            <h2 id="t0" style="font-size: 24px; margin: 0;">First Search Result Heading</h2>
+                            <div id="u0" style="font-size: 13px;">https://example.com/first-result</div>
+                            <p id="s0" style="font-size: 14px; margin: 4px 0 0 0;">This is a multi-line search result snippet with enough words to wrap across several lines inside a 480px viewport so the card height must grow naturally.</p>
+                        </div>
+                    </div>
+                    <div id="r1" class="result" style="background: #ffffff; border: 1px solid #cccccc; padding: 12px; margin-bottom: 10px;">
+                        <div id="b1" class="result__body" style="background: #fafafa; padding: 8px;">
+                            <h2 id="t1" style="font-size: 24px; margin: 0;">Second Search Result Heading</h2>
+                            <div id="u1" style="font-size: 13px;">https://example.com/second-result</div>
+                            <p id="s1" style="font-size: 14px; margin: 4px 0 0 0;">Another multi-line snippet verifying that consecutive bordered and backgrounded cards stack cleanly below each other with zero overlap.</p>
+                        </div>
+                    </div>
+                    <div id="empty-box" style="border: 1px solid #cccccc; background: #eeeeee;"></div>
+                </div>
+                </body></html>"#
+            );
+            let dom = parse_html_chunked(&html);
+            let styles = compute_styles(&dom);
+            let layout = compute_layout(&dom, &styles, viewport);
+
+            let r0 = layout.get(find_slot_by_id(&dom, "r0")).expect("r0 box");
+            let b0 = layout.get(find_slot_by_id(&dom, "b0")).expect("b0 box");
+            let t0 = layout.get(find_slot_by_id(&dom, "t0")).expect("t0 box");
+            let u0 = layout.get(find_slot_by_id(&dom, "u0")).expect("u0 box");
+            let s0 = layout.get(find_slot_by_id(&dom, "s0")).expect("s0 box");
+            let r1 = layout.get(find_slot_by_id(&dom, "r1")).expect("r1 box");
+            let empty = layout
+                .get(find_slot_by_id(&dom, "empty-box"))
+                .expect("empty-box");
+
+            assert!(
+                t0.bounds.height > DEFAULT_TEXT_HEIGHT,
+                "24px heading should exceed DEFAULT_TEXT_HEIGHT ({container_style}): {}",
+                t0.bounds.height
+            );
+            assert!(
+                s0.bounds.height > 2.0 * DEFAULT_TEXT_HEIGHT,
+                "wrapped snippet should span multiple lines ({container_style}): {}",
+                s0.bounds.height
+            );
+            assert!(
+                b0.bounds.height >= t0.bounds.height + u0.bounds.height + s0.bounds.height,
+                "result__body must accommodate its children ({container_style}): body={} children={}",
+                b0.bounds.height,
+                t0.bounds.height + u0.bounds.height + s0.bounds.height
+            );
+            assert!(
+                r0.bounds.height >= b0.bounds.height,
+                "result card must accommodate result__body ({container_style}): r0={} b0={}",
+                r0.bounds.height,
+                b0.bounds.height
+            );
+            assert!(
+                r1.bounds.y >= r0.bounds.y + r0.bounds.height,
+                "consecutive result cards must not overlap ({container_style}): r1.y={} r0.bottom={}",
+                r1.bounds.y,
+                r0.bounds.y + r0.bounds.height
+            );
+            assert_eq!(empty.bounds.height, DEFAULT_TEXT_HEIGHT);
         }
     }
 }
