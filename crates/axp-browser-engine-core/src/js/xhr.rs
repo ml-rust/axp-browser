@@ -1,8 +1,7 @@
 //! Host-brokered `XMLHttpRequest` bindings for `ecmar`.
 
 use std::any::Any;
-use std::cell::{Ref, RefCell, RefMut};
-use std::collections::BTreeMap;
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 
 use axp_browser_ipc::WireCredentialsMode;
@@ -17,9 +16,12 @@ use crate::js::ecmar_rt::{
     throw_dom_exception, type_error,
 };
 use crate::js::fetch_api::{decode_data_url, parse_fetch_method, validate_fetch_header_name};
-use crate::js::fetch_response::{alloc_array_buffer, json_value_to_js};
 use crate::js::gc_roots::{push_gc_root, restore_gc_roots, save_gc_roots};
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
+use crate::js::xhr_response::{
+    compute_xhr_response_value, format_all_response_headers, format_response_header,
+    http_status_text,
+};
 
 const MAX_XHR_HEADERS: usize = 64;
 const MAX_XHR_LISTENERS: usize = 64;
@@ -36,6 +38,8 @@ pub(crate) struct XhrInner {
     response_headers: Vec<(String, String)>,
     response_text: String,
     ready_state: u8,
+    upload_active: bool,
+    upload_total: usize,
 }
 
 #[derive(Default)]
@@ -43,6 +47,7 @@ struct XhrData {
     doc_id: Option<u32>,
     inner: Rc<RefCell<XhrInner>>,
     listeners: RefCell<Vec<(String, JsValue)>>,
+    upload: Cell<Option<Handle>>,
 }
 
 impl HostData for XhrData {
@@ -59,6 +64,9 @@ impl HostData for XhrData {
             for (_, cb) in listeners.iter() {
                 visitor(*cb);
             }
+        }
+        if let Some(upload) = self.upload.get() {
+            visitor(JsValue::from_handle(upload));
         }
     }
 }
@@ -105,6 +113,7 @@ pub(crate) fn install_xml_http_request(vm: &mut Vm, window_obj: Handle) -> EcmaR
     pin_internal_gc_root(vm, proto);
     set_vm_data(vm, XhrProto(proto));
     define_stateless_accessor(vm, proto, "responseText", Some(xhr_get_response_text), None)?;
+    define_stateless_accessor(vm, proto, "upload", Some(xhr_get_upload), None)?;
     define_stateless_accessor(
         vm,
         proto,
@@ -211,6 +220,24 @@ fn borrow_xhr_mut(inner: &RefCell<XhrInner>) -> EcmaResult<RefMut<'_, XhrInner>>
     inner
         .try_borrow_mut()
         .map_err(|_| type_error("XMLHttpRequest re-entrancy error"))
+}
+
+fn xhr_get_upload(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let data = get_this_data::<XhrData>(vm, this)
+        .ok_or_else(|| type_error("invalid XMLHttpRequest receiver"))?;
+    if let Some(existing) = data.upload.get() {
+        return Ok(JsValue::from_handle(existing));
+    }
+    let upload = crate::js::xhr_upload::alloc_xhr_upload(vm)?;
+    if let Some(data) = get_this_data::<XhrData>(vm, this) {
+        data.upload.set(Some(upload));
+    }
+    Ok(JsValue::from_handle(upload))
+}
+
+fn xhr_upload_target(vm: &Vm, this_handle: Handle) -> (Option<Handle>, Option<u32>) {
+    get_this_data::<XhrData>(vm, JsValue::from_handle(this_handle))
+        .map_or((None, None), |data| (data.upload.get(), data.doc_id))
 }
 
 fn xhr_get_response_text(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -427,6 +454,8 @@ fn xhr_open(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         inner.response_headers.clear();
         inner.response_text.clear();
         inner.ready_state = 1;
+        inner.upload_active = false;
+        inner.upload_total = 0;
         inner.response_type.clone()
     };
     reset_xhr_response_props(vm, this_handle, 1, &response_type)?;
@@ -465,17 +494,24 @@ use crate::js::xhr_pending::{cancel_pending_xhr, enqueue_pending_xhr};
 fn xhr_abort(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let (this_handle, inner_rc) = require_xhr(vm, this)?;
     cancel_pending_xhr(vm, this_handle);
-    let response_type = {
+    let (response_type, upload_in_progress) = {
         let mut inner = borrow_xhr_mut(&inner_rc)?;
+        let uploading = inner.upload_active && inner.ready_state >= 1;
         inner.method.clear();
         inner.url.clear();
         inner.request_headers.clear();
         inner.response_headers.clear();
         inner.response_text.clear();
         inner.ready_state = 0;
-        inner.response_type.clone()
+        inner.upload_active = false;
+        inner.upload_total = 0;
+        (inner.response_type.clone(), uploading)
     };
     reset_xhr_response_props(vm, this_handle, 0, &response_type)?;
+    if upload_in_progress {
+        let (upload_h, doc_id) = xhr_upload_target(vm, this_handle);
+        crate::js::xhr_upload::finish_upload_failure(vm, upload_h, doc_id, "onabort", "abort")?;
+    }
     dispatch_xhr_event(vm, this_handle, "onabort", "abort")?;
     Ok(js_undef())
 }
@@ -490,23 +526,32 @@ fn set_xhr_ready_state(
     set_prop(vm, this_handle, "readyState", js_num(f64::from(state)))
 }
 
-fn compute_xhr_response_value(
+fn xhr_get_response_header(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    let name = arg_str(vm, args, 0);
+    let inner = borrow_xhr(&inner_rc)?;
+    format_response_header(
+        vm,
+        inner.ready_state,
+        inner.override_mime.as_deref(),
+        &inner.response_headers,
+        &name,
+    )
+}
+
+fn xhr_get_all_response_headers(
     vm: &mut Vm,
-    response_type: &str,
-    body: &str,
-    body_bytes: &[u8],
+    this: JsValue,
+    _args: &[JsValue],
 ) -> EcmaResult<JsValue> {
-    match response_type {
-        "json" => match serde_json::from_str::<serde_json::Value>(body) {
-            Ok(parsed) => json_value_to_js(vm, &parsed),
-            Err(_) => Ok(js_null()),
-        },
-        "arraybuffer" => {
-            let buf = alloc_array_buffer(vm, body_bytes.to_vec())?;
-            Ok(JsValue::from_handle(buf))
-        }
-        _ => js_str(vm, body),
-    }
+    let (_h, inner_rc) = require_xhr(vm, this)?;
+    let inner = borrow_xhr(&inner_rc)?;
+    format_all_response_headers(
+        vm,
+        inner.ready_state,
+        inner.override_mime.as_deref(),
+        &inner.response_headers,
+    )
 }
 
 pub(crate) fn complete_xhr_success(
@@ -519,12 +564,22 @@ pub(crate) fn complete_xhr_success(
     if method == "HEAD" {
         resp.clear_body();
     }
-    let response_type = {
+    let (response_type, upload_total) = {
         let mut inner = borrow_xhr_mut(inner_rc)?;
         inner.response_headers = std::mem::take(&mut resp.headers);
         inner.ready_state = 2;
-        inner.response_type.clone()
+        let total = inner.upload_active.then_some(inner.upload_total);
+        inner.upload_active = false;
+        inner.upload_total = 0;
+        (inner.response_type.clone(), total)
     };
+    if let Some(total) = upload_total {
+        let (upload_h, doc_id) = xhr_upload_target(vm, this_handle);
+        crate::js::xhr_upload::finish_upload_success(vm, upload_h, doc_id, total)?;
+        if borrow_xhr(inner_rc)?.ready_state == 0 {
+            return Ok(());
+        }
+    }
     set_prop(vm, this_handle, "status", js_num(f64::from(resp.status)))?;
     let status_text = js_str(vm, http_status_text(resp.status))?;
     set_prop(vm, this_handle, "statusText", status_text)?;
@@ -562,13 +617,23 @@ pub(crate) fn complete_xhr_failure(
     prop_name: &str,
     event_type: &str,
 ) -> EcmaResult<()> {
-    let response_type = {
+    let (response_type, upload_was_active) = {
         let mut inner = borrow_xhr_mut(inner_rc)?;
         inner.response_headers.clear();
         inner.response_text.clear();
         inner.ready_state = 4;
-        inner.response_type.clone()
+        let was_active = inner.upload_active;
+        inner.upload_active = false;
+        inner.upload_total = 0;
+        (inner.response_type.clone(), was_active)
     };
+    if upload_was_active {
+        let (upload_h, doc_id) = xhr_upload_target(vm, this_handle);
+        crate::js::xhr_upload::finish_upload_failure(vm, upload_h, doc_id, prop_name, event_type)?;
+        if borrow_xhr(inner_rc)?.ready_state == 0 {
+            return Ok(());
+        }
+    }
     reset_xhr_response_props(vm, this_handle, 4, &response_type)?;
     dispatch_xhr_event(vm, this_handle, "onreadystatechange", "readystatechange")?;
     if borrow_xhr(inner_rc)?.ready_state == 0 {
@@ -642,8 +707,9 @@ fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
     } else {
         None
     };
+    let upload_len = body.as_ref().map_or(0, Vec::len);
     let (method, url, request_headers, with_credentials, timeout_ms) = {
-        let inner = borrow_xhr(&inner_rc)?;
+        let mut inner = borrow_xhr_mut(&inner_rc)?;
         if inner.ready_state != 1 {
             drop(inner);
             return Err(throw_dom_exception(
@@ -652,6 +718,8 @@ fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                 "XMLHttpRequest must be in OPENED state before calling send",
             ));
         }
+        inner.upload_active = upload_len > 0;
+        inner.upload_total = upload_len;
         (
             inner.method.clone(),
             inner.url.clone(),
@@ -660,6 +728,13 @@ fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
             (inner.timeout > 0).then_some(inner.timeout),
         )
     };
+    if upload_len > 0 {
+        let (upload_h, doc_id) = xhr_upload_target(vm, this_handle);
+        crate::js::xhr_upload::dispatch_upload_start(vm, upload_h, doc_id, upload_len)?;
+        if borrow_xhr(&inner_rc)?.ready_state == 0 {
+            return Ok(js_undef());
+        }
+    }
 
     let lookup = if url
         .get(..5)
@@ -703,97 +778,6 @@ fn xhr_send(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 
     dispatch_xhr_lookup(vm, this_handle, inner_rc, method, lookup)?;
     Ok(js_undef())
-}
-
-fn xhr_get_response_header(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let (_h, inner_rc) = require_xhr(vm, this)?;
-    let name = arg_str(vm, args, 0);
-    let inner = borrow_xhr(&inner_rc)?;
-    if inner.ready_state < 2 {
-        return Ok(js_null());
-    }
-    if name.eq_ignore_ascii_case("content-type")
-        && let Some(ref mime) = inner.override_mime
-    {
-        return js_str(vm, mime);
-    }
-    let vals: Vec<&str> = inner
-        .response_headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case(&name))
-        .map(|(_, v)| v.trim())
-        .collect();
-    if vals.is_empty() {
-        Ok(js_null())
-    } else {
-        js_str(vm, &vals.join(", "))
-    }
-}
-
-fn xhr_get_all_response_headers(
-    vm: &mut Vm,
-    this: JsValue,
-    _args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let (_h, inner_rc) = require_xhr(vm, this)?;
-    let inner = borrow_xhr(&inner_rc)?;
-    if inner.ready_state < 2 {
-        return js_str(vm, "");
-    }
-    let mut grouped: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for (k, v) in &inner.response_headers {
-        grouped
-            .entry(k.to_ascii_lowercase())
-            .or_default()
-            .push(v.trim());
-    }
-    if let Some(ref mime) = inner.override_mime {
-        grouped.insert("content-type".to_owned(), vec![mime.trim()]);
-    }
-    if grouped.is_empty() {
-        return js_str(vm, "");
-    }
-    let mut out = String::new();
-    for (k, vals) in grouped {
-        out.push_str(&k);
-        out.push_str(": ");
-        out.push_str(&vals.join(", "));
-        out.push_str("\r\n");
-    }
-    js_str(vm, &out)
-}
-
-fn http_status_text(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        204 => "No Content",
-        206 => "Partial Content",
-        301 => "Moved Permanently",
-        302 => "Found",
-        304 => "Not Modified",
-        307 => "Temporary Redirect",
-        308 => "Permanent Redirect",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        410 => "Gone",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        422 => "Unprocessable Entity",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "",
-    }
 }
 
 #[cfg(test)]

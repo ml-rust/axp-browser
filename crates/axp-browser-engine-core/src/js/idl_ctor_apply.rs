@@ -134,10 +134,11 @@ mod tests {
                 "CSSKeyframesRule", "CSSKeyframeRule", "CSSNamespaceRule", "CSSSupportsRule",
                 "MediaQueryList", "ResizeObserverEntry", "Selection", "VisualViewport",
                 "Performance", "PerformanceEntry", "PerformanceMeasure",
-                "Crypto", "SubtleCrypto", "CanvasRenderingContext2D"
+                "Crypto", "SubtleCrypto", "CanvasRenderingContext2D",
+                "XMLHttpRequestUpload"
             ];
             var skipped = [
-                "SharedWorker", "XPathResult", "XPathEvaluator", "XMLHttpRequestUpload"
+                "SharedWorker", "XPathResult", "XPathEvaluator"
             ];
             var failed = [];
             function check(cond, label) { if (!cond) failed.push(label); }

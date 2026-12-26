@@ -46,6 +46,7 @@ const NON_CONSTRUCTABLE_CORE: &[&str] = &[
     "Crypto",
     "SubtleCrypto",
     "CanvasRenderingContext2D",
+    "XMLHttpRequestUpload",
 ];
 
 fn lookup_idl_spec(name: &str) -> Option<(&'static str, Option<&'static str>, u8, bool)> {

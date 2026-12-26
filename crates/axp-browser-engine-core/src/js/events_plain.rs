@@ -187,6 +187,72 @@ fn invoke_plain_entry(
     Ok(true)
 }
 
+pub(crate) fn has_plain_listeners(vm: &Vm, target: Handle, event_type: &str) -> bool {
+    vm.host_data::<PlainEventTargetListeners>(target)
+        .is_some_and(|data| {
+            data.entries
+                .iter()
+                .any(|(t, _, _, _, _, _)| t == event_type)
+        })
+}
+
+pub(crate) fn dispatch_plain_listeners(
+    vm: &mut Vm,
+    target: Handle,
+    event_type: &str,
+    event_obj: Handle,
+) -> EcmaResult<()> {
+    let listeners = snapshot_plain_listeners(vm, target, event_type);
+    let receiver = JsValue::from_handle(target);
+    let event_val = JsValue::from_handle(event_obj);
+    let mark = save_gc_roots(vm);
+    push_gc_root(vm, receiver);
+    push_gc_root(vm, event_val);
+    match &listeners {
+        PlainListenerSnapshot::Empty => {}
+        PlainListenerSnapshot::One((_, _, _, _, cb)) => push_gc_root(vm, *cb),
+        PlainListenerSnapshot::Many(list) => {
+            for &(_, _, _, _, cb) in list {
+                push_gc_root(vm, cb);
+            }
+        }
+    }
+    let res = (|| -> EcmaResult<()> {
+        enter_dispatch(vm)?;
+        set_event_dispatching(vm, event_obj, true);
+        set_event_cursor(vm, event_obj, EVENT_PHASE_AT_TARGET, receiver);
+        let call_result = match listeners {
+            PlainListenerSnapshot::Empty => Ok(()),
+            PlainListenerSnapshot::One(entry) => invoke_plain_entry(
+                vm, target, receiver, event_type, event_obj, event_val, entry,
+            )
+            .map(|_| ()),
+            PlainListenerSnapshot::Many(list) => {
+                let mut res = Ok(());
+                for entry in list {
+                    match invoke_plain_entry(
+                        vm, target, receiver, event_type, event_obj, event_val, entry,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(err) => {
+                            res = Err(err);
+                            break;
+                        }
+                    }
+                }
+                res
+            }
+        };
+        set_event_dispatching(vm, event_obj, false);
+        set_event_cursor(vm, event_obj, EVENT_PHASE_NONE, js_null());
+        exit_dispatch(vm);
+        call_result
+    })();
+    restore_gc_roots(vm, mark);
+    res
+}
+
 pub(crate) fn plain_dispatch_event(
     vm: &mut Vm,
     this: JsValue,
