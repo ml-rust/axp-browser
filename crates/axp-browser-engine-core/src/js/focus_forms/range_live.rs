@@ -16,13 +16,15 @@ const COMPACT_THRESHOLD: usize = 64;
 #[derive(Default)]
 struct LiveRangeRegistry {
     ranges: Vec<Weak<RefCell<RangeInner>>>,
+    next_compact_at: usize,
 }
 
 /// Register a newly allocated live `Range` backing store for mutation updates.
 pub(crate) fn register_live_range(vm: &mut Vm, inner: &Rc<RefCell<RangeInner>>) {
     if let Some(reg) = get_vm_data_mut::<LiveRangeRegistry>(vm) {
-        if reg.ranges.len() >= COMPACT_THRESHOLD {
+        if reg.ranges.len() >= reg.next_compact_at.max(COMPACT_THRESHOLD) {
             reg.ranges.retain(|w| w.strong_count() > 0);
+            reg.next_compact_at = reg.ranges.len().saturating_mul(2).max(COMPACT_THRESHOLD);
         }
         reg.ranges.push(Rc::downgrade(inner));
     } else {
@@ -30,6 +32,7 @@ pub(crate) fn register_live_range(vm: &mut Vm, inner: &Rc<RefCell<RangeInner>>) 
             vm,
             LiveRangeRegistry {
                 ranges: vec![Rc::downgrade(inner)],
+                next_compact_at: COMPACT_THRESHOLD,
             },
         );
     }

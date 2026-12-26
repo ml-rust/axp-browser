@@ -663,18 +663,25 @@ pub(crate) fn range_surround_contents(
     })?;
     range_insert_node(vm, this, &[new_parent_val])?;
     let inserted_parent = resolve_node_handle(vm, new_parent_val).unwrap_or(new_parent);
-    if let Some(frag_h) = resolve_node_handle(vm, frag) {
-        with_doc_dom(vm, inserted_parent.doc_id, |state| {
-            let kids = state
-                .dom
-                .get(frag_h.slot)
-                .map_or_else(Vec::new, |n| n.children.clone());
-            for k in kids {
-                state.dom.append_child(inserted_parent.slot, k);
-            }
-            state.dom_mutated = true;
-        })?;
+    let parent_is_char_data = with_doc_dom(vm, inserted_parent.doc_id, |state| {
+        state.dom.get(inserted_parent.slot).is_some_and(|n| {
+            matches!(
+                n.kind,
+                NodeKind::Text(_)
+                    | NodeKind::CDataSection(_)
+                    | NodeKind::Comment(_)
+                    | NodeKind::ProcessingInstruction { .. }
+            )
+        })
+    })?;
+    if parent_is_char_data {
+        return Err(throw_dom_exception(
+            vm,
+            "HierarchyRequestError",
+            "Range.surroundContents: cannot append contents to a CharacterData node",
+        ));
     }
+    crate::js::dom_ranges::element_append_child_impl(vm, new_parent_val, &[frag])?;
     range_select_node_spec(vm, this, &[new_parent_val])
 }
 
@@ -743,12 +750,118 @@ pub(super) fn validate_range_insert_node(
     let parent_slot = ref_node.map_or(start_slot, |rf| {
         dom.get(rf).map_or(start_slot, |n| n.parent)
     });
-    if dom
+    let parent_is_doc = dom
         .get(parent_slot)
-        .is_some_and(|p| matches!(p.kind, NodeKind::Document))
-        && !validate_doc_insert_child(dom, parent_slot, node_slot)
-    {
+        .is_some_and(|p| matches!(p.kind, NodeKind::Document));
+    if !parent_is_doc && is_doctype_slot(dom, node_slot) {
+        return Err("cannot insert a DocumentType node into a non-Document node");
+    }
+    if parent_is_doc && !validate_doc_insert_child(dom, parent_slot, node_slot) {
         return Err("invalid child for Document node");
     }
     Ok((parent_slot, ref_node, start_is_text))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn range_insert_node_rejects_doctype_into_element_and_preserves_foreign_node() {
+        let mut dom = parse_html_chunked(
+            "<!doctype html><html><body><p id='p'>hello</p><div id='out'></div></body></html>",
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let script = r#"
+            const p = document.getElementById("p");
+            const r = document.createRange();
+            r.setStart(p, 0);
+            r.setEnd(p, 0);
+            let err1 = "";
+            try {
+                r.insertNode(document.doctype);
+            } catch (e) {
+                err1 = e.name + ":" + (e instanceof DOMException);
+            }
+            const foreign = document.implementation.createHTMLDocument("f");
+            const fp = foreign.createElement("p");
+            foreign.body.appendChild(fp);
+            r.setStart(p.firstChild, 0);
+            r.setEnd(p.firstChild, 0);
+            let err2 = "";
+            try {
+                r.insertNode(p);
+            } catch (e) {
+                err2 = e.name + ":" + (e instanceof DOMException);
+            }
+            document.getElementById("out").textContent = err1 + "|" + err2;
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval range insertNode test");
+        let out = dom
+            .iter_slots()
+            .find(|n| n.attr("id") == Some("out"))
+            .expect("out element");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "HierarchyRequestError:true|HierarchyRequestError:true"
+        );
+    }
+
+    #[test]
+    fn range_surround_contents_throws_dom_exceptions_for_invalid_cases() {
+        let mut dom = parse_html_chunked(
+            "<!doctype html><html><body><p id='a'>one</p><p id='b'>two</p><div id='out'></div></body></html>",
+        );
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let script = r#"
+            const a = document.getElementById("a");
+            const b = document.getElementById("b");
+            const results = [];
+            const capture = (fn) => {
+                try {
+                    fn();
+                    return "none";
+                } catch (e) {
+                    return e.name + ":" + (e instanceof DOMException);
+                }
+            };
+            const r1 = document.createRange();
+            r1.setStart(a.firstChild, 1);
+            r1.setEnd(b.firstChild, 1);
+            results.push(capture(() => r1.surroundContents(document.createElement("span"))));
+
+            const r2 = document.createRange();
+            r2.setStart(a, 0);
+            r2.setEnd(a, 1);
+            results.push(capture(() => r2.surroundContents(document.createDocumentFragment())));
+
+            const r3 = document.createRange();
+            r3.setStart(a, 0);
+            r3.setEnd(a, 1);
+            results.push(capture(() => r3.surroundContents(document.createComment("c"))));
+
+            const r4 = document.createRange();
+            r4.setStart(a, 0);
+            r4.setEnd(a, 1);
+            results.push(capture(() => r4.surroundContents(document.createTextNode("t"))));
+
+            document.getElementById("out").textContent = results.join("|");
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval range surroundContents test");
+        let out = dom
+            .iter_slots()
+            .find(|n| n.attr("id") == Some("out"))
+            .expect("out element");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "InvalidStateError:true|InvalidNodeTypeError:true|HierarchyRequestError:true|HierarchyRequestError:true"
+        );
+    }
 }

@@ -569,6 +569,16 @@ pub(crate) fn range_insert_node(
     if let Some(msg) = start_invalid {
         return Err(throw_dom_exception(vm, "HierarchyRequestError", msg));
     }
+    let pre_err = if node.doc_id == doc_id {
+        with_doc_dom(vm, doc_id, |state| {
+            validate_range_insert_node(&state.dom, start.slot, r.start_offset, node.slot).err()
+        })?
+    } else {
+        None
+    };
+    if let Some(msg) = pre_err {
+        return Err(throw_dom_exception(vm, "HierarchyRequestError", msg));
+    }
     let node = adopt_node_into_doc(vm, node_val, node, doc_id)?;
     let was_collapsed = r.end_container.as_ref() == Some(&start) && r.start_offset == r.end_offset;
     let outcome = with_doc_dom(vm, doc_id, |state| {

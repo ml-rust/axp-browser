@@ -72,6 +72,13 @@ fn dataset_symbol_key(vm: &Vm, val: JsValue) -> Option<String> {
     Some(format!("\u{0001}__sym_{}", sym.id))
 }
 
+fn exact_data_attr<'a>(node: &'a crate::dom::NodeSlot, attr: &str) -> Option<&'a str> {
+    node.attrs
+        .iter()
+        .find(|(k, _)| k.as_str() == attr)
+        .map(|(_, v)| v.as_str())
+}
+
 fn dataset_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg(args, 0);
     let key_val = arg(args, 1);
@@ -93,7 +100,7 @@ fn dataset_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let val = with_doc_dom(vm, h.doc_id, |st| {
         st.dom
             .get_checked(h.slot, h.generation)
-            .and_then(|n| n.attr(&attr))
+            .and_then(|n| exact_data_attr(n, &attr))
             .map(str::to_owned)
     })?;
     match val {
@@ -139,6 +146,9 @@ fn dataset_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 fn attr_to_dataset_key(attr: &str) -> Option<String> {
     let rest = attr.strip_prefix("data-")?;
+    if rest.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
     let mut out = String::with_capacity(rest.len());
     let mut chars = rest.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -175,7 +185,7 @@ fn dataset_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let exists = with_doc_dom(vm, h.doc_id, |st| {
         st.dom
             .get_checked(h.slot, h.generation)
-            .is_some_and(|n| n.attr(&attr).is_some())
+            .is_some_and(|n| exact_data_attr(n, &attr).is_some())
     })?;
     Ok(js_bool(exists))
 }
@@ -192,7 +202,11 @@ fn dataset_delete(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     let Some(h) = read_handle_from_value(vm, target) else {
         return Ok(js_bool(false));
     };
-    let attr = data_attr_key(&arg_str(vm, args, 1));
+    let prop = arg_str(vm, args, 1);
+    if is_invalid_dataset_key(&prop) {
+        return Ok(js_bool(true));
+    }
+    let attr = data_attr_key(&prop);
     with_doc_dom(vm, h.doc_id, |st| {
         if let Some(n) = st
             .dom
@@ -248,7 +262,7 @@ fn dataset_get_own_prop_desc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> E
     let val = with_doc_dom(vm, h.doc_id, |st| {
         st.dom
             .get_checked(h.slot, h.generation)
-            .and_then(|n| n.attr(&attr))
+            .and_then(|n| exact_data_attr(n, &attr))
             .map(str::to_owned)
     })?;
     let Some(v) = val else {
@@ -332,4 +346,58 @@ pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
         cache.entries.insert(key, proxy);
     }
     Ok(JsValue::from_handle(proxy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn attr_to_dataset_key_rejects_ascii_uppercase() {
+        assert_eq!(
+            attr_to_dataset_key("data-foo-bar").as_deref(),
+            Some("fooBar")
+        );
+        assert_eq!(attr_to_dataset_key("data-Foo"), None);
+        assert_eq!(attr_to_dataset_key("data-foo-Bar"), None);
+        assert_eq!(attr_to_dataset_key("aria-label"), None);
+    }
+
+    #[test]
+    fn dataset_invalid_names_return_undefined_and_false_in_operator() {
+        let mut dom =
+            parse_html_chunked("<!doctype html><html><body><div id='out'></div></body></html>");
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let script = r#"
+            const cases = [
+                ["aria-label", "label"],
+                ["title", ""],
+                ["class", ""],
+                ["dataxfoo", "foo"],
+                ["data-Foo", "Foo"],
+                ["data-foo-bar", "foo-bar"],
+                ["data-foo-bar-baz", "foo-barBaz"],
+            ];
+            let ok = 0;
+            for (const [attr, prop] of cases) {
+                const el = document.createElement("div");
+                el.setAttributeNS(null, attr, "value");
+                if (el.dataset[prop] === undefined && !(prop in el.dataset)) {
+                    ok++;
+                }
+            }
+            document.getElementById("out").textContent = String(ok) + "/" + cases.length;
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval dataset test");
+        let out = dom
+            .iter_slots()
+            .find(|n| n.attr("id") == Some("out"))
+            .expect("out element");
+        assert_eq!(dom.text_content(out.slot_index), "7/7");
+    }
 }

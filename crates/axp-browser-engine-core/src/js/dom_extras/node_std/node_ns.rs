@@ -48,7 +48,7 @@ pub(crate) fn tag_ns(tag: &str) -> Option<&'static str> {
         | b"radialgradient" | b"stop" | b"use" | b"symbol" | b"title" | b"desc"
         | b"foreignobject" | b"marker" | b"pattern" | b"filter" | b"image" | b"a" | b"style"
         | b"switch" | b"metadata" | b"set" | b"animate" | b"animatetransform"
-        | b"animatemotion" | b"mpath" | b"view" | b"script" => Some(SVG_NS),
+        | b"animatemotion" | b"mpath" | b"view" | b"script" | b"template" => Some(SVG_NS),
         s if s.starts_with(b"fe") => Some(SVG_NS),
         _ => None,
     }
@@ -371,4 +371,48 @@ fn node_is_default_namespace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         Some(vm.format_value(default_val))
     };
     Ok(js_bool(actual == expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn svg_template_uses_svg_namespace_without_content_property() {
+        assert_eq!(tag_ns("template"), Some(SVG_NS));
+        let mut dom =
+            parse_html_chunked("<!doctype html><html><body><div id='out'></div></body></html>");
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let script = r#"
+            const p = new DOMParser();
+            const d1 = p.parseFromString("<!DOCTYPE html><svg><template>text</template></svg>", "text/html");
+            const t1 = d1.querySelector("template");
+            const d2 = document.implementation.createHTMLDocument();
+            d2.body.innerHTML = "<svg><template></template></svg>";
+            d2.querySelector("template").innerHTML = "text";
+            const t2 = d2.querySelector("template");
+            document.getElementById("out").textContent = [
+                t1.textContent,
+                t1.namespaceURI,
+                String("content" in t1),
+                t2.textContent,
+                t2.namespaceURI,
+                String("content" in t2),
+            ].join("|");
+        "#;
+        realm
+            .eval_script(&mut dom, script, JsLimits::default(), None, None, &cache)
+            .expect("eval svg template test");
+        let out = dom
+            .iter_slots()
+            .find(|n| n.attr("id") == Some("out"))
+            .expect("out element");
+        assert_eq!(
+            dom.text_content(out.slot_index),
+            "text|http://www.w3.org/2000/svg|false|text|http://www.w3.org/2000/svg|false"
+        );
+    }
 }
