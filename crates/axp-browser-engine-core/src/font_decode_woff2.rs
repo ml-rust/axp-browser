@@ -497,8 +497,8 @@ fn read_triplet(val: u8, stream: &mut ByteCursor<'_>) -> Result<(i32, i32), Font
         let v = i32::from(val - 20);
         let dx = 1 + (v & 0x30) + (b0 >> 4);
         let dy = 1 + ((v & 0x0C) << 2) + (b0 & 0x0F);
-        let sx = if (v & 0x02) != 0 { dx } else { -dx };
-        let sy = if (v & 0x01) != 0 { dy } else { -dy };
+        let sx = if (v & 0x01) != 0 { dx } else { -dx };
+        let sy = if (v & 0x02) != 0 { dy } else { -dy };
         Ok((sx, sy))
     } else if val < 120 {
         let b0 = i32::from(stream.read_u8()?);
@@ -506,8 +506,8 @@ fn read_triplet(val: u8, stream: &mut ByteCursor<'_>) -> Result<(i32, i32), Font
         let v = i32::from(val - 84);
         let dx = 1 + b0 + ((v / 12) << 8);
         let dy = 1 + b1 + (((v % 12) >> 2) << 8);
-        let sx = if (v & 0x02) != 0 { dx } else { -dx };
-        let sy = if (v & 0x01) != 0 { dy } else { -dy };
+        let sx = if (v & 0x01) != 0 { dx } else { -dx };
+        let sy = if (v & 0x02) != 0 { dy } else { -dy };
         Ok((sx, sy))
     } else if val < 124 {
         let b0 = i32::from(stream.read_u8()?);
@@ -516,8 +516,8 @@ fn read_triplet(val: u8, stream: &mut ByteCursor<'_>) -> Result<(i32, i32), Font
         let v = val - 120;
         let dx = (b0 << 4) | (b1 >> 4);
         let dy = ((b1 & 0x0F) << 8) | b2;
-        let sx = if (v & 0x02) != 0 { dx } else { -dx };
-        let sy = if (v & 0x01) != 0 { dy } else { -dy };
+        let sx = if (v & 0x01) != 0 { dx } else { -dx };
+        let sy = if (v & 0x02) != 0 { dy } else { -dy };
         Ok((sx, sy))
     } else {
         let b0 = i32::from(stream.read_u8()?);
@@ -527,8 +527,8 @@ fn read_triplet(val: u8, stream: &mut ByteCursor<'_>) -> Result<(i32, i32), Font
         let v = val - 124;
         let dx = (b0 << 8) | b1;
         let dy = (b2 << 8) | b3;
-        let sx = if (v & 0x02) != 0 { dx } else { -dx };
-        let sy = if (v & 0x01) != 0 { dy } else { -dy };
+        let sx = if (v & 0x01) != 0 { dx } else { -dx };
+        let sy = if (v & 0x02) != 0 { dy } else { -dy };
         Ok((sx, sy))
     }
 }
@@ -1020,5 +1020,72 @@ mod tests {
         if let Ok(sfnt) = decoded {
             assert!(FontRef::new(&sfnt).is_ok());
         }
+    }
+
+    #[test]
+    fn woff2_triplet_2d_sign_bits_match_spec_for_mixed_quadrants() {
+        // W3C WOFF2 §5.2: bit 0 is dx sign, bit 1 is dy sign:
+        // offset +0 = (-, -), +1 = (+, -), +2 = (-, +), +3 = (+, +).
+        let cases: &[(u8, &[u8], (i32, i32))] = &[
+            // 20..84 (1-byte 2D): dx = 1 + 0 + 2 = 3, dy = 1 + 0 + 5 = 6
+            (20, &[0x25], (-3, -6)),
+            (21, &[0x25], (3, -6)),
+            (22, &[0x25], (-3, 6)),
+            (23, &[0x25], (3, 6)),
+            // 84..120 (2-byte 2D): dx = 1 + 10 = 11, dy = 1 + 20 = 21
+            (84, &[10, 20], (-11, -21)),
+            (85, &[10, 20], (11, -21)),
+            (86, &[10, 20], (-11, 21)),
+            (87, &[10, 20], (11, 21)),
+            // 120..124 (3-byte 2D): dx = 0x123 = 291, dy = 0x456 = 1110
+            (120, &[0x12, 0x34, 0x56], (-291, -1110)),
+            (121, &[0x12, 0x34, 0x56], (291, -1110)),
+            (122, &[0x12, 0x34, 0x56], (-291, 1110)),
+            (123, &[0x12, 0x34, 0x56], (291, 1110)),
+            // 124..128 (4-byte 2D): dx = 300, dy = 400
+            (124, &[0x01, 0x2C, 0x01, 0x90], (-300, -400)),
+            (125, &[0x01, 0x2C, 0x01, 0x90], (300, -400)),
+            (126, &[0x01, 0x2C, 0x01, 0x90], (-300, 400)),
+            (127, &[0x01, 0x2C, 0x01, 0x90], (300, 400)),
+        ];
+        for &(flag, payload, expected) in cases {
+            let mut cur = ByteCursor::new(payload);
+            let got = read_triplet(flag, &mut cur).expect("decode triplet");
+            assert_eq!(got, expected, "flag={flag}");
+        }
+
+        // Verify simple glyph bbox reflects cumulative (+, -) and (-, +) deltas.
+        // p0: (100, -50) via val=125 (+100, -50)
+        // p1: (-20, 150) via val=126 (-120, +200) -> cur = (-20, 150)
+        // p2: (0, 0) via val=125 (+20, -150) -> cur = (0, 0)
+        let mut n_points = ByteCursor::new(&[3u8]);
+        let mut flags = ByteCursor::new(&[125u8, 126, 125]);
+        let mut glyph_bytes = Vec::new();
+        glyph_bytes.extend_from_slice(&[0x00, 100, 0x00, 50]);
+        glyph_bytes.extend_from_slice(&[0x00, 120, 0x00, 200]);
+        glyph_bytes.extend_from_slice(&[0x00, 20, 0x00, 150]);
+        glyph_bytes.push(0); // instruction_len = 0
+        let mut glyph_stream = ByteCursor::new(&glyph_bytes);
+        let mut bbox = ByteCursor::new(&[]);
+        let mut instructions = ByteCursor::new(&[]);
+        let mut out = Vec::new();
+        let x_min = decode_simple_glyph(
+            1,
+            false,
+            &mut n_points,
+            &mut flags,
+            &mut glyph_stream,
+            &mut bbox,
+            &mut instructions,
+            &mut out,
+        )
+        .expect("decode simple glyph");
+        assert_eq!(x_min, -20);
+        let decoded_x_min = i16::from_be_bytes([out[2], out[3]]);
+        let decoded_y_min = i16::from_be_bytes([out[4], out[5]]);
+        let decoded_x_max = i16::from_be_bytes([out[6], out[7]]);
+        let decoded_y_max = i16::from_be_bytes([out[8], out[9]]);
+        assert_eq!((decoded_x_min, decoded_y_min), (-20, -50));
+        assert_eq!((decoded_x_max, decoded_y_max), (100, 150));
     }
 }
