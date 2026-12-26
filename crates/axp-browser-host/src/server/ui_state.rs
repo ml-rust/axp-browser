@@ -232,7 +232,7 @@ impl HostUiState {
             .iter()
             .map(|snap| TabLayoutItem {
                 tab_id: snap.tab_id,
-                title: snap.url.clone(),
+                title: strip_url_credentials(&snap.url),
                 url: snap.url.clone(),
                 active: active_tab_id == Some(snap.tab_id),
                 agent_active: snap.control_owner == ControlOwner::Agent,
@@ -626,4 +626,86 @@ fn parse_devtools_tab_label(label: &str) -> Option<DevToolsTab> {
     DevToolsTab::ALL
         .into_iter()
         .find(|tab| tab.label().eq_ignore_ascii_case(label))
+}
+
+/// Strip `user:pass@` credentials from `http://` and `https://` URLs while preserving
+/// scheme, host, port, path, query, and fragment.
+pub(crate) fn strip_url_credentials(url: &str) -> String {
+    let scheme_len = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        8
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        7
+    } else {
+        return url.to_owned();
+    };
+    let scheme = &url[..scheme_len];
+    let rest = &url[scheme_len..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    let Some(at_pos) = authority.rfind('@') else {
+        return url.to_owned();
+    };
+    let host_and_port = &authority[at_pos + 1..];
+    format!("{scheme}{host_and_port}{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_url_credentials_removes_userinfo_from_http_and_https() {
+        assert_eq!(
+            strip_url_credentials("https://user:pass@example.test:8443/path?q=1#frag"),
+            "https://example.test:8443/path?q=1#frag"
+        );
+        assert_eq!(
+            strip_url_credentials("http://alice@example.org/"),
+            "http://example.org/"
+        );
+        assert_eq!(
+            strip_url_credentials("https://user:p@ss@example.com/a"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            strip_url_credentials("https://example.com/user@domain"),
+            "https://example.com/user@domain"
+        );
+        assert_eq!(
+            strip_url_credentials("browsr://settings"),
+            "browsr://settings"
+        );
+        assert_eq!(
+            strip_url_credentials("user:pass@example.com — Inbox"),
+            "user:pass@example.com — Inbox"
+        );
+    }
+
+    #[test]
+    fn layout_input_with_tabs_strips_credentials_from_default_tab_title() {
+        use axp_browser_proto::{DiscardBlockers, TabLifecycleState};
+
+        let ui = HostUiState::default();
+        let snap = TabSnapshot {
+            tab_id: 7,
+            profile_id: "default".to_owned(),
+            root_frame_id: 10,
+            origin_id: 1,
+            document_epoch: 1,
+            url: "https://secret_user:secret_pass@host.test/dashboard".to_owned(),
+            mutation_seq: 0,
+            cursor: 0,
+            control_generation: 0,
+            control_owner: ControlOwner::Human,
+            revision: 1,
+            lifecycle_state: TabLifecycleState::Active,
+            discard_blockers: DiscardBlockers::default(),
+        };
+        let input = ui.layout_input_with_tabs(&[snap], Some(7));
+        assert_eq!(input.tabs.len(), 1);
+        assert_eq!(input.tabs[0].title, "https://host.test/dashboard");
+        assert!(!input.tabs[0].title.contains("secret_user"));
+        assert!(!input.tabs[0].title.contains("secret_pass"));
+    }
 }

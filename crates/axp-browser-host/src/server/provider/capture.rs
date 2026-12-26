@@ -30,6 +30,14 @@ use crate::server::state::{BrowserServerState, TabRecord};
 
 const MAX_OBSERVE_NODES_FOR_TARGET_CROP: u32 = 4_096;
 
+pub(crate) struct CapturedSurface {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) redacted_regions: usize,
+    pub(crate) web_pane_rect: DamageRect,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestedCaptureTarget {
     Viewport,
@@ -75,19 +83,38 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     validate_canvas_budget(max_width, max_height).map_err(exec_failed)?;
 
     let explicit_size = req.media.width.zip(req.media.height);
-    let (frame_w, frame_h, mut rgba, redacted_regions) = capture_surface(
+    let surface = capture_surface(
         state,
         &tab,
         req.target,
+        req.scale as f32,
         max_width,
         max_height,
         explicit_size,
         &mut barrier,
     )
     .await?;
+    let (frame_w, frame_h, mut rgba, redacted_regions) = (
+        surface.width,
+        surface.height,
+        surface.rgba,
+        surface.redacted_regions,
+    );
 
-    let eff_scale_x = f64::from(max_width) / f64::from(DEFAULT_VIEWPORT_WIDTH);
-    let eff_scale_y = f64::from(max_height) / f64::from(DEFAULT_VIEWPORT_HEIGHT);
+    let (eff_scale_x, eff_scale_y, offset_x, offset_y) = match req.target {
+        RequestedCaptureTarget::Viewport => (
+            f64::from(max_width) / f64::from(DEFAULT_VIEWPORT_WIDTH),
+            f64::from(max_height) / f64::from(DEFAULT_VIEWPORT_HEIGHT),
+            0,
+            0,
+        ),
+        RequestedCaptureTarget::Chrome | RequestedCaptureTarget::Window => (
+            f64::from(surface.web_pane_rect.width) / f64::from(DEFAULT_VIEWPORT_WIDTH),
+            f64::from(surface.web_pane_rect.height) / f64::from(DEFAULT_VIEWPORT_HEIGHT),
+            surface.web_pane_rect.x,
+            surface.web_pane_rect.y,
+        ),
+    };
     let crop_rect = match (req.target_ref.as_deref(), req.region) {
         (Some(ref_hex), None) => Some(
             resolve_target_ref_region(
@@ -96,6 +123,8 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
                 ref_hex,
                 eff_scale_x,
                 eff_scale_y,
+                offset_x,
+                offset_y,
                 frame_w,
                 frame_h,
             )
@@ -136,27 +165,41 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn capture_surface<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     target: RequestedCaptureTarget,
+    scale: f32,
     max_width: u32,
     max_height: u32,
     explicit_size: Option<(u32, u32)>,
     barrier: &mut CaptureBarrier,
-) -> Result<(u32, u32, Vec<u8>, usize), AxpError> {
+) -> Result<CapturedSurface, AxpError> {
     match target {
         RequestedCaptureTarget::Viewport => {
             let (width, height, rgba, redacted) =
                 capture_masked_tab_rgba(state, tab, max_width, max_height).await?;
             barrier.frame_ready(tab.viewport_rev).map_err(exec_failed)?;
-            Ok((width, height, rgba, redacted))
+            Ok(CapturedSurface {
+                width,
+                height,
+                rgba,
+                redacted_regions: redacted,
+                web_pane_rect: DamageRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            })
         }
         RequestedCaptureTarget::Chrome | RequestedCaptureTarget::Window => {
             capture_chrome_or_window_surface(
                 state,
                 tab,
                 target == RequestedCaptureTarget::Window,
+                scale,
                 max_width,
                 max_height,
                 explicit_size,
@@ -579,12 +622,15 @@ fn parse_region(value: &Value) -> Result<DamageRect, AxpError> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     ref_hex: &str,
     scale_x: f64,
     scale_y: f64,
+    offset_x: u32,
+    offset_y: u32,
     frame_w: u32,
     frame_h: u32,
 ) -> Result<DamageRect, AxpError> {
@@ -633,14 +679,28 @@ async fn resolve_target_ref_region<A: EngineAdapter + 'static>(
             n.slot_index == payload.slot_index && n.slot_generation == payload.slot_generation
         })
         .ok_or_else(|| invalid_params("target_ref element not found in live frame"))?;
-    bounds_to_clamped_rect(node.bounds, scale_x, scale_y, frame_w, frame_h)
+    bounds_to_clamped_rect(
+        node.bounds,
+        scale_x,
+        scale_y,
+        offset_x,
+        offset_y,
+        frame_w,
+        frame_h,
+    )
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
 fn bounds_to_clamped_rect(
     bounds: [f32; 4],
     scale_x: f64,
     scale_y: f64,
+    offset_x: u32,
+    offset_y: u32,
     frame_w: u32,
     frame_h: u32,
 ) -> Result<DamageRect, AxpError> {
@@ -660,10 +720,10 @@ fn bounds_to_clamped_rect(
     let y0 = (f64::from(by) * scale_y).floor().max(0.0) as u32;
     let x1 = ((f64::from(bx) + f64::from(bw)) * scale_x).ceil().max(0.0) as u32;
     let y1 = ((f64::from(by) + f64::from(bh)) * scale_y).ceil().max(0.0) as u32;
-    let cx0 = x0.min(frame_w);
-    let cy0 = y0.min(frame_h);
-    let cx1 = x1.min(frame_w);
-    let cy1 = y1.min(frame_h);
+    let cx0 = x0.saturating_add(offset_x).min(frame_w);
+    let cy0 = y0.saturating_add(offset_y).min(frame_h);
+    let cx1 = x1.saturating_add(offset_x).min(frame_w);
+    let cy1 = y1.saturating_add(offset_y).min(frame_h);
     if cx1 <= cx0 || cy1 <= cy0 {
         return Err(invalid_params(
             "target_ref element bounds lie outside captured frame",
@@ -706,5 +766,25 @@ fn scaled_canvas_bounds(scale: f64) -> (u32, u32) {
 fn exec_failed(err: impl std::fmt::Display) -> AxpError {
     AxpError::ExecutionFailed {
         reason: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_to_clamped_rect_applies_window_content_offset() {
+        let rect = bounds_to_clamped_rect([10.0, 20.0, 100.0, 50.0], 1.0, 1.0, 240, 52, 1280, 800)
+            .expect("clamped rect");
+        assert_eq!(
+            rect,
+            DamageRect {
+                x: 250,
+                y: 72,
+                width: 100,
+                height: 50,
+            }
+        );
     }
 }

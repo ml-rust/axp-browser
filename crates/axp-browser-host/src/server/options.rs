@@ -128,14 +128,19 @@ pub trait CapturePermitGate: Send + Sync {
 /// Input snapshot passed to [`ChromeFrameRenderer::render_chrome_frame`].
 #[derive(Debug)]
 pub struct ChromeFrameRenderRequest<'a> {
-    /// Target output width in pixels.
+    /// Target output width in physical pixels.
     pub width: u32,
-    /// Target output height in pixels.
+    /// Target output height in physical pixels.
     pub height: u32,
+    /// HiDPI scale factor applied when painting chrome (`1.0` for standard density).
+    pub scale: f32,
+    /// Whether the active webpage or internal page content area should be painted
+    /// (`true` for `--target window`, `false` for `--target chrome`).
+    pub include_web_pane: bool,
     /// Window-independent chrome layout description populated from live host state.
     pub layout_input: &'a axp_browser_ui::LayoutInput,
     /// Optional active webpage RGBA8 buffer (`(width, height, rgba)`) to blit into the
-    /// real content pane rectangle (`None` for `--target chrome`).
+    /// real content pane rectangle (`None` for `--target chrome` or internal `browsr://*` pages).
     pub web_pane: Option<(u32, u32, &'a [u8])>,
 }
 
