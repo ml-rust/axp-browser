@@ -596,19 +596,34 @@ pub(crate) fn make_live_collection_proxy(
     } else {
         collection_node_list_proto(vm)
     };
+    let is_doc_collection = matches!(
+        spec.kind,
+        LiveCollectionKind::DocCollection(_) | LiveCollectionKind::DocumentChildren
+    );
+    let root_doc_id = spec.doc_id;
+    let root_slot = spec.slot;
     let target = alloc_object_with_proto(vm, proto)?;
     vm.set_host_data(target, Box::new(spec))?;
     let handler = match collection_shared_handler(vm) {
         Some(h) => h,
         None => build_shared_handler(vm)?,
     };
-    vm.heap.alloc(HeapObject::Proxy(JsProxy {
+    let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
         handler: JsValue::from_handle(handler),
         revoked: false,
         callable: false,
         private_bag: None,
-    }))
+    }))?;
+    if !is_doc_collection {
+        crate::js::ecmar_rt::register_detached_helper_if_detached(
+            vm,
+            root_doc_id,
+            root_slot,
+            proxy,
+        );
+    }
+    Ok(proxy)
 }
 
 /// Return a `WeakMap`-cached live collection proxy for an element/node owner `this`.

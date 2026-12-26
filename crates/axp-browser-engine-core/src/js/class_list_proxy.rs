@@ -466,14 +466,29 @@ pub(super) fn alloc_dom_token_list_proxy(
     element: ElementHandle,
     attr: &'static str,
 ) -> EcmaResult<Handle> {
-    let target = install_host_data_object(vm, Some(proto), TokenListHandle { element, attr })?;
+    let target = install_host_data_object(
+        vm,
+        Some(proto),
+        TokenListHandle {
+            element: element.clone(),
+            attr,
+        },
+    )?;
     let handler = ensure_dom_token_list_handler(vm)?;
-    vm.heap
+    let proxy = vm
+        .heap
         .alloc(ecmar::heap::HeapObject::Proxy(ecmar::heap::JsProxy {
             target: JsValue::from_handle(target),
             handler: JsValue::from_handle(handler),
             revoked: false,
             callable: false,
             private_bag: None,
-        }))
+        }))?;
+    crate::js::ecmar_rt::register_detached_helper_if_detached(
+        vm,
+        element.doc_id,
+        element.slot,
+        proxy,
+    );
+    Ok(proxy)
 }

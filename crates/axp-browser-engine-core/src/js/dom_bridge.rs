@@ -24,9 +24,7 @@ use crate::js::ecmar_rt::{
 };
 
 pub(super) const MAX_CONNECT_HOPS: usize = 65_536;
-pub(crate) use super::dom_bridge_wrappers::{
-    demote_subtree_wrappers, link_detached_wrapper_to_ancestor, promote_subtree_wrappers,
-};
+pub(crate) use super::dom_bridge_wrappers::promote_subtree_wrappers;
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::iframe::ChildFrameDoc;
 use crate::js::web_apis::DomLookupIndex;
@@ -98,16 +96,22 @@ pub(crate) fn is_node_connected(dom: &SlabDom, slot: u32) -> bool {
 
 /// Sweep dead weak wrappers and reclaim unreachable detached DOM subtrees.
 pub(crate) fn reclaim_dead_detached_dom_nodes(vm: &mut Vm) {
+    crate::js::ecmar_rt::sweep_dead_tree_groups(vm);
     let dead = sweep_dead_weak_wrappers(vm);
     if dead.is_empty() {
         return;
     }
+    let mut reclaimed_keys: Vec<(Option<u32>, u32, u32)> = Vec::new();
     let _ = with_bridge(vm, |state| {
         let mut stack = Vec::new();
         for (doc_id, slot, generation) in dead {
+            if crate::js::ecmar_rt::has_live_tree_group(vm, doc_id, slot, generation) {
+                continue;
+            }
             let mut reclaim = false;
             let mut ns_keys = Vec::new();
             let has_ns = !state.element_namespaces.is_empty();
+            let mut tpl_frags = Vec::new();
             let dom_opt = if state.active_doc == doc_id {
                 Some(&mut state.dom)
             } else {
@@ -123,6 +127,8 @@ pub(crate) fn reclaim_dead_detached_dom_nodes(vm: &mut Vm) {
                 || matches!(node.kind, NodeKind::Document)
                 || node.parent != NO_NODE
                 || node.shadow_host.is_some()
+                || crate::js::focus_forms::template_owner_slot(vm, doc_id, slot, generation)
+                    .is_some()
             {
                 continue;
             }
@@ -138,19 +144,37 @@ pub(crate) fn reclaim_dead_detached_dom_nodes(vm: &mut Vm) {
                 if has_ns {
                     ns_keys.push((doc_id, n.slot_index, n.generation));
                 }
+                if let Some((frag_slot, _)) = crate::js::focus_forms::template_content_slot(
+                    vm,
+                    doc_id,
+                    n.slot_index,
+                    n.generation,
+                ) {
+                    tpl_frags.push(frag_slot);
+                    stack.push(frag_slot);
+                }
                 stack.extend(n.shadow_root);
                 stack.extend(n.children.iter().copied());
             }
             if !any_live_wrapper {
+                for frag_slot in tpl_frags {
+                    let _ = dom.remove_subtree(frag_slot);
+                }
                 reclaim = dom.remove_subtree(slot) > 0;
             }
-            if reclaim && has_ns {
-                for key in ns_keys {
-                    state.element_namespaces.remove(&key);
+            if reclaim {
+                reclaimed_keys.push((doc_id, slot, generation));
+                if has_ns {
+                    for key in ns_keys {
+                        state.element_namespaces.remove(&key);
+                    }
                 }
             }
         }
     });
+    if !reclaimed_keys.is_empty() {
+        crate::js::focus_forms::evict_template_fragment_keys(vm, &reclaimed_keys);
+    }
 }
 
 fn live_and_limit(vm: &Vm, doc_id: Option<u32>) -> EcmaResult<(usize, usize)> {
@@ -710,10 +734,10 @@ pub(super) fn alloc_dom_node(
     Ok(JsValue::from_handle(make_element_object(handle, vm)?))
 }
 
-/// Promote or ephemeron-link wrappers for nodes inserted into `parent`.
+/// Promote or merge tree-group lifetimes for nodes inserted into `parent`.
 pub(crate) fn sync_inserted_wrapper_lifetimes(
     vm: &mut Vm,
-    parent_val: JsValue,
+    _parent_val: JsValue,
     parent: &ElementHandle,
     moved: &[ElementHandle],
     parent_connected: bool,
@@ -723,16 +747,7 @@ pub(crate) fn sync_inserted_wrapper_lifetimes(
         promote_subtree_wrappers(vm, parent.doc_id, &slots);
         return;
     }
-    let Some(parent_obj) = parent_val.as_handle() else {
-        return;
-    };
-    for h in moved {
-        if let Some(child_obj) =
-            crate::js::ecmar_rt::get_cached_wrapper(vm, (h.doc_id, h.slot, h.generation))
-        {
-            crate::js::ecmar_rt::link_detached_child_wrapper(vm, parent_obj, child_obj);
-        }
-    }
+    crate::js::ecmar_rt::merge_detached_tree_groups(vm, parent.doc_id, parent.slot, moved);
 }
 
 pub(super) use super::dom_bridge_query::{

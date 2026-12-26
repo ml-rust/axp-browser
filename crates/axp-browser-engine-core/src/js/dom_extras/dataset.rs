@@ -330,7 +330,7 @@ pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     let proto = crate::js::dom_constructors::dom_interface_protos(vm)
         .and_then(|p| p.dom_string_map_proto)
         .or_else(|| vm.object_proto());
-    let target = install_host_data_object(vm, proto, handle)?;
+    let target = install_host_data_object(vm, proto, handle.clone())?;
     let handler = ensure_dataset_handler(vm)?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
@@ -345,6 +345,12 @@ pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     {
         cache.entries.insert(key, proxy);
     }
+    crate::js::ecmar_rt::register_detached_helper_if_detached(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        proxy,
+    );
     Ok(JsValue::from_handle(proxy))
 }
 

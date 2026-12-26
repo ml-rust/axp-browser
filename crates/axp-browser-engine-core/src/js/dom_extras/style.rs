@@ -114,7 +114,7 @@ pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> E
         return Ok(cached);
     }
     let shared = ensure_style_shared(vm)?;
-    let target = install_host_data_object(vm, Some(shared.proto), handle)?;
+    let target = install_host_data_object(vm, Some(shared.proto), handle.clone())?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
         handler: JsValue::from_handle(shared.handler),
@@ -128,6 +128,12 @@ pub(super) fn build_element_style_proxy(vm: &mut Vm, handle: ElementHandle) -> E
     {
         cache.insert(key, proxy);
     }
+    crate::js::ecmar_rt::register_detached_helper_if_detached(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        proxy,
+    );
     Ok(proxy)
 }
 

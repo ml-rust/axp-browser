@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
+use super::dom_tools::attach_range_rect_methods;
 use super::editing::{read_clipboard_text, write_clipboard_text};
-use super::forms::attach_range_rect_methods;
 use crate::js::dom_extras::document_element_from_point;
 use crate::js::dom_ranges::{RangeInner, make_range_object};
 use crate::js::ecmar_rt::{

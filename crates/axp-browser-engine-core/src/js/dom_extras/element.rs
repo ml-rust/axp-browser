@@ -453,6 +453,7 @@ pub(crate) fn element_remove_child(
         if child_node.parent != parent.slot {
             return None;
         }
+        let parent_connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent.slot);
         let iframes = if state.child_frames.is_empty() {
             Vec::new()
         } else {
@@ -460,16 +461,22 @@ pub(crate) fn element_remove_child(
         };
         state.dom.detach(child.slot);
         state.dom_mutated = true;
-        Some(iframes)
+        Some((parent_connected, iframes))
     })?;
-    let Some(removed_iframes) = removed else {
+    let Some((parent_connected, removed_iframes)) = removed else {
         return Err(dom_exception(
             "NotFoundError",
             "child is not a child of this node",
         ));
     };
     crate::js::iframe_globals::cleanup_removed_iframes(vm, parent.doc_id, &removed_iframes);
-    crate::js::dom_bridge::demote_subtree_wrappers(vm, parent.doc_id, &[child.slot]);
+    crate::js::ecmar_rt::detach_subtree_tree_group(
+        vm,
+        parent.doc_id,
+        parent.slot,
+        parent_connected,
+        child.slot,
+    );
     Ok(child_val)
 }
 

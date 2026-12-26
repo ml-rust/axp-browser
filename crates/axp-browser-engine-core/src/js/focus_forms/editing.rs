@@ -5,8 +5,8 @@
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
 use super::dom_tools::SelectionState;
+use super::dom_tools::attach_range_rect_methods;
 use super::focus::active_element_for_doc;
-use super::forms::attach_range_rect_methods;
 pub(super) use super::input_selection::evict_doc_input_selection;
 use super::input_selection::{
     get_input_selection, install_input_selection_apis, is_editable_text_control,

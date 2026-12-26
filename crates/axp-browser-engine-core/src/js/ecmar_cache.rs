@@ -19,10 +19,6 @@ pub const MAX_ELEMENT_WRAPPERS: usize = 65_536;
 #[derive(Debug, Clone, Copy)]
 struct WrapperCacheRoot(Handle);
 
-/// Rooted handle pointing at an internal `WeakMap` linking detached parent wrappers to children.
-#[derive(Debug, Clone, Copy)]
-struct DetachedEdgesRoot(Handle);
-
 type SlotTable = Vec<Option<(u32, Handle)>>;
 
 /// GC-traced cache mapping DOM wrapper keys to live `ecmar` object handles.
@@ -512,74 +508,6 @@ pub(crate) fn sweep_dead_weak_wrappers(vm: &mut Vm) -> Vec<WrapperCacheKey> {
         }
     }
     dead
-}
-
-/// Traced child-handle list stored inside the internal detached-edge `WeakMap`.
-struct DetachedChildList(Vec<Handle>);
-
-impl HostData for DetachedChildList {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
-        for &h in &self.0 {
-            visitor(JsValue::from_handle(h));
-        }
-    }
-}
-
-fn ensure_detached_edges_map(vm: &mut Vm) -> Option<Handle> {
-    if let Some(root) = vm.host_state::<DetachedEdgesRoot>() {
-        return Some(root.0);
-    }
-    let wm = vm.eval_source("new WeakMap()").ok()?.as_handle()?;
-    pin_internal_gc_root(vm, wm);
-    vm.set_host_state(DetachedEdgesRoot(wm));
-    Some(wm)
-}
-
-/// Add an ephemeron edge `parent -> child` so `child`'s JS wrapper survives GC while `parent` is live.
-pub(crate) fn link_detached_child_wrapper(vm: &mut Vm, parent: Handle, child: Handle) {
-    let Some(wm_handle) = ensure_detached_edges_map(vm) else {
-        return;
-    };
-    let existing = vm
-        .heap
-        .weak_map(wm_handle)
-        .and_then(|wm| wm.entries.get(&parent).copied());
-    match existing {
-        None => {
-            if let Some(wm) = vm.heap.weak_map_mut(wm_handle) {
-                wm.entries.insert(parent, JsValue::from_handle(child));
-            }
-        }
-        Some(val) => {
-            if let Some(holder) = val.as_handle() {
-                if holder == child {
-                    return;
-                }
-                if let Some(list) = vm.host_data_mut::<DetachedChildList>(holder) {
-                    if !list.0.contains(&child) {
-                        list.0.push(child);
-                    }
-                    return;
-                }
-                if let Ok(list_obj) = vm.heap.alloc_object(None)
-                    && vm
-                        .set_host_data(list_obj, Box::new(DetachedChildList(vec![holder, child])))
-                        .is_ok()
-                    && let Some(wm) = vm.heap.weak_map_mut(wm_handle)
-                {
-                    wm.entries.insert(parent, JsValue::from_handle(list_obj));
-                }
-            }
-        }
-    }
 }
 
 /// Remove cached wrappers matching `predicate`.

@@ -4,7 +4,7 @@ use std::any::Any;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
-use super::forms::attach_range_rect_methods;
+use super::dom_tools::attach_range_rect_methods;
 use super::range_ops::range_delete_contents;
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::{

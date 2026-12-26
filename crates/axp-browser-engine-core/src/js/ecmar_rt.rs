@@ -15,9 +15,13 @@ pub use crate::js::ecmar_cache::{
     evict_wrappers_where, get_cached_wrapper,
 };
 pub(crate) use crate::js::ecmar_cache::{
-    cache_weak_wrapper, demote_cached_wrapper, has_cached_wrapper, link_detached_child_wrapper,
-    promote_cached_wrapper, should_trigger_detached_reclaim, sweep_dead_weak_wrappers,
-    update_detached_reclaim_threshold,
+    cache_weak_wrapper, has_cached_wrapper, promote_cached_wrapper,
+    should_trigger_detached_reclaim, sweep_dead_weak_wrappers, update_detached_reclaim_threshold,
+};
+pub(crate) use crate::js::ecmar_tree_group::{
+    detach_subtree_tree_group, has_live_tree_group, merge_detached_tree_groups,
+    register_detached_helper_if_detached, register_detached_tree_member, remove_tree_group_entry,
+    sweep_dead_tree_groups,
 };
 pub(crate) use crate::js::internal_roots::pin_internal_gc_root;
 

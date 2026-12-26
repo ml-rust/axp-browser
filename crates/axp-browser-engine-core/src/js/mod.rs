@@ -39,6 +39,7 @@ mod ecmar_cache;
 mod ecmar_dom;
 mod ecmar_rt;
 mod ecmar_rt_iter;
+mod ecmar_tree_group;
 mod element;
 mod element_match;
 mod element_proto;

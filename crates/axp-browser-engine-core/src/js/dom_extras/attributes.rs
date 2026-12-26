@@ -112,7 +112,10 @@ fn build_named_node_map(
     let target = install_host_data_object(
         vm,
         Some(shared.proto),
-        NamedNodeMapData { owner, owner_val },
+        NamedNodeMapData {
+            owner: owner.clone(),
+            owner_val,
+        },
     )?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),
@@ -121,6 +124,9 @@ fn build_named_node_map(
         callable: false,
         private_bag: None,
     }))?;
+    if let Some(ref h) = owner {
+        crate::js::ecmar_rt::register_detached_helper_if_detached(vm, h.doc_id, h.slot, proxy);
+    }
     Ok(JsValue::from_handle(proxy))
 }
 
@@ -518,6 +524,7 @@ pub(in crate::js::dom_extras) fn get_or_alloc_owned_attr(
     if let Some(cache) = vm.host_data_mut::<AttrObjectCache>(root) {
         cache.entries.insert(key, attr);
     }
+    crate::js::ecmar_rt::register_detached_helper_if_detached(vm, owner.doc_id, owner.slot, attr);
     Ok(JsValue::from_handle(attr))
 }
 

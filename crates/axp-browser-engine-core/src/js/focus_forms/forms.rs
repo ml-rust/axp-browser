@@ -19,13 +19,58 @@ use crate::js::iframe::with_doc_dom;
 struct FormControlState {
     custom_validity: HashMap<(Option<u32>, u32, u32), String>,
     template_fragments: HashMap<(Option<u32>, u32, u32), ElementHandle>,
+    fragment_to_template: HashMap<(Option<u32>, u32, u32), ElementHandle>,
 }
 
 /// Evict cached `<template>` fragments and custom validity messages for child iframe `doc_id`.
 pub(crate) fn evict_doc_form_control_state(vm: &mut Vm, doc_id: u32) {
     if let Some(st) = get_vm_data_mut::<FormControlState>(vm) {
         st.template_fragments.retain(|k, _| k.0 != Some(doc_id));
+        st.fragment_to_template.retain(|k, _| k.0 != Some(doc_id));
         st.custom_validity.retain(|k, _| k.0 != Some(doc_id));
+    }
+}
+
+/// Return the `(slot, generation)` of a `<template>` element's `.content` fragment, if created.
+#[must_use]
+pub(crate) fn template_content_slot(
+    vm: &Vm,
+    doc_id: Option<u32>,
+    tpl_slot: u32,
+    tpl_gen: u32,
+) -> Option<(u32, u32)> {
+    let frag = get_vm_data::<FormControlState>(vm)?
+        .template_fragments
+        .get(&(doc_id, tpl_slot, tpl_gen))?;
+    Some((frag.slot, frag.generation))
+}
+
+/// Return the owning `<template>` element's `(slot, generation)` for a `.content` fragment.
+#[must_use]
+pub(crate) fn template_owner_slot(
+    vm: &Vm,
+    doc_id: Option<u32>,
+    frag_slot: u32,
+    frag_gen: u32,
+) -> Option<(u32, u32)> {
+    let tpl = get_vm_data::<FormControlState>(vm)?
+        .fragment_to_template
+        .get(&(doc_id, frag_slot, frag_gen))?;
+    Some((tpl.slot, tpl.generation))
+}
+
+/// Remove `<template>` <-> `.content` entries for reclaimed `(doc_id, slot, generation)` keys.
+pub(crate) fn evict_template_fragment_keys(vm: &mut Vm, keys: &[(Option<u32>, u32, u32)]) {
+    let Some(st) = get_vm_data_mut::<FormControlState>(vm) else {
+        return;
+    };
+    for key in keys {
+        if let Some(frag) = st.template_fragments.remove(key) {
+            st.fragment_to_template.remove(&key_of(&frag));
+        }
+        if let Some(tpl) = st.fragment_to_template.remove(key) {
+            st.template_fragments.remove(&key_of(&tpl));
+        }
     }
 }
 
@@ -230,6 +275,8 @@ fn template_get_content(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
         }
     })?;
     if let Some(st) = get_vm_data_mut::<FormControlState>(vm) {
+        st.fragment_to_template
+            .insert(key_of(&frag), handle.clone());
         st.template_fragments.insert(key, frag.clone());
     }
     Ok(JsValue::from_handle(make_element_object(frag, vm)?))
@@ -739,43 +786,4 @@ fn table_delete_row(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
         state.dom_mutated = true;
     })?;
     Ok(js_undef())
-}
-
-fn range_bounding_rect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    if let Some(start) = crate::js::dom_ranges::read_range(vm, this)?.start_container
-        && let Ok(el) = make_element_object(start, vm)
-        && let Ok(bcr) = crate::js::ecmar_rt::get_prop(vm, el, "getBoundingClientRect")
-        && bcr.as_handle().is_some_and(|h| {
-            matches!(
-                h.kind(),
-                ecmar::HeapKind::Function | ecmar::HeapKind::NativeFn | ecmar::HeapKind::Proxy
-            )
-        })
-        && let Ok(rect) = vm.call_value(bcr, JsValue::from_handle(el), &[])
-        && rect.as_handle().is_some()
-    {
-        return Ok(rect);
-    }
-    Ok(JsValue::from_handle(crate::js::dom_ranges::build_dom_rect(
-        vm, 0.0, 0.0, 8.0, 16.0,
-    )?))
-}
-
-/// Attach `getBoundingClientRect` and `getClientRects` onto a DOM `Range` object.
-pub(super) fn attach_range_rect_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
-    define_method(
-        vm,
-        obj,
-        "getBoundingClientRect",
-        Box::new(range_bounding_rect),
-    )?;
-    define_method(
-        vm,
-        obj,
-        "getClientRects",
-        Box::new(|vm, this, args| {
-            let rect = range_bounding_rect(vm, this, args)?;
-            Ok(JsValue::from_handle(alloc_array(vm, vec![rect])?))
-        }),
-    )
 }

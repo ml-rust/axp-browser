@@ -116,14 +116,29 @@ pub(crate) fn make_shadow_root_object(handle: ElementHandle, vm: &mut Vm) -> Ecm
     let cache_key = (handle.doc_id, handle.slot, handle.generation);
     let adopted = alloc_array(vm, Vec::new())?;
     let proto = shadow_root_proto(vm);
-    let obj = install_host_data_object(vm, proto, handle)?;
+    let obj = install_host_data_object(vm, proto, handle.clone())?;
     let node_name = js_str(vm, "#document-fragment")?;
     define_readonly_prop(vm, obj, "nodeType", js_num(11.0))?;
     define_readonly_prop(vm, obj, "nodeName", node_name)?;
     attach_shadow_methods(vm, obj)?;
     attach_shadow_accessors(vm, obj)?;
     set_prop(vm, obj, "adoptedStyleSheets", JsValue::from_handle(adopted))?;
-    cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
+    let connected = with_doc_dom(vm, handle.doc_id, |state| {
+        crate::js::dom_bridge::is_node_connected(&state.dom, handle.slot)
+    })
+    .unwrap_or(true);
+    if connected {
+        cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
+    } else {
+        crate::js::dom_bridge::cache_detached_element_wrapper(
+            vm,
+            cache_key.0,
+            cache_key.1,
+            cache_key.2,
+            obj,
+        )?;
+        crate::js::ecmar_rt::register_detached_tree_member(vm, cache_key.0, cache_key.1, obj, true);
+    }
     Ok(obj)
 }
 

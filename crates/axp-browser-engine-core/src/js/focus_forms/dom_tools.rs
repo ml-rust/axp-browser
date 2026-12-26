@@ -499,6 +499,7 @@ pub(crate) fn document_create_tree_walker(
     let proto = get_vm_data::<TreeWalkerProto>(vm)
         .map(|p| p.0)
         .or_else(|| vm.object_proto());
+    let walker_root_target = root_handle.clone();
     let obj = install_host_data_object(
         vm,
         proto,
@@ -509,6 +510,9 @@ pub(crate) fn document_create_tree_walker(
             filter,
         },
     )?;
+    if let Some(h) = walker_root_target {
+        crate::js::ecmar_rt::register_detached_helper_if_detached(vm, h.doc_id, h.slot, obj);
+    }
     define_readonly_prop(vm, obj, "root", root_val)?;
     define_readonly_prop(vm, obj, "whatToShow", js_num(f64::from(what_to_show)))?;
     define_readonly_prop(vm, obj, "filter", filter)?;
@@ -582,4 +586,46 @@ pub(crate) fn install_dom_ranges_globals(
         Box::new(document_create_node_iterator),
     )?;
     Ok(())
+}
+
+fn range_bounding_rect(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(start) = crate::js::dom_ranges::read_range(vm, this)?.start_container
+        && let Ok(el) = make_element_object(start, vm)
+        && let Ok(bcr) = crate::js::ecmar_rt::get_prop(vm, el, "getBoundingClientRect")
+        && bcr.as_handle().is_some_and(|h| {
+            matches!(
+                h.kind(),
+                ecmar::HeapKind::Function | ecmar::HeapKind::NativeFn | ecmar::HeapKind::Proxy
+            )
+        })
+        && let Ok(rect) = vm.call_value(bcr, JsValue::from_handle(el), &[])
+        && rect.as_handle().is_some()
+    {
+        return Ok(rect);
+    }
+    Ok(JsValue::from_handle(crate::js::dom_ranges::build_dom_rect(
+        vm, 0.0, 0.0, 8.0, 16.0,
+    )?))
+}
+
+/// Attach `getBoundingClientRect` and `getClientRects` onto a DOM `Range` object.
+pub(super) fn attach_range_rect_methods(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
+    define_method(
+        vm,
+        obj,
+        "getBoundingClientRect",
+        Box::new(range_bounding_rect),
+    )?;
+    define_method(
+        vm,
+        obj,
+        "getClientRects",
+        Box::new(|vm, this, args| {
+            let rect = range_bounding_rect(vm, this, args)?;
+            Ok(JsValue::from_handle(crate::js::ecmar_rt::alloc_array(
+                vm,
+                vec![rect],
+            )?))
+        }),
+    )
 }

@@ -32,9 +32,12 @@ pub(crate) use dom_tools::{document_create_tree_walker, set_tree_walker_proto};
 #[cfg(test)]
 pub(crate) use focus::focus_active_count;
 pub(crate) use focus::{evict_doc_focus, evict_doc_selection};
-pub(crate) use forms::evict_doc_form_control_state;
 #[cfg(test)]
 pub(crate) use forms::form_control_state_counts;
+pub(crate) use forms::{
+    evict_doc_form_control_state, evict_template_fragment_keys, template_content_slot,
+    template_owner_slot,
+};
 pub(crate) use html_forms::{
     collect_form_named_elements, collect_listed_form_controls, find_form_owner_slot,
     install_document_named_access, is_form_named_element,
