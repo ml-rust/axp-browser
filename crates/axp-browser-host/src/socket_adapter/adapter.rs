@@ -430,6 +430,7 @@ impl SocketPairAdapter {
         url: &str,
     ) -> Result<(String, Option<String>), HostError> {
         if !url.eq_ignore_ascii_case("about:blank")
+            && !super::url_util::is_internal_browsr_url(url)
             && !super::url_util::is_data_html_url(url)
             && !should_fetch_url(url, self.fetch_https)
         {

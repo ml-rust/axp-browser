@@ -156,6 +156,7 @@ impl CoreRenderer {
         let meta = super::frame_state::parse_fetch_subresource_meta(&headers);
         if kind == Some(super::frame_state::SubresourceKind::Fetch)
             && status != 0
+            && status != 304
             && let Some(meta) = meta
             && !meta.timed_out
             && let Some(request_id) = meta.request_id

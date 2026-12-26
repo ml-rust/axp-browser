@@ -88,6 +88,11 @@ pub fn inheritable_socketpair() -> io::Result<(UnixStream, OwnedFd)> {
     let (parent, child) = UnixStream::pair()?;
     set_cloexec(parent.as_raw_fd(), true)?;
     set_cloexec(child.as_raw_fd(), false)?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::scm_rights::set_nosigpipe(parent.as_raw_fd())?;
+        crate::scm_rights::set_nosigpipe(child.as_raw_fd())?;
+    }
     Ok((parent, OwnedFd::from(child)))
 }
 
@@ -134,6 +139,8 @@ pub fn adopt_inherited_stream(raw_fd: i32) -> io::Result<UnixStream> {
     }
 
     set_cloexec(raw_fd, true)?;
+    #[cfg(target_os = "macos")]
+    crate::scm_rights::set_nosigpipe(raw_fd)?;
 
     // SAFETY: `raw_fd` passed `>= 3` and `fstat` confirmed it is an open socket.
     // The caller guarantees unique ownership of this inherited descriptor.

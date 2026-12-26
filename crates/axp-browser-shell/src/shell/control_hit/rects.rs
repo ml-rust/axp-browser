@@ -1,8 +1,7 @@
-//! Hit-testing and click dispatch for painted toolbar/sidebar controls, popovers, and dialogs.
+//! Logical-CSS hit rectangles and hit-testing for toolbar/sidebar controls, popovers, and dialogs.
 
 use crate::model::ShellState;
-
-use super::layout::{PixelRect, ShellLayout};
+use crate::shell::layout::{PixelRect, ShellLayout};
 
 /// Interactive toolbar and sidebar icon control identified by hit-testing painted chrome rects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,10 +72,10 @@ pub struct ToolbarControlRects {
 const TOOLBAR_NAV_GROUP_W: u32 = 108;
 const TOOLBAR_RIGHT_GROUP_W: u32 = 112;
 const TOOLBAR_BTN_BOX_PX: u32 = 32;
-pub(super) const POPOVER_PAD_PX: u32 = 7;
-pub(super) const POPOVER_HEADER_H_PX: u32 = 34;
-pub(super) const POPOVER_ROW_H_PX: u32 = 37;
-pub(super) const POPOVER_SEP_H_PX: u32 = 9;
+pub(crate) const POPOVER_PAD_PX: u32 = 7;
+pub(crate) const POPOVER_HEADER_H_PX: u32 = 34;
+pub(crate) const POPOVER_ROW_H_PX: u32 = 37;
+pub(crate) const POPOVER_SEP_H_PX: u32 = 9;
 
 fn centered_btn_rect(cx: u32, cy: u32, size: u32) -> PixelRect {
     let half = size / 2;
@@ -196,61 +195,69 @@ fn fill_sidebar_control_rects(layout: &ShellLayout, rects: &mut ToolbarControlRe
     let Some(foot) = axp_browser_ui::sidebar_foot_rect(sb, expanded, layout.window_w) else {
         return;
     };
-    if expanded {
-        let slot_w = (foot.width / 4).max(1);
-        rects.sidebar_overview = Some(PixelRect {
-            x: foot.x,
-            y: foot.y,
-            width: slot_w,
-            height: foot.height,
-        });
-        rects.sidebar_bookmarks = Some(PixelRect {
-            x: foot.x.saturating_add(slot_w),
-            y: foot.y,
-            width: slot_w,
-            height: foot.height,
-        });
-        rects.sidebar_downloads = Some(PixelRect {
-            x: foot.x.saturating_add(slot_w * 2),
-            y: foot.y,
-            width: slot_w,
-            height: foot.height,
-        });
-        rects.sidebar_settings = Some(PixelRect {
-            x: foot.x.saturating_add(slot_w * 3),
-            y: foot.y,
-            width: foot.width.saturating_sub(slot_w * 3),
-            height: foot.height,
-        });
+    let slots = if expanded {
+        let w = (foot.width / 4).max(1);
+        [
+            PixelRect {
+                x: foot.x,
+                y: foot.y,
+                width: w,
+                height: foot.height,
+            },
+            PixelRect {
+                x: foot.x + w,
+                y: foot.y,
+                width: w,
+                height: foot.height,
+            },
+            PixelRect {
+                x: foot.x + w * 2,
+                y: foot.y,
+                width: w,
+                height: foot.height,
+            },
+            PixelRect {
+                x: foot.x + w * 3,
+                y: foot.y,
+                width: foot.width.saturating_sub(w * 3),
+                height: foot.height,
+            },
+        ]
     } else {
         let y0 = foot.y.saturating_add(6);
-        let usable_h = foot.height.saturating_sub(8);
-        let slot_h = (usable_h / 4).max(1);
-        rects.sidebar_overview = Some(PixelRect {
-            x: foot.x,
-            y: y0,
-            width: foot.width,
-            height: slot_h,
-        });
-        rects.sidebar_bookmarks = Some(PixelRect {
-            x: foot.x,
-            y: y0.saturating_add(slot_h),
-            width: foot.width,
-            height: slot_h,
-        });
-        rects.sidebar_downloads = Some(PixelRect {
-            x: foot.x,
-            y: y0.saturating_add(slot_h * 2),
-            width: foot.width,
-            height: slot_h,
-        });
-        rects.sidebar_settings = Some(PixelRect {
-            x: foot.x,
-            y: y0.saturating_add(slot_h * 3),
-            width: foot.width,
-            height: usable_h.saturating_sub(slot_h * 3),
-        });
-    }
+        let usable = foot.height.saturating_sub(8);
+        let h = (usable / 4).max(1);
+        [
+            PixelRect {
+                x: foot.x,
+                y: y0,
+                width: foot.width,
+                height: h,
+            },
+            PixelRect {
+                x: foot.x,
+                y: y0 + h,
+                width: foot.width,
+                height: h,
+            },
+            PixelRect {
+                x: foot.x,
+                y: y0 + h * 2,
+                width: foot.width,
+                height: h,
+            },
+            PixelRect {
+                x: foot.x,
+                y: y0 + h * 3,
+                width: foot.width,
+                height: usable.saturating_sub(h * 3),
+            },
+        ]
+    };
+    rects.sidebar_overview = Some(slots[0]);
+    rects.sidebar_bookmarks = Some(slots[1]);
+    rects.sidebar_downloads = Some(slots[2]);
+    rects.sidebar_settings = Some(slots[3]);
 }
 
 /// Hit-test a logical window coordinate `(x, y)` against painted toolbar and sidebar buttons.
@@ -463,174 +470,5 @@ pub fn hit_test_modal_dialog(
         Some(ModalDialogHit::Cancel)
     } else {
         Some(ModalDialogHit::Outside)
-    }
-}
-
-/// Outcome of handling a left-click on a toolbar/sidebar control, popover, or modal dialog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ChromeControlOutcome {
-    None,
-    Redraw,
-    Command(axp_browser_proto::ShellControlCommand),
-}
-
-fn open_pop(state: &mut ShellState, id: &'static str) -> ChromeControlOutcome {
-    state.popovers.open(id);
-    ChromeControlOutcome::Redraw
-}
-
-/// Dispatch a left-click on a painted toolbar or sidebar [`ShellControlHit`].
-pub(crate) fn apply_chrome_control_click(
-    state: &mut ShellState,
-    hit: ShellControlHit,
-) -> ChromeControlOutcome {
-    use axp_browser_proto::ShellControlCommand as Cmd;
-    let tab_id = state.active_workspace().and_then(|w| w.active_tab_id);
-    match hit {
-        ShellControlHit::Back => tab_id.map_or(ChromeControlOutcome::None, |tab_id| {
-            ChromeControlOutcome::Command(Cmd::Back { tab_id })
-        }),
-        ShellControlHit::Forward => tab_id.map_or(ChromeControlOutcome::None, |tab_id| {
-            ChromeControlOutcome::Command(Cmd::Forward { tab_id })
-        }),
-        ShellControlHit::Reload => tab_id.map_or(ChromeControlOutcome::None, |tab_id| {
-            ChromeControlOutcome::Command(Cmd::Reload { tab_id })
-        }),
-        ShellControlHit::SiteIdentity => open_pop(state, "identity"),
-        ShellControlHit::BookmarkStar | ShellControlHit::SidebarBookmarks => {
-            open_pop(state, "bookmark-menu")
-        }
-        ShellControlHit::SplitPaneToggle => ChromeControlOutcome::Redraw,
-        ShellControlHit::Extensions => open_pop(state, "extensions-pop"),
-        ShellControlHit::AppMenu => open_pop(state, "menu"),
-        ShellControlHit::SidebarToggle => {
-            state.sidebar_mode = match state.sidebar_mode {
-                axp_browser_ui::SidebarMode::VerticalExpanded => {
-                    axp_browser_ui::SidebarMode::VerticalCompact
-                }
-                _ => axp_browser_ui::SidebarMode::VerticalExpanded,
-            };
-            ChromeControlOutcome::Redraw
-        }
-        ShellControlHit::SpaceSwitcher => open_pop(state, "space"),
-        ShellControlHit::SidebarOverview => {
-            state.open_home();
-            ChromeControlOutcome::Redraw
-        }
-        ShellControlHit::SidebarDownloads => open_pop(state, "downloads-pop"),
-        ShellControlHit::SidebarSettings => {
-            crate::internal_pages::open_or_focus_settings(state);
-            ChromeControlOutcome::Redraw
-        }
-    }
-}
-
-/// Dispatch a left-click against the currently open popover menu stack.
-pub(crate) fn apply_popover_left_click(
-    state: &mut ShellState,
-    layout: &ShellLayout,
-    x: f32,
-    y: f32,
-) -> ChromeControlOutcome {
-    let Some(active_id) = state.popovers.active_id() else {
-        return ChromeControlOutcome::None;
-    };
-    let Some(hit) = hit_test_popover(active_id, layout, x, y) else {
-        state.popovers.dismiss_all();
-        return ChromeControlOutcome::Redraw;
-    };
-    if hit.is_submenu || crate::popovers::menu_spec(hit.target).is_some() {
-        state.popovers.open_submenu(hit.target);
-        return ChromeControlOutcome::Redraw;
-    }
-    state.popovers.dismiss_all();
-    if crate::dialog_specs::dialog_spec(hit.target).is_some() {
-        let _ = state.modal_dialog.open(hit.target);
-        return ChromeControlOutcome::Redraw;
-    }
-    apply_popover_action(state, hit.target)
-}
-
-fn apply_popover_action(state: &mut ShellState, target: &str) -> ChromeControlOutcome {
-    use axp_browser_proto::ShellControlCommand as Cmd;
-    let tab_id = state.active_workspace().and_then(|w| w.active_tab_id);
-    match target {
-        "new" => {
-            state.open_tab("New Tab", "about:blank");
-            ChromeControlOutcome::Command(Cmd::CreateTab { url: None })
-        }
-        "home" => {
-            state.open_home();
-            ChromeControlOutcome::Redraw
-        }
-        "back" => tab_id.map_or(ChromeControlOutcome::Redraw, |tab_id| {
-            ChromeControlOutcome::Command(Cmd::Back { tab_id })
-        }),
-        "forward" => tab_id.map_or(ChromeControlOutcome::Redraw, |tab_id| {
-            ChromeControlOutcome::Command(Cmd::Forward { tab_id })
-        }),
-        "reload" => tab_id.map_or(ChromeControlOutcome::Redraw, |tab_id| {
-            ChromeControlOutcome::Command(Cmd::Reload { tab_id })
-        }),
-        "close-tab" => tab_id.map_or(ChromeControlOutcome::Redraw, |tab_id| {
-            ChromeControlOutcome::Command(Cmd::CloseTab { tab_id })
-        }),
-        "find" => {
-            state.find_bar.open = true;
-            ChromeControlOutcome::Redraw
-        }
-        "general"
-        | "permissions"
-        | "passwords"
-        | "languages"
-        | "engines"
-        | "shortcuts"
-        | "appearance"
-        | "audit"
-        | "storage-settings"
-        | "performance-settings" => {
-            crate::internal_pages::open_or_focus_settings(state);
-            ChromeControlOutcome::Redraw
-        }
-        "paused" => ChromeControlOutcome::Command(Cmd::AgentControl {
-            action: "pause".to_owned(),
-        }),
-        "takeover" => ChromeControlOutcome::Command(Cmd::AgentControl {
-            action: "takeover".to_owned(),
-        }),
-        "disconnect" => ChromeControlOutcome::Command(Cmd::AgentControl {
-            action: "disconnect".to_owned(),
-        }),
-        _ => ChromeControlOutcome::Redraw,
-    }
-}
-
-/// Dispatch a left-click against the active modal dialog's Cancel/Confirm buttons.
-pub(crate) fn apply_modal_dialog_left_click(
-    state: &mut ShellState,
-    viewport: PixelRect,
-    x: f32,
-    y: f32,
-) -> ChromeControlOutcome {
-    let Some(hit) = hit_test_modal_dialog(state, viewport, x, y) else {
-        return ChromeControlOutcome::None;
-    };
-    match hit {
-        ModalDialogHit::Cancel => {
-            let _ = state.modal_dialog.handle_escape();
-            ChromeControlOutcome::Redraw
-        }
-        ModalDialogHit::Primary => {
-            let target_route = state
-                .modal_dialog
-                .active_id()
-                .and_then(crate::dialog_specs::dialog_spec)
-                .map(|s| s.target_route);
-            state.modal_dialog.close();
-            target_route.map_or(ChromeControlOutcome::Redraw, |route| {
-                apply_popover_action(state, route)
-            })
-        }
-        ModalDialogHit::Outside => ChromeControlOutcome::None,
     }
 }

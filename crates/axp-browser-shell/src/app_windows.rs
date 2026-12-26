@@ -1,30 +1,191 @@
-//! Multi-window lifecycle and dirty-rect upload helpers for [`crate::ShellApp`].
+//! Per-window [`WindowCtx`], [`DirtyFlags`], hidden-first cross-OS window creation,
+//! display-refresh pacing, IME cursor sync, and off-UI-thread settings persistence helpers.
 
-use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use axp_browser_present::{DamageRect, ViewportTransform};
-use winit::dpi::LogicalSize;
-use winit::event_loop::ActiveEventLoop;
-use winit::window::{Window, WindowAttributes, WindowId};
+use axp_browser_present::ViewportTransform;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::window::{CursorIcon, Theme, Window, WindowAttributes};
 
-use crate::control::ControlEndpoint;
-use crate::error::ShellError;
-use crate::gpu::GpuCompositor;
-use crate::interaction::UiInteractionState;
+pub(crate) use crate::app_render::{
+    FrameCompositeIo, composite_and_upload_frame, render_window_frame,
+};
+use crate::control::{ControlEndpoint, PendingCommandTracker};
+use crate::file_dialog::FileDialogCancellation;
+use crate::gpu::sdf::SceneDrawList;
+use crate::gpu::{GpuSharedContext, WindowGpuSurface};
+use crate::interaction::{FrameHitMap, PendingFileDialogKind, UiInteractionState};
 use crate::model::ShellState;
-use crate::rendr_bridge::{RendrShellCompositor, should_upload_frame};
+use crate::settings_writer::SettingsWriter;
 use crate::shell::icons::build_browsr_window_icon;
 use crate::shell::layout::ShellLayout;
-use crate::shell::paint::render_browser_frame_scaled;
-use crate::shell::vector::{blit_web_pane, clamp_scale_factor, scale_rect, scale_u32};
 use crate::sideband_bridge::SidebandEndpoint;
-use crate::tokens::{resolve_theme_mode, tokens_for_theme};
-use crate::window_manager::{ShellWindowId, WindowManager};
+use crate::tokens::resolve_theme_mode;
+use crate::window_manager::ShellWindowId;
 
 /// Maximum number of concurrent secondary OS windows permitted.
 pub(super) const MAX_SECONDARY_WINDOWS: usize = 16;
+
+/// Canonical cross-OS application identity matching Linux `.desktop`, macOS `Info.plist`,
+/// and Windows WiX `System.AppUserModel.ID` (`packaging/windows/browsr.wxs`).
+///
+/// Under workspace `unsafe_code = "deny"`, `axp-browser-shell` applies this ID to the Win32
+/// window class via `WindowAttributesExtWindows::with_class_name`; process-wide
+/// `SetCurrentProcessExplicitAppUserModelID` is invoked from the binary/IPC startup path.
+pub const BROWSR_APP_USER_MODEL_ID: &str = "org.mlrust.browsr";
+
+/// Minimum supported monitor refresh rate (30 Hz in mHz).
+const MIN_REFRESH_MHZ: u32 = 30_000;
+/// Maximum supported monitor refresh rate (240 Hz in mHz).
+const MAX_REFRESH_MHZ: u32 = 240_000;
+/// Fallback refresh rate when the OS monitor reports none (60 Hz in mHz).
+const FALLBACK_REFRESH_MHZ: u32 = 60_000;
+
+/// Bitflag mask tracking which window subsystems need work on the next `RedrawRequested`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyFlags(u8);
+
+impl DirtyFlags {
+    /// No work pending.
+    pub const NONE: Self = Self(0);
+    /// Chrome (toolbar, sidebar, tab strip, internal page) needs repaint.
+    pub const CHROME: Self = Self(1 << 0);
+    /// Web content pane texture has a new frame or damage sub-rect.
+    pub const CONTENT: Self = Self(1 << 1);
+    /// Floating overlays (popovers, context menu, dialogs, toasts) need repaint.
+    pub const OVERLAY: Self = Self(1 << 2);
+    /// Swapchain surface needs reconfiguration from `pending_physical_size`.
+    pub const SURFACE_RESIZE: Self = Self(1 << 3);
+    /// AccessKit accessibility tree needs structural/focus/value update.
+    pub const A11Y: Self = Self(1 << 4);
+    /// All visual and accessibility flags set (initial frame / scale change).
+    pub const ALL: Self = Self(0b1_1111);
+
+    /// Return `true` when zero flags are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Return `true` when all bits in `flag` are set.
+    #[must_use]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// Return `true` when any visual layer or surface resize flag is set.
+    #[must_use]
+    pub const fn any_visual(self) -> bool {
+        (self.0 & (Self::CHROME.0 | Self::CONTENT.0 | Self::OVERLAY.0 | Self::SURFACE_RESIZE.0))
+            != 0
+    }
+
+    /// Set all bits in `flag`.
+    pub fn insert(&mut self, flag: Self) {
+        self.0 |= flag.0;
+    }
+
+    /// Clear all bits in `flag`.
+    pub fn remove(&mut self, flag: Self) {
+        self.0 &= !flag.0;
+    }
+
+    /// Combine two flag masks.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Connection status of the host presentation sideband transport.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TransportState {
+    /// Connected or running in standalone local mode.
+    #[default]
+    Connected,
+    /// Sideband disconnected; shell displays a non-blocking reconnect toast/banner.
+    Disconnected(String),
+}
+
+/// Per-OS-window state owned by [`crate::ShellApp`].
+///
+/// Field declaration order guarantees `gpu` (holding `wgpu::Surface<'static>`) and
+/// `accesskit` drop strictly BEFORE `window`.
+pub struct WindowCtx {
+    /// Logical window identifier inside [`crate::WindowManager`].
+    pub shell_window_id: ShellWindowId,
+    /// Per-window GPU surface sharing [`GpuSharedContext`]. Drops before `window`.
+    pub gpu: Option<WindowGpuSurface>,
+    /// Per-window AccessKit OS adapter. Drops before `window`.
+    pub accesskit: Option<accesskit_winit::Adapter>,
+    /// Hover, press, focus, spring physics, and revisioned `FrameHitMap`.
+    pub interaction: UiInteractionState,
+    /// Pending dirty flags coalesced until `RedrawRequested`.
+    pub dirty: DirtyFlags,
+    /// Physical-to-CSS coordinate transform for this window.
+    pub transform: ViewportTransform,
+    /// Monotonic layout revision stamped onto `interaction.hit_map`.
+    pub layout_revision: u64,
+    /// Most recent laid-out chrome geometry.
+    pub last_layout: Option<ShellLayout>,
+    /// Last OS cursor icon applied via `window.set_cursor` (for deduplication).
+    pub last_cursor: CursorIcon,
+    /// Last pointer position in physical pixels.
+    pub last_pointer_phys: (f64, f64),
+    /// Coalescing guard preventing duplicate `window.request_redraw()` calls.
+    pub redraw_scheduled: bool,
+    /// Whether the OS window is currently visible.
+    pub visible: bool,
+    /// Whether the OS window currently holds focus.
+    pub focused: bool,
+    /// Latest physical size recorded by `Resized` / `ScaleFactorChanged`.
+    pub pending_physical_size: Option<(u32, u32)>,
+    /// Last IME enabled flag applied to `window.set_ime_allowed`.
+    pub last_ime_allowed: bool,
+    /// Last IME cursor area `(x, y, w, h)` in physical pixels applied to `window`.
+    pub last_ime_area: Option<(i32, i32, u32, u32)>,
+    /// Timestamp of the last titlebar left-click for double-click maximize detection.
+    pub last_titlebar_click: Option<Instant>,
+    /// Accumulated pinch gesture scale delta while a pinch is active.
+    pub pinch_delta_accum: f64,
+    /// Retained GPU [`SceneDrawList`] reused across web-pane-only frames.
+    pub cached_scene: SceneDrawList,
+    /// Owning OS window handle. Must remain the LAST field so `gpu` and `accesskit` drop first.
+    pub window: Arc<Window>,
+}
+
+impl WindowCtx {
+    /// Mark `flags` dirty and schedule at most one `RedrawRequested` callback.
+    pub fn mark_dirty_and_schedule(&mut self, flags: DirtyFlags) {
+        self.dirty.insert(flags);
+        self.schedule_redraw();
+    }
+
+    /// Schedule a redraw if one is not already pending.
+    pub fn schedule_redraw(&mut self) {
+        if !self.redraw_scheduled {
+            self.redraw_scheduled = true;
+            self.window.request_redraw();
+        }
+    }
+
+    /// Update the OS cursor icon only when `next` differs from `last_cursor`.
+    pub fn sync_cursor(&mut self, next: CursorIcon) {
+        if next != self.last_cursor {
+            self.last_cursor = next;
+            self.window.set_cursor(next);
+        }
+    }
+
+    /// Increment `layout_revision` and invalidate the cached `FrameHitMap`.
+    pub fn bump_layout_revision(&mut self) {
+        self.layout_revision = self.layout_revision.saturating_add(1);
+        self.interaction.hit_map.invalidate(self.layout_revision);
+    }
+}
 
 /// Startup configuration for launching the desktop shell window.
 #[derive(Clone, PartialEq, Eq)]
@@ -53,185 +214,132 @@ pub struct ShellLaunchConfig {
     pub data_dir: Option<PathBuf>,
 }
 
-/// Build default window attributes for primary and secondary Browsr windows.
-pub(super) fn build_browsr_window_attributes(width: u32, height: u32) -> WindowAttributes {
-    Window::default_attributes()
-        .with_title("Browsr")
-        .with_window_icon(build_browsr_window_icon())
-        .with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)))
-}
-
-/// Spawn a secondary OS window and register it in `secondary_windows`.
-pub(super) fn create_secondary_window(
-    event_loop: &ActiveEventLoop,
-    sw_id: ShellWindowId,
-    width: u32,
-    height: u32,
-    secondary_windows: &mut HashMap<WindowId, (ShellWindowId, Arc<Window>)>,
-) -> Result<(), ShellError> {
-    if secondary_windows.len() >= MAX_SECONDARY_WINDOWS {
-        return Err(ShellError::WindowInit(format!(
-            "secondary window limit reached (max {MAX_SECONDARY_WINDOWS})"
-        )));
-    }
-    let attrs = build_browsr_window_attributes(width, height);
-    let window = event_loop
-        .create_window(attrs)
-        .map_err(|err| ShellError::WindowInit(err.to_string()))?;
-    let win_id = window.id();
-    secondary_windows.insert(win_id, (sw_id, Arc::new(window)));
-    Ok(())
-}
-
-/// Remove a secondary window from tracking and close its [`WindowManager`] entry.
-///
-/// Returns `true` when `window_id` belonged to a secondary window.
-pub(super) fn close_secondary_window(
-    window_id: WindowId,
-    secondary_windows: &mut HashMap<WindowId, (ShellWindowId, Arc<Window>)>,
-    window_manager: &mut WindowManager,
-) -> bool {
-    let Some((sw_id, _win)) = secondary_windows.remove(&window_id) else {
-        return false;
-    };
-    window_manager.close_window(sw_id);
-    true
-}
-
-/// Compute the clamped physical [`DamageRect`] covering `layout.content` within `(phys_w, phys_h)`.
-#[must_use]
-pub(super) fn content_damage_rect(
-    layout: &ShellLayout,
-    phys_w: u32,
-    phys_h: u32,
-    scale: f32,
-) -> DamageRect {
-    let c = scale_rect(layout.content, scale);
-    let clamped_x = c.x.min(phys_w);
-    let clamped_y = c.y.min(phys_h);
-    DamageRect {
-        x: clamped_x,
-        y: clamped_y,
-        width: c.width.min(phys_w.saturating_sub(clamped_x)),
-        height: c.height.min(phys_h.saturating_sub(clamped_y)),
+impl fmt::Debug for ShellLaunchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShellLaunchConfig")
+            .field("profile", &self.profile)
+            .field("initial_url", &self.initial_url)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("sideband_socket", &self.sideband_socket)
+            .field("sideband_endpoint", &self.sideband_endpoint)
+            .field(
+                "surface_token",
+                &self.surface_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("control_socket", &self.control_socket)
+            .field("control_endpoint", &self.control_endpoint)
+            .field(
+                "control_token",
+                &self.control_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("data_dir", &self.data_dir)
+            .finish()
     }
 }
 
-/// Borrowed state required to composite and upload a shell frame.
-pub(super) struct FrameCompositeIo<'a> {
-    pub(super) state: &'a mut ShellState,
-    pub(super) interaction: &'a UiInteractionState,
-    pub(super) transform: &'a ViewportTransform,
-    pub(super) system_dark: bool,
-    pub(super) latest_web_frame: Option<&'a (u32, u32, Vec<u8>)>,
-    pub(super) cached_chrome: &'a mut Option<(u32, u32, Vec<u8>)>,
-    pub(super) last_layout: &'a mut Option<ShellLayout>,
-    pub(super) rendr_compositor: &'a mut Option<RendrShellCompositor>,
-    pub(super) compositor: Option<&'a mut GpuCompositor>,
-    pub(super) web_pane_generation: u64,
-    pub(super) web_pane_only: bool,
-}
-
-fn rasterize_or_blit_frame(
-    io: &mut FrameCompositeIo<'_>,
-    phys_w: u32,
-    phys_h: u32,
-    scale: f32,
-    web_pane: Option<(u32, u32, &[u8])>,
-    effective_theme: crate::model::ThemeMode,
-) -> Result<(ShellLayout, Vec<u8>), ShellError> {
-    if io.web_pane_only
-        && let Some(layout) = io.last_layout.clone()
-        && let Some((cw, ch, cached)) = io.cached_chrome.as_ref()
-        && *cw == phys_w
-        && *ch == phys_h
-    {
-        let mut frame = cached.clone();
-        if let Some((pw, ph, src)) = web_pane {
-            blit_web_pane(
-                &mut frame,
-                phys_w,
-                phys_h,
-                scale_rect(layout.content, scale),
-                pw,
-                ph,
-                src,
-            );
+impl Default for ShellLaunchConfig {
+    fn default() -> Self {
+        Self {
+            profile: "default".to_owned(),
+            initial_url: None,
+            width: 1280,
+            height: 720,
+            sideband_socket: None,
+            sideband_endpoint: None,
+            surface_token: None,
+            control_socket: None,
+            control_endpoint: None,
+            control_token: None,
+            data_dir: None,
         }
-        return Ok((layout, frame));
     }
-    let saved_theme = io.state.theme_mode;
-    io.state.theme_mode = effective_theme;
-    let res =
-        render_browser_frame_scaled(io.state, io.interaction, phys_w, phys_h, scale, web_pane);
-    io.state.theme_mode = saved_theme;
-    let (layout, frame) = res?;
-    *io.cached_chrome = Some((phys_w, phys_h, frame.clone()));
-    Ok((layout, frame))
 }
 
-/// Initialize a [`GpuCompositor`] for `window`, returning `None` to fall back to CPU compositing.
-pub(super) fn init_gpu_compositor(window: Arc<Window>) -> Option<GpuCompositor> {
-    match GpuCompositor::new(window) {
-        Ok(comp) => Some(comp),
+/// Build hidden-first cross-OS window attributes for primary and secondary Browsr windows.
+pub(super) fn build_browsr_window_attributes(width: u32, height: u32) -> WindowAttributes {
+    let attrs = Window::default_attributes()
+        .with_title("Browsr")
+        .with_visible(false)
+        .with_window_icon(build_browsr_window_icon())
+        .with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
+
+    #[cfg(target_os = "linux")]
+    let attrs = {
+        let a = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+            attrs,
+            "org.mlrust.browsr",
+            "",
+        );
+        winit::platform::x11::WindowAttributesExtX11::with_name(a, "browsr", "org.mlrust.browsr")
+    };
+
+    #[cfg(target_os = "macos")]
+    let attrs = {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        attrs
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true)
+    };
+
+    #[cfg(target_os = "windows")]
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attrs
+            .with_class_name(BROWSR_APP_USER_MODEL_ID)
+            .with_taskbar_icon(build_browsr_window_icon())
+    };
+
+    attrs
+}
+
+/// Sync the native OS window theme (e.g. Windows DWM dark/light caption) with shell theme state.
+pub(super) fn sync_window_theme(window: &Window, state: &ShellState, system_dark: bool) {
+    let resolved = resolve_theme_mode(state.theme_mode, system_dark);
+    let winit_theme = match resolved {
+        crate::model::ThemeMode::Light => Theme::Light,
+        crate::model::ThemeMode::Dark | crate::model::ThemeMode::System => Theme::Dark,
+    };
+    window.set_theme(Some(winit_theme));
+}
+
+/// Compute the active monitor's refresh interval clamped to `[30Hz, 240Hz]` (fallback `60Hz`).
+#[must_use]
+pub(super) fn display_refresh_interval(window: &Window) -> Duration {
+    let mhz = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .unwrap_or(FALLBACK_REFRESH_MHZ)
+        .clamp(MIN_REFRESH_MHZ, MAX_REFRESH_MHZ);
+    let nanos = 1_000_000_000_000_u64 / u64::from(mhz);
+    Duration::from_nanos(nanos)
+}
+
+/// Initialize or attach a [`WindowGpuSurface`] sharing `shared_gpu` across all OS windows.
+pub(super) fn init_window_gpu_surface(
+    shared_gpu: &mut Option<Arc<GpuSharedContext>>,
+    window: Arc<Window>,
+) -> Option<WindowGpuSurface> {
+    if let Some(shared) = shared_gpu.as_ref() {
+        return match shared.create_window_surface(window) {
+            Ok(surface) => Some(surface),
+            Err(err) => {
+                eprintln!("axp-browser-shell: secondary window GPU surface init failed ({err})");
+                None
+            }
+        };
+    }
+    match GpuSharedContext::new_for_window(window) {
+        Ok((shared, surface)) => {
+            *shared_gpu = Some(shared);
+            Some(surface)
+        }
         Err(err) => {
-            eprintln!(
-                "axp-browser-shell: GPU compositor unavailable ({err}); continuing with RendrShellCompositor CPU fallback"
-            );
+            eprintln!("axp-browser-shell: GPU compositor unavailable ({err})");
             None
         }
     }
-}
-
-/// Rasterize or blit the active shell frame, sync the `rendr` graph, and upload damage.
-///
-/// Returns `true` when an upload was performed or `false` when skipped because
-/// `dirty_tiles == 0` and no first-frame/resize upload was required.
-pub(super) fn composite_and_upload_frame(
-    io: &mut FrameCompositeIo<'_>,
-) -> Result<bool, ShellError> {
-    let logical_w = io.transform.width.max(1);
-    let logical_h = io.transform.height.max(1);
-    let scale = clamp_scale_factor(io.transform.scale);
-    let phys_w = scale_u32(logical_w, scale).max(1);
-    let phys_h = scale_u32(logical_h, scale).max(1);
-    io.state.context_menu.viewport = Some((logical_w, logical_h));
-    let web_pane = io
-        .latest_web_frame
-        .map(|(pw, ph, rgba)| (*pw, *ph, rgba.as_slice()));
-    let effective_theme = resolve_theme_mode(io.state.theme_mode, io.system_dark);
-    let (layout, rgba) =
-        rasterize_or_blit_frame(io, phys_w, phys_h, scale, web_pane, effective_theme)?;
-    let tokens = tokens_for_theme(effective_theme);
-    let is_first_frame = io.last_layout.is_none();
-    let surface_resized = io
-        .last_layout
-        .as_ref()
-        .is_some_and(|prev| prev.window_w != layout.window_w || prev.window_h != layout.window_h);
-    let rc = match io.rendr_compositor.as_mut() {
-        Some(existing) => existing,
-        None => io
-            .rendr_compositor
-            .insert(RendrShellCompositor::new(&layout, &tokens)?),
-    };
-    let stats =
-        rc.sync_frame_with_generation(&layout, &tokens, web_pane, io.web_pane_generation)?;
-    let should_upload = should_upload_frame(is_first_frame, surface_resized, stats.dirty_tiles);
-    let damage = if io.web_pane_only {
-        content_damage_rect(&layout, phys_w, phys_h, scale)
-    } else {
-        DamageRect {
-            x: 0,
-            y: 0,
-            width: phys_w,
-            height: phys_h,
-        }
-    };
-    *io.last_layout = Some(layout);
-    if should_upload && let Some(comp) = io.compositor.as_mut() {
-        comp.upload_damage(phys_w, phys_h, &rgba, damage)?;
-    }
-    Ok(should_upload)
 }
 
 /// Resolve the configured sideband endpoint, falling back to the Unix socket path on Linux.
@@ -266,23 +374,26 @@ pub(super) fn resolved_control_endpoint(config: &ShellLaunchConfig) -> Option<Co
     }
 }
 
-/// Persist `state.settings` to `state.data_dir`, logging any I/O error to stderr.
-pub(super) fn persist_shell_settings(state: &ShellState) {
-    if let Some(dir) = state.data_dir.as_deref()
-        && let Err(err) = axp_browser_proto::save_settings(dir, &state.settings)
-    {
-        eprintln!(
-            "axp-browser-shell: failed to save settings to {}: {err}",
-            dir.display()
-        );
+/// Enqueue `state.settings` to the off-UI-thread [`SettingsWriter`] (zero UI-thread file I/O).
+pub(super) fn persist_shell_settings_async(state: &ShellState, writer: Option<&SettingsWriter>) {
+    let Some(dir) = state.data_dir.as_deref() else {
+        return;
+    };
+    if let Some(w) = writer {
+        let _ = w.write(dir.to_path_buf(), state.settings.clone());
+    } else {
+        let _ = crate::internal_pages::enqueue_settings_write(dir, &state.settings, None);
     }
 }
 
-/// Synchronize the OS window IME enabled state with shell text-field focus.
-pub(super) fn sync_ime_allowed_flag(
+/// Synchronize OS window IME enabled state and physical cursor area with shell text-field focus.
+pub(super) fn sync_ime_state(
     state: &ShellState,
+    transform: &ViewportTransform,
+    layout: Option<&ShellLayout>,
     last_ime_allowed: &mut bool,
-    window: Option<&Arc<Window>>,
+    last_ime_area: &mut Option<(i32, i32, u32, u32)>,
+    window: &Window,
 ) {
     let want = state.omnibox.focused
         || state.command_palette.open
@@ -291,9 +402,41 @@ pub(super) fn sync_ime_allowed_flag(
         || state.custom_rule_editor_focused;
     if want != *last_ime_allowed {
         *last_ime_allowed = want;
-        if let Some(win) = window {
-            win.set_ime_allowed(want);
-        }
+        window.set_ime_allowed(want);
+    }
+    if !want {
+        *last_ime_area = None;
+        return;
+    }
+    let css_rect = layout.map_or(
+        crate::shell::layout::PixelRect {
+            x: 16,
+            y: 12,
+            width: 240,
+            height: 28,
+        },
+        |l| {
+            if state.omnibox.focused && l.omnibox.width > 0 {
+                l.omnibox
+            } else {
+                l.content
+            }
+        },
+    );
+    let (px, py) = transform.css_to_physical(css_rect.x as f32, css_rect.y as f32);
+    let (pw, ph) = transform.css_to_physical(css_rect.width as f32, css_rect.height as f32);
+    let area = (
+        px.round() as i32,
+        py.round() as i32,
+        pw.round().max(1.0) as u32,
+        ph.round().max(1.0) as u32,
+    );
+    if *last_ime_area != Some(area) {
+        *last_ime_area = Some(area);
+        window.set_ime_cursor_area(
+            PhysicalPosition::new(area.0, area.1),
+            PhysicalSize::new(area.2, area.3),
+        );
     }
 }
 
@@ -376,11 +519,17 @@ pub(super) fn dispatch_content_pane_button(
     transform: &ViewportTransform,
     last_pointer_phys: (f64, f64),
     last_layout: Option<&ShellLayout>,
+    hit_map: &FrameHitMap,
     active_dialog_request: &mut Option<u64>,
+    active_dialog_kind: &mut Option<PendingFileDialogKind>,
     next_dialog_request_id: &mut u64,
     event_loop_proxy: Option<
         &winit::event_loop::EventLoopProxy<crate::sideband_bridge::ShellUserEvent>,
     >,
+    parent_window: Option<&Window>,
+    dialog_cancellation: &Arc<FileDialogCancellation>,
+    pending_commands: &mut PendingCommandTracker,
+    host_revision: u64,
     pending_inputs: &mut Vec<axp_browser_present::ViewerInputEvent>,
     button_state: winit::event::ElementState,
     button: winit::event::MouseButton,
@@ -400,27 +549,33 @@ pub(super) fn dispatch_content_pane_button(
             state,
             on_internal,
             last_layout.map(|l| l.content),
+            hit_map,
             cx,
             cy,
             active_dialog_request,
+            active_dialog_kind,
             next_dialog_request_id,
             event_loop_proxy,
+            parent_window,
+            dialog_cancellation,
+            pending_commands,
+            host_revision,
         );
         redraw = outcome.redraw;
         command = outcome.command;
     }
     if !on_internal {
-        let (x, y, btn) = (
+        let (x, y) = (
             crate::app_events::css_coord_u32(local_x),
             crate::app_events::css_coord_u32(local_y),
-            crate::app_events::mouse_button_code(button),
         );
+        let code = crate::app_events::mouse_button_code(button);
         let ev = match button_state {
             winit::event::ElementState::Pressed => {
-                axp_browser_present::ViewerInputEvent::PointerDown { x, y, button: btn }
+                axp_browser_present::ViewerInputEvent::PointerDown { x, y, button: code }
             }
             winit::event::ElementState::Released => {
-                axp_browser_present::ViewerInputEvent::PointerUp { x, y, button: btn }
+                axp_browser_present::ViewerInputEvent::PointerUp { x, y, button: code }
             }
         };
         pending_inputs.push(ev);

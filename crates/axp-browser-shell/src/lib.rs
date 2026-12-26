@@ -7,6 +7,7 @@ mod ai_drawer;
 mod app;
 mod app_events;
 mod app_input;
+mod app_render;
 mod app_windows;
 mod bookmarks;
 mod context_menu;
@@ -33,10 +34,10 @@ mod palette;
 mod platform_frames;
 mod popover_specs;
 mod popovers;
-mod rendr_bridge;
 mod route_nav;
 mod screenshots;
 mod session_journal;
+mod settings_writer;
 mod shell;
 mod sideband_bridge;
 mod svg_wgpu;
@@ -45,13 +46,21 @@ mod tokens;
 mod webgl2_wgpu;
 mod window_manager;
 
-pub use a11y::{build_shell_a11y_tree, pane_node_id, tab_node_id};
+pub use a11y::{
+    A11yActionOutcome, ShellA11yActionHandler, ShellA11yActivationHandler,
+    ShellA11yDeactivationHandler, build_shell_a11y_tree, control_node_id, create_accesskit_adapter,
+    create_accesskit_adapter_direct, hidden_window_attributes, pane_node_id,
+    sync_a11y_tree_if_dirty, tab_node_id, translate_a11y_action,
+};
 pub use agent_sessions::{
     AGENT_ROUTES, ActionReceipt, AgentDenyReason, AgentLifecycle, AgentRouteSpec,
     AgentSessionController, AttachResult, ScopedGrant, agent_route_spec,
 };
 pub use ai_drawer::{AiDrawerState, AiMessage, AiRole, ai_drawer_rect};
 pub use app::{ShellApp, ShellLaunchConfig, run_desktop_shell};
+pub use app_events::cursor_kind_to_icon;
+pub use app_input::{is_primary_accel, is_primary_accel_for_os};
+pub use app_windows::{BROWSR_APP_USER_MODEL_ID, DirtyFlags, TransportState, WindowCtx};
 pub use bookmarks::{
     BookmarkEntry, BookmarkImportFormat, BookmarkImportReport, BookmarkImporter, MAX_IMPORT_BYTES,
     MAX_IMPORT_ENTRIES,
@@ -60,10 +69,13 @@ pub use context_menu::{
     ContextMenuAction, ContextMenuState, draw_context_menu, draw_context_menu_scaled,
 };
 pub use control::{
-    ControlEndpoint, ControlPrivilege, MAX_CONTROL_FRAME_BYTES, ShellControlAuth,
-    ShellControlCommand, ShellControlRequest, ShellControlResponse, decode_control_frame,
-    decode_control_request, decode_control_response, encode_control_frame, encode_control_request,
-    encode_control_response, send_control_request_endpoint, send_control_request_tcp,
+    CONTROL_CONNECT_TIMEOUT, CONTROL_IO_TIMEOUT, CONTROL_QUEUE_CAPACITY, CanceledTargets,
+    ControlCommandFailure, ControlCommandOutcome, ControlEndpoint, ControlOutcomeCallback,
+    ControlPrivilege, MAX_CONTROL_FRAME_BYTES, PENDING_BUSY_THRESHOLD, PENDING_COMMAND_TIMEOUT,
+    PendingCommand, PendingCommandTracker, ShellControlAuth, ShellControlCommand,
+    ShellControlRequest, ShellControlResponse, decode_control_frame, decode_control_request,
+    decode_control_response, encode_control_frame, encode_control_request, encode_control_response,
+    send_control_request_endpoint, send_control_request_tcp,
 };
 pub use daily_data::{DownloadEntry, HistoryEntry, SavedLoginEntry};
 pub use devtools::{DevToolsState, DevToolsTab};
@@ -81,18 +93,24 @@ pub use exceptions::{
     ToastQueue, exception_spec,
 };
 pub use file_dialog::{
-    FileDialogBackend, FileDialogFilter, FileDialogMode, FileDialogRequest, MockFileDialogBackend,
-    OsFileDialogBackend, spawn_file_dialog,
+    FileDialogBackend, FileDialogCancellation, FileDialogFilter, FileDialogMode, FileDialogRequest,
+    MockFileDialogBackend, OsFileDialogBackend, spawn_file_dialog, spawn_native_file_dialog,
 };
 pub use gpu::{
-    COPY_BYTES_PER_ROW_ALIGNMENT, GpuCompositor, PackedDamageUpload, align_bytes_per_row,
-    clamp_damage_rect, pack_damage_subrect,
+    COPY_BYTES_PER_ROW_ALIGNMENT, GpuCompositor, GpuDiagnostics, GpuSharedContext,
+    PackedDamageUpload, PresentOutcome, WindowGpuSurface, align_bytes_per_row, clamp_damage_rect,
+    direct_damage_layout, pack_damage_subrect, sdf as gpu_sdf, select_alpha_mode,
+    select_present_mode, select_surface_format,
 };
 pub use gpu_video::{
     GpuVideoPlane, VIDEO_YUV_WGSL, VideoColorMatrix, VideoPlaneUniform, VideoRectNdc,
     pack_r8_plane, yuv_to_rgb_ref,
 };
-pub use interaction::UiInteractionState;
+pub use interaction::{
+    FrameHitEntry, FrameHitMap, FrameHitTarget, InternalHitKind, InternalPageHit,
+    PendingFileDialogKind, SmoothScrollState, Spring, SpringAnimator, UiInteractionState,
+    tab_close_button_rect,
+};
 pub use internal_pages::{
     InternalHitTarget, LIBRARY_ROUTES, LibraryRow, ONBOARDING_ROUTES, OnboardingState,
     OnboardingStepSpec, SETTINGS_ROUTES, SYNC_SETTINGS_URL, SettingControl, SettingsSection,
@@ -119,13 +137,16 @@ pub use popovers::{
     MenuRowKind, MenuSpec, POPOVER_GAP_PX, POPOVER_MARGIN_PX, POPOVER_MAX_W_PX, POPOVER_MENU_IDS,
     POPOVER_MIN_W_PX, PopoverAnchor, PopoverStack, SUBMENU_HOVER_MS, menu_spec, position_popover,
 };
-pub use rendr_bridge::{ROOT_LAYER_ID, RendrShellCompositor, TOOLBAR_LAYER_ID, WEB_PANE_LAYER_ID};
 pub use route_nav::{RouteNavState, Scope};
 pub use screenshots::{
     FixtureKind, RenderedShot, ShotMetrics, ShowcaseShot, extended_page_shots, render_shot,
     render_shot_scaled, showcase_shots, verify_dual_theme_pair,
 };
 pub use session_journal::{JournalSnapshot, JournalTab, JournalWorkspace, SessionJournal};
+pub use settings_writer::{
+    SETTINGS_WRITER_CAPACITY, SettingsErrorCallback, SettingsWriteRequest, SettingsWriter,
+    write_settings_atomic,
+};
 pub use shell::{
     CachedGlyph, GlyphAtlas, GlyphKey, MAX_GLYPH_ATLAS_ENTRIES, MAX_PENDING_PERMISSIONS_PER_TAB,
     OrloFontRole, PERMISSION_ALLOW_GUARD_MS, PendingPermissionPrompt, PermissionQueue, PixelRect,
@@ -135,10 +156,13 @@ pub use shell::{
 };
 pub use sideband_bridge::{ShellUserEvent, SidebandBridgeHandle, SidebandEndpoint};
 pub use svg_wgpu::{
-    MAX_SVG_DIM, MAX_SVG_VERTICES, SVG_VERTEX_STRIDE, SVG_WGSL, SvgVertex, SvgWgpuPipeline,
-    rasterize_svg_headless, tessellate_svg_display_list,
+    MAX_SVG_DIM, MAX_SVG_VERTICES, ResolvedSvgSurface, SVG_MSAA_SAMPLE_COUNT, SVG_VERTEX_STRIDE,
+    SVG_WGSL, SvgVertex, SvgWgpuPipeline, rasterize_svg_headless, tessellate_svg_display_list,
 };
-pub use text_input::{ClipboardBackend, MemoryClipboard, TextInputState, strip_url_credentials};
+pub use text_input::{
+    ClipboardBackend, ClipboardError, MemoryClipboard, SystemClipboard, TextInputState,
+    strip_url_credentials,
+};
 pub use tokens::{
     AccentPreset, BANNER_RADIUS_PX, CANVAS_RADIUS_PX, DARK_TOKENS, LIGHT_TOKENS,
     MAX_VISIBLE_PROFILE_ROWS, MOTION_ENTER_MS, MOTION_EXIT_MS, MOTION_HOVER_MS, MOTION_MENU_MS,

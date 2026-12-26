@@ -48,9 +48,10 @@ pub use remote::{
 };
 #[cfg(target_os = "linux")]
 pub use sideband::{
-    SidebandClient, SidebandReader, SidebandServer, SidebandWriter, bind_validated_listener,
-    create_frame_memfd, validate_sideband_dir, verify_peer_uid,
+    SidebandClient, SidebandReader, SidebandServer, SidebandWriter, create_frame_memfd,
 };
+#[cfg(unix)]
+pub use sideband::{bind_validated_listener, validate_sideband_dir, verify_peer_uid};
 #[cfg(target_os = "linux")]
 pub use sideband_protocol::SidebandReceivedPacket;
 pub use sideband_protocol::{

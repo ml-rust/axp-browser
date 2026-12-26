@@ -28,6 +28,11 @@ pub(crate) fn is_data_html_url(url: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:text/html,"))
 }
 
+pub(crate) fn is_internal_browsr_url(url: &str) -> bool {
+    url.get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("browsr://"))
+}
+
 pub(crate) fn decode_inline_html_url(
     url: &str,
     max_bytes: usize,
@@ -36,6 +41,12 @@ pub(crate) fn decode_inline_html_url(
         return Ok(Some((
             "<!doctype html><html><body></body></html>".to_owned(),
             "about:blank".to_owned(),
+        )));
+    }
+    if is_internal_browsr_url(url) {
+        return Ok(Some((
+            "<!doctype html><html><body></body></html>".to_owned(),
+            url.to_owned(),
         )));
     }
     if !is_data_html_url(url) {

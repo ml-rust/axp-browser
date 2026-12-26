@@ -41,11 +41,28 @@ fn resolve_renderer_child_binary_from(
     let Some(exe) = current_exe else {
         return PathBuf::from("axp-browser");
     };
+    let bin_name = format!("axp-browser{}", std::env::consts::EXE_SUFFIX);
     if let Some(deps_dir) = exe.parent()
         && deps_dir.file_name().and_then(|n| n.to_str()) == Some("deps")
         && let Some(profile_dir) = deps_dir.parent()
     {
-        let sibling = profile_dir.join("axp-browser");
+        let sibling = profile_dir.join(&bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    // Cargo 1.95+ build-dir layout places test harnesses under
+    // `<profile>/build/<crate>/<hash>/out/<test-bin>`.
+    if let Some(out_dir) = exe.parent()
+        && out_dir.file_name().and_then(|n| n.to_str()) == Some("out")
+        && let Some(profile_dir) = out_dir
+            .parent()
+            .and_then(|hash_dir| hash_dir.parent())
+            .and_then(|crate_dir| crate_dir.parent())
+            .filter(|build_dir| build_dir.file_name().and_then(|n| n.to_str()) == Some("build"))
+            .and_then(|build_dir| build_dir.parent())
+    {
+        let sibling = profile_dir.join(&bin_name);
         if sibling.is_file() {
             return sibling;
         }
@@ -136,5 +153,21 @@ mod tests {
         let custom = PathBuf::from("/usr/local/bin/custom-named-browser");
         let resolved = resolve_renderer_child_binary_from(None, Some(custom.clone()));
         assert_eq!(resolved, custom);
+    }
+
+    #[test]
+    fn resolve_renderer_child_binary_finds_sibling_under_cargo_new_build_layout() {
+        let root = std::env::temp_dir().join(format!("axp-oopif-layout-{}", std::process::id()));
+        let out_dir = root.join("debug/build/axp-browser-bin/deadbeef/out");
+        std::fs::create_dir_all(&out_dir).expect("create build layout");
+        let expected = root
+            .join("debug")
+            .join(format!("axp-browser{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&expected, b"stub").expect("write sibling binary");
+        let harness = out_dir.join("axp_browser_bin-deadbeef");
+
+        let resolved = resolve_renderer_child_binary_from(None, Some(harness));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(resolved, expected);
     }
 }

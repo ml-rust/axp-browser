@@ -4,8 +4,8 @@ use axp_browser_present::validate_canvas_budget;
 
 use crate::ai_drawer::draw_ai_drawer;
 use crate::error::ShellError;
-use crate::interaction::UiInteractionState;
-use crate::internal_pages::{is_internal_url, render_internal_page};
+use crate::interaction::{FrameHitMap, UiInteractionState};
+use crate::internal_pages::{is_internal_url, render_internal_page_with_interaction};
 use crate::model::{ShellState, ThemeMode};
 use crate::shell::font_vector::{
     UiFont, draw_text_styled, measure_text_styled, vertical_center_text_y,
@@ -18,12 +18,9 @@ use crate::shell::sidebar::{draw_sidebar_chrome_labels, paint_sidebar_chrome_vec
 use crate::shell::tabs::{draw_tab_labels, paint_chrome_containers, paint_tabs_vector};
 use crate::shell::toolbar::{draw_omnibox_labels, paint_omnibox_vector, paint_split_handle_vector};
 use crate::shell::vector::{
-    VectorPainter, blit_web_pane, clamp_scale_factor, clip_rounded_corners_rgba, fill_rect,
-    scale_f64, scale_rect, scale_u32,
+    VectorPainter, blit_web_pane, clamp_scale_factor, fill_rect, scale_f64, scale_rect, scale_u32,
 };
-use crate::tokens::{CANVAS_RADIUS_PX, ICON_STROKE_PX, tokens_for_theme};
-
-const SPLIT_CARD_RADIUS_PX: f32 = 12.0;
+use crate::tokens::{ICON_STROKE_PX, tokens_for_theme};
 
 pub(crate) fn centered_text_top_y(
     rect: PixelRect,
@@ -68,7 +65,7 @@ pub(crate) struct ShellPalette {
     pub(crate) overlay_border: [u8; 4],
 }
 
-fn resolve_palette(theme: ThemeMode) -> ShellPalette {
+pub(crate) fn resolve_palette(theme: ThemeMode) -> ShellPalette {
     let t = tokens_for_theme(theme);
     let (tls_warn, banner_bg, banner_text, press_bg) = match theme {
         ThemeMode::Light => (
@@ -148,6 +145,27 @@ pub fn render_browser_frame_scaled(
     scale_factor: f32,
     web_pane: Option<(u32, u32, &[u8])>,
 ) -> Result<(ShellLayout, Vec<u8>), ShellError> {
+    render_browser_frame_with_hit_map(
+        state,
+        interaction,
+        phys_width,
+        phys_height,
+        scale_factor,
+        web_pane,
+        None,
+    )
+}
+
+/// Render browser chrome and optional web pane while populating `hit_map` with internal-page hits.
+pub(crate) fn render_browser_frame_with_hit_map(
+    state: &ShellState,
+    interaction: &UiInteractionState,
+    phys_width: u32,
+    phys_height: u32,
+    scale_factor: f32,
+    web_pane: Option<(u32, u32, &[u8])>,
+    hit_map: Option<&mut FrameHitMap>,
+) -> Result<(ShellLayout, Vec<u8>), ShellError> {
     let s = clamp_scale_factor(scale_factor);
     let byte_len_u64 = validate_canvas_budget(phys_width, phys_height)
         .map_err(|err| ShellError::Present(err.to_string()))?;
@@ -181,7 +199,14 @@ pub fn render_browser_frame_scaled(
     };
     overlay_ctx.omnibox_rect =
         paint_chrome_vector_pass(&mut buf, phys_width, phys_height, &overlay_ctx);
-    paint_content_and_overlays(&mut buf, phys_width, phys_height, &overlay_ctx, web_pane);
+    paint_content_and_overlays(
+        &mut buf,
+        phys_width,
+        phys_height,
+        &overlay_ctx,
+        web_pane,
+        hit_map,
+    );
 
     Ok((layout, buf))
 }
@@ -271,6 +296,7 @@ fn paint_content_and_overlays(
     phys_h: u32,
     ctx: &OverlayPaintCtx<'_>,
     web_pane: Option<(u32, u32, &[u8])>,
+    hit_map: Option<&mut FrameHitMap>,
 ) {
     let layout = ctx.layout;
     let palette = ctx.palette;
@@ -278,7 +304,7 @@ fn paint_content_and_overlays(
     let content_phys = scale_rect(layout.content, s);
     let is_split = layout.panes.len() > 1;
     if is_split {
-        paint_split_content_panes(buf, phys_w, phys_h, ctx, content_phys, web_pane);
+        paint_split_content_panes(buf, phys_w, phys_h, ctx, content_phys, web_pane, hit_map);
     } else {
         fill_rect(buf, phys_w, phys_h, content_phys, palette.content_bg);
         if ctx
@@ -286,7 +312,7 @@ fn paint_content_and_overlays(
             .active_tab()
             .is_some_and(|t| is_internal_url(&t.url))
         {
-            render_internal_page(
+            render_internal_page_with_interaction(
                 buf,
                 phys_w,
                 phys_h,
@@ -295,18 +321,12 @@ fn paint_content_and_overlays(
                 palette,
                 ctx.accent,
                 s,
+                Some(ctx.interaction),
+                hit_map,
             );
         } else if let Some((pw, ph, rgba)) = web_pane {
             blit_web_pane(buf, phys_w, phys_h, content_phys, pw, ph, rgba);
         }
-        clip_rounded_corners_rgba(
-            buf,
-            phys_w,
-            phys_h,
-            content_phys,
-            CANVAS_RADIUS_PX * s,
-            palette.bg,
-        );
     }
 
     draw_overlays(buf, phys_w, phys_h, ctx);
@@ -360,6 +380,7 @@ fn paint_split_content_panes(
     ctx: &OverlayPaintCtx<'_>,
     content_phys: PixelRect,
     web_pane: Option<(u32, u32, &[u8])>,
+    mut hit_map: Option<&mut FrameHitMap>,
 ) {
     let layout = ctx.layout;
     let palette = ctx.palette;
@@ -376,20 +397,21 @@ fn paint_split_content_panes(
         let pane_phys = scale_rect(*pane_rect, s);
         if active_is_internal {
             fill_rect(buf, phys_w, phys_h, pane_phys, palette.content_bg);
-            render_internal_page(
-                buf, phys_w, phys_h, ctx.state, *pane_rect, palette, ctx.accent, s,
+            render_internal_page_with_interaction(
+                buf,
+                phys_w,
+                phys_h,
+                ctx.state,
+                *pane_rect,
+                palette,
+                ctx.accent,
+                s,
+                Some(ctx.interaction),
+                hit_map.as_deref_mut(),
             );
         } else if web_pane.is_none() {
             fill_rect(buf, phys_w, phys_h, pane_phys, palette.content_bg);
         }
-        clip_rounded_corners_rgba(
-            buf,
-            phys_w,
-            phys_h,
-            pane_phys,
-            SPLIT_CARD_RADIUS_PX * s,
-            palette.bg,
-        );
     }
     if layout.panes.len() >= 2 {
         let a = scale_rect(layout.panes[0].1, s);
@@ -518,7 +540,7 @@ fn paint_active_popover(buf: &mut [u8], phys_w: u32, phys_h: u32, ctx: &OverlayP
     }
 }
 
-fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
+pub(crate) fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
     let inset_x = 8u32.min(banner.width / 8);
     let top_gap = 1u32.min(banner.height / 4);
     let vertical_trim = 4u32.min(banner.height / 2);
@@ -530,7 +552,7 @@ fn takeover_bar_rect(banner: PixelRect) -> PixelRect {
     }
 }
 
-fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, PixelRect) {
+pub(crate) fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, PixelRect) {
     let px = 13.5 * s;
     let take_text_w =
         (measure_text_styled(px, UiFont::SemiBold, "Take over") as f32 / s).ceil() as u32;
@@ -563,7 +585,7 @@ fn takeover_action_rects(bar: PixelRect, s: f32) -> (PixelRect, PixelRect, Pixel
     (act_rect, pause_rect, take_rect)
 }
 
-fn paint_takeover_banner_vector(
+pub(crate) fn paint_takeover_banner_vector(
     painter: &mut VectorPainter,
     banner: PixelRect,
     palette: &ShellPalette,

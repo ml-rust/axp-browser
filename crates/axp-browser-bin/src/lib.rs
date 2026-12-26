@@ -14,7 +14,11 @@ mod desktop_control;
 #[cfg(feature = "desktop")]
 mod desktop_downloads;
 #[cfg(feature = "desktop")]
+mod desktop_handoff;
+#[cfg(feature = "desktop")]
 mod desktop_permissions;
+#[cfg(feature = "desktop")]
+mod desktop_settings;
 #[cfg(feature = "desktop")]
 mod desktop_transport;
 #[cfg(feature = "ext")]
@@ -29,6 +33,7 @@ mod profile_storage;
 mod renderer_child;
 mod screenshot;
 mod serve;
+pub mod single_instance;
 #[cfg(feature = "sync")]
 mod sync_cli;
 mod viewer;

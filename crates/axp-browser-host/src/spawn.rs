@@ -1,12 +1,14 @@
-//! Out-of-process renderer child spawning over an inherited Unix `socketpair`.
+//! Out-of-process renderer child spawning over cross-OS [`axp_browser_ipc::IpcStream`].
 
 use std::io;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
+#[cfg(unix)]
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axp_browser_ipc::FramedTransport;
+use axp_browser_ipc::{FramedTransport, IpcStream};
 use axp_browser_net::{CookieJar, PartitionedStorage};
 
 use crate::error::HostError;
@@ -20,7 +22,7 @@ pub const DEFAULT_RENDERER_BUILD_ID: &str = concat!("axp-browser-", env!("CARGO_
 pub struct ChildRendererConfig {
     /// Path to the `axp-browser` binary supporting the `renderer-child` subcommand.
     pub binary: PathBuf,
-    /// Whether the child must apply the strict Linux sandbox before serving IPC.
+    /// Whether the child must apply the strict OS sandbox before serving IPC.
     pub sandbox: bool,
     /// Whether the sandboxed child may continue in degraded mode if Landlock is unsupported.
     pub allow_degraded_sandbox: bool,
@@ -60,12 +62,59 @@ impl ChildExitStatus {
     }
 }
 
+#[derive(Debug)]
+enum ChildProcessInner {
+    #[cfg(unix)]
+    Unix(Child),
+    #[cfg(windows)]
+    Windows {
+        child: axp_browser_ipc::WindowsChildProcess,
+        _job: Option<axp_browser_sandbox::WindowsJobGuard>,
+    },
+}
+
+impl ChildProcessInner {
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(child) => child.wait(),
+            #[cfg(windows)]
+            Self::Windows { child, .. } => {
+                use std::os::windows::process::ExitStatusExt as _;
+                let code = child.wait()?;
+                Ok(ExitStatus::from_raw(code))
+            }
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(child) => child.try_wait(),
+            #[cfg(windows)]
+            Self::Windows { child, .. } => {
+                use std::os::windows::process::ExitStatusExt as _;
+                Ok(child.try_wait()?.map(ExitStatus::from_raw))
+            }
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(child) => child.kill(),
+            #[cfg(windows)]
+            Self::Windows { child, .. } => child.kill(),
+        }
+    }
+}
+
 /// Handle owning a spawned renderer child process.
 ///
 /// Kills and reaps the child on drop if it is still running so no zombie processes leak.
 #[derive(Debug)]
 pub struct ChildRendererHandle {
-    child: Child,
+    child: ChildProcessInner,
     pid: u32,
     reaped_status: Option<ChildExitStatus>,
 }
@@ -203,6 +252,40 @@ pub async fn spawn_renderer_child_with_profile_and_storage(
     profile_id: &str,
     web_storage: Option<Arc<PartitionedStorage>>,
 ) -> Result<(SocketPairAdapter, ChildRendererHandle), HostError> {
+    let (ipc_stream, handle) = spawn_platform_renderer(config)?;
+    let mut transport = FramedTransport::new(ipc_stream);
+
+    tokio::time::timeout(
+        config.open_timeout,
+        transport.handshake_host(DEFAULT_RENDERER_BUILD_ID),
+    )
+    .await
+    .map_err(|_| {
+        HostError::Ipc(format!(
+            "renderer handshake timed out after {:?}",
+            config.open_timeout
+        ))
+    })?
+    .map_err(|err| HostError::Ipc(err.to_string()))?;
+
+    let mut adapter = SocketPairAdapter::with_cookie_jar_and_options(
+        transport,
+        config.allow_loopback,
+        cookie_jar,
+        config.proxy_url.as_deref(),
+        config.browser_headers,
+    )
+    .with_profile_id(profile_id);
+    if let Some(storage) = web_storage {
+        adapter = adapter.with_web_storage(storage);
+    }
+    Ok((adapter, handle))
+}
+
+#[cfg(unix)]
+fn spawn_platform_renderer(
+    config: &ChildRendererConfig,
+) -> Result<(IpcStream, ChildRendererHandle), HostError> {
     let (parent_stream, child_fd) = axp_browser_ipc::inheritable_socketpair()
         .map_err(|err| HostError::Ipc(format!("failed to create inheritable socketpair: {err}")))?;
 
@@ -234,7 +317,7 @@ pub async fn spawn_renderer_child_with_profile_and_storage(
 
     let pid = child.id();
     let handle = ChildRendererHandle {
-        child,
+        child: ChildProcessInner::Unix(child),
         pid,
         reaped_status: None,
     };
@@ -242,33 +325,116 @@ pub async fn spawn_renderer_child_with_profile_and_storage(
     parent_stream
         .set_nonblocking(true)
         .map_err(|err| HostError::Ipc(err.to_string()))?;
-    let tokio_stream = tokio::net::UnixStream::from_std(parent_stream)
-        .map_err(|err| HostError::Ipc(err.to_string()))?;
-    let mut transport = FramedTransport::new(tokio_stream);
+    let ipc_stream =
+        IpcStream::from_std_unix(parent_stream).map_err(|err| HostError::Ipc(err.to_string()))?;
+    Ok((ipc_stream, handle))
+}
 
-    tokio::time::timeout(
-        config.open_timeout,
-        transport.handshake_host(DEFAULT_RENDERER_BUILD_ID),
-    )
-    .await
-    .map_err(|_| {
-        HostError::Ipc(format!(
-            "renderer handshake timed out after {:?}",
-            config.open_timeout
-        ))
-    })?
-    .map_err(|err| HostError::Ipc(err.to_string()))?;
+#[cfg(windows)]
+fn spawn_platform_renderer(
+    config: &ChildRendererConfig,
+) -> Result<(IpcStream, ChildRendererHandle), HostError> {
+    use std::os::windows::io::AsRawHandle as _;
 
-    let mut adapter = SocketPairAdapter::with_cookie_jar_and_options(
-        transport,
-        config.allow_loopback,
-        cookie_jar,
-        config.proxy_url.as_deref(),
-        config.browser_headers,
-    )
-    .with_profile_id(profile_id);
-    if let Some(storage) = web_storage {
-        adapter = adapter.with_web_storage(storage);
+    let (parent_stream, child_pipe) = axp_browser_ipc::create_inheritable_named_pipe_pair()
+        .map_err(|err| HostError::Ipc(format!("failed to create inheritable named pipe: {err}")))?;
+
+    let pipe_raw = child_pipe.as_raw_handle();
+    if pipe_raw.is_null() {
+        return Err(HostError::Ipc(
+            "inheritable named pipe returned null handle".to_owned(),
+        ));
     }
-    Ok((adapter, handle))
+    let pipe_handle_u64 = pipe_raw as usize as u64;
+    let mut args = vec![
+        "renderer-child".to_owned(),
+        "--ipc-fd".to_owned(),
+        pipe_handle_u64.to_string(),
+        "--parent-pid".to_owned(),
+        std::process::id().to_string(),
+    ];
+    if config.sandbox {
+        args.push("--sandbox".to_owned());
+        if config.allow_degraded_sandbox {
+            args.push("--allow-degraded-sandbox".to_owned());
+        }
+    }
+    if config.allow_jit {
+        args.push("--allow-jit".to_owned());
+    }
+
+    let spawn_cfg = axp_browser_ipc::WindowsSpawnConfig {
+        binary: config.binary.clone(),
+        args,
+        inherited_handles: vec![pipe_raw],
+        start_suspended: config.sandbox,
+    };
+
+    let app_container_caps = if config.sandbox {
+        match axp_browser_ipc::create_appcontainer_capabilities("org.mlrust.browsr.renderer") {
+            Ok(caps) => Some(caps),
+            Err(err) if config.allow_degraded_sandbox => {
+                eprintln!("WARNING: event=windows_appcontainer_degraded error={err}");
+                None
+            }
+            Err(err) => {
+                return Err(HostError::Server(format!(
+                    "failed to initialize Windows AppContainer capabilities: {err}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut child = match app_container_caps.as_ref() {
+        Some(caps) => {
+            axp_browser_ipc::spawn_windows_child_with_capabilities(&spawn_cfg, Some(caps))
+        }
+        None => axp_browser_ipc::spawn_windows_child(&spawn_cfg),
+    }
+    .map_err(|err| {
+        HostError::Server(format!(
+            "failed to spawn Windows renderer child {}: {err}",
+            config.binary.display()
+        ))
+    })?;
+    drop(child_pipe);
+
+    let job = if config.sandbox {
+        let profile = axp_browser_sandbox::SandboxProfile {
+            allow_jit: config.allow_jit,
+            ..axp_browser_sandbox::SandboxProfile::default()
+        };
+        let win_cfg = axp_browser_sandbox::build_windows_sandbox_config(&profile);
+        let guard = match axp_browser_sandbox::apply_windows_job_object_to_process(
+            child.process_handle(),
+            &win_cfg,
+        ) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = child.kill();
+                return Err(HostError::Server(format!(
+                    "failed to assign Windows renderer Job Object: {err}"
+                )));
+            }
+        };
+        if let Err(err) = child.resume() {
+            let _ = child.kill();
+            return Err(HostError::Server(format!(
+                "failed to resume Windows renderer child: {err}"
+            )));
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
+    let pid = child.pid();
+    let handle = ChildRendererHandle {
+        child: ChildProcessInner::Windows { child, _job: job },
+        pid,
+        reaped_status: None,
+    };
+    Ok((parent_stream, handle))
 }

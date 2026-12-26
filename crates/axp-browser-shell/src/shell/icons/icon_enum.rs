@@ -239,6 +239,9 @@ pub(crate) fn draw_icon(
     if size <= 0.0 || stroke_w <= 0.0 || color[3] == 0 {
         return;
     }
+    if painter.record_icon(icon, cx, cy, size, stroke_w, color) {
+        return;
+    }
     let scale = size / ICON_VIEWBOX;
     let half = ICON_VIEWBOX * 0.5;
     let mut path = icon_path(icon);

@@ -1,7 +1,12 @@
 //! Vector scene builders and painters for `browsr://welcome` and `browsr://settings`.
 
 use crate::agent_sessions::AGENT_ROUTES;
-use crate::exceptions::{exception_spec, paint_exception_page};
+use crate::exceptions::{compute_exception_layout, exception_spec, paint_exception_page};
+use crate::gpu::sdf::{
+    DrawLayer, GpuSharedContext, SceneDrawList, SdfRectInstance, emit_text_run_gpu,
+    flush_vector_recorder_to_scene, srgb_rgba_to_linear,
+};
+use crate::interaction::{FrameHitMap, InternalPageHit, UiInteractionState};
 use crate::model::ShellState;
 use crate::shell::font_bitmap::draw_text_rgba_scaled;
 use crate::shell::font_vector::{UiFont, draw_text_styled};
@@ -18,7 +23,7 @@ use super::managers::build_manager_scene;
 use super::onboarding::{ONBOARDING_ROUTES, build_onboarding_scene_styled, paint_onboarding_card};
 use super::settings_pages::build_settings_route_styled;
 use super::settings_specs::SETTINGS_ROUTES;
-use super::widgets::PageScene;
+use super::widgets::{PageScene, paint_internal_interaction_overlays};
 
 struct RenderedInternalPage {
     scene: PageScene,
@@ -26,9 +31,9 @@ struct RenderedInternalPage {
     legacy_heading: Option<(u32, u32, u32, &'static str)>,
 }
 
-/// Render the active `browsr://` screen inside logical `content_rect`.
+/// Render the active `browsr://` screen with hover/pressed/focus overlays and optional `FrameHitMap` caching.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_internal_page(
+pub(crate) fn render_internal_page_with_interaction(
     buf: &mut [u8],
     cw: u32,
     ch: u32,
@@ -37,6 +42,8 @@ pub(crate) fn render_internal_page(
     palette: &ShellPalette,
     accent: [u8; 4],
     scale: f32,
+    interaction: Option<&UiInteractionState>,
+    hit_map: Option<&mut FrameHitMap>,
 ) {
     let Some(url) = state.active_tab().map(|t| t.url.as_str()) else {
         return;
@@ -47,6 +54,10 @@ pub(crate) fn render_internal_page(
         && let Some(spec) = exception_spec(route_id)
     {
         paint_exception_page(buf, cw, ch, content_rect, s, spec, palette, accent);
+        if let Some(hm) = hit_map {
+            let hits = super::actions::build_internal_page_hits(state, content_rect);
+            hm.push_internal_hits(hits);
+        }
         return;
     }
     let mut painter = VectorPainter::new(cw, ch);
@@ -56,8 +67,180 @@ pub(crate) fn render_internal_page(
     else {
         return;
     };
+    let internal_hits = page.scene.to_internal_page_hits();
+    if let Some(ui) = interaction {
+        paint_internal_interaction_overlays(&mut painter, &internal_hits, ui, palette, accent);
+    }
+    if let Some(hm) = hit_map {
+        hm.push_internal_hits(internal_hits);
+    }
     painter.render_into_rgba(buf, cw, ch);
     paint_internal_page_labels(buf, cw, ch, page, palette, s);
+}
+
+/// Emit the active `browsr://` screen directly into [`SceneDrawList`] (`DrawLayer::Chrome`)
+/// and return its [`InternalPageHit`] entries in one pass (zero CPU framebuffer allocation).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_internal_page_to_gpu_scene(
+    scene: &mut SceneDrawList,
+    shared_gpu: &GpuSharedContext,
+    state: &ShellState,
+    content_rect: PixelRect,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+    scale: f32,
+    interaction: &UiInteractionState,
+) -> Vec<InternalPageHit> {
+    let Some(url) = state.active_tab().map(|t| t.url.as_str()) else {
+        return Vec::new();
+    };
+    let s = clamp_scale_factor(scale);
+    let content_phys = scale_rect(content_rect, s);
+    scene.push_sdf_rect(
+        DrawLayer::Chrome,
+        SdfRectInstance::rounded_rect(
+            [
+                content_phys.x as f32,
+                content_phys.y as f32,
+                content_phys.width as f32,
+                content_phys.height as f32,
+            ],
+            0.0,
+            srgb_rgba_to_linear(palette.content_bg),
+        ),
+    );
+    if let Some(route_id) = normalize_internal_route(url)
+        && let Some(spec) = exception_spec(route_id)
+    {
+        emit_exception_page_gpu(scene, shared_gpu, content_rect, s, spec, palette, accent);
+        return super::actions::build_internal_page_hits(state, content_rect);
+    }
+    let mut painter = VectorPainter::new_sdf_recorder(s);
+    let Some(page) =
+        dispatch_internal_route(url, &mut painter, state, content_rect, palette, accent)
+    else {
+        return Vec::new();
+    };
+    let internal_hits = page.scene.to_internal_page_hits();
+    paint_internal_interaction_overlays(&mut painter, &internal_hits, interaction, palette, accent);
+    flush_vector_recorder_to_scene(painter, scene, DrawLayer::Chrome, shared_gpu, s);
+    emit_internal_page_labels_gpu(scene, shared_gpu, page, s);
+    internal_hits
+}
+
+fn emit_exception_page_gpu(
+    scene: &mut SceneDrawList,
+    shared_gpu: &GpuSharedContext,
+    content_rect: PixelRect,
+    s: f32,
+    spec: crate::exceptions::ExceptionSpec,
+    palette: &ShellPalette,
+    accent: [u8; 4],
+) {
+    let layout = compute_exception_layout(content_rect, spec.cta_label, "Go back", 1.0);
+    let mut painter = VectorPainter::new_sdf_recorder(s);
+    painter.fill_rounded_rect(layout.primary_btn, 8.0, accent);
+    painter.fill_rounded_rect(layout.secondary_btn, 8.0, palette.raised);
+    painter.stroke_rounded_rect(layout.secondary_btn, 8.0, 1.0, palette.divider);
+    flush_vector_recorder_to_scene(painter, scene, DrawLayer::Chrome, shared_gpu, s);
+
+    emit_text_run_gpu(
+        scene,
+        DrawLayer::Chrome,
+        shared_gpu,
+        scale_u32(layout.inner_x, s),
+        scale_u32(layout.title_y, s),
+        scale_u32(layout.inner_w, s),
+        22.0 * s,
+        UiFont::Bold,
+        palette.text,
+        spec.title,
+        s,
+    );
+    emit_text_run_gpu(
+        scene,
+        DrawLayer::Chrome,
+        shared_gpu,
+        scale_u32(layout.inner_x, s),
+        scale_u32(layout.body_y, s),
+        scale_u32(layout.inner_w, s),
+        14.0 * s,
+        UiFont::Regular,
+        palette.text_muted,
+        spec.body,
+        s,
+    );
+    emit_text_run_gpu(
+        scene,
+        DrawLayer::Chrome,
+        shared_gpu,
+        scale_u32(layout.primary_btn.x.saturating_add(16), s),
+        scale_u32(layout.primary_btn.y.saturating_add(10), s),
+        scale_u32(layout.primary_btn.width.saturating_sub(24), s),
+        13.5 * s,
+        UiFont::SemiBold,
+        palette.on_accent,
+        spec.cta_label,
+        s,
+    );
+    emit_text_run_gpu(
+        scene,
+        DrawLayer::Chrome,
+        shared_gpu,
+        scale_u32(layout.secondary_btn.x.saturating_add(16), s),
+        scale_u32(layout.secondary_btn.y.saturating_add(10), s),
+        scale_u32(layout.secondary_btn.width.saturating_sub(24), s),
+        13.5 * s,
+        UiFont::Medium,
+        palette.text,
+        "Go back",
+        s,
+    );
+}
+
+fn emit_internal_page_labels_gpu(
+    scene: &mut SceneDrawList,
+    shared_gpu: &GpuSharedContext,
+    page: RenderedInternalPage,
+    s: f32,
+) {
+    for op in &page.styled {
+        emit_text_run_gpu(
+            scene,
+            DrawLayer::Chrome,
+            shared_gpu,
+            scale_u32(op.x, s),
+            scale_u32(op.y, s),
+            scale_u32(op.max_w, s),
+            op.font_px * s,
+            op.font,
+            op.color,
+            &op.text,
+            s,
+        );
+    }
+    for op in page.scene.labels {
+        if page
+            .styled
+            .iter()
+            .any(|st| st.x == op.x && st.y == op.y && st.text == op.text)
+        {
+            continue;
+        }
+        emit_text_run_gpu(
+            scene,
+            DrawLayer::Chrome,
+            shared_gpu,
+            scale_u32(op.x, s),
+            scale_u32(op.y, s),
+            scale_u32(op.max_w, s),
+            (11.0 * op.scale.max(1) as f32) * s,
+            UiFont::Regular,
+            op.color,
+            &op.text,
+            s,
+        );
+    }
 }
 
 fn dispatch_internal_route(

@@ -17,6 +17,34 @@ use crate::limits::{MAX_FDS_PER_MSG, MAX_FRAME_BYTES};
 /// can be extracted and closed immediately instead of leaking.
 const EXCESS_FD_PROBE_SLOTS: usize = 8;
 
+/// Return the current process effective user ID (`geteuid`).
+#[must_use]
+pub fn current_euid() -> u32 {
+    // SAFETY: `libc::geteuid()` is an infallible POSIX syscall with no pointer arguments.
+    unsafe { libc::geteuid() }
+}
+
+/// Enable `SO_NOSIGPIPE` on a macOS socket descriptor so writes to a closed peer
+/// return `EPIPE` instead of terminating the process with `SIGPIPE`.
+#[cfg(target_os = "macos")]
+pub fn set_nosigpipe(fd: RawFd) -> io::Result<()> {
+    let enable: libc::c_int = 1;
+    // SAFETY: `enable` is a valid stack `c_int` matching `SO_NOSIGPIPE` option size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const enable).cast::<libc::c_void>(),
+            mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Read the kernel-attested peer user ID (`SO_PEERCRED`) from a connected Unix stream.
 pub fn peer_uid(stream: &UnixStream) -> Result<u32, IpcError> {
     let cred = stream
@@ -148,9 +176,17 @@ fn sendmsg_raw(sock_fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<usiz
         }
     }
 
+    #[cfg(target_os = "macos")]
+    set_nosigpipe(sock_fd)?;
+
+    #[cfg(target_os = "linux")]
+    let send_flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let send_flags = 0;
+
     // SAFETY: `sock_fd` is a live socket owned by the caller's `UnixStream`.
     // `msg`, `iov`, `payload`, and `cmsg_words` remain valid for the duration of the call.
-    let sent = unsafe { libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL) };
+    let sent = unsafe { libc::sendmsg(sock_fd, &msg, send_flags) };
     if sent < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -244,4 +280,16 @@ fn extract_rights_fds(msg: &libc::msghdr) -> Vec<OwnedFd> {
         cmsg = unsafe { libc::CMSG_NXTHDR(msg, cmsg) };
     }
     fds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_euid_matches_unix_euid() {
+        let uid = current_euid();
+        // SAFETY: `libc::geteuid()` is infallible.
+        assert_eq!(uid, unsafe { libc::geteuid() });
+    }
 }

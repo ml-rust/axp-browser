@@ -380,6 +380,8 @@ async fn connect_in_process_adapter(
         );
         adapter = adapter.with_oopif_bridge(bridge);
     }
+    #[cfg(not(unix))]
+    let _ = allow_degraded_sandbox;
     Ok(adapter)
 }
 

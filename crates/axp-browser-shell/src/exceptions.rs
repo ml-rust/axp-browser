@@ -509,10 +509,10 @@ const EXC_BADGE_RADIUS: f64 = 12.0;
 
 pub(crate) struct ExceptionStackLayout {
     badge: PixelRect,
-    inner_x: u32,
-    inner_w: u32,
-    title_y: u32,
-    body_y: u32,
+    pub(crate) inner_x: u32,
+    pub(crate) inner_w: u32,
+    pub(crate) title_y: u32,
+    pub(crate) body_y: u32,
     pub(crate) primary_btn: PixelRect,
     pub(crate) secondary_btn: PixelRect,
 }

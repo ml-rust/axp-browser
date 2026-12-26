@@ -24,12 +24,13 @@ containr = { git = "https://github.com/ml-rust/containr.git", rev = "2fd9b83", d
 vidr = { git = "https://github.com/ml-rust/vidr.git", rev = "80991bd", default-features = false, features = ["frame", "vaapi", "videotoolbox", "mediafoundation"] }
 voxr = { git = "https://github.com/ml-rust/voxr.git", rev = "c787e35", default-features = false, features = ["realtime", "decode", "audio-out"] }
 sandboxr = { git = "https://github.com/ml-rust/sandboxr.git", rev = "efef8ca", default-features = false, features = ["all-os"] }
-rendr = { git = "https://github.com/ml-rust/rendr.git", rev = "f4fdcb4", default-features = false, features = ["wgpu"] }
 rtcr = { git = "https://github.com/ml-rust/rtcr.git", rev = "a816de7", default-features = false }
 ecmar = { git = "https://github.com/ml-rust/ecmar.git", rev = "cec25ee", default-features = false, features = ["jit"] }
 
 # External dependencies
 accesskit = "0.25.2"
+accesskit_winit = "0.34.3"
+arboard = "3.7"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -45,12 +46,16 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+keyring = { version = "3.6", default-features = false }
 landlock = "0.4"
 libc = "0.2"
 markup5ever = "0.40"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventManager", "NSAppleEventDescriptor", "NSString", "NSObject"] }
 pollster = "0.4.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 redb = "2.6"
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 ring = "0.17"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -74,6 +79,7 @@ vello_cpu = { version = "0.4", default-features = false, features = ["std", "tex
 wasmtime = { version = "36.0.25", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 webpki-roots = "1"
 wgpu = "30.0.2"
+windows-sys = { version = "0.61", default-features = false }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 zeroize = "1"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
@@ -81,6 +87,7 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # Workspace crates
 axp-browser-proto = { path = "crates/axp-browser-proto", version = "0.0.0-alpha.1" }
 axp-browser-sandbox = { path = "crates/axp-browser-sandbox", version = "0.0.0-alpha.1" }
+axp-browser-macos-events = { path = "crates/axp-browser-macos-events", version = "0.0.0-alpha.1" }
 axp-browser-ipc = { path = "crates/axp-browser-ipc", version = "0.0.0-alpha.1" }
 axp-browser-engine-core = { path = "crates/axp-browser-engine-core", version = "0.0.0-alpha.1" }
 axp-browser-net = { path = "crates/axp-browser-net", version = "0.0.0-alpha.1" }

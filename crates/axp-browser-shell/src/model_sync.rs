@@ -16,7 +16,7 @@ use crate::devtools::DevToolsState;
 use crate::internal_pages::SyncSettingsUiState;
 use crate::model::{
     FindBarState, GlanceModal, OmniboxState, ProfileContainer, ProfileMeta, ShellState,
-    SidebarMode, SplitNode, TabItem, ThemeMode, Workspace,
+    SidebarMode, SplitAxis, SplitNode, TabItem, ThemeMode, Workspace,
 };
 use crate::palette::CommandPalette;
 use crate::route_nav::RouteNavState;
@@ -78,6 +78,7 @@ impl ShellState {
             custom_rule_input: String::new(),
             custom_rule_editor_focused: false,
             scroll_offsets: HashMap::new(),
+            tab_zoom_milli: HashMap::new(),
             bookmarks: Vec::new(),
             history: Vec::new(),
             downloads: Vec::new(),
@@ -252,6 +253,7 @@ impl ShellState {
             "state://browser/workspaces" => self.apply_workspaces_snapshot(&value),
             "state://browser/downloads" => self.apply_downloads_snapshot(&value),
             "state://browser/settings" => self.apply_settings_snapshot(&value),
+            "state://browser/ui" => self.apply_ui_snapshot(&value),
             "state://browser/profiles" => self.apply_profiles_snapshot(&value),
             "state://browser/sync" => self.apply_sync_snapshot(revision, &value),
             _ => {}
@@ -404,6 +406,13 @@ impl ShellState {
     }
 
     fn apply_settings_snapshot(&mut self, value: &Value) {
+        if let Some(settings_val) = value.get("settings")
+            && settings_val.is_object()
+            && let Ok(settings) = serde_json::from_value::<BrowserSettings>(settings_val.clone())
+        {
+            self.apply_settings(settings);
+            return;
+        }
         if let Some(theme_dark) = value.get("theme_dark").and_then(Value::as_bool) {
             self.theme_mode = if theme_dark {
                 ThemeMode::Dark
@@ -447,6 +456,64 @@ impl ShellState {
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    fn apply_ui_snapshot(&mut self, value: &Value) {
+        if let Some(map) = value.get("tab_zoom_milli").and_then(Value::as_object) {
+            self.tab_zoom_milli.clear();
+            for (k, v) in map {
+                if let (Ok(tab_id), Some(zoom)) = (
+                    k.parse::<u64>(),
+                    v.as_i64().and_then(|n| i32::try_from(n).ok()),
+                ) {
+                    self.tab_zoom_milli.insert(tab_id, zoom);
+                }
+            }
+        } else if let (Some(tab_id), Some(zoom)) = (
+            value.get("tab_id").and_then(Value::as_u64),
+            value
+                .get("zoom_milli")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok()),
+        ) {
+            self.tab_zoom_milli.insert(tab_id, zoom);
+        }
+
+        let want_split = value
+            .get("split_pane_enabled")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                value
+                    .get("split_pane_windows")
+                    .and_then(Value::as_array)
+                    .map(|arr| !arr.is_empty())
+            });
+        let Some(enable_split) = want_split else {
+            return;
+        };
+        if let Some(ws) = self.active_workspace_mut() {
+            if enable_split {
+                if !matches!(ws.split_layout, Some(SplitNode::Split { .. }))
+                    && let Some(first_id) = ws
+                        .active_tab_id
+                        .or_else(|| ws.tabs.first().map(|t| t.tab_id))
+                {
+                    let second_id = ws
+                        .tabs
+                        .iter()
+                        .find(|t| t.tab_id != first_id)
+                        .map_or(first_id, |t| t.tab_id);
+                    ws.split_layout = Some(SplitNode::Split {
+                        axis: SplitAxis::Horizontal,
+                        ratio: 0.5,
+                        first: Box::new(SplitNode::Leaf { tab_id: first_id }),
+                        second: Box::new(SplitNode::Leaf { tab_id: second_id }),
+                    });
+                }
+            } else {
+                ws.split_layout = None;
             }
         }
     }
@@ -640,5 +707,84 @@ mod tests {
         state.reconcile_state_snapshot("state://browser/sync", 11, "[]");
         assert!(state.sync_ui.enabled);
         assert_eq!(state.downloads.len(), 1);
+    }
+
+    #[test]
+    fn reconcile_settings_object_preserves_system_theme_and_all_fields() {
+        let mut state = ShellState::new_host_backed();
+        let mut expected = BrowserSettings {
+            theme: ThemePreference::System,
+            search_engine: axp_browser_proto::SearchEngine::Brave,
+            layout: axp_browser_proto::LayoutPreference::TabsOnTop,
+            accent_rgb: [16, 128, 224],
+            default_zoom_percent: 120,
+            ..BrowserSettings::default()
+        };
+        expected.content_blocking.shield_mode = axp_browser_proto::ShieldMode::Strict;
+        let payload = serde_json::json!({
+            "settings": expected,
+            "theme_dark": false,
+            "javascript_enabled": true,
+            "do_not_track": false,
+        })
+        .to_string();
+
+        state.reconcile_state_snapshot("state://browser/settings", 12, &payload);
+        assert_eq!(state.settings.theme, ThemePreference::System);
+        assert_eq!(state.theme_mode, ThemeMode::System);
+        assert_eq!(
+            state.settings.search_engine,
+            axp_browser_proto::SearchEngine::Brave
+        );
+        assert_eq!(state.sidebar_mode, SidebarMode::TopTabStrip);
+        assert_eq!(state.settings.accent_rgb, [16, 128, 224]);
+        assert_eq!(
+            state.active_profile().expect("profile").meta.accent_rgb,
+            [16, 128, 224]
+        );
+        assert_eq!(
+            state.settings.content_blocking.shield_mode,
+            axp_browser_proto::ShieldMode::Strict
+        );
+        assert_eq!(state.settings.default_zoom_percent, 120);
+    }
+
+    #[test]
+    fn reconcile_ui_snapshot_updates_zoom_and_split_pane() {
+        let mut state = ShellState::new_host_backed();
+        state.reconcile_host_tabs(
+            &[
+                (1, "One".to_owned(), "https://one.example".to_owned()),
+                (2, "Two".to_owned(), "https://two.example".to_owned()),
+            ],
+            Some(1),
+        );
+
+        let ui_on = r#"{
+            "tab_id": 1,
+            "zoom_milli": 1250,
+            "window_id": 1,
+            "split_pane_enabled": true,
+            "tab_zoom_milli": { "1": 1250 },
+            "split_pane_windows": [1]
+        }"#;
+        state.reconcile_state_snapshot("state://browser/ui", 13, ui_on);
+        assert_eq!(state.tab_zoom_milli.get(&1), Some(&1250));
+        assert!(matches!(
+            state.active_workspace().expect("ws").split_layout,
+            Some(SplitNode::Split { .. })
+        ));
+
+        let ui_off = r#"{
+            "tab_id": 1,
+            "zoom_milli": 1000,
+            "window_id": 1,
+            "split_pane_enabled": false,
+            "tab_zoom_milli": { "1": 1000 },
+            "split_pane_windows": []
+        }"#;
+        state.reconcile_state_snapshot("state://browser/ui", 14, ui_off);
+        assert_eq!(state.tab_zoom_milli.get(&1), Some(&1000));
+        assert!(state.active_workspace().expect("ws").split_layout.is_none());
     }
 }
