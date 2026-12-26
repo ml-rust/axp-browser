@@ -1,0 +1,337 @@
+{
+  "version": 1,
+  "scale": 2.0,
+  "count": 33,
+  "shots": [
+    {
+      "slug": "new-tab-home",
+      "url": "browsr://home",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/new-tab-home.png",
+      "dark": "dark/new-tab-home.png"
+    },
+    {
+      "slug": "onboarding-welcome",
+      "url": "browsr://onboarding",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/onboarding-welcome.png",
+      "dark": "dark/onboarding-welcome.png"
+    },
+    {
+      "slug": "workspace-hero",
+      "url": "http://127.0.0.1:43933/editorial-light.html",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/workspace-hero.png",
+      "dark": "dark/workspace-hero.png"
+    },
+    {
+      "slug": "workspace-top-tabs",
+      "url": "http://127.0.0.1:43933/editorial-light.html",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/workspace-top-tabs.png",
+      "dark": "dark/workspace-top-tabs.png"
+    },
+    {
+      "slug": "workspace-collapsed-sidebar",
+      "url": "http://127.0.0.1:43933/editorial-light.html",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/workspace-collapsed-sidebar.png",
+      "dark": "dark/workspace-collapsed-sidebar.png"
+    },
+    {
+      "slug": "responsive-compact",
+      "url": "http://127.0.0.1:43933/editorial-light.html",
+      "target": "window",
+      "width": 900,
+      "height": 700,
+      "scale": 2.0,
+      "light": "light/responsive-compact.png",
+      "dark": "dark/responsive-compact.png"
+    },
+    {
+      "slug": "devtools-elements",
+      "url": "http://127.0.0.1:43933/editorial-light.html",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/devtools-elements.png",
+      "dark": "dark/devtools-elements.png"
+    },
+    {
+      "slug": "demo-search",
+      "url": "http://127.0.0.1:43933/search-light.html",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/demo-search.png",
+      "dark": "dark/demo-search.png"
+    },
+    {
+      "slug": "demo-wiki",
+      "url": "http://127.0.0.1:43933/wiki-light.html",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/demo-wiki.png",
+      "dark": "dark/demo-wiki.png"
+    },
+    {
+      "slug": "settings-general",
+      "url": "browsr://settings?section=general",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/settings-general.png",
+      "dark": "dark/settings-general.png"
+    },
+    {
+      "slug": "settings-appearance",
+      "url": "browsr://settings?section=appearance",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/settings-appearance.png",
+      "dark": "dark/settings-appearance.png"
+    },
+    {
+      "slug": "settings-tabs",
+      "url": "browsr://settings?section=tabs",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/settings-tabs.png",
+      "dark": "dark/settings-tabs.png"
+    },
+    {
+      "slug": "settings-privacy",
+      "url": "browsr://settings?section=privacy",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/settings-privacy.png",
+      "dark": "dark/settings-privacy.png"
+    },
+    {
+      "slug": "settings-providers",
+      "url": "browsr://settings?section=providers",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/settings-providers.png",
+      "dark": "dark/settings-providers.png"
+    },
+    {
+      "slug": "settings-sync",
+      "url": "browsr://settings?section=sync",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/settings-sync.png",
+      "dark": "dark/settings-sync.png"
+    },
+    {
+      "slug": "settings-axp",
+      "url": "browsr://settings?section=axp",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/settings-axp.png",
+      "dark": "dark/settings-axp.png"
+    },
+    {
+      "slug": "settings-developer",
+      "url": "browsr://settings?section=developer",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/settings-developer.png",
+      "dark": "dark/settings-developer.png"
+    },
+    {
+      "slug": "library-bookmarks",
+      "url": "browsr://bookmarks",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-bookmarks.png",
+      "dark": "dark/library-bookmarks.png"
+    },
+    {
+      "slug": "library-history",
+      "url": "browsr://history",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-history.png",
+      "dark": "dark/library-history.png"
+    },
+    {
+      "slug": "library-downloads",
+      "url": "browsr://downloads",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-downloads.png",
+      "dark": "dark/library-downloads.png"
+    },
+    {
+      "slug": "library-extensions",
+      "url": "browsr://extensions",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-extensions.png",
+      "dark": "dark/library-extensions.png"
+    },
+    {
+      "slug": "library-passwords",
+      "url": "browsr://passwords",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-passwords.png",
+      "dark": "dark/library-passwords.png"
+    },
+    {
+      "slug": "library-profiles",
+      "url": "browsr://profiles",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-profiles.png",
+      "dark": "dark/library-profiles.png"
+    },
+    {
+      "slug": "library-spaces",
+      "url": "browsr://spaces",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-spaces.png",
+      "dark": "dark/library-spaces.png"
+    },
+    {
+      "slug": "library-autofill",
+      "url": "browsr://autofill",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-autofill.png",
+      "dark": "dark/library-autofill.png"
+    },
+    {
+      "slug": "library-sessions",
+      "url": "browsr://sessions",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-sessions.png",
+      "dark": "dark/library-sessions.png"
+    },
+    {
+      "slug": "library-tab-groups",
+      "url": "browsr://tab-groups",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-tab-groups.png",
+      "dark": "dark/library-tab-groups.png"
+    },
+    {
+      "slug": "library-task-manager",
+      "url": "browsr://task-manager",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-task-manager.png",
+      "dark": "dark/library-task-manager.png"
+    },
+    {
+      "slug": "library-shortcuts",
+      "url": "browsr://shortcuts",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-shortcuts.png",
+      "dark": "dark/library-shortcuts.png"
+    },
+    {
+      "slug": "library-about",
+      "url": "browsr://about",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/library-about.png",
+      "dark": "dark/library-about.png"
+    },
+    {
+      "slug": "diagnostics-crashes",
+      "url": "browsr://crashes",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/diagnostics-crashes.png",
+      "dark": "dark/diagnostics-crashes.png"
+    },
+    {
+      "slug": "diagnostics-report",
+      "url": "browsr://report",
+      "target": "window",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/diagnostics-report.png",
+      "dark": "dark/diagnostics-report.png"
+    },
+    {
+      "slug": "sample-page-viewport",
+      "url": "http://127.0.0.1:43933/editorial-light.html",
+      "target": "viewport",
+      "width": 1280,
+      "height": 800,
+      "scale": 2.0,
+      "light": "light/sample-page-viewport.png",
+      "dark": "dark/sample-page-viewport.png"
+    }
+  ]
+}
