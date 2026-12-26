@@ -321,6 +321,15 @@ fn eval_native_math(name: &str, params: &[Val]) -> Option<Val> {
     Some(Val::F64(out.to_bits()))
 }
 
+fn wasm_func_trampoline(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let fd = this
+        .as_handle()
+        .and_then(|h| vm.host_data::<WasmFuncData>(h))
+        .cloned()
+        .ok_or_else(|| type_error("invalid WebAssembly exported function receiver"))?;
+    invoke_wasm_func(vm, &fd, args)
+}
+
 pub(super) fn build_wasm_func_object(
     vm: &mut Vm,
     func: Func,
@@ -332,10 +341,14 @@ pub(super) fn build_wasm_func_object(
         memories: Rc::new(RefCell::new(memories)),
         callbacks: Rc::new(RefCell::new(callbacks)),
     };
-    let fd_clone = data.clone();
-    let fn_val = vm.alloc_host_fn(Box::new(move |vm, args| {
-        invoke_wasm_func(vm, &fd_clone, args)
-    }))?;
+    let holder = vm.heap.alloc_object(None)?;
+    let _ = vm.set_host_data(holder, Box::new(data.clone()));
+    let raw_fn = vm.alloc_stateless_method(wasm_func_trampoline)?;
+    let raw_h = raw_fn
+        .as_handle()
+        .ok_or_else(|| type_error("failed to allocate WebAssembly trampoline"))?;
+    let bind_fn = crate::js::ecmar_rt::get_prop(vm, raw_h, "bind")?;
+    let fn_val = vm.call_value(bind_fn, raw_fn, &[JsValue::from_handle(holder)])?;
     if let Some(h) = fn_val.as_handle() {
         let _ = vm.set_host_data(h, Box::new(data.clone()));
     }
@@ -668,4 +681,69 @@ fn invoke_with_callbacks(
         *slot = Some(restored_store);
     }
     call_res
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dom::parse_html_chunked;
+    use crate::js::{FetchCacheMap, FrameJsRealm, JsLimits};
+
+    #[test]
+    fn wasm_export_supports_reentrant_call_through_js_import() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        let script = r#"
+            // (module
+            //   (import "env" "cb" (func $cb (param i32) (result i32)))
+            //   (func (export "entry") (param i32) (result i32)
+            //     local.get 0
+            //     i32.const 0
+            //     i32.gt_s
+            //     if (result i32)
+            //       local.get 0
+            //       i32.const 1
+            //       i32.sub
+            //       call $cb
+            //       i32.const 10
+            //       i32.add
+            //     else
+            //       i32.const 7
+            //     end))
+            var bytes = new Uint8Array([
+                0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
+                0x01,0x06,0x01,0x60,0x01,0x7f,0x01,0x7f,
+                0x02,0x0a,0x01,0x03,0x65,0x6e,0x76,0x02,0x63,0x62,0x00,0x00,
+                0x03,0x02,0x01,0x00,
+                0x07,0x09,0x01,0x05,0x65,0x6e,0x74,0x72,0x79,0x00,0x01,
+                0x0a,0x19,0x01,0x17,0x00,
+                0x20,0x00,0x41,0x00,0x4a,0x04,0x7f,
+                0x20,0x00,0x41,0x01,0x6b,0x10,0x00,0x41,0x0a,0x6a,
+                0x05,0x41,0x07,0x0b,0x0b
+            ]);
+            var mod = new WebAssembly.Module(bytes);
+            var inst;
+            inst = new WebAssembly.Instance(mod, {
+                env: {
+                    cb: function(x) { return inst.exports.entry(x); }
+                }
+            });
+            document.getElementById('out').textContent = String(inst.exports.entry(2));
+        "#;
+        realm
+            .eval_script(
+                &mut dom,
+                script,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval reentrant wasm");
+        let out = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(dom.text_content(out.slot_index), "27");
+    }
 }
