@@ -10,18 +10,6 @@ use crate::js::element::require_live_handle;
 use crate::js::iframe::with_doc_dom;
 use crate::js::web_apis::arg_str_cow;
 
-/// Return `true` when `tag` is an HTML hyperlink element (`<a>` or `<area>`).
-#[must_use]
-pub(crate) fn is_anchor_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("a") || tag.eq_ignore_ascii_case("area")
-}
-
-/// Return `true` when `tag` is `<link>` or `<base>` (supports resolved `href` reflection).
-#[must_use]
-pub(crate) fn is_link_or_base_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("link") || tag.eq_ignore_ascii_case("base")
-}
-
 /// Attach `href`, `toString`, and URL decomposition properties onto an `<a>` or `<area>` wrapper.
 pub(crate) fn attach_anchor_url_accessors(vm: &mut Vm, obj: Handle) -> EcmaResult<()> {
     attach_href_accessor(vm, obj)?;

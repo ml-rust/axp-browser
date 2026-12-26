@@ -36,92 +36,134 @@ pub(crate) fn form_control_state_counts(vm: &Vm) -> (usize, usize) {
     })
 }
 
-/// Install template, form validation, image, and table APIs on `el_proto`.
-pub(crate) fn install_forms_media_table_apis(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
+/// Install template, form validation, image, and table APIs on their owning interface prototypes.
+pub(crate) fn install_forms_media_table_apis(vm: &mut Vm, _el_proto: Handle) -> EcmaResult<()> {
     set_vm_data(vm, FormControlState::default());
+    install_template_and_form_validation_apis(vm)?;
+    install_image_and_table_apis(vm)?;
+    Ok(())
+}
 
-    define_accessor(
-        vm,
-        el_proto,
-        "content",
-        Some(Box::new(template_get_content)),
-        Some(Box::new(element_set_content)),
-    )?;
+fn install_template_and_form_validation_apis(vm: &mut Vm) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
 
-    define_accessor(
-        vm,
-        el_proto,
-        "elements",
-        Some(Box::new(form_get_elements)),
-        None,
-    )?;
-    define_method(vm, el_proto, "reset", Box::new(form_reset))?;
-    define_method(
-        vm,
-        el_proto,
-        "checkValidity",
-        Box::new(element_check_validity),
-    )?;
-    define_method(
-        vm,
-        el_proto,
-        "reportValidity",
-        Box::new(element_report_validity),
-    )?;
-    define_method(
-        vm,
-        el_proto,
-        "setCustomValidity",
-        Box::new(element_set_custom_validity),
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "validationMessage",
-        Some(Box::new(element_get_validation_message)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "willValidate",
-        Some(Box::new(element_get_will_validate)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "validity",
-        Some(Box::new(element_get_validity)),
-        None,
-    )?;
+    for ctor in ["HTMLTemplateElement", "HTMLMetaElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_accessor(
+                vm,
+                proto,
+                "content",
+                Some(Box::new(template_get_content)),
+                Some(Box::new(element_set_content)),
+            )?;
+        }
+    }
+    for ctor in ["HTMLFormElement", "HTMLFieldSetElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_accessor(
+                vm,
+                proto,
+                "elements",
+                Some(Box::new(form_get_elements)),
+                None,
+            )?;
+        }
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLFormElement") {
+        define_method(vm, proto, "reset", Box::new(form_reset))?;
+    }
+    for ctor in [
+        "HTMLFormElement",
+        "HTMLFieldSetElement",
+        "HTMLInputElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+        "HTMLButtonElement",
+        "HTMLOutputElement",
+    ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_method(vm, proto, "checkValidity", Box::new(element_check_validity))?;
+            define_method(
+                vm,
+                proto,
+                "reportValidity",
+                Box::new(element_report_validity),
+            )?;
+        }
+    }
+    for ctor in [
+        "HTMLFieldSetElement",
+        "HTMLInputElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+        "HTMLButtonElement",
+        "HTMLOutputElement",
+    ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_method(
+                vm,
+                proto,
+                "setCustomValidity",
+                Box::new(element_set_custom_validity),
+            )?;
+            define_accessor(
+                vm,
+                proto,
+                "validationMessage",
+                Some(Box::new(element_get_validation_message)),
+                None,
+            )?;
+            define_accessor(
+                vm,
+                proto,
+                "willValidate",
+                Some(Box::new(element_get_will_validate)),
+                None,
+            )?;
+            define_accessor(
+                vm,
+                proto,
+                "validity",
+                Some(Box::new(element_get_validity)),
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
 
-    define_accessor(
-        vm,
-        el_proto,
-        "naturalWidth",
-        Some(Box::new(img_get_natural_width)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "naturalHeight",
-        Some(Box::new(img_get_natural_height)),
-        None,
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "complete",
-        Some(Box::new(img_get_complete)),
-        None,
-    )?;
-    define_method(vm, el_proto, "decode", Box::new(img_decode))?;
+fn install_image_and_table_apis(vm: &mut Vm) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
 
-    define_accessor(vm, el_proto, "rows", Some(Box::new(table_get_rows)), None)?;
-    define_method(vm, el_proto, "insertRow", Box::new(table_insert_row))?;
-    define_method(vm, el_proto, "deleteRow", Box::new(table_delete_row))?;
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLImageElement") {
+        define_accessor(
+            vm,
+            proto,
+            "naturalWidth",
+            Some(Box::new(img_get_natural_width)),
+            None,
+        )?;
+        define_accessor(
+            vm,
+            proto,
+            "naturalHeight",
+            Some(Box::new(img_get_natural_height)),
+            None,
+        )?;
+        define_accessor(
+            vm,
+            proto,
+            "complete",
+            Some(Box::new(img_get_complete)),
+            None,
+        )?;
+        define_method(vm, proto, "decode", Box::new(img_decode))?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLTableElement") {
+        define_accessor(vm, proto, "rows", Some(Box::new(table_get_rows)), None)?;
+        define_method(vm, proto, "insertRow", Box::new(table_insert_row))?;
+        define_method(vm, proto, "deleteRow", Box::new(table_delete_row))?;
+    }
     Ok(())
 }
 

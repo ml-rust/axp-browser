@@ -1,9 +1,12 @@
 //! DOM constructor stubs, custom elements registry, and `document`/`window` lifecycle events.
 
 mod ctor_table;
+mod html_protos;
 mod interfaces;
 mod registry;
 mod types;
+
+pub(crate) use html_protos::{html_ctor_name_for_tag, html_proto_for_ctor, html_proto_for_tag};
 
 pub(crate) use interfaces::{
     char_data_after, char_data_before, char_data_replace_with, dom_interface_protos, node_prepend,

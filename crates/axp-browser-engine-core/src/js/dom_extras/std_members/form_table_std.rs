@@ -23,39 +23,78 @@ use crate::js::iframe::with_doc_dom;
 const MAX_ANCESTOR_HOPS: usize = 512;
 const MAX_TRAVERSAL_NODES: usize = 16_384;
 
-/// Install standard form, input, select, and table members onto `html_proto`.
-pub(super) fn install_form_table_std_members(vm: &mut Vm, html_proto: Handle) -> EcmaResult<()> {
-    let accessors: [(&str, StatelessMethodFn, Option<StatelessMethodFn>); 7] = [
-        ("files", input_get_files, None),
-        ("labels", input_get_labels, None),
+/// Install standard form, input, select, and table members onto their owning interface prototypes.
+pub(super) fn install_form_table_std_members(vm: &mut Vm, _html_proto: Handle) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
+
+    let accessors: [(&[&str], &str, StatelessMethodFn, Option<StatelessMethodFn>); 7] = [
+        (&["HTMLInputElement"], "files", input_get_files, None),
         (
+            &[
+                "HTMLInputElement",
+                "HTMLTextAreaElement",
+                "HTMLSelectElement",
+                "HTMLButtonElement",
+                "HTMLOutputElement",
+                "HTMLProgressElement",
+                "HTMLMeterElement",
+            ],
+            "labels",
+            input_get_labels,
+            None,
+        ),
+        (
+            &["HTMLInputElement"],
             "valueAsNumber",
             input_get_value_as_number,
             Some(input_set_value_as_number),
         ),
         (
+            &["HTMLInputElement"],
             "valueAsDate",
             input_get_value_as_date,
             Some(input_set_value_as_date),
         ),
-        ("list", input_get_list, None),
-        ("selectedOptions", select_get_selected_options, None),
-        ("length", form_or_select_get_length, Some(select_set_length)),
+        (&["HTMLInputElement"], "list", input_get_list, None),
+        (
+            &["HTMLSelectElement"],
+            "selectedOptions",
+            select_get_selected_options,
+            None,
+        ),
+        (
+            &["HTMLFormElement", "HTMLSelectElement"],
+            "length",
+            form_or_select_get_length,
+            Some(select_set_length),
+        ),
     ];
-    for (name, getter, setter) in accessors {
-        define_stateless_accessor(vm, html_proto, name, Some(getter), setter)?;
+    for (ctors, name, getter, setter) in accessors {
+        for ctor in ctors {
+            if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+                define_stateless_accessor(vm, proto, name, Some(getter), setter)?;
+            }
+        }
     }
-    let methods: [(&str, StatelessMethodFn); 7] = [
-        ("setRangeText", input_set_range_text),
-        ("stepUp", input_step_up),
-        ("stepDown", input_step_down),
-        ("requestSubmit", form_request_submit),
-        ("item", select_item),
-        ("namedItem", select_named_item),
-        ("createTBody", table_create_tbody),
+    let methods: [(&[&str], &str, StatelessMethodFn); 7] = [
+        (
+            &["HTMLInputElement", "HTMLTextAreaElement"],
+            "setRangeText",
+            input_set_range_text,
+        ),
+        (&["HTMLInputElement"], "stepUp", input_step_up),
+        (&["HTMLInputElement"], "stepDown", input_step_down),
+        (&["HTMLFormElement"], "requestSubmit", form_request_submit),
+        (&["HTMLSelectElement"], "item", select_item),
+        (&["HTMLSelectElement"], "namedItem", select_named_item),
+        (&["HTMLTableElement"], "createTBody", table_create_tbody),
     ];
-    for (name, f) in methods {
-        define_stateless_method(vm, html_proto, name, f)?;
+    for (ctors, name, f) in methods {
+        for ctor in ctors {
+            if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+                define_stateless_method(vm, proto, name, f)?;
+            }
+        }
     }
     Ok(())
 }

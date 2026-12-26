@@ -83,39 +83,59 @@ pub(crate) fn resolve_url_attr(
     raw.to_owned()
 }
 
-/// Install table-driven HTML reflected attributes and stateful/dual-role accessors onto `el_proto`.
+/// Install table-driven HTML reflected attributes and stateful/dual-role accessors onto their
+/// owning interface prototypes (`HTMLElement.prototype` only for global HTML attributes).
 pub(crate) fn install_reflected_attrs(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
+
     set_vm_data(vm, ReflectState::default());
     install_all_table_accessors(vm, el_proto, &["data", "rows"])?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "data",
-        Some(el_get_data_or_node_value),
-        Some(el_set_data_or_node_value),
-    )?;
-    define_stateless_accessor(vm, el_proto, "rows", Some(el_get_rows), Some(el_set_rows))?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "checked",
-        Some(el_get_dirty_checked),
-        Some(el_set_dirty_checked),
-    )?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "selected",
-        Some(el_get_dirty_selected),
-        Some(el_set_dirty_selected),
-    )?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "async",
-        Some(el_get_script_async),
-        Some(el_set_script_async),
-    )?;
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLObjectElement") {
+        define_stateless_accessor(
+            vm,
+            proto,
+            "data",
+            Some(el_get_data_or_node_value),
+            Some(el_set_data_or_node_value),
+        )?;
+    }
+    for ctor in [
+        "HTMLTableElement",
+        "HTMLTableSectionElement",
+        "HTMLTextAreaElement",
+        "HTMLFrameSetElement",
+    ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(vm, proto, "rows", Some(el_get_rows), Some(el_set_rows))?;
+        }
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLInputElement") {
+        define_stateless_accessor(
+            vm,
+            proto,
+            "checked",
+            Some(el_get_dirty_checked),
+            Some(el_set_dirty_checked),
+        )?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLOptionElement") {
+        define_stateless_accessor(
+            vm,
+            proto,
+            "selected",
+            Some(el_get_dirty_selected),
+            Some(el_set_dirty_selected),
+        )?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLScriptElement") {
+        define_stateless_accessor(
+            vm,
+            proto,
+            "async",
+            Some(el_get_script_async),
+            Some(el_set_script_async),
+        )?;
+    }
     define_stateless_accessor(
         vm,
         el_proto,
@@ -123,8 +143,14 @@ pub(crate) fn install_reflected_attrs(vm: &mut Vm, el_proto: Handle) -> EcmaResu
         Some(el_get_tab_index),
         Some(el_set_tab_index),
     )?;
-    define_stateless_accessor(vm, el_proto, "relList", Some(el_get_rel_list), None)?;
-    define_stateless_accessor(vm, el_proto, "sandbox", Some(el_get_sandbox), None)?;
+    for ctor in ["HTMLAnchorElement", "HTMLAreaElement", "HTMLLinkElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(vm, proto, "relList", Some(el_get_rel_list), None)?;
+        }
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLIFrameElement") {
+        define_stateless_accessor(vm, proto, "sandbox", Some(el_get_sandbox), None)?;
+    }
     Ok(())
 }
 
@@ -635,13 +661,39 @@ fn install_table_accessor(vm: &mut Vm, proto: Handle, prop: &'static str) -> Ecm
 }
 
 fn install_all_table_accessors(vm: &mut Vm, proto: Handle, skip: &[&str]) -> EcmaResult<()> {
-    let mut installed: Vec<&'static str> = Vec::with_capacity(REFLECT_TABLE.len());
+    use crate::js::dom_constructors::{html_ctor_name_for_tag, html_proto_for_ctor};
+
+    let mut installed: HashSet<(&'static str, &'static str)> = HashSet::new();
     for spec in REFLECT_TABLE {
-        if skip.contains(&spec.prop) || installed.contains(&spec.prop) {
+        if skip.contains(&spec.prop) {
             continue;
         }
-        installed.push(spec.prop);
-        install_table_accessor(vm, proto, spec.prop)?;
+        if spec.elements.is_empty() {
+            if installed.insert(("HTMLElement", spec.prop)) {
+                install_table_accessor(vm, proto, spec.prop)?;
+            }
+            continue;
+        }
+        let has_video = spec.elements.contains(&"video");
+        let has_audio = spec.elements.contains(&"audio");
+        if has_video
+            && has_audio
+            && installed.insert(("HTMLMediaElement", spec.prop))
+            && let Some(target) = html_proto_for_ctor(vm, "HTMLMediaElement")
+        {
+            install_table_accessor(vm, target, spec.prop)?;
+        }
+        for &tag in spec.elements {
+            if has_video && has_audio && (tag == "video" || tag == "audio") {
+                continue;
+            }
+            let ctor = html_ctor_name_for_tag(tag);
+            if installed.insert((ctor, spec.prop))
+                && let Some(target) = html_proto_for_ctor(vm, ctor)
+            {
+                install_table_accessor(vm, target, spec.prop)?;
+            }
+        }
     }
     Ok(())
 }

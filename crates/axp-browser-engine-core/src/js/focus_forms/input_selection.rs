@@ -26,30 +26,36 @@ pub(super) fn evict_doc_input_selection(vm: &mut Vm, doc_id: u32) {
     }
 }
 
-/// Install text-control selection accessors and methods on `el_proto`.
-pub(super) fn install_input_selection_apis(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
+/// Install text-control selection accessors and methods on `HTMLInputElement` and `HTMLTextAreaElement`.
+pub(super) fn install_input_selection_apis(vm: &mut Vm, _el_proto: Handle) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
+
     set_vm_data(vm, InputSelectionState::default());
-    define_accessor(
-        vm,
-        el_proto,
-        "selectionStart",
-        Some(Box::new(input_get_selection_start)),
-        Some(Box::new(input_set_selection_start)),
-    )?;
-    define_accessor(
-        vm,
-        el_proto,
-        "selectionEnd",
-        Some(Box::new(input_get_selection_end)),
-        Some(Box::new(input_set_selection_end)),
-    )?;
-    define_method(
-        vm,
-        el_proto,
-        "setSelectionRange",
-        Box::new(input_set_selection_range),
-    )?;
-    define_method(vm, el_proto, "select", Box::new(input_select_all))?;
+    for ctor in ["HTMLInputElement", "HTMLTextAreaElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_accessor(
+                vm,
+                proto,
+                "selectionStart",
+                Some(Box::new(input_get_selection_start)),
+                Some(Box::new(input_set_selection_start)),
+            )?;
+            define_accessor(
+                vm,
+                proto,
+                "selectionEnd",
+                Some(Box::new(input_get_selection_end)),
+                Some(Box::new(input_set_selection_end)),
+            )?;
+            define_method(
+                vm,
+                proto,
+                "setSelectionRange",
+                Box::new(input_set_selection_range),
+            )?;
+            define_method(vm, proto, "select", Box::new(input_select_all))?;
+        }
+    }
     Ok(())
 }
 

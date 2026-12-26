@@ -13,58 +13,66 @@ use crate::js::element::{
 };
 use crate::js::iframe::with_doc_dom;
 
-/// Install HTML table DOM APIs onto `el_proto`.
-///
-/// Overrides the simpler `rows`, `insertRow`, `deleteRow`, `tBodies`, and `insertCell`
-/// bindings installed earlier so HTML table ordering and `IndexSizeError` bounds checks
-/// match the standard DOM behavior.
-pub(crate) fn install_html_table_apis(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "caption",
-        Some(table_get_caption),
-        Some(table_set_caption),
-    )?;
-    define_stateless_method(vm, el_proto, "createCaption", table_create_caption)?;
-    define_stateless_method(vm, el_proto, "deleteCaption", table_delete_caption)?;
+/// Install HTML table DOM APIs onto `HTMLTableElement`, `HTMLTableSectionElement`,
+/// and `HTMLTableRowElement` prototypes.
+pub(crate) fn install_html_table_apis(vm: &mut Vm, _el_proto: Handle) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
 
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "tHead",
-        Some(table_get_thead),
-        Some(table_set_thead),
-    )?;
-    define_stateless_method(vm, el_proto, "createTHead", table_create_thead)?;
-    define_stateless_method(vm, el_proto, "deleteTHead", table_delete_thead)?;
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLTableElement") {
+        define_stateless_accessor(
+            vm,
+            proto,
+            "caption",
+            Some(table_get_caption),
+            Some(table_set_caption),
+        )?;
+        define_stateless_method(vm, proto, "createCaption", table_create_caption)?;
+        define_stateless_method(vm, proto, "deleteCaption", table_delete_caption)?;
 
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "tFoot",
-        Some(table_get_tfoot),
-        Some(table_set_tfoot),
-    )?;
-    define_stateless_method(vm, el_proto, "createTFoot", table_create_tfoot)?;
-    define_stateless_method(vm, el_proto, "deleteTFoot", table_delete_tfoot)?;
+        define_stateless_accessor(
+            vm,
+            proto,
+            "tHead",
+            Some(table_get_thead),
+            Some(table_set_thead),
+        )?;
+        define_stateless_method(vm, proto, "createTHead", table_create_thead)?;
+        define_stateless_method(vm, proto, "deleteTHead", table_delete_thead)?;
 
-    define_stateless_accessor(vm, el_proto, "tBodies", Some(table_get_tbodies), None)?;
-    define_stateless_accessor(vm, el_proto, "rows", Some(table_get_rows), None)?;
-    define_stateless_method(vm, el_proto, "insertRow", table_insert_row)?;
-    define_stateless_method(vm, el_proto, "deleteRow", table_delete_row)?;
+        define_stateless_accessor(
+            vm,
+            proto,
+            "tFoot",
+            Some(table_get_tfoot),
+            Some(table_set_tfoot),
+        )?;
+        define_stateless_method(vm, proto, "createTFoot", table_create_tfoot)?;
+        define_stateless_method(vm, proto, "deleteTFoot", table_delete_tfoot)?;
 
-    define_stateless_accessor(vm, el_proto, "rowIndex", Some(tr_get_row_index), None)?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "sectionRowIndex",
-        Some(tr_get_section_row_index),
-        None,
-    )?;
-    define_stateless_accessor(vm, el_proto, "cells", Some(tr_get_cells), None)?;
-    define_stateless_method(vm, el_proto, "insertCell", tr_insert_cell)?;
-    define_stateless_method(vm, el_proto, "deleteCell", tr_delete_cell)?;
+        define_stateless_accessor(vm, proto, "tBodies", Some(table_get_tbodies), None)?;
+    }
+
+    for ctor in ["HTMLTableElement", "HTMLTableSectionElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(vm, proto, "rows", Some(table_get_rows), None)?;
+            define_stateless_method(vm, proto, "insertRow", table_insert_row)?;
+            define_stateless_method(vm, proto, "deleteRow", table_delete_row)?;
+        }
+    }
+
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLTableRowElement") {
+        define_stateless_accessor(vm, proto, "rowIndex", Some(tr_get_row_index), None)?;
+        define_stateless_accessor(
+            vm,
+            proto,
+            "sectionRowIndex",
+            Some(tr_get_section_row_index),
+            None,
+        )?;
+        define_stateless_accessor(vm, proto, "cells", Some(tr_get_cells), None)?;
+        define_stateless_method(vm, proto, "insertCell", tr_insert_cell)?;
+        define_stateless_method(vm, proto, "deleteCell", tr_delete_cell)?;
+    }
     Ok(())
 }
 

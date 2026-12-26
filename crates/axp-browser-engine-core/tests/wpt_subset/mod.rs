@@ -1013,7 +1013,7 @@ fn wpt_web_apis_canvas2d_draw_readback_and_taint_rejection() {
         <canvas id="c" width="32" height="32"></canvas>
         <img id="ximg" src="https://cross-origin.example/secret.png">
         <script>
-            const divCtx = document.getElementById('not-canvas').getContext('2d');
+            const divCtx = document.getElementById('not-canvas').getContext;
             const canvas = document.getElementById('c');
             const ctx = canvas.getContext('2d');
             const webgl = canvas.getContext('webgl');
@@ -1036,7 +1036,7 @@ fn wpt_web_apis_canvas2d_draw_readback_and_taint_rejection() {
             const cleared = ctx.getImageData(5, 5, 1, 1);
             const blue = ctx.getImageData(24, 8, 1, 1);
             console.log(
-                divCtx === null,
+                divCtx === undefined,
                 webgl === null,
                 red.data.join(','),
                 cleared.data.join(','),

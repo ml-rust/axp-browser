@@ -99,12 +99,6 @@ pub(crate) fn install_media_store(vm: &mut Vm) {
     set_vm_data(vm, MediaStore::default());
 }
 
-/// Return `true` if `tag` is `<video>` or `<audio>` (ASCII case-insensitive).
-#[must_use]
-pub(crate) fn is_media_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("video") || tag.eq_ignore_ascii_case("audio")
-}
-
 /// Check whether `mime` is a recognized audio/video MIME type.
 #[must_use]
 pub(crate) fn can_play_mime(mime: &str) -> &'static str {

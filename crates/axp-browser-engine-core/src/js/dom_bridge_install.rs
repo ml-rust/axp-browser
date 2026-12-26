@@ -55,6 +55,12 @@ pub(crate) fn install_dom_globals(
         )?;
     }
 
+    let window_obj = vm
+        .get_global("globalThis")
+        .and_then(|v| v.as_handle())
+        .map_or_else(|| alloc_object(vm), Ok)?;
+    install_dom_constructors(vm, window_obj)?;
+
     let console_obj = alloc_object(vm)?;
     define_method(vm, console_obj, "log", Box::new(console_log))?;
     install_console_extras(vm, console_obj)?;
@@ -65,10 +71,6 @@ pub(crate) fn install_dom_globals(
         vm,
         crate::js::dom_bridge_doc::MainDocumentHandle(document_obj),
     );
-    let window_obj = vm
-        .get_global("globalThis")
-        .and_then(|v| v.as_handle())
-        .map_or_else(|| alloc_object(vm), Ok)?;
     define_method(vm, window_obj, "scrollTo", Box::new(window_scroll_to))?;
     define_stateless_method(
         vm,
@@ -90,7 +92,6 @@ pub(crate) fn install_dom_globals(
         set_prop(vm, window_obj, k, JsValue::from_handle(v))?;
     }
 
-    install_dom_constructors(vm, window_obj)?;
     if let Some(doc_proto) =
         crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.document_proto)
         && let Some(mut obj) = vm.heap.obj_mut(document_obj)
@@ -225,6 +226,7 @@ fn install_window_global_bindings(
 }
 
 fn install_extended_web_apis(vm: &mut Vm, win: Handle, doc: Handle) -> EcmaResult<()> {
+    crate::js::element::install_specific_element_proto_members(vm)?;
     if let Some(p) = crate::js::element::dom_prototypes(vm).map(|p| p.html_element_proto) {
         crate::js::focus_forms::install_section5_apis(vm, win, doc, p)?;
         crate::js::cssom_sheet::install_cssom_and_geometry_apis(vm, win, doc, p)?;
@@ -235,6 +237,29 @@ fn install_extended_web_apis(vm: &mut Vm, win: Handle, doc: Handle) -> EcmaResul
     crate::js::webaudio::install_webaudio_apis(vm, win)?;
     if let Some(p) = crate::js::element::dom_prototypes(vm).map(|p| p.html_element_proto) {
         crate::js::dom_extras::install_std_members_apis(vm, win, doc, p)?;
+    }
+    install_specialized_interface_protos(vm)?;
+    Ok(())
+}
+
+fn install_specialized_interface_protos(vm: &mut Vm) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
+
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLIFrameElement") {
+        crate::js::iframe::attach_iframe_accessors(vm, proto)?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLMediaElement") {
+        crate::js::media_api::attach_media_element_api(vm, proto)?;
+    }
+    for ctor in ["HTMLAnchorElement", "HTMLAreaElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            crate::js::anchor_url::attach_anchor_url_accessors(vm, proto)?;
+        }
+    }
+    for ctor in ["HTMLLinkElement", "HTMLBaseElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            crate::js::anchor_url::attach_href_accessor(vm, proto)?;
+        }
     }
     Ok(())
 }

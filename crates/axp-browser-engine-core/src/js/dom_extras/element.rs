@@ -32,13 +32,12 @@ use super::outer_html::{
 };
 use super::style::element_get_style;
 use super::traversal::{
-    el_get_checked, el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name,
-    el_get_elements_by_tag_name, el_get_is_connected, el_get_last_child, el_get_last_el_child,
-    el_get_local_name, el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name,
-    el_get_node_type, el_get_owner_doc, el_get_parent_element, el_get_prev_el_sib, el_get_prev_sib,
-    el_get_scroll_top, el_get_tbodies, el_has_attribute, el_insert_cell, el_insert_row, el_noop,
-    el_query_selector, el_query_selector_all, el_replace_child, el_replace_children,
-    el_set_checked, el_set_scroll_top,
+    el_get_child_nodes, el_get_dataset, el_get_elements_by_class_name, el_get_elements_by_tag_name,
+    el_get_is_connected, el_get_last_child, el_get_last_el_child, el_get_local_name,
+    el_get_namespace_uri, el_get_next_el_sib, el_get_next_sib, el_get_node_name, el_get_node_type,
+    el_get_owner_doc, el_get_parent_element, el_get_prev_el_sib, el_get_prev_sib,
+    el_get_scroll_top, el_has_attribute, el_noop, el_query_selector, el_query_selector_all,
+    el_replace_child, el_replace_children, el_set_scroll_top,
 };
 use super::window::{DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 
@@ -104,13 +103,6 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_accessor(
         vm,
         proto,
-        "src",
-        Some(element_get_src),
-        Some(element_set_src),
-    )?;
-    define_stateless_accessor(
-        vm,
-        proto,
         "innerHTML",
         Some(element_get_inner_html),
         Some(element_set_inner_html),
@@ -133,40 +125,11 @@ fn attach_value_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_accessor(
         vm,
         proto,
-        "width",
-        Some(element_get_width),
-        Some(element_set_width),
-    )?;
-    define_stateless_accessor(
-        vm,
-        proto,
-        "height",
-        Some(element_get_height),
-        Some(element_set_height),
-    )?;
-    define_stateless_accessor(
-        vm,
-        proto,
         "scrollTop",
         Some(el_get_scroll_top),
         Some(el_set_scroll_top),
     )?;
-    define_stateless_accessor(
-        vm,
-        proto,
-        "checked",
-        Some(el_get_checked),
-        Some(el_set_checked),
-    )?;
     define_stateless_accessor(vm, proto, "dataset", Some(el_get_dataset), None)?;
-    define_stateless_accessor(vm, proto, "tBodies", Some(el_get_tbodies), None)?;
-    define_stateless_accessor(
-        vm,
-        proto,
-        "data",
-        Some(element_get_node_value),
-        Some(element_set_node_value),
-    )?;
     Ok(())
 }
 
@@ -194,8 +157,6 @@ fn attach_extra_element_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     define_stateless_method(vm, proto, "scrollTo", el_noop)?;
     define_stateless_method(vm, proto, "scrollBy", el_noop)?;
     define_stateless_method(vm, proto, "scroll", el_noop)?;
-    define_method(vm, proto, "insertRow", Box::new(el_insert_row))?;
-    define_method(vm, proto, "insertCell", Box::new(el_insert_cell))?;
     define_method(
         vm,
         proto,
@@ -322,31 +283,6 @@ fn el_scroll_into_view(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRes
         })?;
         super::window::sync_scroll_globals(vm, clamped.0, clamped.1);
     }
-    Ok(js_undef())
-}
-
-fn element_get_src(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        crate::js::focus_forms::resolve_url_attr(state, &handle, "src", false)
-    })?;
-    js_str(vm, &val)
-}
-
-fn element_set_src(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    let value = arg_str_cow(vm, args, 0);
-    check_string_limit(&value, max_bytes, "src")?;
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            node.set_attr("src", value.into_owned());
-            state.dom.bump_mutation_epoch();
-            state.dom_mutated = true;
-        }
-    })?;
     Ok(js_undef())
 }
 
@@ -616,43 +552,6 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     Ok(js_undef())
 }
 
-fn element_get_width(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    element_get_dim(vm, this, "width", 300)
-}
-
-fn element_set_width(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    element_set_dim(vm, this, "width", args)
-}
-
-fn element_get_height(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    element_get_dim(vm, this, "height", 150)
-}
-
-fn element_set_height(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    element_set_dim(vm, this, "height", args)
-}
-
-fn element_get_dim(
-    vm: &mut Vm,
-    this: JsValue,
-    attr: &str,
-    canvas_default: u32,
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let val = with_doc_dom(vm, handle.doc_id, |state| {
-        let node = state.dom.get_checked(handle.slot, handle.generation)?;
-        if let Some(raw) = node.attr(attr)
-            && let Ok(n) = raw.trim().parse::<u32>()
-        {
-            return Some(n);
-        }
-        node.tag()
-            .is_some_and(|t| t.eq_ignore_ascii_case("canvas"))
-            .then_some(canvas_default)
-    })?;
-    Ok(js_num(f64::from(val.unwrap_or(0))))
-}
-
 fn element_layout_dim(vm: &Vm, handle: &ElementHandle, attr: &str, default: f64) -> f64 {
     with_doc_dom(vm, handle.doc_id, |state| {
         let node = state.dom.get_checked(handle.slot, handle.generation)?;
@@ -719,30 +618,6 @@ fn element_get_client_rects(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         None => element_get_bounding_client_rect(vm, this, args)?,
     };
     Ok(JsValue::from_handle(alloc_array(vm, vec![rect])?))
-}
-
-fn element_set_dim(
-    vm: &mut Vm,
-    this: JsValue,
-    attr: &str,
-    args: &[JsValue],
-) -> EcmaResult<JsValue> {
-    let handle = require_live_handle(vm, this)?;
-    let num = vm.to_number(arg(args, 0));
-    let n = if num.is_finite() && num >= 0.0 {
-        num as u32
-    } else {
-        0
-    };
-    with_doc_dom(vm, handle.doc_id, |state| {
-        if let Some(node) = state.dom.get_mut(handle.slot)
-            && node.generation == handle.generation
-        {
-            node.set_attr(attr, n.to_string());
-            state.dom_mutated = true;
-        }
-    })?;
-    Ok(js_undef())
 }
 
 #[cfg(test)]

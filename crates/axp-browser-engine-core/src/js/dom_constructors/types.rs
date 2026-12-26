@@ -222,6 +222,7 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
     let img_ctor_val = JsValue::from_handle(img_ctor);
     pin_internal_gc_root(vm, img_proto);
     crate::js::ecmar_rt::set_vm_data(vm, ImageProto(img_proto));
+    super::html_protos::store_html_element_protos(vm, &protos);
     super::interfaces::store_interface_protos(
         vm,
         super::interfaces::DomInterfaceProtos {

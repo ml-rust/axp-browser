@@ -117,7 +117,11 @@ pub(crate) fn install_cssom_and_geometry_apis(
     set_prop(vm, window, "CSSStyleSheet", val)?;
     vm.set_global("CSSStyleSheet", val);
     install_adopted_stylesheets_accessor(vm, doc)?;
-    define_accessor(vm, el_proto, "sheet", Some(Box::new(el_get_sheet)), None)?;
+    for ctor in ["HTMLLinkElement", "HTMLStyleElement"] {
+        if let Some(proto) = crate::js::dom_constructors::html_proto_for_ctor(vm, ctor) {
+            define_accessor(vm, proto, "sheet", Some(Box::new(el_get_sheet)), None)?;
+        }
+    }
     install_geometry_apis(vm, doc, el_proto)?;
     install_font_apis(vm, window, doc)
 }

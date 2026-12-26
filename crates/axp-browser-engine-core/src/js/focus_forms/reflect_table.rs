@@ -191,7 +191,14 @@ pub(super) const REFLECT_TABLE: &[ReflectSpec] = &[
     s(&[], "lang", "lang"),
     s(&[], "accessKey", "accesskey"),
     s(&[], "title", "title"),
-    s(&[], "name", "name"),
+    s(
+        &[
+            "input", "button", "select", "textarea", "form", "fieldset", "output", "iframe",
+            "frame", "object", "param", "slot", "meta", "map", "a", "img", "embed",
+        ],
+        "name",
+        "name",
+    ),
     en(&[], "dir", "dir", DIR_KW, "", ""),
     ReflectSpec {
         elements: &[],

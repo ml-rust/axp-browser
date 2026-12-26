@@ -15,7 +15,7 @@ use crate::js::dom_index::{
     try_descendants_simple_indexed,
 };
 use crate::js::ecmar_rt::{
-    MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_bool, arg_str, define_method,
+    MAX_ELEMENT_WRAPPERS, WrapperCacheKey, alloc_object, arg, arg_str, define_method,
     dom_exception, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
     js_undef, pin_internal_gc_root, set_vm_data, type_error,
 };
@@ -96,32 +96,6 @@ pub(super) fn el_get_scroll_top(_: &mut Vm, _: JsValue, _: &[JsValue]) -> EcmaRe
     Ok(js_num(0.0))
 }
 pub(super) fn el_set_scroll_top(_: &mut Vm, _: JsValue, _: &[JsValue]) -> EcmaResult<JsValue> {
-    Ok(js_undef())
-}
-
-pub(super) fn el_get_checked(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let checked = with_live_handle(vm, this, |_state, _handle, n| n.attr("checked").is_some())?;
-    Ok(js_bool(checked))
-}
-
-pub(super) fn el_set_checked(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let checked = arg_bool(vm, args, 0);
-    with_live_handle_mut(vm, this, |st, h| {
-        let cur = st
-            .dom
-            .get(h.slot)
-            .is_some_and(|n| n.attr("checked").is_some());
-        if cur != checked
-            && let Some(n) = st.dom.get_mut(h.slot)
-        {
-            if checked {
-                n.set_attr("checked", String::new());
-            } else {
-                n.remove_attr("checked");
-            }
-            st.dom_mutated = true;
-        }
-    })?;
     Ok(js_undef())
 }
 
@@ -267,37 +241,6 @@ pub(crate) fn el_replace_child(
         cleanup_removed_iframes(vm, parent_doc_id, &removed_iframes);
     }
     Ok(old_val)
-}
-
-pub(super) fn el_get_tbodies(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    el_child_handles_array(vm, this, Some("tbody"))
-}
-
-fn el_insert_row_or_cell(vm: &mut Vm, this: JsValue, tag: &str) -> EcmaResult<JsValue> {
-    let h = with_live_handle_mut(vm, this, |st, parent| {
-        let slot = st.dom.alloc_slot(
-            NodeKind::Element {
-                tag: tag.to_owned(),
-            },
-            Vec::new(),
-        );
-        let generation = st.dom.get(slot).map_or(0, |n| n.generation);
-        st.dom.append_child(parent.slot, slot);
-        st.dom_mutated = true;
-        ElementHandle {
-            slot,
-            generation,
-            doc_id: parent.doc_id,
-        }
-    })?;
-    Ok(JsValue::from_handle(make_element_object(h, vm)?))
-}
-
-pub(super) fn el_insert_row(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
-    el_insert_row_or_cell(vm, this, "tr")
-}
-pub(super) fn el_insert_cell(vm: &mut Vm, this: JsValue, _a: &[JsValue]) -> EcmaResult<JsValue> {
-    el_insert_row_or_cell(vm, this, "td")
 }
 
 fn el_sibling_step(

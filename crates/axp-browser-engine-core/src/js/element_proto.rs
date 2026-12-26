@@ -161,15 +161,9 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         ("toggleAttribute", element_toggle_attribute),
         ("getText", element_get_text),
         ("setText", element_set_text),
-        ("getValue", element_get_value),
-        ("setValue", element_set_value),
-        ("isDisabled", element_is_disabled),
-        ("setDisabled", element_set_disabled),
         ("remove", element_remove),
         ("click", element_click),
-        ("submit", element_submit),
         ("attachShadow", element_attach_shadow),
-        ("getContext", element_get_context),
         ("matches", element_matches),
         ("webkitMatchesSelector", element_matches),
         ("closest", element_closest),
@@ -184,8 +178,6 @@ fn attach_element_proto_methods(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 fn attach_element_proto_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     type AccFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
     let accessors: &[(&str, AccFn, Option<AccFn>)] = &[
-        ("value", element_get_value, Some(element_set_value)),
-        ("disabled", element_is_disabled, Some(element_set_disabled)),
         ("classList", element_get_class_list, None),
         ("children", element_get_children, None),
         ("firstElementChild", element_get_first_element_child, None),
@@ -198,28 +190,106 @@ fn attach_element_proto_accessors(vm: &mut Vm, proto: Handle) -> EcmaResult<()> 
             Some(element_set_content_editable),
         ),
         ("isContentEditable", element_is_content_editable, None),
-        ("options", element_get_options, None),
-        (
-            "selectedIndex",
-            element_get_selected_index,
-            Some(element_set_selected_index),
-        ),
     ];
     for &(name, get, set) in accessors {
         define_stateless_accessor(vm, proto, name, Some(get), set)?;
     }
-    for (name, tag, attr) in [
-        ("multiple", "select", "multiple"),
-        ("selected", "option", "selected"),
-        ("defaultSelected", "option", "selected"),
+    Ok(())
+}
+
+/// Install interface-specific element members on their owning `HTML*Element.prototype` objects.
+pub(crate) fn install_specific_element_proto_members(vm: &mut Vm) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
+
+    for ctor in [
+        "HTMLInputElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+        "HTMLButtonElement",
+        "HTMLOptionElement",
+        "HTMLOutputElement",
+        "HTMLProgressElement",
+        "HTMLMeterElement",
+        "HTMLLIElement",
+        "HTMLDataElement",
+        "HTMLParamElement",
     ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(
+                vm,
+                proto,
+                "value",
+                Some(element_get_value),
+                Some(element_set_value),
+            )?;
+            define_stateless_method(vm, proto, "getValue", element_get_value)?;
+            define_stateless_method(vm, proto, "setValue", element_set_value)?;
+        }
+    }
+    for ctor in [
+        "HTMLInputElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+        "HTMLButtonElement",
+        "HTMLOptionElement",
+        "HTMLOptGroupElement",
+        "HTMLFieldSetElement",
+        "HTMLLinkElement",
+        "HTMLStyleElement",
+    ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(
+                vm,
+                proto,
+                "disabled",
+                Some(element_is_disabled),
+                Some(element_set_disabled),
+            )?;
+            define_stateless_method(vm, proto, "isDisabled", element_is_disabled)?;
+            define_stateless_method(vm, proto, "setDisabled", element_set_disabled)?;
+        }
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLFormElement") {
+        define_stateless_method(vm, proto, "submit", element_submit)?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLCanvasElement") {
+        define_stateless_method(vm, proto, "getContext", element_get_context)?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLSelectElement") {
+        define_stateless_accessor(vm, proto, "options", Some(element_get_options), None)?;
+        define_stateless_accessor(
+            vm,
+            proto,
+            "selectedIndex",
+            Some(element_get_selected_index),
+            Some(element_set_selected_index),
+        )?;
         define_accessor(
             vm,
             proto,
-            name,
-            Some(Box::new(move |vm, t, _| get_bool_attr(vm, t, tag, attr))),
-            Some(Box::new(move |vm, t, a| set_bool_attr(vm, t, a, tag, attr))),
+            "multiple",
+            Some(Box::new(|vm, t, _| {
+                get_bool_attr(vm, t, "select", "multiple")
+            })),
+            Some(Box::new(|vm, t, a| {
+                set_bool_attr(vm, t, a, "select", "multiple")
+            })),
         )?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLOptionElement") {
+        for name in ["selected", "defaultSelected"] {
+            define_accessor(
+                vm,
+                proto,
+                name,
+                Some(Box::new(|vm, t, _| {
+                    get_bool_attr(vm, t, "option", "selected")
+                })),
+                Some(Box::new(|vm, t, a| {
+                    set_bool_attr(vm, t, a, "option", "selected")
+                })),
+            )?;
+        }
     }
     Ok(())
 }

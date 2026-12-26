@@ -16,26 +16,10 @@ use crate::js::element::{
 };
 use crate::js::iframe::{with_doc_dom, with_target_dom};
 
-/// Install HTML form and control DOM APIs onto `el_proto`.
-///
-/// Overrides the simpler `elements` and `remove` bindings installed earlier so
-/// control `type` normalization, `select.remove(index)`, and named `form.elements`
-/// lookups match standard DOM behavior.
+/// Install HTML form and control DOM APIs onto their owning interface prototypes.
 pub(crate) fn install_html_form_control_apis(vm: &mut Vm, el_proto: Handle) -> EcmaResult<()> {
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "type",
-        Some(element_get_type),
-        Some(element_set_type),
-    )?;
-    define_stateless_accessor(
-        vm,
-        el_proto,
-        "htmlFor",
-        Some(label_get_html_for),
-        Some(label_set_html_for),
-    )?;
+    use crate::js::dom_constructors::html_proto_for_ctor;
+
     define_stateless_accessor(
         vm,
         el_proto,
@@ -43,10 +27,67 @@ pub(crate) fn install_html_form_control_apis(vm: &mut Vm, el_proto: Handle) -> E
         Some(element_get_hidden),
         Some(element_set_hidden),
     )?;
-    define_stateless_method(vm, el_proto, "add", select_add)?;
-    define_stateless_method(vm, el_proto, "remove", select_or_element_remove)?;
-    define_stateless_accessor(vm, el_proto, "elements", Some(form_get_elements), None)?;
-    define_stateless_accessor(vm, el_proto, "form", Some(control_get_form), None)?;
+    for ctor in [
+        "HTMLInputElement",
+        "HTMLButtonElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+        "HTMLFieldSetElement",
+        "HTMLOutputElement",
+        "HTMLScriptElement",
+        "HTMLLinkElement",
+        "HTMLStyleElement",
+        "HTMLAnchorElement",
+        "HTMLAreaElement",
+        "HTMLObjectElement",
+        "HTMLSourceElement",
+        "HTMLOListElement",
+        "HTMLEmbedElement",
+    ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(
+                vm,
+                proto,
+                "type",
+                Some(element_get_type),
+                Some(element_set_type),
+            )?;
+        }
+    }
+    for ctor in ["HTMLLabelElement", "HTMLOutputElement"] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(
+                vm,
+                proto,
+                "htmlFor",
+                Some(label_get_html_for),
+                Some(label_set_html_for),
+            )?;
+        }
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLSelectElement") {
+        define_stateless_method(vm, proto, "add", select_add)?;
+        define_stateless_method(vm, proto, "remove", select_or_element_remove)?;
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLFormElement") {
+        define_stateless_accessor(vm, proto, "elements", Some(form_get_elements), None)?;
+    }
+    for ctor in [
+        "HTMLInputElement",
+        "HTMLButtonElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+        "HTMLFieldSetElement",
+        "HTMLOutputElement",
+        "HTMLOptionElement",
+        "HTMLLabelElement",
+        "HTMLObjectElement",
+        "HTMLLegendElement",
+    ] {
+        if let Some(proto) = html_proto_for_ctor(vm, ctor) {
+            define_stateless_accessor(vm, proto, "form", Some(control_get_form), None)?;
+        }
+    }
     Ok(())
 }
 
