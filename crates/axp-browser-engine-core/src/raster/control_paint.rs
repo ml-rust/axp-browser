@@ -1,10 +1,9 @@
 //! Inline `<svg>`, text box, and form control (`<input>` / `<textarea>`) paint helpers.
 
-use skrifa::FontRef;
 use vello_cpu::RenderContext;
 use vello_cpu::kurbo::{BezPath, Rect as KRect};
 
-use crate::css::{Color, StyleMap, WhiteSpace};
+use crate::css::{Color, WhiteSpace};
 use crate::dom::{NodeKind, NodeSlot, SlabDom};
 use crate::layout::{LayoutBox, is_collapsed_select, line_height_px, normalize_whitespace};
 use crate::shaping_metrics::VariableAxisConfig;
@@ -12,7 +11,7 @@ use crate::shaping_metrics::VariableAxisConfig;
 use super::backend::{
     DEFAULT_TEXT_COLOR, MAX_CAPTURE_DIM, color_with_opacity, draw_raw_rgba_frame,
 };
-use super::scaled::{FontResolver, SceneResources};
+use super::scaled::SceneResources;
 use super::text_paint::{TextPaintStyle, paint_text_with_font};
 
 const PLACEHOLDER_TEXT_COLOR: Color = Color {
@@ -64,12 +63,7 @@ pub(super) fn paint_text_box(
         white_space: text_style.map_or(WhiteSpace::Normal, |st| st.white_space),
         text_overflow_ellipsis: text_style.is_some_and(|st| st.text_overflow_ellipsis),
     };
-    if let Some(ref elem_font) = resolve_element_font(
-        b.slot_index,
-        Some(text),
-        resources.styles,
-        resources.resolve_font,
-    ) {
+    if let Some(ref elem_font) = resources.resolve_element_font(b.slot_index, Some(text)) {
         paint_text_with_font(ctx, elem_font, text, b, rect, scale_min, paint_style);
     } else if let Some(default_font) = resources.font {
         paint_text_with_font(ctx, default_font, text, b, rect, scale_min, paint_style);
@@ -217,12 +211,7 @@ fn paint_collapsed_select(
             text_overflow_ellipsis: true,
         };
         ctx.push_clip_rect(&text_rect);
-        if let Some(ref elem_font) = resolve_element_font(
-            b.slot_index,
-            Some(&label),
-            resources.styles,
-            resources.resolve_font,
-        ) {
+        if let Some(ref elem_font) = resources.resolve_element_font(b.slot_index, Some(&label)) {
             paint_text_with_font(ctx, elem_font, &label, b, text_rect, scale_min, paint_style);
         } else if let Some(default_font) = resources.font {
             paint_text_with_font(
@@ -345,23 +334,6 @@ fn collect_option_text(dom: &SlabDom, children: &[u32], depth: usize, out: &mut 
             _ => {}
         }
     }
-}
-
-pub(super) fn resolve_element_font<'f>(
-    slot_index: u32,
-    text: Option<&str>,
-    styles: Option<&StyleMap>,
-    resolve_font: Option<FontResolver<'_, 'f>>,
-) -> Option<FontRef<'f>> {
-    let resolver = resolve_font?;
-    let style = styles?.get(&slot_index)?;
-    let bytes = resolver(
-        style.font_family.as_deref(),
-        style.font_weight,
-        style.font_italic,
-        text,
-    )?;
-    FontRef::new(bytes).ok()
 }
 
 #[cfg(test)]

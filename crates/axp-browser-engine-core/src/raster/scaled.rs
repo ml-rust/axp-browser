@@ -1,5 +1,7 @@
 //! DPR-scaled software paint entry point over the `vello_cpu` raster backend.
 
+use std::cell::RefCell;
+
 use skrifa::FontRef;
 
 use crate::css::StyleMap;
@@ -20,10 +22,39 @@ pub(super) struct SceneResources<'a, 'b, 'f> {
     pub(super) styles: Option<&'a StyleMap>,
     pub(super) font: Option<&'a FontRef<'b>>,
     pub(super) resolve_font: Option<FontResolver<'a, 'f>>,
+    pub(super) font_cache: RefCell<Vec<(usize, usize, Option<FontRef<'f>>)>>,
     pub(super) images: Option<&'a DecodedImageCache>,
     pub(super) base_url: Option<&'a str>,
     pub(super) video_frames: Option<&'a VideoFrameMap>,
     pub(super) canvas_frames: Option<&'a VideoFrameMap>,
+}
+
+impl<'f> SceneResources<'_, '_, 'f> {
+    pub(super) fn resolve_element_font(
+        &self,
+        slot_index: u32,
+        text: Option<&str>,
+    ) -> Option<FontRef<'f>> {
+        let resolver = self.resolve_font?;
+        let style = self.styles?.get(&slot_index)?;
+        let bytes = resolver(
+            style.font_family.as_deref(),
+            style.font_weight,
+            style.font_italic,
+            text,
+        )?;
+        let key = (bytes.as_ptr() as usize, bytes.len());
+        let mut cache = self.font_cache.borrow_mut();
+        if let Some((_, _, cached)) = cache
+            .iter()
+            .find(|(ptr, len, _)| *ptr == key.0 && *len == key.1)
+        {
+            return cached.clone();
+        }
+        let parsed = FontRef::new(bytes).ok();
+        cache.push((key.0, key.1, parsed.clone()));
+        parsed
+    }
 }
 
 pub(super) fn checked_target_dims(
@@ -81,6 +112,7 @@ pub fn render_rgba_with_resources_scaled(
         styles: Some(styles),
         font: font.as_ref(),
         resolve_font: Some(&resolve_font),
+        font_cache: RefCell::new(Vec::new()),
         images: paint_ctx.images,
         base_url: paint_ctx.base_url,
         video_frames: paint_ctx.video_frames,

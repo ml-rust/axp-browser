@@ -6,7 +6,6 @@ use vello_cpu::kurbo::Rect as KRect;
 use crate::layout::LayoutBox;
 
 use super::backend::{DEFAULT_TEXT_COLOR, color_with_opacity};
-use super::control_paint::resolve_element_font;
 use super::scaled::SceneResources;
 use super::text_paint::{TextPaintStyle, paint_single_line_text};
 
@@ -59,12 +58,8 @@ pub(super) fn paint_inline_runs(
         };
         let font_px = (run.font_size.max(6.0) * scale_min).min(256.0);
         let paint_max_x = clip_rect.x1.max(run_rect.x1) + 1.0;
-        if let Some(ref elem_font) = resolve_element_font(
-            run.slot_index,
-            Some(&run.text),
-            resources.styles,
-            resources.resolve_font,
-        ) {
+        if let Some(ref elem_font) = resources.resolve_element_font(run.slot_index, Some(&run.text))
+        {
             paint_single_line_text(
                 ctx,
                 elem_font,

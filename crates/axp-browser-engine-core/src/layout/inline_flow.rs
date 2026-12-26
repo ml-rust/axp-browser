@@ -1,5 +1,7 @@
 //! Inline formatting context (IFC) for flowing mixed text and inline phrasing elements.
 
+use std::collections::HashMap;
+
 use skrifa::FontRef;
 
 use crate::css::{Color, ComputedStyle, Display, Length, Position, StyleMap, WhiteSpace};
@@ -374,20 +376,19 @@ pub(super) fn measure_inline_group_node<'f>(
     inputs: taffy::LayoutInput,
 ) -> (f32, f32) {
     let mut cache = font_cache.borrow_mut();
+    let pieces = flatten_inline_children(dom, styles, children);
     if inputs.known_dimensions.width.is_none()
         && matches!(
             inputs.available_space.width,
             taffy::AvailableSpace::MinContent
         )
     {
-        let min_w =
-            measure_inline_group_min_content(dom, styles, resolve_font, &mut cache, children);
-        let res = layout_inline_group(
-            dom,
+        let min_w = measure_pieces_min_content(&pieces, styles, resolve_font, &mut cache);
+        let res = layout_inline_pieces(
+            &pieces,
             styles,
             resolve_font,
             &mut cache,
-            children,
             Some(min_w.max(1.0)),
         );
         return (min_w, res.height);
@@ -399,22 +400,20 @@ pub(super) fn measure_inline_group_node<'f>(
             taffy::AvailableSpace::Definite(w) => Some(w),
             taffy::AvailableSpace::MinContent | taffy::AvailableSpace::MaxContent => None,
         });
-    let res = layout_inline_group(dom, styles, resolve_font, &mut cache, children, max_w);
+    let res = layout_inline_pieces(&pieces, styles, resolve_font, &mut cache, max_w);
     (res.width, res.height)
 }
 
-/// Compute `min-content` width for an inline-phrasing group (widest unbreakable word).
-pub(super) fn measure_inline_group_min_content<'f>(
-    dom: &SlabDom,
+/// Compute `min-content` width for flattened inline pieces (widest unbreakable word).
+fn measure_pieces_min_content<'f>(
+    pieces: &[FlatPiece],
     styles: &StyleMap,
     resolve_font: Option<LayoutFontResolver<'_, 'f>>,
     font_cache: &mut FontRefCache<'f>,
-    children: &[u32],
 ) -> f32 {
-    let pieces = flatten_inline_children(dom, styles, children);
     let default_style = ComputedStyle::default();
     let mut max_w = 0.0_f32;
-    for piece in &pieces {
+    for piece in pieces {
         let FlatPiece::Text(t) = piece else {
             continue;
         };
@@ -443,22 +442,30 @@ pub(super) fn measure_inline_group_min_content<'f>(
     }
 }
 
-struct LineBuilder {
+struct PendingRun<'f> {
+    run: InlineRun,
+    ancestors: Vec<u32>,
+    font: Option<FontRef<'f>>,
+}
+
+struct LineBuilder<'f> {
     runs: Vec<InlineRun>,
-    line_runs: Vec<(InlineRun, Vec<u32>)>,
+    line_runs: Vec<PendingRun<'f>>,
     elem_bounds: Vec<(u32, Rect)>,
+    elem_index: HashMap<u32, usize>,
     cursor_x: f32,
     line_y: f32,
     line_h: f32,
     max_line_w: f32,
 }
 
-impl LineBuilder {
+impl<'f> LineBuilder<'f> {
     fn new() -> Self {
         Self {
             runs: Vec::new(),
             line_runs: Vec::new(),
             elem_bounds: Vec::new(),
+            elem_index: HashMap::new(),
             cursor_x: 0.0,
             line_y: 0.0,
             line_h: 0.0,
@@ -467,23 +474,30 @@ impl LineBuilder {
     }
 
     fn flush_line(&mut self, min_height: f32) {
-        if let Some((last, _)) = self.line_runs.last_mut()
-            && last.text.ends_with(' ')
+        if let Some(pending) = self.line_runs.last_mut()
+            && pending.run.text.ends_with(' ')
         {
-            let trimmed = last.text.trim_end_matches(' ');
+            let trimmed = pending.run.text.trim_end_matches(' ');
             if trimmed.is_empty() {
-                self.cursor_x = (self.cursor_x - last.width).max(0.0);
+                self.cursor_x = pending.run.x.max(0.0);
                 let _ = self.line_runs.pop();
             } else {
-                let ratio = (trimmed.len() as f32) / (last.text.len().max(1) as f32);
-                let new_w = last.width * ratio;
-                self.cursor_x = (self.cursor_x - (last.width - new_w)).max(0.0);
-                last.width = new_w;
-                last.text = trimmed.to_owned();
+                let axes =
+                    VariableAxisConfig::from_css(pending.run.font_weight, pending.run.font_stretch)
+                        .with_italic(pending.run.font_italic)
+                        .with_optical_size(pending.run.font_size);
+                let new_w =
+                    measure_line_width(pending.font.as_ref(), trimmed, pending.run.font_size, axes);
+                pending.run.width = new_w;
+                pending.run.text = trimmed.to_owned();
+                self.cursor_x = (pending.run.x + new_w).max(0.0);
             }
         }
         let h = self.line_h.max(min_height);
-        for (mut run, ancestors) in self.line_runs.drain(..) {
+        for PendingRun {
+            mut run, ancestors, ..
+        } in self.line_runs.drain(..)
+        {
             run.y = self.line_y;
             run.height = h;
             let run_rect = Rect {
@@ -493,7 +507,7 @@ impl LineBuilder {
                 height: run.height,
             };
             for anc in ancestors {
-                record_elem_rect(&mut self.elem_bounds, anc, run_rect);
+                record_elem_rect(&mut self.elem_bounds, &mut self.elem_index, anc, run_rect);
             }
             self.runs.push(run);
         }
@@ -503,19 +517,26 @@ impl LineBuilder {
         self.line_h = 0.0;
     }
 
-    fn push_segment(&mut self, piece: &FlatTextPiece, seg: &str, seg_w: f32, seg_h: f32) {
+    fn push_segment(
+        &mut self,
+        piece: &FlatTextPiece,
+        font_ref: Option<&FontRef<'f>>,
+        seg: &str,
+        seg_w: f32,
+        seg_h: f32,
+    ) {
         if seg.is_empty() {
             return;
         }
         self.line_h = self.line_h.max(seg_h);
-        if let Some((last, _)) = self.line_runs.last_mut()
-            && last.slot_index == piece.slot_index
+        if let Some(pending) = self.line_runs.last_mut()
+            && pending.run.slot_index == piece.slot_index
         {
-            last.text.push_str(seg);
-            last.width += seg_w;
+            pending.run.text.push_str(seg);
+            pending.run.width += seg_w;
         } else {
-            self.line_runs.push((
-                InlineRun {
+            self.line_runs.push(PendingRun {
+                run: InlineRun {
                     slot_index: piece.slot_index,
                     text: seg.to_owned(),
                     x: self.cursor_x,
@@ -530,15 +551,23 @@ impl LineBuilder {
                     font_stretch: piece.font_stretch,
                     opacity: piece.opacity,
                 },
-                piece.ancestors.clone(),
-            ));
+                ancestors: piece.ancestors.clone(),
+                font: font_ref.cloned(),
+            });
         }
         self.cursor_x += seg_w;
     }
 }
 
-fn record_elem_rect(bounds: &mut Vec<(u32, Rect)>, slot_idx: u32, r: Rect) {
-    if let Some((_, existing)) = bounds.iter_mut().find(|(id, _)| *id == slot_idx) {
+fn record_elem_rect(
+    bounds: &mut Vec<(u32, Rect)>,
+    index: &mut HashMap<u32, usize>,
+    slot_idx: u32,
+    r: Rect,
+) {
+    if let Some(&idx) = index.get(&slot_idx)
+        && let Some((_, existing)) = bounds.get_mut(idx)
+    {
         let x0 = existing.x.min(r.x);
         let y0 = existing.y.min(r.y);
         let x1 = (existing.x + existing.width).max(r.x + r.width);
@@ -550,7 +579,9 @@ fn record_elem_rect(bounds: &mut Vec<(u32, Rect)>, slot_idx: u32, r: Rect) {
             height: (y1 - y0).max(0.0),
         };
     } else {
+        let idx = bounds.len();
         bounds.push((slot_idx, r));
+        index.insert(slot_idx, idx);
     }
 }
 
@@ -564,6 +595,16 @@ pub(super) fn layout_inline_group<'f>(
     max_width: Option<f32>,
 ) -> InlineGroupLayout {
     let pieces = flatten_inline_children(dom, styles, children);
+    layout_inline_pieces(&pieces, styles, resolve_font, font_cache, max_width)
+}
+
+fn layout_inline_pieces<'f>(
+    pieces: &[FlatPiece],
+    styles: &StyleMap,
+    resolve_font: Option<LayoutFontResolver<'_, 'f>>,
+    font_cache: &mut FontRefCache<'f>,
+    max_width: Option<f32>,
+) -> InlineGroupLayout {
     if pieces.is_empty() {
         return InlineGroupLayout {
             runs: Vec::new(),
@@ -579,7 +620,7 @@ pub(super) fn layout_inline_group<'f>(
     let default_style = ComputedStyle::default();
     let mut builder = LineBuilder::new();
 
-    for piece in &pieces {
+    for piece in pieces {
         match piece {
             FlatPiece::Break { line_h } => builder.flush_line(*line_h),
             FlatPiece::Text(t) => {
@@ -590,8 +631,9 @@ pub(super) fn layout_inline_group<'f>(
                 let custom_font = resolve_font
                     .and_then(|r| r(style, &t.text))
                     .and_then(|b| font_cache.get_or_parse(b));
-                let font_ref = custom_font.as_ref().or_else(|| cached_bundled_font(style));
-                place_text_piece(&mut builder, t, font_ref, axes, effective_max);
+                let font_ref: Option<FontRef<'f>> =
+                    custom_font.or_else(|| cached_bundled_font(style).cloned());
+                place_text_piece(&mut builder, t, font_ref.as_ref(), axes, effective_max);
             }
         }
     }
@@ -611,10 +653,10 @@ pub(super) fn layout_inline_group<'f>(
     }
 }
 
-fn place_text_piece(
-    builder: &mut LineBuilder,
+fn place_text_piece<'f>(
+    builder: &mut LineBuilder<'f>,
     piece: &FlatTextPiece,
-    font_ref: Option<&FontRef<'_>>,
+    font_ref: Option<&FontRef<'f>>,
     axes: VariableAxisConfig,
     effective_max: f32,
 ) {
@@ -631,18 +673,18 @@ fn place_text_piece(
         }
         if no_wrap || !effective_max.is_finite() {
             let w = measure_line_width(font_ref, raw_para, piece.font_size, axes);
-            builder.push_segment(piece, raw_para, w, lh);
+            builder.push_segment(piece, font_ref, raw_para, w, lh);
             continue;
         }
         place_wrapped_tokens(builder, piece, raw_para, font_ref, axes, lh, effective_max);
     }
 }
 
-fn place_wrapped_tokens(
-    builder: &mut LineBuilder,
+fn place_wrapped_tokens<'f>(
+    builder: &mut LineBuilder<'f>,
     piece: &FlatTextPiece,
     para: &str,
-    font_ref: Option<&FontRef<'_>>,
+    font_ref: Option<&FontRef<'f>>,
     axes: VariableAxisConfig,
     lh: f32,
     effective_max: f32,
@@ -661,7 +703,7 @@ fn place_wrapped_tokens(
         }
         let tok_w = measure_line_width(font_ref, token, piece.font_size, axes);
         if is_ws {
-            builder.push_segment(piece, token, tok_w, lh);
+            builder.push_segment(piece, font_ref, token, tok_w, lh);
             continue;
         }
         if builder.cursor_x > 0.0 && builder.cursor_x + tok_w > effective_max {
@@ -670,16 +712,16 @@ fn place_wrapped_tokens(
         if tok_w > effective_max && builder.cursor_x == 0.0 {
             place_split_word(builder, piece, token, font_ref, axes, lh, effective_max);
         } else {
-            builder.push_segment(piece, token, tok_w, lh);
+            builder.push_segment(piece, font_ref, token, tok_w, lh);
         }
     }
 }
 
-fn place_split_word(
-    builder: &mut LineBuilder,
+fn place_split_word<'f>(
+    builder: &mut LineBuilder<'f>,
     piece: &FlatTextPiece,
     word: &str,
-    font_ref: Option<&FontRef<'_>>,
+    font_ref: Option<&FontRef<'f>>,
     axes: VariableAxisConfig,
     lh: f32,
     effective_max: f32,
@@ -691,25 +733,35 @@ fn place_split_word(
         .collect();
     let mut ci = 0usize;
     while ci < char_ends.len() {
-        let mut best_end = char_ends[ci];
+        let mut best_ci = ci;
         let mut best_w =
-            measure_line_width(font_ref, &word[start..best_end], piece.font_size, axes);
-        let mut next_ci = ci + 1;
-        while next_ci < char_ends.len() {
-            let cand_end = char_ends[next_ci];
-            let cand_w =
-                measure_line_width(font_ref, &word[start..cand_end], piece.font_size, axes);
-            if cand_w <= effective_max {
-                best_end = cand_end;
-                best_w = cand_w;
-                next_ci += 1;
-            } else {
-                break;
+            measure_line_width(font_ref, &word[start..char_ends[ci]], piece.font_size, axes);
+        if best_w <= effective_max && ci + 1 < char_ends.len() {
+            let mut lo = ci + 1;
+            let mut hi = char_ends.len() - 1;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let cand_w = measure_line_width(
+                    font_ref,
+                    &word[start..char_ends[mid]],
+                    piece.font_size,
+                    axes,
+                );
+                if cand_w <= effective_max {
+                    best_ci = mid;
+                    best_w = cand_w;
+                    lo = mid + 1;
+                } else if let Some(next_hi) = mid.checked_sub(1) {
+                    hi = next_hi;
+                } else {
+                    break;
+                }
             }
         }
-        builder.push_segment(piece, &word[start..best_end], best_w, lh);
+        let best_end = char_ends[best_ci];
+        builder.push_segment(piece, font_ref, &word[start..best_end], best_w, lh);
         start = best_end;
-        ci = next_ci;
+        ci = best_ci + 1;
         if ci < char_ends.len() {
             builder.flush_line(lh);
         }
@@ -833,6 +885,72 @@ mod tests {
             "title link ({}) must fit inside title box ({}) without right-clipping",
             link_box.bounds.width,
             title_box.bounds.width
+        );
+    }
+
+    #[test]
+    fn place_split_word_binary_search_splits_long_word_accurately() {
+        use super::{FontRefCache, INLINE_WRAP_EPSILON, layout_inline_group};
+
+        let word = "supercalifragilisticexpialidocious_über_straße_1234567890";
+        let html =
+            format!(r#"<!doctype html><html><body><p id="p"><b>{word}</b></p></body></html>"#);
+        let dom = parse_html_chunked(&html);
+        let styles = compute_styles(&dom);
+        let p_slot = find_slot_by_id(&dom, "p");
+        let children = dom.get(p_slot).expect("p slot").children.clone();
+        let mut cache = FontRefCache::new();
+        let max_w = 80.0_f32;
+        let group = layout_inline_group(&dom, &styles, None, &mut cache, &children, Some(max_w));
+
+        assert!(
+            group.runs.len() >= 3,
+            "expected overflowing word to split across >= 3 lines, got {}",
+            group.runs.len()
+        );
+        let reconstructed: String = group.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(reconstructed, word);
+        for run in &group.runs {
+            assert!(
+                run.width <= max_w + INLINE_WRAP_EPSILON + 0.01 || run.text.chars().count() == 1,
+                "split run {:?} width {} exceeded max {}",
+                run.text,
+                run.width,
+                max_w + INLINE_WRAP_EPSILON
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_space_trim_measures_multibyte_utf8_accurately() {
+        use super::{FontRefCache, cached_bundled_font, layout_inline_group, measure_line_width};
+        use crate::shaping_metrics::VariableAxisConfig;
+
+        let html = r#"<!doctype html><html><body><p id="p"><span>éé </span><b>superlongunbreakableword</b></p></body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let p_slot = find_slot_by_id(&dom, "p");
+        let children = dom.get(p_slot).expect("p slot").children.clone();
+        let mut cache = FontRefCache::new();
+        let group = layout_inline_group(&dom, &styles, None, &mut cache, &children, Some(100.0));
+
+        assert!(
+            group.runs.len() >= 2,
+            "expected wrap onto second line, got {:?}",
+            group.runs
+        );
+        let first = &group.runs[0];
+        assert_eq!(first.text, "éé");
+        let style = styles.get(&first.slot_index).cloned().unwrap_or_default();
+        let axes = VariableAxisConfig::from_css(first.font_weight, first.font_stretch)
+            .with_italic(first.font_italic)
+            .with_optical_size(first.font_size);
+        let expected_w =
+            measure_line_width(cached_bundled_font(&style), "éé", first.font_size, axes);
+        assert!(
+            (first.width - expected_w).abs() < 0.01,
+            "trimmed width {} must match measured width {expected_w}",
+            first.width
         );
     }
 }

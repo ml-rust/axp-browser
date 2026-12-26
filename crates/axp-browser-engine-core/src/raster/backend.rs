@@ -1,5 +1,6 @@
 //! `vello_cpu` software paint backend with rounded boxes, images, glyphs, and redaction.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -120,6 +121,7 @@ where
         styles: Some(styles),
         font: font.as_ref(),
         resolve_font: Some(&resolve_font),
+        font_cache: RefCell::new(Vec::new()),
         images: paint_ctx.images,
         base_url: paint_ctx.base_url,
         video_frames: paint_ctx.video_frames,
@@ -184,6 +186,7 @@ pub(crate) fn render_boxes_rgba(
         styles: None,
         font: None,
         resolve_font: None,
+        font_cache: RefCell::new(Vec::new()),
         images: None,
         base_url: None,
         video_frames: None,
