@@ -11,7 +11,8 @@ use ecmar::{EcmaResult, HostData, JsValue, Vm};
 
 use crate::css::{
     Color, ColorScheme, CompiledStylesheet, ComputedStyle, CustomPropScope, Display, FlexDirection,
-    FlexWrap, GridTrack, InteractionState, JustifyContent, Length, Position, Visibility,
+    FlexWrap, GridTrack, GridTrackBound, InteractionState, JustifyContent, Length, Position,
+    Visibility,
 };
 use crate::dom::{NO_NODE, SlabDom};
 use crate::js::cssom_sheet::active_adopted_css_for_doc;
@@ -392,23 +393,27 @@ fn resolve_layout_values(
                     (0.0, 0.0, env.viewport_width, env.viewport_height)
                 };
                 if is_rel_or_sticky {
-                    let (top, bottom) = resolve_relative_inset_pair(style.top, style.bottom, cb_h);
-                    let (left, right) = resolve_relative_inset_pair(style.left, style.right, cb_w);
+                    let (top, bottom) =
+                        resolve_relative_inset_pair(style.top, style.bottom, cb_h, env);
+                    let (left, right) =
+                        resolve_relative_inset_pair(style.left, style.right, cb_w, env);
                     [top, right, bottom, left]
                 } else {
                     [
-                        resolve_inset_side(style.top, cb_h, b.bounds.y - cb_y),
+                        resolve_inset_side(style.top, cb_h, b.bounds.y - cb_y, env),
                         resolve_inset_side(
                             style.right,
                             cb_w,
                             (cb_x + cb_w) - (b.bounds.x + b.bounds.width),
+                            env,
                         ),
                         resolve_inset_side(
                             style.bottom,
                             cb_h,
                             (cb_y + cb_h) - (b.bounds.y + b.bounds.height),
+                            env,
                         ),
-                        resolve_inset_side(style.left, cb_w, b.bounds.x - cb_x),
+                        resolve_inset_side(style.left, cb_w, b.bounds.x - cb_x, env),
                     ]
                 }
             });
@@ -430,19 +435,27 @@ fn resolve_layout_values(
     }
 }
 
-fn eval_inset_length(len: Length, basis: f32) -> Option<f32> {
+fn eval_inset_length(len: Length, basis: f32, env: &crate::css::MediaEnv) -> Option<f32> {
+    if let Some(vp_px) = len.resolve_viewport_px(env.viewport_width, env.viewport_height) {
+        return Some(vp_px);
+    }
     match len {
         Length::Px(px) => Some(px),
         Length::Percent(pct) => Some(basis * pct / 100.0),
         Length::Calc { px, pct } => Some(basis * pct / 100.0 + px),
-        Length::Auto => None,
+        Length::Auto | Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => None,
     }
 }
 
-fn resolve_relative_inset_pair(first: Length, second: Length, basis: f32) -> (String, String) {
+fn resolve_relative_inset_pair(
+    first: Length,
+    second: Length,
+    basis: f32,
+    env: &crate::css::MediaEnv,
+) -> (String, String) {
     match (
-        eval_inset_length(first, basis),
-        eval_inset_length(second, basis),
+        eval_inset_length(first, basis, env),
+        eval_inset_length(second, basis, env),
     ) {
         (None, None) => ("0px".to_owned(), "0px".to_owned()),
         (Some(a), None) => (format_px(a), format_px(-a)),
@@ -451,8 +464,8 @@ fn resolve_relative_inset_pair(first: Length, second: Length, basis: f32) -> (St
     }
 }
 
-fn resolve_inset_side(len: Length, basis: f32, auto_px: f32) -> String {
-    format_px(eval_inset_length(len, basis).unwrap_or(auto_px))
+fn resolve_inset_side(len: Length, basis: f32, auto_px: f32, env: &crate::css::MediaEnv) -> String {
+    format_px(eval_inset_length(len, basis, env).unwrap_or(auto_px))
 }
 
 fn apply_cache_update(vm: &mut Vm, update: CacheUpdate) {
@@ -702,6 +715,10 @@ fn format_length(l: Length) -> String {
         Length::Auto => "auto".to_owned(),
         Length::Px(px) => format_px(px),
         Length::Percent(pct) => format!("{}%", format_num(pct)),
+        Length::Vw(v) => format!("{}vw", format_num(v)),
+        Length::Vh(v) => format!("{}vh", format_num(v)),
+        Length::Vmin(v) => format!("{}vmin", format_num(v)),
+        Length::Vmax(v) => format!("{}vmax", format_num(v)),
         Length::Calc { px, pct } => format!("calc({}% + {}px)", format_num(pct), format_num(px)),
     }
 }
@@ -725,6 +742,15 @@ fn format_num(n: f32) -> String {
     }
 }
 
+fn format_grid_track_bound(bound: GridTrackBound) -> String {
+    match bound {
+        GridTrackBound::Px(px) => format_px(px),
+        GridTrackBound::Percent(pct) => format!("{}%", format_num(pct)),
+        GridTrackBound::Fr(fr) => format!("{}fr", format_num(fr)),
+        GridTrackBound::Auto => "auto".to_owned(),
+    }
+}
+
 fn format_grid_tracks(tracks: &[GridTrack]) -> String {
     if tracks.is_empty() {
         return "none".to_owned();
@@ -735,6 +761,13 @@ fn format_grid_tracks(tracks: &[GridTrack]) -> String {
             GridTrack::Px(px) => format_px(px),
             GridTrack::Fr(fr) => format!("{}fr", format_num(fr)),
             GridTrack::Auto => "auto".to_owned(),
+            GridTrack::MinMax { min, max } => {
+                format!(
+                    "minmax({}, {})",
+                    format_grid_track_bound(min),
+                    format_grid_track_bound(max)
+                )
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")

@@ -50,8 +50,8 @@ pub use single_style::{CompiledStylesheet, compute_single_element_style};
 pub use style_map::StyleMap;
 pub use types::{
     AlignItems, BorderRadii, BoxEdges, BoxShadow, Color, ComputedStyle, Display, FlexDirection,
-    FlexWrap, GridLine, GridPlacement, GridTrack, GridTracks, InteractionState, JustifyContent,
-    Length, LinearGradient, MAX_GRID_TRACKS, Position, Transform2D, Visibility,
+    FlexWrap, GridLine, GridPlacement, GridTrack, GridTrackBound, GridTracks, InteractionState,
+    JustifyContent, Length, LinearGradient, MAX_GRID_TRACKS, Position, Transform2D, Visibility,
 };
 pub use values_ext::{
     ImageSetCandidate, SafeAreaInsets, parse_image_set, resolve_env_references, resolve_image_set,

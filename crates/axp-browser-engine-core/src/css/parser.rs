@@ -23,7 +23,8 @@ use super::types::{
     MarginAuto, Position, StyleRule, TextTransform, Visibility, WhiteSpace,
 };
 use super::values::{
-    parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length, parse_transform,
+    parse_border_radii, parse_box_shadow, parse_linear_gradient, parse_math_length,
+    parse_transform, parse_viewport_length,
 };
 use super::values_ext::{SafeAreaInsets, resolve_env_references, resolve_image_set};
 
@@ -671,6 +672,9 @@ pub(super) fn parse_length(value: &str) -> Length {
             Length::Auto
         };
     }
+    if let Some(vp_len) = parse_viewport_length(trimmed) {
+        return vp_len;
+    }
     if let Ok(n) = trimmed.parse::<f32>()
         && n.is_finite()
     {
@@ -684,6 +688,10 @@ pub(super) fn clamp_non_negative_length(len: Length) -> Length {
         Length::Auto => Length::Auto,
         Length::Px(n) => Length::Px(n.max(0.0)),
         Length::Percent(n) => Length::Percent(n.max(0.0)),
+        Length::Vw(n) => Length::Vw(n.max(0.0)),
+        Length::Vh(n) => Length::Vh(n.max(0.0)),
+        Length::Vmin(n) => Length::Vmin(n.max(0.0)),
+        Length::Vmax(n) => Length::Vmax(n.max(0.0)),
         Length::Calc { px, pct } => Length::Calc { px, pct },
     }
 }

@@ -3,18 +3,14 @@
 use std::sync::OnceLock;
 
 use skrifa::FontRef;
-use taffy::style_helpers::{
-    auto as taffy_auto, fr as taffy_fr, length as taffy_length, line as taffy_line,
-    span as taffy_span,
-};
+use taffy::style_helpers::{line as taffy_line, span as taffy_span};
 use taffy::{
-    AvailableSpace, Dimension, GridTemplateComponent, LengthPercentage, LengthPercentageAuto,
-    NodeId, Size, TaffyTree, TrackSizingFunction,
+    AvailableSpace, Dimension, LengthPercentage, LengthPercentageAuto, NodeId, Size, TaffyTree,
 };
 
 use crate::css::{
     AlignItems, ComputedStyle, Display, FlexDirection, FlexWrap, GridLine, GridPlacement,
-    GridTrack, JustifyContent, Length, Position, StyleMap, Visibility,
+    JustifyContent, Length, Position, StyleMap, Visibility,
 };
 use crate::dom::{NodeKind, NodeSlot, ShadowMode, SlabDom};
 use crate::fonts::resolve_bundled_orlo_font;
@@ -204,6 +200,11 @@ impl Bridge<'_> {
         if should_skip_slot(slot, self.styles) {
             return None;
         }
+        if matches!(parent_display, Some(Display::Flex | Display::Grid))
+            && matches!(&slot.kind, NodeKind::Text(t) if t.trim().is_empty())
+        {
+            return None;
+        }
 
         let default_style = ComputedStyle::default();
         let style = self.styles.get(&slot_idx).unwrap_or(&default_style);
@@ -370,10 +371,10 @@ fn translate_style(
     };
     let inset = if style.position == Position::Absolute {
         taffy::Rect {
-            left: to_lpa(style.left),
-            right: to_lpa(style.right),
-            top: to_lpa(style.top),
-            bottom: to_lpa(style.bottom),
+            left: to_lpa(style.left, viewport),
+            right: to_lpa(style.right, viewport),
+            top: to_lpa(style.top, viewport),
+            bottom: to_lpa(style.bottom, viewport),
         }
     } else {
         taffy::Rect::auto()
@@ -382,7 +383,7 @@ fn translate_style(
     let min_height = if is_open_dialog_slot(slot) && style.position == Position::Static {
         LengthPercentageAuto::length(finite_or(viewport.height, 0.0).max(0.0))
     } else {
-        to_lpa(style.min_height)
+        to_lpa(style.min_height, viewport)
     };
 
     let mut out = taffy::Style {
@@ -394,19 +395,19 @@ fn translate_style(
             height: resolve_taffy_height(slot, style, viewport),
         },
         min_size: Size {
-            width: to_lpa(style.min_width),
+            width: to_lpa(style.min_width, viewport),
             height: min_height,
         },
         max_size: Size {
-            width: to_lpa(style.max_width),
-            height: to_lpa(style.max_height),
+            width: to_lpa(style.max_width, viewport),
+            height: to_lpa(style.max_height, viewport),
         },
         grid_column: map_grid_placement(style.grid_column),
         grid_row: map_grid_placement(style.grid_row),
         ..Default::default()
     };
     apply_box_edges(&mut out, style);
-    apply_flex_grid_style(&mut out, style, parent_display);
+    apply_flex_grid_style(&mut out, style, parent_display, viewport);
     out
 }
 
@@ -436,6 +437,7 @@ fn apply_flex_grid_style(
     out: &mut taffy::Style,
     style: &ComputedStyle,
     parent_display: Option<Display>,
+    viewport: Viewport,
 ) {
     out.flex_direction = if style.display == Display::TableRow {
         taffy::FlexDirection::Row
@@ -464,6 +466,12 @@ fn apply_flex_grid_style(
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
         Length::Calc { px, .. } => Dimension::length(px.max(0.0)),
+        other => Dimension::length(
+            other
+                .resolve_viewport_px(viewport.width, viewport.height)
+                .unwrap_or(0.0)
+                .max(0.0),
+        ),
     };
 
     let col_gap = if style.column_gap > 0.0 {
@@ -480,25 +488,9 @@ fn apply_flex_grid_style(
         width: LengthPercentage::length(finite_or(col_gap, 0.0).max(0.0)),
         height: LengthPercentage::length(finite_or(row_gap, 0.0).max(0.0)),
     };
-    out.grid_template_columns = translate_tracks(style.grid_template_columns());
-    out.grid_template_rows = translate_tracks(style.grid_template_rows());
-}
-
-fn translate_tracks(tracks: &[GridTrack]) -> Vec<GridTemplateComponent<String>> {
-    if tracks.is_empty() {
-        return Vec::new();
-    }
-    tracks
-        .iter()
-        .map(|track| {
-            let sizing: TrackSizingFunction = match *track {
-                GridTrack::Px(px) => taffy_length(px.max(0.0)),
-                GridTrack::Fr(fr) => taffy_fr(fr.max(0.0)),
-                GridTrack::Auto => taffy_auto(),
-            };
-            GridTemplateComponent::Single(sizing)
-        })
-        .collect()
+    out.grid_template_columns =
+        super::taffy_tracks::translate_tracks(style.grid_template_columns());
+    out.grid_template_rows = super::taffy_tracks::translate_tracks(style.grid_template_rows());
 }
 
 fn map_justify_content(value: JustifyContent) -> taffy::JustifyContent {
@@ -537,6 +529,9 @@ fn resolve_taffy_width(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpor
                 Dimension::auto()
             }
         }
+        other => other
+            .resolve_viewport_px(viewport.width, viewport.height)
+            .map_or_else(Dimension::auto, |vp| Dimension::length(vp.max(0.0))),
     }
 }
 
@@ -544,12 +539,9 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpo
     match style.height {
         Length::Px(px) => Dimension::length(px.max(0.0)),
         Length::Percent(pct) => Dimension::percent((pct / 100.0).max(0.0)),
+        Length::Calc { px, pct: 0.0 } => Dimension::length(px.max(0.0)),
         Length::Calc { px, pct } => {
-            if pct == 0.0 {
-                Dimension::length(px.max(0.0))
-            } else {
-                Dimension::length((viewport.height * pct / 100.0 + px).max(0.0))
-            }
+            Dimension::length((viewport.height * pct / 100.0 + px).max(0.0))
         }
         Length::Auto => match &slot.kind {
             NodeKind::Document => Dimension::length(viewport.height.max(1.0)),
@@ -562,6 +554,9 @@ fn resolve_taffy_height(slot: &NodeSlot, style: &ComputedStyle, viewport: Viewpo
             }
             _ => Dimension::auto(),
         },
+        other => other
+            .resolve_viewport_px(viewport.width, viewport.height)
+            .map_or_else(Dimension::auto, |vp| Dimension::length(vp.max(0.0))),
     }
 }
 
@@ -588,12 +583,15 @@ fn map_grid_line(gl: GridLine) -> taffy::GridPlacement {
     }
 }
 
-fn to_lpa(len: Length) -> LengthPercentageAuto {
+fn to_lpa(len: Length, viewport: Viewport) -> LengthPercentageAuto {
     match len {
         Length::Auto => LengthPercentageAuto::auto(),
         Length::Px(px) => LengthPercentageAuto::length(px),
         Length::Percent(pct) => LengthPercentageAuto::percent(pct / 100.0),
         Length::Calc { px, .. } => LengthPercentageAuto::length(px),
+        other => other
+            .resolve_viewport_px(viewport.width, viewport.height)
+            .map_or_else(LengthPercentageAuto::auto, LengthPercentageAuto::length),
     }
 }
 
@@ -633,6 +631,7 @@ pub(super) fn resolve_length_px(len: Length, basis: f32) -> Option<f32> {
         Length::Px(px) => px,
         Length::Percent(pct) => finite_or(basis, 0.0) * pct / 100.0,
         Length::Calc { px, pct } => finite_or(basis, 0.0) * pct / 100.0 + px,
+        other => other.resolve_viewport_px(finite_or(basis, 0.0), finite_or(basis, 0.0))?,
     };
     px.is_finite().then_some(px)
 }
@@ -943,5 +942,75 @@ mod tests {
                 text_box.bounds.height
             );
         }
+    }
+
+    #[test]
+    fn vh_flex_column_and_minmax_grid_size_absolute_editor_layer() {
+        let html = r#"<!doctype html><html><head><style>
+            html, body { margin: 0; padding: 0; }
+            .shell { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+            .bar { height: 60px; }
+            .grid {
+                --min-track: 100px;
+                display: grid;
+                width: 100%;
+                height: 100%;
+                grid-template-columns: minmax(var(--min-track), 1fr);
+                grid-template-rows: minmax(var(--min-track), 1fr);
+            }
+            .cell { border: 4px solid #ccc; min-width: 0; min-height: 0; width: 100%; height: 100%; }
+            .rel { position: relative; width: 100%; height: 100%; }
+            .abs { position: absolute; width: 100%; height: 100%; }
+        </style></head><body>
+            <div id="shell" class="shell">
+                <div class="bar"></div>
+                <div id="grid" class="grid">
+                    <div id="cell" class="cell">
+                        <div class="rel">
+                            <div id="editor" class="abs"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </body></html>"#;
+        let dom = parse_html_chunked(html);
+        let styles = compute_styles(&dom);
+        let vp = Viewport {
+            width: 1280.0,
+            height: 720.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        let layout = compute_layout(&dom, &styles, vp);
+
+        let shell = layout.get(find_slot_by_id(&dom, "shell")).expect("shell");
+        assert!(
+            (shell.bounds.width - 1280.0).abs() < 1.0,
+            "expected shell width ~1280 from 100vw, got {}",
+            shell.bounds.width
+        );
+        assert!(
+            (shell.bounds.height - 720.0).abs() < 1.0,
+            "expected shell height ~720 from 100vh, got {}",
+            shell.bounds.height
+        );
+
+        let grid = layout.get(find_slot_by_id(&dom, "grid")).expect("grid");
+        let cell = layout.get(find_slot_by_id(&dom, "cell")).expect("cell");
+        let editor = layout.get(find_slot_by_id(&dom, "editor")).expect("editor");
+        assert!(
+            editor.bounds.width > 1200.0,
+            "expected editor width > 1200 from minmax(100px, 1fr), got {} (grid={:?}, cell={:?})",
+            editor.bounds.width,
+            grid.bounds,
+            cell.bounds
+        );
+        assert!(
+            editor.bounds.height > 600.0,
+            "expected editor height > 600 from 100vh + minmax(100px, 1fr), got {} (grid={:?}, cell={:?})",
+            editor.bounds.height,
+            grid.bounds,
+            cell.bounds
+        );
     }
 }

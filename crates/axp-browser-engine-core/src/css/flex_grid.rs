@@ -3,7 +3,7 @@
 use super::parser::{clamp_non_negative_length, parse_length, parse_px};
 use super::types::{
     AlignItems, ComputedStyle, FlexDirection, FlexWrap, GridLine, GridPlacement, GridTrack,
-    GridTracks, JustifyContent, Length, MAX_GRID_TRACKS,
+    GridTrackBound, GridTracks, JustifyContent, Length, MAX_GRID_TRACKS,
 };
 
 pub(super) fn apply_flex_grid_declaration(style: &mut ComputedStyle, property: &str, v: &str) {
@@ -340,8 +340,8 @@ fn append_repeated_tracks(inner: &str, tracks: &mut Vec<GridTrack>) {
     if count == 0 {
         return;
     }
-    let pattern: Vec<GridTrack> = pattern_str
-        .split_ascii_whitespace()
+    let pattern: Vec<GridTrack> = split_top_level_whitespace(pattern_str)
+        .into_iter()
         .filter_map(parse_grid_track)
         .collect();
     if pattern.is_empty() {
@@ -359,6 +359,15 @@ fn append_repeated_tracks(inner: &str, tracks: &mut Vec<GridTrack>) {
 
 fn parse_grid_track(token: &str) -> Option<GridTrack> {
     let t = token.trim();
+    if let Some(inner) = t.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')')) {
+        let args = super::values::split_top_level_commas(inner);
+        if args.len() != 2 {
+            return None;
+        }
+        let min = parse_grid_track_bound(args[0], false)?;
+        let max = parse_grid_track_bound(args[1], true)?;
+        return Some(GridTrack::MinMax { min, max });
+    }
     if t == "auto" {
         return Some(GridTrack::Auto);
     }
@@ -369,6 +378,26 @@ fn parse_grid_track(token: &str) -> Option<GridTrack> {
     match parse_length(t) {
         Length::Px(px) if px.is_finite() => Some(GridTrack::Px(px.max(0.0))),
         Length::Auto => Some(GridTrack::Auto),
+        _ => None,
+    }
+}
+
+fn parse_grid_track_bound(token: &str, allow_fr: bool) -> Option<GridTrackBound> {
+    let t = token.trim();
+    if t == "auto" || t == "min-content" || t == "max-content" {
+        return Some(GridTrackBound::Auto);
+    }
+    if let Some(fr) = t.strip_suffix("fr") {
+        if !allow_fr {
+            return None;
+        }
+        let n = fr.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(GridTrackBound::Fr(n.max(0.0)));
+    }
+    match parse_length(t) {
+        Length::Px(px) if px.is_finite() => Some(GridTrackBound::Px(px.max(0.0))),
+        Length::Percent(pct) if pct.is_finite() => Some(GridTrackBound::Percent(pct.max(0.0))),
+        Length::Auto => Some(GridTrackBound::Auto),
         _ => None,
     }
 }

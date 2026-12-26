@@ -3,6 +3,7 @@
 mod block_fast;
 mod geometry;
 mod taffy_bridge;
+mod taffy_tracks;
 mod text_measure;
 mod tree;
 

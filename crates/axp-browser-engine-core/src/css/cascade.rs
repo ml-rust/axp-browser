@@ -307,12 +307,18 @@ pub(super) fn compute_container_size(
         Length::Percent(pct) => env.viewport_width * pct / 100.0,
         Length::Calc { px, pct } => env.viewport_width * pct / 100.0 + px,
         Length::Auto => containers.first().map_or(env.viewport_width, |c| c.width),
+        other => other
+            .resolve_viewport_px(env.viewport_width, env.viewport_height)
+            .unwrap_or(env.viewport_width),
     };
     let height = match style.height {
         Length::Px(px) => px,
         Length::Percent(pct) => env.viewport_height * pct / 100.0,
         Length::Calc { px, pct } => env.viewport_height * pct / 100.0 + px,
         Length::Auto => env.viewport_height,
+        other => other
+            .resolve_viewport_px(env.viewport_width, env.viewport_height)
+            .unwrap_or(env.viewport_height),
     };
     ContainerSize {
         name: style.container_name.clone(),

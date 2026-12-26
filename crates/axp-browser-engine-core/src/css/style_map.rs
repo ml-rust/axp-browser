@@ -67,8 +67,8 @@ pub(super) type FxBuildHasher = BuildHasherDefault<FxHasher>;
 pub(super) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 use super::types::{
-    BorderRadii, BoxEdges, BoxShadow, ComputedStyle, GradientStop, GridTrack, GridTracks, Length,
-    LinearGradient, Transform2D,
+    BorderRadii, BoxEdges, BoxShadow, ComputedStyle, GradientStop, GridTrack, GridTrackBound,
+    GridTracks, Length, LinearGradient, Transform2D,
 };
 
 /// Sentinel index in [`StyleMap::slot_to_id`] marking a slot with no style entry.
@@ -345,6 +345,22 @@ fn hash_length<H: Hasher>(len: Length, h: &mut H) {
             px.to_bits().hash(h);
             pct.to_bits().hash(h);
         }
+        Length::Vw(v) => {
+            4u8.hash(h);
+            v.to_bits().hash(h);
+        }
+        Length::Vh(v) => {
+            5u8.hash(h);
+            v.to_bits().hash(h);
+        }
+        Length::Vmin(v) => {
+            6u8.hash(h);
+            v.to_bits().hash(h);
+        }
+        Length::Vmax(v) => {
+            7u8.hash(h);
+            v.to_bits().hash(h);
+        }
     }
 }
 
@@ -409,6 +425,24 @@ fn hash_opt_grid_tracks<H: Hasher>(tracks: Option<&GridTracks>, h: &mut H) {
     }
 }
 
+fn hash_grid_track_bound<H: Hasher>(bound: GridTrackBound, h: &mut H) {
+    match bound {
+        GridTrackBound::Px(px) => {
+            0u8.hash(h);
+            px.to_bits().hash(h);
+        }
+        GridTrackBound::Percent(pct) => {
+            1u8.hash(h);
+            pct.to_bits().hash(h);
+        }
+        GridTrackBound::Fr(fr) => {
+            2u8.hash(h);
+            fr.to_bits().hash(h);
+        }
+        GridTrackBound::Auto => 3u8.hash(h),
+    }
+}
+
 fn hash_grid_track_slice<H: Hasher>(tracks: &[GridTrack], h: &mut H) {
     tracks.len().hash(h);
     for track in tracks {
@@ -422,6 +456,11 @@ fn hash_grid_track_slice<H: Hasher>(tracks: &[GridTrack], h: &mut H) {
                 fr.to_bits().hash(h);
             }
             GridTrack::Auto => 2u8.hash(h),
+            GridTrack::MinMax { min, max } => {
+                3u8.hash(h);
+                hash_grid_track_bound(min, h);
+                hash_grid_track_bound(max, h);
+            }
         }
     }
 }
@@ -501,9 +540,12 @@ fn flex_grid_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
 fn length_eq_bits(a: Length, b: Length) -> bool {
     match (a, b) {
         (Length::Auto, Length::Auto) => true,
-        (Length::Px(x), Length::Px(y)) | (Length::Percent(x), Length::Percent(y)) => {
-            x.to_bits() == y.to_bits()
-        }
+        (Length::Px(x), Length::Px(y))
+        | (Length::Percent(x), Length::Percent(y))
+        | (Length::Vw(x), Length::Vw(y))
+        | (Length::Vh(x), Length::Vh(y))
+        | (Length::Vmin(x), Length::Vmin(y))
+        | (Length::Vmax(x), Length::Vmax(y)) => x.to_bits() == y.to_bits(),
         (Length::Calc { px: ax, pct: ap }, Length::Calc { px: bx, pct: bp }) => {
             ax.to_bits() == bx.to_bits() && ap.to_bits() == bp.to_bits()
         }
@@ -576,6 +618,16 @@ fn opt_grid_tracks_eq_bits(a: Option<&GridTracks>, b: Option<&GridTracks>) -> bo
     }
 }
 
+fn grid_track_bound_eq_bits(a: GridTrackBound, b: GridTrackBound) -> bool {
+    match (a, b) {
+        (GridTrackBound::Auto, GridTrackBound::Auto) => true,
+        (GridTrackBound::Px(ax), GridTrackBound::Px(bx))
+        | (GridTrackBound::Percent(ax), GridTrackBound::Percent(bx))
+        | (GridTrackBound::Fr(ax), GridTrackBound::Fr(bx)) => ax.to_bits() == bx.to_bits(),
+        _ => false,
+    }
+}
+
 fn grid_track_slice_eq_bits(a: &[GridTrack], b: &[GridTrack]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| match (*x, *y) {
@@ -583,6 +635,16 @@ fn grid_track_slice_eq_bits(a: &[GridTrack], b: &[GridTrack]) -> bool {
             (GridTrack::Px(ax), GridTrack::Px(bx)) | (GridTrack::Fr(ax), GridTrack::Fr(bx)) => {
                 ax.to_bits() == bx.to_bits()
             }
+            (
+                GridTrack::MinMax {
+                    min: amin,
+                    max: amax,
+                },
+                GridTrack::MinMax {
+                    min: bmin,
+                    max: bmax,
+                },
+            ) => grid_track_bound_eq_bits(amin, bmin) && grid_track_bound_eq_bits(amax, bmax),
             _ => false,
         })
 }

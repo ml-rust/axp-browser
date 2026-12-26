@@ -61,6 +61,14 @@ pub enum Length {
     Px(f32),
     /// Percentage relative to the containing block dimension (`0.0..=100.0`).
     Percent(f32),
+    /// Percentage of the viewport width (`vw`, `svw`, `lvw`, `dvw`).
+    Vw(f32),
+    /// Percentage of the viewport height (`vh`, `svh`, `lvh`, `dvh`).
+    Vh(f32),
+    /// Percentage of the smaller viewport dimension (`vmin`, `svmin`, `lvmin`, `dvmin`).
+    Vmin(f32),
+    /// Percentage of the larger viewport dimension (`vmax`, `svmax`, `lvmax`, `dvmax`).
+    Vmax(f32),
     /// Linear `calc()` expression combining a pixel offset and a percentage basis.
     Calc {
         /// Constant CSS pixel term.
@@ -68,6 +76,20 @@ pub enum Length {
         /// Percentage term relative to the containing block (`0.0..=100.0`).
         pct: f32,
     },
+}
+
+impl Length {
+    /// Resolve viewport-relative length units (`vw`, `vh`, `vmin`, `vmax`) into CSS pixels.
+    #[must_use]
+    pub fn resolve_viewport_px(self, viewport_w: f32, viewport_h: f32) -> Option<f32> {
+        match self {
+            Self::Vw(v) => Some(viewport_w * v / 100.0),
+            Self::Vh(v) => Some(viewport_h * v / 100.0),
+            Self::Vmin(v) => Some(viewport_w.min(viewport_h) * v / 100.0),
+            Self::Vmax(v) => Some(viewport_w.max(viewport_h) * v / 100.0),
+            _ => None,
+        }
+    }
 }
 
 /// Four-corner border radii in CSS pixels (`top-left`, `top-right`, `bottom-right`, `bottom-left`).
@@ -283,6 +305,26 @@ pub enum GridTrack {
     /// Flexible fraction of remaining free space.
     Fr(f32),
     /// Content-based automatic track size.
+    Auto,
+    /// Range `minmax(min, max)` track sizing function.
+    MinMax {
+        /// Minimum track size bound.
+        min: GridTrackBound,
+        /// Maximum track size bound.
+        max: GridTrackBound,
+    },
+}
+
+/// Bound inside a CSS Grid `minmax(min, max)` track sizing function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrackBound {
+    /// Fixed track bound in CSS pixels.
+    Px(f32),
+    /// Percentage track bound (`0.0..=100.0`).
+    Percent(f32),
+    /// Flexible fraction bound (valid in the `max` slot of `minmax()`).
+    Fr(f32),
+    /// Content-based automatic track bound.
     Auto,
 }
 

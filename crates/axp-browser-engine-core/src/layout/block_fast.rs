@@ -146,10 +146,9 @@ impl<'a> FastLayouter<'a> {
         let x = finite_or(raw_x, 0.0);
         let y = finite_or(raw_y, 0.0);
 
-        let width = forced_width.unwrap_or_else(|| {
-            resolve_fast_width(slot, style, ctx.container_w, self.viewport.width)
-        });
-        let explicit_h = resolve_fast_height(slot, style, width, ctx.container_h);
+        let width = forced_width
+            .unwrap_or_else(|| resolve_fast_width(slot, style, ctx.container_w, self.viewport));
+        let explicit_h = resolve_fast_height(slot, style, width, ctx.container_h, self.viewport);
         let min_h = if is_open_dialog && style.position == Position::Static {
             self.viewport.height
         } else {
@@ -364,6 +363,12 @@ impl<'a> FastLayouter<'a> {
                 Length::Calc { px, pct } => {
                     fixed_used += (container_w * pct / 100.0 + px).max(0.0) + mar_x;
                 }
+                other => {
+                    let vp = other
+                        .resolve_viewport_px(self.viewport.width, self.viewport.height)
+                        .unwrap_or(0.0);
+                    fixed_used += vp.max(0.0) + mar_x;
+                }
             }
         }
         (auto_count, fixed_used)
@@ -374,15 +379,22 @@ fn resolve_fast_width(
     slot: &NodeSlot,
     style: &ComputedStyle,
     container_w: f32,
-    viewport_w: f32,
+    viewport: Viewport,
 ) -> f32 {
+    if let Some(vp_px) = style
+        .width
+        .resolve_viewport_px(viewport.width, viewport.height)
+    {
+        return finite_or(vp_px, 0.0).max(0.0);
+    }
     match style.width {
         Length::Px(px) => finite_or(px, 0.0).max(0.0),
         Length::Percent(pct) => finite_or(container_w * pct / 100.0, 0.0).max(0.0),
         Length::Calc { px, pct } => finite_or(container_w * pct / 100.0 + px, 0.0).max(0.0),
+        Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => 0.0,
         Length::Auto => {
             if matches!(slot.kind, NodeKind::Document) {
-                viewport_w.max(1.0)
+                viewport.width.max(1.0)
             } else if let Some((w, _)) = intrinsic_media_size(slot) {
                 w
             } else if style.display == Display::Inline && is_form_control(slot) {
@@ -400,11 +412,19 @@ fn resolve_fast_height(
     style: &ComputedStyle,
     container_w: f32,
     container_h: f32,
+    viewport: Viewport,
 ) -> Option<f32> {
+    if let Some(vp_px) = style
+        .height
+        .resolve_viewport_px(viewport.width, viewport.height)
+    {
+        return Some(finite_or(vp_px, 0.0).max(0.0));
+    }
     match style.height {
         Length::Px(px) => Some(finite_or(px, 0.0).max(0.0)),
         Length::Percent(pct) => Some(finite_or(container_h * pct / 100.0, 0.0).max(0.0)),
         Length::Calc { px, pct } => Some(finite_or(container_h * pct / 100.0 + px, 0.0).max(0.0)),
+        Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_) => None,
         Length::Auto => match &slot.kind {
             NodeKind::Text(t) | NodeKind::CDataSection(t) if !t.trim().is_empty() => {
                 let font_px = sanitize_font_size(style.font_size);
