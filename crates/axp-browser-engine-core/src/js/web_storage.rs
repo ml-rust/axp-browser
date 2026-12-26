@@ -3,15 +3,16 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
+use ecmar::heap::{HeapObject, JsProxy};
+use ecmar::{EcmaResult, Handle, HostData, JsValue, PropertyAttributes, Vm};
 
 use crate::js::dom_bridge::{
     DomBridgeState, check_string_limit, dispatch_window_event_obj, with_bridge,
 };
 use crate::js::ecmar_rt::{
-    alloc_object, arg_f64, arg_str, define_accessor, define_method, define_readonly_prop,
-    get_this_data, install_host_data_object, js_null, js_num, js_str, js_undef, set_prop,
-    throw_dom_exception, type_error,
+    alloc_array, alloc_object, arg, arg_f64, arg_str, define_readonly_prop,
+    define_stateless_method, get_this_data, install_host_data_object, js_bool, js_null, js_num,
+    js_str, js_undef, pin_internal_gc_root, set_prop, throw_dom_exception, type_error,
 };
 
 const MAX_STORAGE_KEYS: usize = 256;
@@ -33,10 +34,51 @@ impl HostData for StorageKind {
     }
 }
 
-/// Install bounded `localStorage` and `sessionStorage` objects onto `window` and globalThis.
+/// Install bounded `Storage`, `localStorage`, and `sessionStorage` objects onto `window` and globalThis.
 pub(crate) fn install_web_storage(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let local_obj = build_storage_object(vm, StorageKind::Local)?;
-    let session_obj = build_storage_object(vm, StorageKind::Session)?;
+    let (storage_ctor, storage_proto) =
+        vm.create_constructor(Box::new(|_, _, _| Err(type_error("Illegal constructor"))))?;
+    let method_attrs = PropertyAttributes::new(true, true, true);
+    for (name, f) in [
+        (
+            "getItem",
+            storage_get_item as fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>,
+        ),
+        ("setItem", storage_set_item),
+        ("removeItem", storage_remove_item),
+        ("clear", storage_clear),
+        ("key", storage_key),
+    ] {
+        let fn_val = vm.alloc_stateless_method(f)?;
+        vm.define_property(storage_proto, name, fn_val, method_attrs)?;
+    }
+    let len_getter = vm.alloc_stateless_method(storage_get_length)?;
+    vm.define_accessor(
+        storage_proto,
+        "length",
+        Some(len_getter),
+        None,
+        PropertyAttributes::new(false, true, true),
+    )?;
+    if let Some(tag_key) = crate::js::live_collections::collection_sym_to_string_tag_key(vm) {
+        let tag = js_str(vm, "Storage")?;
+        vm.define_property(
+            storage_proto,
+            &tag_key,
+            tag,
+            PropertyAttributes::new(false, false, true),
+        )?;
+    }
+    pin_internal_gc_root(vm, storage_ctor);
+    pin_internal_gc_root(vm, storage_proto);
+    let storage_ctor_val = JsValue::from_handle(storage_ctor);
+    set_prop(vm, window_obj, "Storage", storage_ctor_val)?;
+    vm.set_global("Storage", storage_ctor_val);
+
+    let handler = build_storage_handler(vm)?;
+    pin_internal_gc_root(vm, handler);
+    let local_obj = build_storage_object(vm, storage_proto, handler, StorageKind::Local)?;
+    let session_obj = build_storage_object(vm, storage_proto, handler, StorageKind::Session)?;
     let local_val = JsValue::from_handle(local_obj);
     let session_val = JsValue::from_handle(session_obj);
     set_prop(vm, window_obj, "localStorage", local_val)?;
@@ -46,15 +88,233 @@ pub(crate) fn install_web_storage(vm: &mut Vm, window_obj: Handle) -> EcmaResult
     Ok(())
 }
 
-fn build_storage_object(vm: &mut Vm, kind: StorageKind) -> EcmaResult<Handle> {
-    let obj = install_host_data_object(vm, vm.object_proto(), kind)?;
-    define_method(vm, obj, "getItem", Box::new(storage_get_item))?;
-    define_method(vm, obj, "setItem", Box::new(storage_set_item))?;
-    define_method(vm, obj, "removeItem", Box::new(storage_remove_item))?;
-    define_method(vm, obj, "clear", Box::new(storage_clear))?;
-    define_method(vm, obj, "key", Box::new(storage_key))?;
-    define_accessor(vm, obj, "length", Some(Box::new(storage_get_length)), None)?;
-    Ok(obj)
+fn storage_is_symbol(val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
+}
+
+fn storage_symbol_key(vm: &Vm, val: JsValue) -> Option<String> {
+    let h = val.as_handle()?;
+    let sym = vm.heap.symbol(h)?;
+    Some(format!("\u{0001}__sym_{}", sym.id))
+}
+
+fn storage_has_in_chain(vm: &Vm, mut cur: Handle, key: &str) -> bool {
+    for _ in 0..64 {
+        if vm
+            .heap
+            .get_property_descriptor(cur, key, &vm.shapes)
+            .is_some()
+        {
+            return true;
+        }
+        match vm.heap.obj(cur).and_then(|o| o.proto()) {
+            Some(p) => cur = p,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn storage_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    if storage_is_symbol(key_val) {
+        let Some(sym_key) = storage_symbol_key(vm, key_val) else {
+            return Ok(js_undef());
+        };
+        return vm.get_property(target, &sym_key);
+    }
+    let prop = arg_str(vm, args, 1);
+    let from_target = vm.get_property(target, &prop)?;
+    if !from_target.is_undefined() {
+        return Ok(from_target);
+    }
+    let kind = read_storage_kind(vm, target)?;
+    let val = with_bridge(vm, |state| {
+        storage_map_mut(state, &kind).get(&prop).cloned()
+    })?;
+    match val {
+        Some(v) => js_str(vm, &v),
+        None => Ok(js_undef()),
+    }
+}
+
+fn storage_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    let value = arg(args, 2);
+    if storage_is_symbol(key_val) {
+        let Some(sym_key) = storage_symbol_key(vm, key_val) else {
+            return Ok(js_bool(false));
+        };
+        vm.set_property(target, &sym_key, value)?;
+        return Ok(js_bool(true));
+    }
+    let key = arg_str(vm, args, 1);
+    let val = arg_str(vm, args, 2);
+    let kind = read_storage_kind(vm, target)?;
+    let area = if kind == StorageKind::Local {
+        vm.get_global("localStorage").unwrap_or(target)
+    } else {
+        target
+    };
+    storage_write_entry(vm, area, &kind, key, val)?;
+    Ok(js_bool(true))
+}
+
+fn storage_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    let Some(target_h) = target.as_handle() else {
+        return Ok(js_bool(false));
+    };
+    if storage_is_symbol(key_val) {
+        let Some(sym_key) = storage_symbol_key(vm, key_val) else {
+            return Ok(js_bool(false));
+        };
+        return Ok(js_bool(storage_has_in_chain(vm, target_h, &sym_key)));
+    }
+    let prop = arg_str(vm, args, 1);
+    if storage_has_in_chain(vm, target_h, &prop) {
+        return Ok(js_bool(true));
+    }
+    let kind = read_storage_kind(vm, target)?;
+    let exists = with_bridge(vm, |state| {
+        storage_map_mut(state, &kind).contains_key(&prop)
+    })?;
+    Ok(js_bool(exists))
+}
+
+fn storage_proxy_delete(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let key = arg_str(vm, args, 1);
+    let kind = read_storage_kind(vm, target)?;
+    let (removed, url) = with_bridge(vm, |state| {
+        let url = current_document_url(state);
+        let removed = storage_map_mut(state, &kind).remove(&key);
+        (removed, url)
+    })?;
+    if let Some(old) = removed
+        && kind == StorageKind::Local
+    {
+        let area = vm.get_global("localStorage").unwrap_or(target);
+        dispatch_storage_event(vm, Some(&key), Some(&old), None, &url, area)?;
+    }
+    Ok(js_bool(true))
+}
+
+fn storage_proxy_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let kind = read_storage_kind(vm, target)?;
+    let keys = with_bridge(vm, |state| {
+        storage_map_mut(state, &kind)
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    })?;
+    let mut vals = Vec::with_capacity(keys.len());
+    for k in keys {
+        vals.push(js_str(vm, &k)?);
+    }
+    Ok(JsValue::from_handle(alloc_array(vm, vals)?))
+}
+
+fn storage_proxy_get_own_prop_desc(
+    vm: &mut Vm,
+    _this: JsValue,
+    args: &[JsValue],
+) -> EcmaResult<JsValue> {
+    let target = arg(args, 0);
+    let prop = arg_str(vm, args, 1);
+    let kind = read_storage_kind(vm, target)?;
+    let val = with_bridge(vm, |state| {
+        storage_map_mut(state, &kind).get(&prop).cloned()
+    })?;
+    let Some(v) = val else {
+        return Ok(js_undef());
+    };
+    let desc = alloc_object(vm)?;
+    let js_v = js_str(vm, &v)?;
+    set_prop(vm, desc, "value", js_v)?;
+    set_prop(vm, desc, "writable", js_bool(true))?;
+    set_prop(vm, desc, "enumerable", js_bool(true))?;
+    set_prop(vm, desc, "configurable", js_bool(true))?;
+    Ok(JsValue::from_handle(desc))
+}
+
+fn build_storage_handler(vm: &mut Vm) -> EcmaResult<Handle> {
+    let handler = alloc_object(vm)?;
+    define_stateless_method(vm, handler, "get", storage_proxy_get)?;
+    define_stateless_method(vm, handler, "set", storage_proxy_set)?;
+    define_stateless_method(vm, handler, "has", storage_proxy_has)?;
+    define_stateless_method(vm, handler, "deleteProperty", storage_proxy_delete)?;
+    define_stateless_method(vm, handler, "ownKeys", storage_proxy_own_keys)?;
+    define_stateless_method(
+        vm,
+        handler,
+        "getOwnPropertyDescriptor",
+        storage_proxy_get_own_prop_desc,
+    )?;
+    Ok(handler)
+}
+
+fn build_storage_object(
+    vm: &mut Vm,
+    proto: Handle,
+    handler: Handle,
+    kind: StorageKind,
+) -> EcmaResult<Handle> {
+    let target = install_host_data_object(vm, Some(proto), kind)?;
+    vm.heap.alloc(HeapObject::Proxy(JsProxy {
+        target: JsValue::from_handle(target),
+        handler: JsValue::from_handle(handler),
+        revoked: false,
+        callable: false,
+        private_bag: None,
+    }))
+}
+
+fn storage_write_entry(
+    vm: &mut Vm,
+    storage_area: JsValue,
+    kind: &StorageKind,
+    key: String,
+    val: String,
+) -> EcmaResult<()> {
+    check_string_limit(&key, MAX_STORAGE_VALUE_BYTES, "storage key")?;
+    check_string_limit(&val, MAX_STORAGE_VALUE_BYTES, "storage value")?;
+    let outcome = with_bridge(vm, |state| {
+        let url = current_document_url(state);
+        let map = storage_map_mut(state, kind);
+        if !map.contains_key(&key) && map.len() >= MAX_STORAGE_KEYS {
+            return None;
+        }
+        let old = map.get(&key).cloned();
+        if old.as_deref() == Some(val.as_str()) {
+            return Some((false, old, url));
+        }
+        map.insert(key.clone(), val.clone());
+        Some((true, old, url))
+    })?;
+    let Some((changed, old, url)) = outcome else {
+        return Err(throw_dom_exception(
+            vm,
+            "QuotaExceededError",
+            "storage key limit exceeded",
+        ));
+    };
+    if changed && *kind == StorageKind::Local {
+        dispatch_storage_event(
+            vm,
+            Some(&key),
+            old.as_deref(),
+            Some(&val),
+            &url,
+            storage_area,
+        )?;
+    }
+    Ok(())
 }
 
 fn read_storage_kind(vm: &mut Vm, this: JsValue) -> EcmaResult<StorageKind> {
@@ -134,31 +394,7 @@ fn storage_set_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     let kind = read_storage_kind(vm, this)?;
     let key = arg_str(vm, args, 0);
     let val = arg_str(vm, args, 1);
-    check_string_limit(&key, MAX_STORAGE_VALUE_BYTES, "storage key")?;
-    check_string_limit(&val, MAX_STORAGE_VALUE_BYTES, "storage value")?;
-    let outcome = with_bridge(vm, |state| {
-        let url = current_document_url(state);
-        let map = storage_map_mut(state, &kind);
-        if !map.contains_key(&key) && map.len() >= MAX_STORAGE_KEYS {
-            return None;
-        }
-        let old = map.get(&key).cloned();
-        if old.as_deref() == Some(val.as_str()) {
-            return Some((false, old, url));
-        }
-        map.insert(key.clone(), val.clone());
-        Some((true, old, url))
-    })?;
-    let Some((changed, old, url)) = outcome else {
-        return Err(throw_dom_exception(
-            vm,
-            "QuotaExceededError",
-            "storage key limit exceeded",
-        ));
-    };
-    if changed && kind == StorageKind::Local {
-        dispatch_storage_event(vm, Some(&key), old.as_deref(), Some(&val), &url, this)?;
-    }
+    storage_write_entry(vm, this, &kind, key, val)?;
     Ok(js_undef())
 }
 
