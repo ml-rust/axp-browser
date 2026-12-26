@@ -278,20 +278,32 @@ fn document_canvas_background(dom: &SlabDom, styles: &StyleMap) -> Option<Color>
             continue;
         };
         if tag.eq_ignore_ascii_case("html")
-            && let Some(bg) = styles.get(&slot.slot_index).and_then(|s| s.background)
-            && bg.a > 0
+            && let Some(style) = styles.get(&slot.slot_index)
+            && let Some(bg) = effective_canvas_color(style)
         {
             return Some(bg);
         }
         if tag.eq_ignore_ascii_case("body")
             && body_bg.is_none()
-            && let Some(bg) = styles.get(&slot.slot_index).and_then(|s| s.background)
-            && bg.a > 0
+            && let Some(style) = styles.get(&slot.slot_index)
+            && let Some(bg) = effective_canvas_color(style)
         {
             body_bg = Some(bg);
         }
     }
     body_bg
+}
+
+fn effective_canvas_color(style: &crate::css::ComputedStyle) -> Option<Color> {
+    if let Some(bg) = style.background
+        && bg.a > 0
+    {
+        return Some(bg);
+    }
+    style
+        .background_gradient
+        .as_ref()
+        .and_then(|g| g.stops.iter().find(|s| s.color.a > 0).map(|s| s.color))
 }
 
 fn paint_single_box(
@@ -859,5 +871,42 @@ mod tests {
         assert_eq!(pixel(20, 20), [0x10, 0xCC, 0x33, 0xFF]);
         assert_eq!(pixel(110, 10), VIDEO_POSTER_RGBA);
         assert_ne!(pixel(150, 40), VIDEO_POSTER_RGBA);
+    }
+
+    #[test]
+    fn dark_body_shorthand_and_css_color4_background_propagates_to_canvas() {
+        for css in [
+            "body { background: #141526 url('/bg.svg') no-repeat center top; }",
+            ":root { --page-bg: rgb(20 21 38); } body { background-color: var(--page-bg); }",
+            "html { background: transparent; } body { background: hsl(237 31% 11%); }",
+        ] {
+            let html = format!(
+                "<!doctype html><html><head><style>{css}</style></head><body><p>Go</p></body></html>"
+            );
+            let dom = parse_html_chunked(&html);
+            let styles = compute_styles(&dom);
+            let vp = Viewport {
+                width: 120.0,
+                height: 80.0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+            };
+            let layout = compute_layout(&dom, &styles, vp);
+            let frame = render_rgba_with_resources(
+                &dom,
+                &layout,
+                &styles,
+                &PaintContext::default(),
+                120,
+                80,
+            )
+            .expect("render dark canvas");
+            let idx = ((70 * frame.width + 100) * 4) as usize;
+            assert!(
+                frame.rgba[idx] < 40 && frame.rgba[idx + 1] < 40 && frame.rgba[idx + 2] < 60,
+                "expected dark canvas pixel for `{css}`, got {:?}",
+                &frame.rgba[idx..idx + 4]
+            );
+        }
     }
 }
