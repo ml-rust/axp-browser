@@ -217,6 +217,7 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             html_collection_proto: protos.get("HTMLCollection").copied(),
         },
     );
+    let _ = crate::js::class_list::ensure_dom_token_list_proto(vm);
     set_prop(vm, window, "Image", img_ctor_val)?;
     vm.set_global("Image", img_ctor_val);
     super::option_ctor::install_option_ctor(vm, window, &protos)?;

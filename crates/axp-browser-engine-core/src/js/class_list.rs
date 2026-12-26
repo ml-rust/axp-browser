@@ -125,7 +125,7 @@ fn define_stateless_symbol_iterator(
 
 use super::class_list_proxy::alloc_dom_token_list_proxy;
 
-fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
+pub(crate) fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
     if let Some(proto) = get_vm_data::<DomTokenListProto>(vm) {
         return Ok(proto.0);
     }
@@ -842,6 +842,47 @@ mod tests {
         assert_eq!(
             dom.text_content(out_slot.slot_index),
             "tok:alpha:0:true,tok:beta:1:true,tok:gamma:2:true|TypeError"
+        );
+    }
+
+    #[test]
+    fn dom_token_list_proto_survives_iframe_teardown() {
+        let mut dom =
+            parse_html_chunked(r#"<!doctype html><html><body><div id="out"></div></body></html>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var before = typeof DOMTokenList.prototype.add + ":" + typeof DOMTokenList.prototype.remove;
+                var f1 = document.createElement("iframe");
+                document.body.appendChild(f1);
+                var f1Ok = f1.contentWindow.eval("var a=document.createElement('div');a.classList.add('x');a.classList.remove('x');a.classList.add('y');a.className;");
+                document.body.removeChild(f1);
+                var f2 = document.createElement("iframe");
+                document.body.appendChild(f2);
+                var f2Ok = f2.contentWindow.eval("var b=document.createElement('div');b.classList.add('z');b.classList.remove('z');b.classList.add('w');b.className;");
+                document.body.removeChild(f2);
+                var d = document.createElement("div");
+                d.classList.add("p");
+                d.classList.remove("p");
+                d.classList.add("q");
+                document.getElementById("out").textContent = [before, f1Ok, f2Ok, d.className].join("|");
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval iframe DOMTokenList lifecycle");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "function:function|y|w|q"
         );
     }
 }
