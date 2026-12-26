@@ -11,6 +11,9 @@ use crate::js::dom_constructors::{
     notify_custom_elements_connected, upgrade_custom_elements_in_subtree,
 };
 use crate::js::dom_extras::validate_document_child_insert;
+use crate::js::dom_insert_helpers::{
+    clone_node_across_docs, finish_dom_append, inspect_insert_handles, notify_removed_ranges,
+};
 use crate::js::ecmar_rt::{
     StatelessMethodFn, alloc_array, alloc_object_with_proto, arg, arg_f64,
     define_stateless_accessor, define_stateless_method, get_this_data, get_vm_data,
@@ -23,116 +26,18 @@ use crate::js::element::{
 };
 pub(crate) use crate::js::focus_forms::document_create_tree_walker;
 use crate::js::focus_forms::{
-    install_range_constants, notify_ranges_insert, notify_ranges_remove, range_clone_contents,
-    range_clone_range, range_collapse, range_compare_boundary_points, range_compare_point,
-    range_delete_contents, range_detach, range_extract_contents, range_insert_node,
-    range_intersects_node, range_is_point_in_range, range_select_node_contents_spec,
-    range_select_node_spec, range_set_end_after, range_set_end_before, range_set_end_spec,
-    range_set_start_after, range_set_start_before, range_set_start_spec, range_surround_contents,
-    range_to_string, register_live_range,
+    install_range_constants, notify_ranges_insert, range_clone_contents, range_clone_range,
+    range_collapse, range_compare_boundary_points, range_compare_point, range_delete_contents,
+    range_detach, range_extract_contents, range_insert_node, range_intersects_node,
+    range_is_point_in_range, range_select_node_contents_spec, range_select_node_spec,
+    range_set_end_after, range_set_end_before, range_set_end_spec, range_set_start_after,
+    range_set_start_before, range_set_start_spec, range_surround_contents, range_to_string,
+    register_live_range,
 };
 use crate::js::iframe::{read_doc_id, with_doc_dom};
 use crate::js::observer::record_child_list_mutation;
 
 const MAX_ANCESTOR_HOPS: usize = 512;
-const MAX_IMPORT_DEPTH: usize = 64;
-
-struct ClonedNodeSnapshot {
-    kind: NodeKind,
-    attrs: Vec<(String, String)>,
-    value: Option<String>,
-    disabled: bool,
-    children: Vec<ClonedNodeSnapshot>,
-}
-
-fn snapshot_node_subtree(
-    dom: &SlabDom,
-    slot: u32,
-    deep: bool,
-    depth: usize,
-    remaining: &mut usize,
-) -> Option<ClonedNodeSnapshot> {
-    if depth > MAX_IMPORT_DEPTH || *remaining == 0 {
-        return None;
-    }
-    let node = dom.get(slot)?;
-    let kind = match &node.kind {
-        NodeKind::Element { tag } => NodeKind::Element { tag: tag.clone() },
-        NodeKind::Text(t) => NodeKind::Text(t.clone()),
-        NodeKind::CDataSection(t) => NodeKind::CDataSection(t.clone()),
-        NodeKind::ProcessingInstruction { target, data } => NodeKind::ProcessingInstruction {
-            target: target.clone(),
-            data: data.clone(),
-        },
-        NodeKind::Comment(c) => NodeKind::Comment(c.clone()),
-        NodeKind::Document | NodeKind::ShadowRoot(_) => return None,
-    };
-    *remaining = remaining.saturating_sub(1);
-    let children = if deep {
-        let mut out = Vec::with_capacity(node.children.len());
-        for &child_slot in &node.children {
-            if let Some(snap) =
-                snapshot_node_subtree(dom, child_slot, true, depth.saturating_add(1), remaining)
-            {
-                out.push(snap);
-            }
-        }
-        out
-    } else {
-        Vec::new()
-    };
-    Some(ClonedNodeSnapshot {
-        kind,
-        attrs: node.attrs.clone(),
-        value: node.value.clone(),
-        disabled: node.disabled,
-        children,
-    })
-}
-
-fn insert_snapshot_into_dom(dom: &mut SlabDom, snap: ClonedNodeSnapshot) -> u32 {
-    let slot = dom.alloc_slot(snap.kind, snap.attrs);
-    if let Some(node) = dom.get_mut(slot) {
-        node.value = snap.value;
-        node.disabled = snap.disabled;
-    }
-    for child in snap.children {
-        let child_slot = insert_snapshot_into_dom(dom, child);
-        dom.append_child(slot, child_slot);
-    }
-    slot
-}
-
-fn clone_node_across_docs(
-    vm: &mut Vm,
-    source: &ElementHandle,
-    target_doc_id: Option<u32>,
-    deep: bool,
-) -> EcmaResult<Option<ElementHandle>> {
-    let budget = crate::js::dom_bridge::remaining_dom_node_budget(vm, target_doc_id)?;
-    if budget == 0 {
-        return Ok(None);
-    }
-    let mut remaining = budget;
-    let snapshot = with_doc_dom(vm, source.doc_id, |state| {
-        state.dom.get_checked(source.slot, source.generation)?;
-        snapshot_node_subtree(&state.dom, source.slot, deep, 0, &mut remaining)
-    })?;
-    let Some(snap) = snapshot else {
-        return Ok(None);
-    };
-    let handle = with_doc_dom(vm, target_doc_id, |state| {
-        let slot = insert_snapshot_into_dom(&mut state.dom, snap);
-        state.dom_mutated = true;
-        let generation = state.dom.get(slot).map_or(0, |n| n.generation);
-        ElementHandle {
-            slot,
-            generation,
-            doc_id: target_doc_id,
-        }
-    })?;
-    Ok(Some(handle))
-}
 
 pub(crate) fn adopt_node_into_doc(
     vm: &mut Vm,
@@ -310,20 +215,8 @@ pub(crate) fn element_append_child_impl(
                     crate::js::dom_bridge::is_node_connected(&state.dom, parent.slot),
                 )
             });
-        let mut any_script = false;
-        let mut removed_list = Vec::new();
+        let (is_single_leaf, any_script, removed_list) = inspect_insert_handles(&state.dom, slice);
         for h in slice {
-            if let Some(n) = state.dom.get(h.slot) {
-                any_script |= n.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"));
-                if n.parent != NO_NODE
-                    && let Some(idx) = state
-                        .dom
-                        .get(n.parent)
-                        .and_then(|p| p.children.iter().position(|&c| c == h.slot))
-                {
-                    removed_list.push((h.slot, n.parent, idx));
-                }
-            }
             state.dom.append_child(parent.slot, h.slot);
         }
         state.dom_mutated |= !slice.is_empty();
@@ -334,41 +227,30 @@ pub(crate) fn element_append_child_impl(
             any_script,
             parent_has_shadow,
             parent_connected,
+            is_single_leaf,
         ))
     })?;
-    let (moved, removed_list, base_idx, any_script, parent_has_shadow, parent_connected) =
-        outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
-    if !moved.as_slice().is_empty() {
-        sync_inserted_wrapper_lifetimes(vm, this, &parent, moved.as_slice(), parent_connected);
-    }
-    if !removed_list.is_empty() {
-        let _ = with_doc_dom(vm, parent.doc_id, |state| {
-            for (rem_slot, rem_parent, rem_idx) in removed_list {
-                notify_ranges_remove(vm, &state.dom, parent.doc_id, rem_slot, rem_parent, rem_idx);
-            }
-        });
-    }
-    if !moved.as_slice().is_empty() {
-        notify_ranges_insert(
-            vm,
-            parent.doc_id,
-            parent.slot,
-            base_idx,
-            moved.as_slice().len(),
-        );
-        notify_custom_elements_connected(vm, parent.clone(), moved.as_slice())?;
-        if any_script {
-            for h in moved.as_slice() {
-                crate::js::dom_extras::maybe_exec_inline_script(vm, h);
-            }
-        }
-        if parent_has_shadow {
-            crate::js::dom_extras::notify_slotchange(vm, &parent);
-        }
-        if crate::js::observer::has_active_child_list_observer(vm) {
-            record_child_list_mutation(vm, parent, moved.as_slice().to_vec(), Vec::new());
-        }
-    }
+    let (
+        moved,
+        removed_list,
+        base_idx,
+        any_script,
+        parent_has_shadow,
+        parent_connected,
+        is_single_leaf,
+    ) = outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
+    finish_dom_append(
+        vm,
+        this,
+        parent,
+        moved.as_slice(),
+        removed_list,
+        base_idx,
+        any_script,
+        parent_has_shadow,
+        parent_connected,
+        is_single_leaf,
+    )?;
     Ok(child_val)
 }
 
@@ -391,7 +273,6 @@ pub(crate) fn element_insert_before_impl(
                 .ok_or_else(|| type_error("insertBefore refChild requires a DOM node"))?,
         )
     };
-
     let new_child = adopt_node_into_doc(vm, new_child_val, new_child, parent.doc_id)?;
     let outcome = with_doc_dom(vm, parent.doc_id, |state| {
         if let Some(before) = &ref_child {
@@ -420,18 +301,7 @@ pub(crate) fn element_insert_before_impl(
         }
         let handles = collect_insert_handles(&state.dom, parent.slot, new_child)?;
         let slice = handles.as_slice();
-        let mut removed_list = Vec::new();
-        for h in slice {
-            if let Some(n) = state.dom.get(h.slot)
-                && n.parent != NO_NODE
-                && let Some(idx) = state
-                    .dom
-                    .get(n.parent)
-                    .and_then(|p| p.children.iter().position(|&c| c == h.slot))
-            {
-                removed_list.push((h.slot, n.parent, idx));
-            }
-        }
+        let (is_single_leaf, _any_script, removed_list) = inspect_insert_handles(&state.dom, slice);
         let insert_idx = if let Some(before) = &ref_child {
             state
                 .dom
@@ -456,12 +326,26 @@ pub(crate) fn element_insert_before_impl(
             state.dom_mutated = true;
         }
         let parent_connected = crate::js::dom_bridge::is_node_connected(&state.dom, parent.slot);
-        Ok((mutated, handles, removed_list, insert_idx, parent_connected))
+        Ok((
+            mutated,
+            handles,
+            removed_list,
+            insert_idx,
+            parent_connected,
+            is_single_leaf,
+        ))
     })?;
-    let (mutated, moved, removed_list, insert_idx, parent_connected) =
+    let (mutated, moved, removed_list, insert_idx, parent_connected, is_single_leaf) =
         outcome.map_err(|(name, msg)| throw_dom_exception(vm, name, msg))?;
     if mutated {
-        sync_inserted_wrapper_lifetimes(vm, this, &parent, moved.as_slice(), parent_connected);
+        sync_inserted_wrapper_lifetimes(
+            vm,
+            this,
+            &parent,
+            moved.as_slice(),
+            parent_connected,
+            is_single_leaf,
+        );
         notify_insert_before(vm, parent, moved.as_slice(), removed_list, insert_idx)?;
     }
     Ok(new_child_val)
@@ -474,13 +358,7 @@ fn notify_insert_before(
     removed_list: Vec<(u32, u32, usize)>,
     insert_idx: usize,
 ) -> EcmaResult<()> {
-    if !removed_list.is_empty() {
-        let _ = with_doc_dom(vm, parent.doc_id, |state| {
-            for (rem_slot, rem_parent, rem_idx) in removed_list {
-                notify_ranges_remove(vm, &state.dom, parent.doc_id, rem_slot, rem_parent, rem_idx);
-            }
-        });
-    }
+    notify_removed_ranges(vm, &parent, removed_list);
     notify_ranges_insert(vm, parent.doc_id, parent.slot, insert_idx, moved.len());
     notify_custom_elements_connected(vm, parent.clone(), moved)?;
     if crate::js::observer::has_active_child_list_observer(vm) {

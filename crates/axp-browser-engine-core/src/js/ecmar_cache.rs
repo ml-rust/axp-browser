@@ -361,6 +361,16 @@ pub(crate) fn has_cached_wrapper(vm: &Vm, doc_id: Option<u32>, slot: u32, genera
     get_cached_wrapper(vm, (doc_id, slot, generation)).is_some()
 }
 
+/// Return `true` when `key` is present in the strongly-rooted wrapper cache.
+#[must_use]
+pub(crate) fn is_strongly_cached(vm: &Vm, key: WrapperCacheKey) -> bool {
+    let Some(root) = vm.host_state::<WrapperCacheRoot>() else {
+        return false;
+    };
+    vm.host_data::<EcmarWrapperCache>(root.0)
+        .is_some_and(|c| c.get(&key).is_some())
+}
+
 /// Return the number of weakly-tracked detached wrapper entries on `vm`.
 #[must_use]
 pub(crate) fn weak_wrapper_count(vm: &Vm) -> usize {

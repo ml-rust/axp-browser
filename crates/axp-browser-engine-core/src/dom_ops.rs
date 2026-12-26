@@ -29,6 +29,31 @@ impl NodeSlot {
     }
 }
 
+/// Return `true` when `slot` is a form-named element tag or has children that may contain one.
+#[inline]
+fn is_form_named_tag_or_has_children(slot: &NodeSlot) -> bool {
+    if !slot.children.is_empty() {
+        return true;
+    }
+    match &slot.kind {
+        NodeKind::Element { tag } => {
+            if tag.len() < 3 {
+                return false;
+            }
+            tag.contains('-')
+                || tag.eq_ignore_ascii_case("input")
+                || tag.eq_ignore_ascii_case("button")
+                || tag.eq_ignore_ascii_case("fieldset")
+                || tag.eq_ignore_ascii_case("object")
+                || tag.eq_ignore_ascii_case("output")
+                || tag.eq_ignore_ascii_case("select")
+                || tag.eq_ignore_ascii_case("textarea")
+                || tag.eq_ignore_ascii_case("img")
+        }
+        _ => false,
+    }
+}
+
 /// Maximum queued incremental index events before falling back to a full rebuild.
 pub(crate) const MAX_INDEX_EVENTS: usize = 256;
 
@@ -324,6 +349,7 @@ impl SlabDom {
         let is_class = !is_id && name.eq_ignore_ascii_case("class");
         if is_id || name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("form") {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            self.form_named_epoch = self.form_named_epoch.wrapping_add(1);
         }
         if !is_id && !is_class {
             return;
@@ -472,6 +498,27 @@ impl SlabDom {
         self.style_slots.push(slot_index);
         self.style_epoch = self.style_epoch.wrapping_add(1);
         self.mark_full_style_dirty();
+    }
+
+    pub(crate) fn note_child_form_named_change(&mut self, child: u32) {
+        if self
+            .get(child)
+            .is_some_and(is_form_named_tag_or_has_children)
+        {
+            self.form_named_epoch = self.form_named_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn note_children_cleared_for_form_named(&mut self, parent: u32) {
+        let any = self.get(parent).is_some_and(|p| {
+            p.children.iter().any(|&child| {
+                self.get(child)
+                    .is_some_and(is_form_named_tag_or_has_children)
+            })
+        });
+        if any {
+            self.form_named_epoch = self.form_named_epoch.wrapping_add(1);
+        }
     }
 
     pub(crate) fn note_child_inserted_for_style(&mut self, parent: u32, child: u32) {

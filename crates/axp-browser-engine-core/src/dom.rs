@@ -155,11 +155,12 @@ impl NodeSlot {
 pub struct SlabDom {
     pub(crate) slots: Vec<Option<NodeSlot>>,
     generations: Vec<u32>,
-    free_list: Vec<u32>,
+    pub(crate) free_list: Vec<u32>,
     document_slot: u32,
-    live_count: usize,
+    pub(crate) live_count: usize,
     quirks_mode: QuirksMode,
     pub(crate) mutation_epoch: u64,
+    pub(crate) form_named_epoch: u64,
     pub(crate) style_slots: Vec<u32>,
     pub(crate) style_epoch: u64,
     pub(crate) has_element_in_style: bool,
@@ -186,6 +187,7 @@ impl SlabDom {
             live_count: 0,
             quirks_mode: QuirksMode::NoQuirks,
             mutation_epoch: 0,
+            form_named_epoch: 0,
             style_slots: Vec::new(),
             style_epoch: 0,
             has_element_in_style: false,
@@ -231,6 +233,18 @@ impl SlabDom {
     #[must_use]
     pub fn mutation_epoch(&self) -> u64 {
         self.mutation_epoch
+    }
+
+    /// Return the monotonic epoch incremented only when form-named elements or
+    /// `id`/`name`/`form` attributes change.
+    #[must_use]
+    pub fn form_named_epoch(&self) -> u64 {
+        self.form_named_epoch
+    }
+
+    /// Increment the form-named epoch after a direct `id`/`name`/`form` attribute write.
+    pub fn bump_form_named_epoch(&mut self) {
+        self.form_named_epoch = self.form_named_epoch.wrapping_add(1);
     }
 
     /// Increment the monotonic mutation epoch to invalidate derived caches.
@@ -397,6 +411,7 @@ impl SlabDom {
         if let Some(old_pos) = cpos {
             pos = if old_pos < pos { pos - 1 } else { pos };
             self.note_subtree_removed_for_index(parent, child);
+            self.note_child_form_named_change(child);
             self.unlink_siblings(cprev, cnext);
             if let Some(ps) = self.get_mut(parent)
                 && ps.children.get(old_pos) == Some(&child)
@@ -413,6 +428,7 @@ impl SlabDom {
 
     fn insert_child_at(&mut self, parent: u32, child: u32, pos: usize) {
         self.note_child_inserted_for_style(parent, child);
+        self.note_child_form_named_change(child);
         let Some(parent_slot) = self.slots.get_mut(parent as usize).and_then(Option::as_mut) else {
             return;
         };
@@ -466,59 +482,9 @@ impl SlabDom {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             self.mark_style_dirty(parent);
             self.note_subtree_removed_for_index(parent, child);
+            self.note_child_form_named_change(child);
         }
         self.set_links(child, NO_NODE, NO_NODE, NO_NODE);
-    }
-
-    /// Detach all direct children of `parent` in one pass and return their slot indices.
-    pub fn clear_children(&mut self, parent: u32) -> Vec<u32> {
-        self.note_children_cleared_for_index(parent);
-        let Some(p) = self.slots.get_mut(parent as usize).and_then(Option::as_mut) else {
-            return Vec::new();
-        };
-        let children = std::mem::take(&mut p.children);
-        for &child in &children {
-            if let Some(s) = self.slots.get_mut(child as usize).and_then(Option::as_mut) {
-                (s.parent, s.prev_sibling, s.next_sibling) = (NO_NODE, NO_NODE, NO_NODE);
-            }
-        }
-        if !children.is_empty() {
-            self.note_children_cleared_for_style(parent);
-            self.mark_style_dirty(parent);
-            self.bump_mutation_epoch();
-        }
-        children
-    }
-
-    /// Detach and recursively free `root` and all descendants into the generational free-list.
-    pub fn remove_subtree(&mut self, root: u32) -> usize {
-        if root == self.document_slot {
-            return 0;
-        }
-        self.detach(root);
-        let mut stack = vec![root];
-        let mut removed = 0usize;
-        while let Some(slot_index) = stack.pop() {
-            let Some(slot) = self
-                .slots
-                .get_mut(slot_index as usize)
-                .and_then(Option::take)
-            else {
-                continue;
-            };
-            self.note_slot_removed_for_style(&slot, slot_index);
-            if let Some(sr) = slot.shadow_root {
-                stack.push(sr);
-            }
-            stack.extend(slot.children);
-            self.free_list.push(slot_index);
-            self.live_count = self.live_count.saturating_sub(1);
-            removed = removed.saturating_add(1);
-        }
-        if removed > 0 {
-            self.bump_mutation_epoch();
-        }
-        removed
     }
 
     /// Iterate over all live slots in ascending slot-index order.

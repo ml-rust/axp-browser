@@ -741,8 +741,18 @@ pub(crate) fn sync_inserted_wrapper_lifetimes(
     parent: &ElementHandle,
     moved: &[ElementHandle],
     parent_connected: bool,
+    is_single_leaf: bool,
 ) {
     if parent_connected {
+        if is_single_leaf && let Some(h) = moved.first() {
+            let key = (h.doc_id, h.slot, h.generation);
+            if crate::js::ecmar_rt::is_strongly_cached(vm, key) {
+                return;
+            }
+            crate::js::ecmar_rt::promote_cached_wrapper(vm, key);
+            crate::js::ecmar_rt::remove_tree_group_entry(vm, h.doc_id, h.slot, h.generation);
+            return;
+        }
         let slots: Vec<u32> = moved.iter().map(|h| h.slot).collect();
         promote_subtree_wrappers(vm, parent.doc_id, &slots);
         return;

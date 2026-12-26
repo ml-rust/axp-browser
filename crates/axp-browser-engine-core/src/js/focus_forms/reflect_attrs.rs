@@ -630,6 +630,12 @@ fn set_by_spec(
                 }
             }
             state.dom.bump_mutation_epoch();
+            if spec.attr.eq_ignore_ascii_case("id")
+                || spec.attr.eq_ignore_ascii_case("name")
+                || spec.attr.eq_ignore_ascii_case("form")
+            {
+                state.dom.bump_form_named_epoch();
+            }
             state.dom_mutated = true;
         }
     })?;

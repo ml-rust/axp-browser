@@ -32,6 +32,7 @@ mod dom_extras;
 mod dom_html_insert;
 mod dom_index;
 mod dom_index_sync;
+mod dom_insert_helpers;
 mod dom_parser;
 mod dom_ranges;
 mod ecmar_backend;

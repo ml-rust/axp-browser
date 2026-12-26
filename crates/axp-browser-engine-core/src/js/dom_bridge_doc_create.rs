@@ -101,6 +101,47 @@ fn resolve_document_object(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<JsVal
     Ok(vm.get_global("document").unwrap_or_else(js_null))
 }
 
+fn alloc_element_handle(
+    state: &mut super::dom_bridge::DomBridgeState,
+    doc_id: Option<u32>,
+    tag: &str,
+    is_attr: Option<&str>,
+    enforce_limit: bool,
+) -> EcmaResult<Option<ElementHandle>> {
+    check_string_limit(tag, state.limits.max_string_bytes, "tag name")?;
+    let max_elems = state.limits.max_created_elements;
+    let Some((dom, mutated, _, _)) = state.target_dom_mut_parts(doc_id) else {
+        return Err(ecmar::EcmaError::TypeError(
+            "detached iframe document".into(),
+        ));
+    };
+    if enforce_limit && dom.len() >= max_elems {
+        return Ok(None);
+    }
+    let slot = dom.alloc_slot(
+        NodeKind::Element {
+            tag: tag.to_owned(),
+        },
+        Vec::new(),
+    );
+    let generation = if let Some(is_val) = is_attr {
+        if let Some(node) = dom.get_mut(slot) {
+            node.set_attr("is", is_val.to_owned());
+            node.generation
+        } else {
+            0
+        }
+    } else {
+        dom.get(slot).map_or(0, |node| node.generation)
+    };
+    *mutated = true;
+    Ok(Some(ElementHandle {
+        slot,
+        generation,
+        doc_id,
+    }))
+}
+
 pub(super) fn document_create_element(
     vm: &mut Vm,
     this: JsValue,
@@ -131,41 +172,39 @@ pub(super) fn document_create_element(
     };
     let is_custom = tag.contains('-') || is_attr.is_some();
     let is_script = tag == "script";
-    if !ensure_dom_node_budget(vm, doc_id, 1)? {
-        return Err(crate::js::ecmar_rt::range_error(
-            "createElement limit exceeded",
-        ));
-    }
-    let handle = with_bridge(vm, |state| {
-        check_string_limit(&tag, state.limits.max_string_bytes, "tag name")?;
-        let Some((dom, mutated, _, _)) = state.target_dom_mut_parts(doc_id) else {
-            return Err(ecmar::EcmaError::TypeError(
-                "detached iframe document".into(),
-            ));
-        };
-        let slot = dom.alloc_slot(NodeKind::Element { tag: tag.clone() }, Vec::new());
-        let generation = if let Some(node) = dom.get_mut(slot) {
-            if let Some(is_val) = is_attr {
-                node.set_attr("is", is_val);
+    let fast_handle = if !crate::js::ecmar_rt::should_trigger_detached_reclaim(vm) {
+        with_bridge(vm, |state| {
+            alloc_element_handle(state, doc_id, &tag, is_attr.as_deref(), true)
+        })??
+    } else {
+        None
+    };
+    let handle = match fast_handle {
+        Some(h) => h,
+        None => {
+            if !ensure_dom_node_budget(vm, doc_id, 1)? {
+                return Err(crate::js::ecmar_rt::range_error(
+                    "createElement limit exceeded",
+                ));
             }
-            node.generation
-        } else {
-            0
-        };
-        *mutated = true;
-        Ok(ElementHandle {
-            slot,
-            generation,
-            doc_id,
-        })
-    })??;
-    let el_obj = crate::js::element::wrap_new_html_element(handle.clone(), &tag, vm)?;
-    if is_script {
-        crate::js::focus_forms::mark_script_force_async(vm, &handle);
-    }
-    if is_custom {
-        crate::js::dom_constructors::try_upgrade_custom_element(vm, handle)?;
-    }
+            with_bridge(vm, |state| {
+                alloc_element_handle(state, doc_id, &tag, is_attr.as_deref(), false)
+            })??
+            .ok_or_else(|| crate::js::ecmar_rt::range_error("createElement limit exceeded"))?
+        }
+    };
+    let el_obj = if is_script || is_custom {
+        let obj = crate::js::element::wrap_new_html_element(handle.clone(), &tag, vm)?;
+        if is_script {
+            crate::js::focus_forms::mark_script_force_async(vm, &handle);
+        }
+        if is_custom {
+            crate::js::dom_constructors::try_upgrade_custom_element(vm, handle)?;
+        }
+        obj
+    } else {
+        crate::js::element::wrap_new_html_element(handle, &tag, vm)?
+    };
     Ok(JsValue::from_handle(el_obj))
 }
 

@@ -3,6 +3,7 @@
 mod canvas2d;
 mod css;
 mod dom;
+mod dom_mutate;
 mod dom_offsets;
 mod dom_ops;
 mod dom_simple_fragment;
