@@ -480,13 +480,13 @@ pub(crate) fn draw_omnibox_labels(
     palette: &ShellPalette,
     s: f32,
 ) {
-    if box_rect.width > 56 {
-        let text_x = box_rect.x.saturating_add(32);
+    if box_rect.width > 72 {
+        let text_x = box_rect.x.saturating_add(34);
         let max_w = box_rect
             .x
             .saturating_add(box_rect.width)
             .saturating_sub(text_x)
-            .saturating_sub(30);
+            .saturating_sub(38);
         draw_text_styled(
             buf,
             cw,

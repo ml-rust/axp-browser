@@ -5,9 +5,8 @@ use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
 use axp_browser_proto::{
-    BOOKMARKS_URL, BrokenSiteCategory, BrowserSettings, CRASHES_URL, DOWNLOADS_URL, EXTENSIONS_URL,
-    FilterListKind, HISTORY_URL, LayoutPreference, PASSWORDS_URL, REPORT_SITE_URL, SETTINGS_URL,
-    SearchEngine, SettingsCategory, ThemePreference, WELCOME_URL,
+    BrokenSiteCategory, BrowserSettings, FilterListKind, LayoutPreference, SETTINGS_URL,
+    SearchEngine, SettingsCategory, ThemePreference,
 };
 
 use crate::interaction::{InternalHitKind, InternalPageHit};
@@ -207,79 +206,8 @@ use super::actions_control::{
     commit_custom_rule, current_onboarding_index,
 };
 
-/// Normalize a `browsr://` or `axp://` URL into a canonical route identifier.
-///
-/// Preserves `#sync` on `settings#sync` as `"sync"`, and strips trailing `/`, `?`, and `#`.
-pub(super) fn normalize_internal_route(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("browsr://")
-        .or_else(|| url.strip_prefix("axp://"))?;
-    let trimmed = rest.trim_end_matches('/');
-    if trimmed == "settings#sync" {
-        return Some("sync");
-    }
-    let route = trimmed
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim_end_matches('/');
-    let canonical = match route {
-        "onboarding" => "welcome",
-        "autofill" => "addresses",
-        "tab-groups" => "groups",
-        "task-manager" => "tasks",
-        "reading-list" => "reading",
-        "external-links" => "routes",
-        other => other,
-    };
-    (!canonical.is_empty()).then_some(canonical)
-}
-
-/// Map a legacy [`SettingsCategory`] to its unified settings route identifier.
-pub(super) const fn settings_route_for_category(cat: SettingsCategory) -> &'static str {
-    match cat {
-        SettingsCategory::Appearance => "appearance",
-        SettingsCategory::Search => "engines",
-        SettingsCategory::ContentBlocking => "privacy",
-        SettingsCategory::PrivacySecurity => "privacy",
-        SettingsCategory::Profiles => "profile-settings",
-        SettingsCategory::AgentAxp => "axp",
-        SettingsCategory::Sync => "sync",
-        SettingsCategory::Downloads => "download-settings",
-    }
-}
-
-/// Return `true` when `url` is a built-in `browsr://` or `axp://` screen rendered by the shell.
-#[must_use]
-pub fn is_internal_url(url: &str) -> bool {
-    if matches!(
-        url,
-        WELCOME_URL
-            | SETTINGS_URL
-            | SYNC_SETTINGS_URL
-            | BOOKMARKS_URL
-            | HISTORY_URL
-            | DOWNLOADS_URL
-            | PASSWORDS_URL
-            | EXTENSIONS_URL
-            | CRASHES_URL
-            | REPORT_SITE_URL
-    ) {
-        return true;
-    }
-    let Some(route_id) = normalize_internal_route(url) else {
-        return false;
-    };
-    route_id == "home"
-        || route_id == "settings"
-        || route_id == "crashes"
-        || route_id == "report"
-        || LIBRARY_ROUTES.iter().any(|(id, _)| *id == route_id)
-        || SETTINGS_ROUTES.iter().any(|(id, _)| *id == route_id)
-        || AGENT_ROUTES.contains(&route_id)
-        || exception_spec(route_id).is_some()
-        || ONBOARDING_ROUTES.contains(&route_id)
-}
+pub use super::routes::is_internal_url;
+pub(super) use super::routes::{normalize_internal_route, settings_route_for_category};
 
 /// Build cached [`InternalPageHit`] entries for the active internal page using active theme tokens.
 #[must_use]
@@ -792,7 +720,9 @@ mod tests {
     use super::*;
     use crate::internal_pages::render::build_settings_scene;
     use crate::model::ThemeMode;
-    use axp_browser_proto::{BrowserSettings, ShellControlCommand};
+    use axp_browser_proto::{
+        BOOKMARKS_URL, BrowserSettings, CRASHES_URL, ShellControlCommand, WELCOME_URL,
+    };
 
     fn content_area() -> PixelRect {
         PixelRect {
@@ -1322,5 +1252,29 @@ mod tests {
                 .iter()
                 .any(|h| h.target == InternalHitTarget::OpenDialog("wallpaper".to_owned()))
         );
+    }
+
+    #[test]
+    fn normalize_internal_route_resolves_settings_section_query_param() {
+        let cases = [
+            ("browsr://settings?section=general", Some("general")),
+            ("browsr://settings?section=appearance", Some("appearance")),
+            ("browsr://settings?section=tabs", Some("tabs-settings")),
+            ("browsr://settings?section=privacy", Some("privacy")),
+            ("browsr://settings?section=providers", Some("providers")),
+            ("browsr://settings?section=sync", Some("sync")),
+            ("browsr://settings?section=axp", Some("axp")),
+            ("browsr://settings?section=developer", Some("developer")),
+            ("browsr://settings", Some("settings")),
+            ("browsr://settings?section=unknown", Some("settings")),
+        ];
+        for (url, expected) in cases {
+            assert_eq!(
+                normalize_internal_route(url),
+                expected,
+                "route mismatch for {url}"
+            );
+            assert!(is_internal_url(url), "expected internal URL: {url}");
+        }
     }
 }

@@ -14,6 +14,7 @@ mod managers;
 mod onboarding;
 mod pending;
 mod render;
+mod routes;
 mod settings_pages;
 mod settings_specs;
 mod sync_settings;
