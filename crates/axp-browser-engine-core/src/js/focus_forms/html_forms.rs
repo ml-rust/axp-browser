@@ -71,6 +71,16 @@ pub(crate) fn install_html_form_control_apis(vm: &mut Vm, el_proto: Handle) -> E
     if let Some(proto) = html_proto_for_ctor(vm, "HTMLSelectElement") {
         define_stateless_method(vm, proto, "add", select_add)?;
         define_stateless_method(vm, proto, "remove", select_or_element_remove)?;
+        if let Some(sym_key) = crate::js::live_collections::collection_sym_iterator_key(vm)
+            && let Some(iter_fn) = crate::js::live_collections::collection_array_values(vm)
+        {
+            vm.define_property(
+                proto,
+                &sym_key,
+                iter_fn,
+                ecmar::PropertyAttributes::new(true, false, true),
+            )?;
+        }
     }
     if let Some(proto) = html_proto_for_ctor(vm, "HTMLFormElement") {
         define_stateless_accessor(vm, proto, "elements", Some(form_get_elements), None)?;

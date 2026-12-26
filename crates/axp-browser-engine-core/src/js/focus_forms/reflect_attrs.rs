@@ -344,13 +344,24 @@ fn el_set_dirty_checked(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     Ok(js_undef())
 }
 
+/// Read the dirty `selected` flag for an `<option>` element, if JS has written it.
+pub(crate) fn read_dirty_selected(vm: &Vm, handle: &ElementHandle) -> Option<bool> {
+    let key = key_of(handle);
+    crate::js::ecmar_rt::get_vm_data::<ReflectState>(vm)
+        .and_then(|s| s.dirty_selected.get(&key).copied())
+}
+
+/// Write the dirty `selected` flag for an `<option>` element without mutating its attribute.
+pub(crate) fn set_dirty_selected(vm: &mut Vm, handle: &ElementHandle, val: bool) {
+    if let Some(st) = get_vm_data_mut::<ReflectState>(vm) {
+        st.dirty_selected.insert(key_of(handle), val);
+    }
+}
+
 fn el_get_dirty_selected(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
     require_tag(vm, &handle, "option")?;
-    let key = key_of(&handle);
-    if let Some(&val) = crate::js::ecmar_rt::get_vm_data::<ReflectState>(vm)
-        .and_then(|s| s.dirty_selected.get(&key))
-    {
+    if let Some(val) = read_dirty_selected(vm, &handle) {
         return Ok(js_bool(val));
     }
     get_bool_attr_any(vm, this, "selected")
@@ -360,9 +371,8 @@ fn el_set_dirty_selected(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRe
     let handle = require_live_handle(vm, this)?;
     require_tag(vm, &handle, "option")?;
     let val = arg_bool(vm, args, 0);
-    if let Some(st) = get_vm_data_mut::<ReflectState>(vm) {
-        st.dirty_selected.insert(key_of(&handle), val);
-    }
+    set_dirty_selected(vm, &handle, val);
+    crate::js::select_proxy::sync_option_selected_attr_change(vm, &handle, val);
     Ok(js_undef())
 }
 

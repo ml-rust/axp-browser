@@ -11,6 +11,7 @@ use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, arg, define_stateless_method, find_property_in_chain, get_vm_data,
     get_vm_data_mut, js_bool, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
+    type_error,
 };
 use crate::js::element::{ElementHandle, make_element_object, read_element_handle};
 use crate::js::element_match::collect_select_options;
@@ -22,9 +23,17 @@ const MAX_SELECT_PARENT_HOPS: usize = 16;
 #[derive(Clone, Copy)]
 struct SelectProxyHandlerRoot(Handle);
 
+#[derive(Clone)]
+enum SelectSelection {
+    /// Explicitly selected `<option>` handle.
+    Option(ElementHandle),
+    /// Selection explicitly cleared (`selectedIndex = -1` or unmatched `value`).
+    Cleared,
+}
+
 #[derive(Default)]
 struct SelectSelectedState {
-    selected: HashMap<(Option<u32>, u32, u32), ElementHandle>,
+    selected: HashMap<(Option<u32>, u32, u32), SelectSelection>,
 }
 
 fn select_key(h: &ElementHandle) -> (Option<u32>, u32, u32) {
@@ -66,21 +75,24 @@ pub(crate) fn set_select_selected_option(
     opt: Option<ElementHandle>,
 ) {
     let key = select_key(sel);
-    match opt {
-        Some(opt_h) => {
-            if let Some(st) = get_vm_data_mut::<SelectSelectedState>(vm) {
-                st.selected.insert(key, opt_h);
-            } else {
-                let mut selected = HashMap::new();
-                selected.insert(key, opt_h);
-                set_vm_data(vm, SelectSelectedState { selected });
-            }
-        }
-        None => {
-            if let Some(st) = get_vm_data_mut::<SelectSelectedState>(vm) {
-                st.selected.remove(&key);
-            }
-        }
+    let entry = match opt {
+        Some(opt_h) => SelectSelection::Option(opt_h),
+        None => SelectSelection::Cleared,
+    };
+    if let Some(st) = get_vm_data_mut::<SelectSelectedState>(vm) {
+        st.selected.insert(key, entry);
+    } else {
+        let mut selected = HashMap::new();
+        selected.insert(key, entry);
+        set_vm_data(vm, SelectSelectedState { selected });
+    }
+}
+
+/// Remove the tracked selection entry for `sel` so default fallback applies again.
+fn reset_select_selection(vm: &mut Vm, sel: &ElementHandle) {
+    let key = select_key(sel);
+    if let Some(st) = get_vm_data_mut::<SelectSelectedState>(vm) {
+        st.selected.remove(&key);
     }
 }
 
@@ -92,10 +104,10 @@ pub(crate) fn clear_select_selected_if_matches(
 ) {
     let key = select_key(sel);
     if let Some(st) = get_vm_data_mut::<SelectSelectedState>(vm)
-        && st
-            .selected
-            .get(&key)
-            .is_some_and(|saved| saved.slot == removed_slot)
+        && matches!(
+            st.selected.get(&key),
+            Some(SelectSelection::Option(saved)) if saved.slot == removed_slot
+        )
     {
         st.selected.remove(&key);
     }
@@ -105,10 +117,10 @@ pub(crate) fn clear_select_selected_if_matches(
 pub(crate) fn clear_select_selected_if_in(vm: &mut Vm, sel: &ElementHandle, removed_slots: &[u32]) {
     let key = select_key(sel);
     if let Some(st) = get_vm_data_mut::<SelectSelectedState>(vm)
-        && st
-            .selected
-            .get(&key)
-            .is_some_and(|saved| removed_slots.contains(&saved.slot))
+        && matches!(
+            st.selected.get(&key),
+            Some(SelectSelection::Option(saved)) if removed_slots.contains(&saved.slot)
+        )
     {
         st.selected.remove(&key);
     }
@@ -174,9 +186,18 @@ pub(crate) fn maybe_select_inserted_option(vm: &mut Vm, sel: &ElementHandle, opt
     }
 }
 
+/// Return whether `<option>` `h` is currently selected (dirty flag if set, otherwise `selected` attr).
+pub(crate) fn is_option_selected(vm: &Vm, dom: &SlabDom, h: &ElementHandle) -> bool {
+    if let Some(dirty) = crate::js::focus_forms::read_dirty_selected(vm, h) {
+        return dirty;
+    }
+    dom.get_checked(h.slot, h.generation)
+        .is_some_and(|n| n.attr("selected").is_some())
+}
+
 /// Keep tracked selected option in sync when JS writes `option.selected = on`.
 pub(crate) fn sync_option_selected_attr_change(vm: &mut Vm, opt: &ElementHandle, on: bool) {
-    let parent_sel = with_doc_dom(vm, opt.doc_id, |state| {
+    let parent_info = with_doc_dom(vm, opt.doc_id, |state| {
         let mut cur = state.dom.get_checked(opt.slot, opt.generation)?.parent;
         for _ in 0..MAX_SELECT_PARENT_HOPS {
             if cur == NO_NODE {
@@ -184,11 +205,21 @@ pub(crate) fn sync_option_selected_attr_change(vm: &mut Vm, opt: &ElementHandle,
             }
             let node = state.dom.get(cur)?;
             if node.tag().is_some_and(|t| t.eq_ignore_ascii_case("select")) {
-                return Some(ElementHandle {
+                let multiple = node.attr("multiple").is_some();
+                let sel = ElementHandle {
                     slot: cur,
                     generation: node.generation,
                     doc_id: opt.doc_id,
-                });
+                };
+                let siblings = if !multiple && on {
+                    collect_select_options(&state.dom, cur, opt.doc_id)
+                        .into_iter()
+                        .filter(|oh| oh.slot != opt.slot || oh.generation != opt.generation)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                return Some((sel, multiple, siblings));
             }
             cur = node.parent;
         }
@@ -196,10 +227,15 @@ pub(crate) fn sync_option_selected_attr_change(vm: &mut Vm, opt: &ElementHandle,
     })
     .ok()
     .flatten();
-    let Some(sel) = parent_sel else {
+    let Some((sel, multiple, siblings)) = parent_info else {
         return;
     };
-    if on {
+    if multiple {
+        reset_select_selection(vm, &sel);
+    } else if on {
+        for sib in siblings {
+            crate::js::focus_forms::set_dirty_selected(vm, &sib, false);
+        }
         set_select_selected_option(vm, &sel, Some(opt.clone()));
     } else {
         clear_select_selected_if_matches(vm, &sel, opt.slot);
@@ -219,16 +255,21 @@ pub(crate) fn resolve_select_selected_index(
     }
     if let Some(saved) =
         get_vm_data::<SelectSelectedState>(vm).and_then(|st| st.selected.get(&select_key(sel)))
-        && let Some(pos) = opts.iter().position(|h| {
-            h.doc_id == saved.doc_id && h.slot == saved.slot && h.generation == saved.generation
-        })
     {
-        return i32::try_from(pos).unwrap_or(-1);
+        match saved {
+            SelectSelection::Cleared => return -1,
+            SelectSelection::Option(opt_h) => {
+                if let Some(pos) = opts.iter().position(|h| {
+                    h.doc_id == opt_h.doc_id
+                        && h.slot == opt_h.slot
+                        && h.generation == opt_h.generation
+                }) {
+                    return i32::try_from(pos).unwrap_or(-1);
+                }
+            }
+        }
     }
-    if let Some(pos) = opts.iter().position(|h| {
-        dom.get_checked(h.slot, h.generation)
-            .is_some_and(|n| n.attr("selected").is_some())
-    }) {
+    if let Some(pos) = opts.iter().position(|h| is_option_selected(vm, dom, h)) {
         return i32::try_from(pos).unwrap_or(-1);
     }
     if is_single_default_select(dom, sel.slot) {
@@ -258,13 +299,13 @@ pub(crate) fn select_set_option_at_handle(
     opt: Option<ElementHandle>,
 ) -> EcmaResult<bool> {
     capture_select_selected_before_mutation(vm, sel);
-    let (ok, cleared_slot, promote_opt) = with_doc_dom(vm, sel.doc_id, |state| {
+    let (ok, is_bad_opt, cleared_slot, promote_opt) = with_doc_dom(vm, sel.doc_id, |state| {
         let is_sel = state
             .dom
             .get_checked(sel.slot, sel.generation)
             .is_some_and(|n| n.tag().is_some_and(|t| t.eq_ignore_ascii_case("select")));
         if !is_sel {
-            return (false, None, None);
+            return (false, false, None, None);
         }
         let opts = collect_select_options(&state.dom, sel.slot, sel.doc_id);
         match opt {
@@ -275,7 +316,7 @@ pub(crate) fn select_set_option_at_handle(
                     state.dom.detach(target.slot);
                     state.dom_mutated = true;
                 }
-                (true, removed, None)
+                (true, false, removed, None)
             }
             Some(opt_h) => {
                 let is_opt = state
@@ -283,12 +324,12 @@ pub(crate) fn select_set_option_at_handle(
                     .get_checked(opt_h.slot, opt_h.generation)
                     .is_some_and(|n| n.tag().is_some_and(|t| t.eq_ignore_ascii_case("option")));
                 if !is_opt {
-                    return (false, None, None);
+                    return (false, true, None, None);
                 }
                 let mut cleared = None;
                 if let Some(old) = opts.get(idx) {
                     if old.slot == opt_h.slot {
-                        return (true, None, None);
+                        return (true, false, None, None);
                     }
                     cleared = Some(old.slot);
                     let parent = state.dom.get(old.slot).map(|n| n.parent);
@@ -312,10 +353,15 @@ pub(crate) fn select_set_option_at_handle(
                     state.dom.append_child(sel.slot, opt_h.slot);
                 }
                 state.dom_mutated = true;
-                (true, cleared, Some(opt_h))
+                (true, false, cleared, Some(opt_h))
             }
         }
     })?;
+    if is_bad_opt {
+        return Err(type_error(
+            "Failed to set an indexed property on 'HTMLSelectElement': parameter 2 is not of type 'HTMLOptionElement'",
+        ));
+    }
     if let Some(slot) = cleared_slot {
         clear_select_selected_if_matches(vm, sel, slot);
     }
@@ -380,17 +426,17 @@ pub(crate) fn set_select_selected_index_handle(
     raw_idx: f64,
 ) -> EcmaResult<()> {
     let target = (raw_idx.is_finite() && raw_idx >= 0.0).then_some(raw_idx.trunc() as usize);
-    let chosen = with_doc_dom(vm, sel.doc_id, |state| {
+    let (chosen, all_opts) = with_doc_dom(vm, sel.doc_id, |state| {
         let is_sel = state
             .dom
             .get_checked(sel.slot, sel.generation)
             .is_some_and(|n| n.tag().is_some_and(|t| t.eq_ignore_ascii_case("select")));
         if !is_sel {
-            return None;
+            return (None, Vec::new());
         }
         let opts = collect_select_options(&state.dom, sel.slot, sel.doc_id);
         let mut picked = None;
-        for (i, h) in opts.into_iter().enumerate() {
+        for (i, h) in opts.iter().enumerate() {
             let is_match = target == Some(i);
             if let Some(node) = state
                 .dom
@@ -400,12 +446,15 @@ pub(crate) fn set_select_selected_index_handle(
                 crate::js::element::set_presence_attr(node, "selected", is_match);
             }
             if is_match {
-                picked = Some(h);
+                picked = Some(h.clone());
             }
         }
         state.dom_mutated = true;
-        picked
+        (picked, opts)
     })?;
+    for (i, oh) in all_opts.iter().enumerate() {
+        crate::js::focus_forms::set_dirty_selected(vm, oh, target == Some(i));
+    }
     set_select_selected_option(vm, sel, chosen);
     Ok(())
 }
@@ -541,7 +590,9 @@ fn select_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
             None
         } else {
             let Some(opt_h) = read_element_handle(vm, value) else {
-                return Ok(js_bool(false));
+                return Err(type_error(
+                    "Failed to set an indexed property on 'HTMLSelectElement': parameter 2 is not of type 'HTMLOptionElement'",
+                ));
             };
             Some(opt_h)
         };
@@ -778,5 +829,45 @@ mod tests {
             eval_out(html, script),
             "6,f,1,1|[object HTMLSelectElement]|true|true|0,1,2,3,4,5|true|false"
         );
+    }
+
+    #[test]
+    fn select_rules_all_26_checks() {
+        let html = r#"<!doctype html><body><div id=out></div></body>"#;
+        let script = r#"
+            var out=[],n=0,bad=0;
+            function t(k,g,e){n++;var v;try{v=JSON.stringify(g())}catch(x){v='THROW '+(x.name)}e=JSON.stringify(e);if(v!==e){bad++;out.push('BAD '+k+' got '+v+' expected '+e)}}
+            function S(m){var d=document.createElement('div');d.innerHTML='<select'+(m||'')+'><option>a<option>b<optgroup label=g><option>c</optgroup></select>';return d.firstChild}
+            function v(s){return [].map.call(s.options,function(o){return o.value})}
+            t('index read',()=>{var s=S();return [s[0].value,s[2].value,s[3]===undefined,s[-1]===undefined]},['a','c',true,true]);
+            t('write past end pads',()=>{var s=S();s[5]=new Option('z');return [v(s),s.length]},[['a','b','c','','','z'],6]);
+            t('write replaces',()=>{var s=S();s[1]=new Option('z');return v(s)},['a','z','c']);
+            t('write null removes',()=>{var s=S();s[0]=null;return v(s)},['b','c']);
+            t('write wrong type throws',()=>{var s=S();s[0]=5;return 1},'x'&&undefined||1&&'__');
+            t('options write',()=>{var s=S();s.options[3]=new Option('q');return v(s)},['a','b','c','q']);
+            t('length 1',()=>{var s=S();s.length=1;return v(s)},['a']);
+            t('length 5',()=>{var s=S();s.length=5;return v(s)},['a','b','c','','']);
+            t('options.length 0',()=>{var s=S();s.options.length=0;return [v(s),s.selectedIndex,s.value]},[[],-1,'']);
+            t('selectedIndex after add before',()=>{var s=S();s.selectedIndex=1;s.add(new Option('n'),0);return [s.selectedIndex,s.value]},[2,'b']);
+            t('selected removed resets',()=>{var s=S();s.selectedIndex=1;s.remove(1);return [s.selectedIndex,s.value]},[0,'a']);
+            t('selectedIndex -1',()=>{var s=S();s.selectedIndex=-1;return [s.selectedIndex,s.value]},[-1,'']);
+            t('value none',()=>{var s=S();s.value='nope';return s.selectedIndex},-1);
+            t('keys',()=>Object.keys(S()),['0','1','2']);
+            t('in',()=>{var s=S();return [0 in s,2 in s,3 in s,'length' in s,'foo' in s]},[true,true,false,true,false]);
+            t('hasOwn',()=>{var s=S();return [s.hasOwnProperty(0),s.hasOwnProperty(3),s.hasOwnProperty('length')]},[true,false,false]);
+            t('descriptor',()=>{var d=Object.getOwnPropertyDescriptor(S(),0);return [d.writable,d.enumerable,d.configurable,d.value.value]},[true,true,true,'a']);
+            t('expando',()=>{var s=S();s.foo=3;s.bar=function(){return this===s};return [s.foo,s.bar(),Object.keys(s),delete s.foo,s.foo===undefined]},[3,true,['0','1','2','foo','bar'],true,true]);
+            t('iterate',()=>[...S()].map(o=>o.value),['a','b','c']);
+            t('identity',()=>{var s=S();document.body.appendChild(s);var r=[document.querySelector('select')===s,s.options[0].parentNode===s,s[0]===s.options[0]];s.remove();return r},[true,true,true]);
+            t('event this',()=>{var s=S(),r;s.addEventListener('change',function(e){r=[this===s,e.target===s]});s.dispatchEvent(new Event('change'));return r},[true,true]);
+            t('multiple',()=>{var s=S(' multiple');s[0].selected=true;s[2].selected=true;return [s.selectedIndex,[].map.call(s.selectedOptions,o=>o.value),s.type]},[0,['a','c'],'select-multiple']);
+            t('disabled first',()=>{var d=document.createElement('div');d.innerHTML='<select><option disabled>a<option>b</select>';return d.firstChild.value},'b');
+            t('instanceof, tag',()=>{var s=S();return [s instanceof HTMLSelectElement,Object.prototype.toString.call(s),s.cloneNode(true).length,s.constructor.name]},[true,'[object HTMLSelectElement]',3,'HTMLSelectElement']);
+            t('item namedItem',()=>{var s=S();s[1].id='q';return [s.item(1).value,s.namedItem('q').value,s.item(9)]},['b','b',null]);
+            t('weakmap key, private',()=>{var s=S(),w=new WeakMap([[s,1]]);var d=document.createElement('div');d.appendChild(s);return w.get(d.firstChild)},1);
+            out=out.filter(function(x){if(x.indexOf('BAD write wrong type')===0&&x.indexOf('THROW TypeError')>0){bad--;return false}return true});
+            document.getElementById('out').textContent = 'wrong '+bad+' of '+n+(out.length ? '\n'+out.join('\n') : '');
+        "#;
+        assert_eq!(eval_out(html, script), "wrong 0 of 26");
     }
 }

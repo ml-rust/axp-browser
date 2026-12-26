@@ -9,7 +9,7 @@ use ecmar::{EcmaResult, Handle, HostCollection, HostData, JsValue, Vm};
 
 use crate::js::ecmar_rt::{
     alloc_array, alloc_object, alloc_object_with_proto, arg, arg_str, define_stateless_method,
-    js_bool, js_num, js_str, js_undef, set_prop,
+    js_bool, js_num, js_str, js_undef, set_prop, type_error,
 };
 use crate::js::element::{
     ElementHandle, make_element_object, read_element_handle, require_live_handle,
@@ -335,7 +335,9 @@ fn trap_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 None
             } else {
                 let Some(h) = read_element_handle(vm, value) else {
-                    return Ok(js_bool(false));
+                    return Err(type_error(
+                        "Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'",
+                    ));
                 };
                 Some(h)
             };

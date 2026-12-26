@@ -413,7 +413,12 @@ fn snapshot_by_tag_el(
     )
 }
 
-fn snapshot_selected_options(dom: &SlabDom, slot: u32, doc_id: Option<u32>) -> Vec<ElementHandle> {
+fn snapshot_selected_options(
+    vm: &Vm,
+    dom: &SlabDom,
+    slot: u32,
+    doc_id: Option<u32>,
+) -> Vec<ElementHandle> {
     if !has_tag_ci(dom, slot, "select") {
         return Vec::new();
     }
@@ -421,10 +426,7 @@ fn snapshot_selected_options(dom: &SlabDom, slot: u32, doc_id: Option<u32>) -> V
     let opts = collect_select_options(dom, slot, doc_id);
     let explicitly: Vec<ElementHandle> = opts
         .iter()
-        .filter(|oh| {
-            dom.get_checked(oh.slot, oh.generation)
-                .is_some_and(|n| n.attr("selected").is_some())
-        })
+        .filter(|oh| crate::js::select_proxy::is_option_selected(vm, dom, oh))
         .cloned()
         .collect();
     if !explicitly.is_empty() || multiple {
@@ -541,7 +543,7 @@ pub(super) fn snapshot_handles(
         }
         LiveCollectionKind::SelectOptions => Vec::new(),
         LiveCollectionKind::SelectSelectedOptions => {
-            snapshot_selected_options(&state.dom, spec.slot, doc_id)
+            snapshot_selected_options(vm, &state.dom, spec.slot, doc_id)
         }
         LiveCollectionKind::TableRows if has_tag_ci(&state.dom, spec.slot, "table") => {
             collect_ordered_table_rows(&state.dom, spec.slot, doc_id)

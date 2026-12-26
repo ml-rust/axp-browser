@@ -72,7 +72,8 @@ pub(crate) use range_static::{
     install_abstract_range_proto, static_range_ctor, store_static_range_proto,
 };
 pub(crate) use reflect_attrs::{
-    mark_script_force_async, read_dirty_checked, resolve_url_attr, set_dirty_checked,
+    mark_script_force_async, read_dirty_checked, read_dirty_selected, resolve_url_attr,
+    set_dirty_checked, set_dirty_selected,
 };
 pub(crate) use selection::{active_selection_range, set_selection_range};
 pub(crate) use window_env::{cancel_doc_idle_callbacks, install_section5_apis};

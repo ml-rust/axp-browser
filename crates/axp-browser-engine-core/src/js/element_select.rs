@@ -150,23 +150,24 @@ pub(super) fn element_set_selected_index(
         {
             return (false, None);
         }
+        let opts = collect_select_options(dom, handle.slot, handle.doc_id);
         let mut chosen = None;
-        for (i, h) in collect_select_options(dom, handle.slot, handle.doc_id)
-            .into_iter()
-            .enumerate()
-        {
+        for (i, h) in opts.iter().enumerate() {
             let is_match = target == Some(i);
             if let Some(node) = dom.get_mut(h.slot).filter(|n| n.generation == h.generation) {
                 set_presence_attr(node, "selected", is_match);
             }
             if is_match {
-                chosen = Some(h);
+                chosen = Some(h.clone());
             }
         }
         *mutated = true;
-        (true, Some((handle, chosen)))
+        (true, Some((handle, chosen, opts)))
     })?;
-    if let Some((sel_h, chosen)) = sel_update {
+    if let Some((sel_h, chosen, opts)) = sel_update {
+        for (i, oh) in opts.iter().enumerate() {
+            crate::js::focus_forms::set_dirty_selected(vm, oh, target == Some(i));
+        }
         crate::js::select_proxy::set_select_selected_option(vm, &sel_h, chosen);
     }
     if !ok {
