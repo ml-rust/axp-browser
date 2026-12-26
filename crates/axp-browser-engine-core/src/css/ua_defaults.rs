@@ -52,6 +52,13 @@ pub(super) fn ua_default_style(
     parent_style: &ComputedStyle,
 ) -> (ComputedStyle, bool) {
     let display = match tag {
+        // why: `until-found` keeps its place on the page, so it is not the same as hidden.
+        _ if slot
+            .attr("hidden")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("until-found")) =>
+        {
+            Display::None
+        }
         "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template" => {
             Display::None
         }
