@@ -385,6 +385,16 @@ impl HostUiState {
         self.ui.theme_dark = dark;
     }
 
+    /// Update the live sidebar layout mode in `UiState`.
+    pub(crate) fn set_sidebar_mode(&mut self, mode: axp_browser_ui::SidebarMode) {
+        self.ui.sidebar_mode = mode;
+    }
+
+    /// Update the live DevTools open state in `UiState`.
+    pub(crate) fn set_devtools_open(&mut self, open: bool) {
+        self.ui.devtools_open = open;
+    }
+
     /// Update the live home URL in `UiState`.
     pub(crate) fn set_home_url(&mut self, url: String) {
         self.ui.home_url = url;

@@ -29,6 +29,7 @@ use crate::server::refs::decode_hex_opaque_ref;
 use crate::server::state::{BrowserServerState, TabRecord};
 
 const MAX_OBSERVE_NODES_FOR_TARGET_CROP: u32 = 4_096;
+const MAX_LOCAL_PNG_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct CapturedSurface {
     pub(crate) width: u32,
@@ -61,7 +62,7 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     params: &Value,
 ) -> Result<InProcessOutput, AxpError> {
-    let req = parse_capture_params(params)?;
+    let req = parse_capture_params(params, capture_max_side_ceiling(state))?;
     let tab = state.get_tab(req.tab_id).await.map_err(map_host_err)?;
     check_capture_policy(state, &tab, req.tab_id)?;
     let _capture_permit = state
@@ -479,9 +480,14 @@ fn store_capture_artifact<A: EngineAdapter + 'static>(
     output_format: ScreenshotFormat,
 ) -> Result<InProcessOutput, AxpError> {
     let digest_hex = sha256_hex(rgba);
+    let max_png_bytes = if state.redact_chrome_sensitive_rects() {
+        MAX_ENCODED_CAPTURE_BYTES
+    } else {
+        MAX_LOCAL_PNG_CAPTURE_BYTES
+    };
     let (bytes, media_type, ext) = match output_format {
         ScreenshotFormat::Png => (
-            encode_rgba_png(width, height, rgba, MAX_ENCODED_CAPTURE_BYTES).map_err(exec_failed)?,
+            encode_rgba_png(width, height, rgba, max_png_bytes).map_err(exec_failed)?,
             "image/png",
             "png",
         ),
@@ -544,15 +550,23 @@ fn open_capture_barrier(
     Ok(barrier)
 }
 
-fn parse_capture_params(params: &Value) -> Result<CaptureParams, AxpError> {
+fn capture_max_side_ceiling<A: EngineAdapter + 'static>(state: &BrowserServerState<A>) -> u32 {
+    if state.redact_chrome_sensitive_rects() {
+        HARD_CAPTURE_MAX_SIDE
+    } else {
+        MAX_CANVAS_DIM
+    }
+}
+
+fn parse_capture_params(params: &Value, max_side_ceiling: u32) -> Result<CaptureParams, AxpError> {
     let tab_id = require_u64(params, "tab_id")?;
     let expected_viewport_rev = optional_u64(params, "expected_viewport_rev")?;
     let scale = parse_capture_scale(params)?;
     let max_side_u64 =
         optional_u64(params, "max_side")?.unwrap_or(u64::from(DEFAULT_CAPTURE_MAX_SIDE));
-    if max_side_u64 == 0 || max_side_u64 > u64::from(HARD_CAPTURE_MAX_SIDE) {
+    if max_side_u64 == 0 || max_side_u64 > u64::from(max_side_ceiling) {
         return Err(invalid_params(format!(
-            "field `max_side` must be within 1..={HARD_CAPTURE_MAX_SIDE}, got {max_side_u64}"
+            "field `max_side` must be within 1..={max_side_ceiling}, got {max_side_u64}"
         )));
     }
     let max_side = u32::try_from(max_side_u64)

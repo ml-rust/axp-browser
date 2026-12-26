@@ -332,6 +332,21 @@ impl<A: EngineAdapter + 'static> BrowserServerState<A> {
         }
     }
 
+    /// Configure authoritative window-independent UI presentation state (`theme_dark`,
+    /// `sidebar_mode`, and `devtools_open`) for direct host/CLI sessions.
+    pub fn configure_ui_presentation(
+        &self,
+        theme_dark: bool,
+        sidebar_mode: axp_browser_ui::SidebarMode,
+        devtools_open: bool,
+    ) {
+        if let Ok(mut guard) = self.ui_state.lock() {
+            guard.set_theme_dark(theme_dark);
+            guard.set_sidebar_mode(sidebar_mode);
+            guard.set_devtools_open(devtools_open);
+        }
+    }
+
     /// Execute `f` with exclusive access to the host's window-independent UI state.
     pub(crate) fn with_ui_state<T>(
         &self,

@@ -2,7 +2,8 @@
 
 use axp_browser_compositor::{CompositorFrameInput, WebPaneSurface, composite_frame};
 use axp_browser_present::{
-    CaptureBarrier, DamageRect, MAX_CANVAS_DIM, mask_rgba_for_agent, validate_canvas_budget,
+    CaptureBarrier, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, DamageRect, MAX_CANVAS_DIM,
+    mask_rgba_for_agent, validate_canvas_budget,
 };
 use axp_browser_ui::{build_chrome_control_tree, compute_chrome_layout};
 use axp_core::Error as AxpError;
@@ -266,19 +267,17 @@ fn render_chrome_pixels<A: EngineAdapter + 'static>(
     .rgba)
 }
 
-/// Compute capture dimensions matching the content pane's own aspect ratio while staying
-/// within [`MAX_CANVAS_DIM`] so narrow/tall panes avoid unnecessary `1280:720` letterboxing.
+/// Compute capture dimensions preserving the renderer's `DEFAULT_VIEWPORT_WIDTH:DEFAULT_VIEWPORT_HEIGHT`
+/// aspect ratio inside `(pane_w, pane_h)` and [`MAX_CANVAS_DIM`] so web content never stretches.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn fit_capture_dims_to_pane(pane_w: u32, pane_h: u32) -> (u32, u32) {
-    let pw = pane_w.max(1);
-    let ph = pane_h.max(1);
-    if pw <= MAX_CANVAS_DIM && ph <= MAX_CANVAS_DIM {
-        return (pw, ph);
-    }
-    let max_dim = f64::from(MAX_CANVAS_DIM);
-    let scale = (max_dim / f64::from(pw)).min(max_dim / f64::from(ph));
-    let cap_w = ((f64::from(pw) * scale).round() as u32).clamp(1, MAX_CANVAS_DIM);
-    let cap_h = ((f64::from(ph) * scale).round() as u32).clamp(1, MAX_CANVAS_DIM);
+    let pw = pane_w.clamp(1, MAX_CANVAS_DIM);
+    let ph = pane_h.clamp(1, MAX_CANVAS_DIM);
+    let vw = f64::from(DEFAULT_VIEWPORT_WIDTH);
+    let vh = f64::from(DEFAULT_VIEWPORT_HEIGHT);
+    let scale = (f64::from(pw) / vw).min(f64::from(ph) / vh);
+    let cap_w = ((vw * scale).round() as u32).clamp(1, pw);
+    let cap_h = ((vh * scale).round() as u32).clamp(1, ph);
     (cap_w, cap_h)
 }
 
@@ -392,9 +391,10 @@ mod tests {
     }
 
     #[test]
-    fn fit_capture_dims_to_pane_matches_narrow_tall_aspect_ratio() {
-        assert_eq!(fit_capture_dims_to_pane(600, 948), (600, 948));
-        assert_eq!(fit_capture_dims_to_pane(1040, 748), (1040, 748));
+    fn fit_capture_dims_to_pane_preserves_viewport_aspect_ratio() {
+        assert_eq!(fit_capture_dims_to_pane(600, 948), (600, 338));
+        assert_eq!(fit_capture_dims_to_pane(1040, 748), (1040, 585));
+        assert_eq!(fit_capture_dims_to_pane(2080, 1496), (2080, 1170));
     }
 
     #[test]
