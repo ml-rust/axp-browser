@@ -51,6 +51,7 @@ const EVENT_INIT_FIELDS: &[&str] = &[
     "state",
     "oldVersion",
     "newVersion",
+    "dataTransfer",
 ];
 
 const EVENT_PROTECTED_KEYS: &[&str] = &[
@@ -83,6 +84,7 @@ const EVENT_CTORS: &[&str] = &[
     "HashChangeEvent",
     "PopStateEvent",
     "IDBVersionChangeEvent",
+    "DragEvent",
 ];
 
 struct EventProtosRoot(Handle);
@@ -302,6 +304,7 @@ fn apply_subclass_defaults(vm: &mut Vm, ev: Handle, ctor_name: &str) -> EcmaResu
             set_prop(vm, ev, "oldVersion", js_num(0.0))?;
             set_prop(vm, ev, "newVersion", js_null())
         }
+        "DragEvent" => set_prop(vm, ev, "dataTransfer", js_null()),
         _ => Ok(()),
     }
 }

@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+#[cfg(unix)]
 use axp_browser_net::{CookieJar, PartitionedStorage};
 use tokio::sync::Mutex;
 
@@ -19,6 +20,7 @@ use crate::process_pool::{
 };
 use crate::security_policy::ChildProcessSecurityPolicy;
 use crate::socket_adapter::SocketPairAdapter;
+#[cfg(unix)]
 use crate::spawn::{ChildRendererConfig, ChildRendererHandle};
 
 /// Error document rendered into a parent iframe slot when its child site process crashes.
@@ -115,9 +117,48 @@ pub struct CrashedOopifSlot {
     pub crashed_pid: u32,
 }
 
+#[cfg(unix)]
 pub(super) struct LiveSiteProcess {
     pub(super) adapter: SocketPairAdapter,
     pub(super) child: ChildRendererHandle,
+}
+
+#[cfg(not(unix))]
+pub(super) enum LiveSiteProcess {}
+
+impl LiveSiteProcess {
+    pub(super) fn pid(&self) -> u32 {
+        #[cfg(unix)]
+        {
+            self.child.pid()
+        }
+        #[cfg(not(unix))]
+        {
+            match *self {}
+        }
+    }
+
+    pub(super) fn adapter(&self) -> &SocketPairAdapter {
+        #[cfg(unix)]
+        {
+            &self.adapter
+        }
+        #[cfg(not(unix))]
+        {
+            match *self {}
+        }
+    }
+
+    pub(super) fn is_exited(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            !matches!(self.child.try_exited_status(), Ok(None))
+        }
+        #[cfg(not(unix))]
+        {
+            match *self {}
+        }
+    }
 }
 
 pub(super) struct QueuedPortMessage {
@@ -226,7 +267,7 @@ impl BridgeState {
 
     pub(super) fn reclaim_crashed_slot(&mut self, slot_id: ProcessSlotId) -> Vec<CrashedOopifSlot> {
         let dead_proc = self.processes.remove(&slot_id);
-        let crashed_pid = dead_proc.as_ref().map_or(0, |p| p.child.pid());
+        let crashed_pid = dead_proc.as_ref().map_or(0, LiveSiteProcess::pid);
         drop(dead_proc);
         self.slot_origins.remove(&slot_id);
         self.policy.unbind_process(slot_id);
@@ -258,12 +299,15 @@ impl BridgeState {
 /// Host-owned OOPIF bridge coordinating [`SiteProcessPool`], [`FrameTree`],
 /// [`ChildProcessSecurityPolicy`], and per-site child renderer processes.
 pub struct OopifProcessPoolBridge {
+    #[cfg(unix)]
     config: Option<ChildRendererConfig>,
+    #[cfg(unix)]
     cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
+    #[cfg(unix)]
     web_storage: Option<Arc<PartitionedStorage>>,
-    #[cfg(feature = "site-replay")]
+    #[cfg(all(unix, feature = "site-replay"))]
     har_replay: Option<Arc<axp_browser_net::HarReplayStore>>,
-    #[cfg(feature = "site-replay")]
+    #[cfg(all(unix, feature = "site-replay"))]
     user_agent: Option<String>,
     pub(super) state: Mutex<BridgeState>,
 }
@@ -353,30 +397,44 @@ pub(super) fn build_frame_entry(
 }
 
 impl OopifProcessPoolBridge {
+    pub(super) fn has_spawn_config(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.config.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[cfg(unix)]
     pub(super) fn config_clone(&self) -> Option<ChildRendererConfig> {
         self.config.clone()
     }
 
+    #[cfg(unix)]
     pub(super) fn cookie_jar_clone(&self) -> Arc<std::sync::Mutex<CookieJar>> {
         Arc::clone(&self.cookie_jar)
     }
 
+    #[cfg(unix)]
     pub(super) fn web_storage_clone(&self) -> Option<Arc<PartitionedStorage>> {
         self.web_storage.clone()
     }
 
-    #[cfg(feature = "site-replay")]
+    #[cfg(all(unix, feature = "site-replay"))]
     pub(super) fn har_replay_clone(&self) -> Option<Arc<axp_browser_net::HarReplayStore>> {
         self.har_replay.clone()
     }
 
-    #[cfg(feature = "site-replay")]
+    #[cfg(all(unix, feature = "site-replay"))]
     pub(super) fn user_agent_clone(&self) -> Option<String> {
         self.user_agent.clone()
     }
 
     /// Attach an offline [`axp_browser_net::HarReplayStore`] to every spawned OOPIF site process.
-    #[cfg(feature = "site-replay")]
+    #[cfg(all(unix, feature = "site-replay"))]
     #[must_use]
     pub fn with_har_replay(mut self, store: Arc<axp_browser_net::HarReplayStore>) -> Self {
         self.har_replay = Some(store);
@@ -384,7 +442,7 @@ impl OopifProcessPoolBridge {
     }
 
     /// Override the default `User-Agent` header on every spawned OOPIF site process.
-    #[cfg(feature = "site-replay")]
+    #[cfg(all(unix, feature = "site-replay"))]
     #[must_use]
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = Some(user_agent.into());
@@ -393,6 +451,7 @@ impl OopifProcessPoolBridge {
 
     /// Create a bridge that spawns real sandboxed/unsandboxed renderer child processes
     /// for cross-site iframes using `config`.
+    #[cfg(unix)]
     #[must_use]
     pub fn new(
         profile_id: impl Into<String>,
@@ -417,12 +476,15 @@ impl OopifProcessPoolBridge {
     #[must_use]
     pub fn in_memory(profile_id: impl Into<String>) -> Self {
         Self {
+            #[cfg(unix)]
             config: None,
+            #[cfg(unix)]
             cookie_jar: Arc::new(std::sync::Mutex::new(CookieJar::new())),
+            #[cfg(unix)]
             web_storage: None,
-            #[cfg(feature = "site-replay")]
+            #[cfg(all(unix, feature = "site-replay"))]
             har_replay: None,
-            #[cfg(feature = "site-replay")]
+            #[cfg(all(unix, feature = "site-replay"))]
             user_agent: None,
             state: Mutex::new(BridgeState::new(profile_id.into())),
         }
@@ -594,7 +656,7 @@ impl OopifProcessPoolBridge {
             let is_dead = state
                 .processes
                 .get_mut(&slot_id)
-                .is_some_and(|proc| !matches!(proc.child.try_exited_status(), Ok(None)));
+                .is_some_and(LiveSiteProcess::is_exited);
             if is_dead {
                 dead_slots.push(slot_id);
             }

@@ -1,5 +1,6 @@
 //! Browser shell UI layout, vector painting, text rasterization, icons, and overlays.
 
+pub(crate) mod control_hit;
 pub(crate) mod devtools_console;
 pub(crate) mod devtools_emulation;
 pub(crate) mod devtools_emulation_content;

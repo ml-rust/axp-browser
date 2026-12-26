@@ -5,12 +5,15 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{OnceLock, RwLock};
 
 use skrifa::charmap::Charmap;
-use skrifa::instance::{LocationRef, Size};
+use skrifa::instance::{Location, LocationRef, Size};
 use skrifa::metrics::GlyphMetrics;
-use skrifa::{FontRef, MetadataProvider};
+use skrifa::raw::TableProvider;
+use skrifa::raw::tables::kern::SubtableKind;
+use skrifa::{FontRef, MetadataProvider, Tag};
 
 use crate::fonts::resolve_bundled_orlo_font;
-use crate::text_shaping::estimate_char_advance;
+use crate::opentype_shaper::shape_run_opentype;
+use crate::text_shaping::{ScriptKind, TextDirection, estimate_char_advance};
 
 const CHAR_FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
@@ -204,13 +207,17 @@ pub(crate) fn default_metrics_for(
     m.matches_font(f).then_some(m)
 }
 
-/// Clamped CSS variable font axis settings (`wght` and `wdth`).
+/// Clamped CSS variable font axis settings (`wght`, `wdth`, `ital`, and `opsz`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VariableAxisConfig {
     /// Font weight axis value clamped to `100.0..=900.0` (default `400.0`).
     pub weight: f32,
     /// Font width/stretch percentage axis clamped to `50.0..=200.0` (default `100.0`).
     pub width: f32,
+    /// Italic axis value clamped to `0.0..=1.0` (default `0.0`).
+    pub italic: f32,
+    /// Optional optical size axis value (`opsz`) in points/CSS pixels.
+    pub optical_size: Option<f32>,
 }
 
 impl Default for VariableAxisConfig {
@@ -218,6 +225,8 @@ impl Default for VariableAxisConfig {
         Self {
             weight: 400.0,
             width: 100.0,
+            italic: 0.0,
+            optical_size: None,
         }
     }
 }
@@ -234,7 +243,41 @@ impl VariableAxisConfig {
         Self {
             weight: f32::from(weight).clamp(100.0, 900.0),
             width: safe_width,
+            italic: 0.0,
+            optical_size: None,
         }
+    }
+
+    /// Set the `ital` axis (`1.0` when `italic`, `0.0` otherwise).
+    #[must_use]
+    pub fn with_italic(mut self, italic: bool) -> Self {
+        self.italic = if italic { 1.0 } else { 0.0 };
+        self
+    }
+
+    /// Set the `opsz` axis when `opsz` is finite and positive.
+    #[must_use]
+    pub fn with_optical_size(mut self, opsz: f32) -> Self {
+        self.optical_size = (opsz.is_finite() && opsz > 0.0).then_some(opsz);
+        self
+    }
+
+    /// Convert configured axes into normalized `skrifa` variation coordinates for `font`.
+    #[must_use]
+    pub fn skrifa_location(self, font: &FontRef<'_>) -> Location {
+        let mut settings: Vec<(Tag, f32)> = Vec::with_capacity(4);
+        settings.push((Tag::new(b"wght"), self.weight));
+        settings.push((Tag::new(b"wdth"), self.width));
+        if self.italic > 0.0 {
+            settings.push((Tag::new(b"ital"), self.italic));
+        }
+        if let Some(opsz) = self.optical_size
+            && opsz.is_finite()
+            && opsz > 0.0
+        {
+            settings.push((Tag::new(b"opsz"), opsz));
+        }
+        font.axes().location(settings)
     }
 
     /// Return the horizontal advance multiplier implied by clamped `weight` and `width`.
@@ -273,15 +316,28 @@ pub fn shape_clusters(
     if text.is_empty() || !font_px.is_finite() || font_px <= 0.0 {
         return Vec::new();
     }
-    let scale = axes.advance_scale();
-    let default_metrics = default_metrics_for(font);
-    let hoisted = if default_metrics.is_none() {
-        font.map(|f| {
-            (
-                f.charmap(),
-                f.glyph_metrics(Size::new(font_px), LocationRef::default()),
-            )
+    let location = font.map(|f| axes.skrifa_location(f));
+    let loc_ref = location
+        .as_ref()
+        .map_or_else(LocationRef::default, LocationRef::from);
+    let has_var_axes = font.is_some_and(|f| {
+        f.axes().iter().any(|axis| {
+            let tag = axis.tag();
+            tag == Tag::new(b"wght") || tag == Tag::new(b"wdth")
         })
+    });
+    let scale = if has_var_axes {
+        1.0
+    } else {
+        axes.advance_scale()
+    };
+    let default_metrics = if has_var_axes {
+        None
+    } else {
+        default_metrics_for(font)
+    };
+    let hoisted = if default_metrics.is_none() {
+        font.map(|f| (f.charmap(), f.glyph_metrics(Size::new(font_px), loc_ref)))
     } else {
         None
     };
@@ -321,7 +377,10 @@ pub fn shape_clusters(
         let ch = chars[i];
         let mut adv = measure_char_px_cached(default_metrics, hoisted.as_ref(), ch, font_px);
         if let Some(&next) = chars.get(i + 1) {
-            adv += pair_kerning_em(ch, next) * font_px;
+            let kern = font
+                .and_then(|f| read_kern_pair_px(f, ch, next, font_px))
+                .unwrap_or_else(|| pair_kerning_em(ch, next) * font_px);
+            adv += kern;
         }
         clusters.push(ShapedCluster {
             text: ch.to_string(),
@@ -343,6 +402,24 @@ pub fn measure_shaped_width(
     font_px: f32,
     axes: VariableAxisConfig,
 ) -> f32 {
+    if let Some(f) = font
+        && (f.gsub().is_ok() || f.gpos().is_ok())
+        && !text.is_empty()
+        && font_px.is_finite()
+        && font_px > 0.0
+    {
+        return shape_run_opentype(
+            f,
+            text,
+            ScriptKind::Latin,
+            TextDirection::Ltr,
+            font_px,
+            axes,
+        )
+        .iter()
+        .map(|g| g.x_advance)
+        .sum();
+    }
     shape_clusters(text, font, font_px, axes)
         .iter()
         .map(|c| c.advance_px)
@@ -386,6 +463,47 @@ fn measure_char_px(font: Option<&FontRef<'_>>, ch: char, font_px: f32) -> f32 {
         None
     };
     measure_char_px_cached(default_metrics, hoisted.as_ref(), ch, font_px)
+}
+
+/// Look up a horizontal format-0 OpenType `kern` pair adjustment in CSS pixels.
+#[must_use]
+pub(crate) fn read_kern_pair_px(
+    font: &FontRef<'_>,
+    left: char,
+    right: char,
+    font_px: f32,
+) -> Option<f32> {
+    if !font_px.is_finite() || font_px <= 0.0 {
+        return None;
+    }
+    let kern = font.kern().ok()?;
+    let charmap = font.charmap();
+    let left_gid = charmap.map(left).filter(|g| g.to_u32() != 0)?;
+    let right_gid = charmap.map(right).filter(|g| g.to_u32() != 0)?;
+    let upem = font
+        .metrics(Size::unscaled(), LocationRef::default())
+        .units_per_em;
+    if upem == 0 {
+        return None;
+    }
+    let mut total_units = 0i32;
+    let mut matched = false;
+    for subtable in kern.subtables().flatten() {
+        if !subtable.is_horizontal() || subtable.is_cross_stream() {
+            continue;
+        }
+        if let Ok(SubtableKind::Format0(f0)) = subtable.kind()
+            && let Some(adj) = f0.kerning(left_gid, right_gid)
+        {
+            total_units = total_units.saturating_add(adj);
+            matched = true;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let px = (total_units as f32) * (font_px / f32::from(upem));
+    px.is_finite().then_some(px)
 }
 
 fn try_ligature_len(slice: &[char]) -> Option<usize> {
@@ -491,5 +609,21 @@ mod tests {
         let flag = shape_clusters("🇲🇾", None, 16.0, axes);
         assert_eq!(flag.len(), 1);
         assert!(flag[0].is_color_emoji);
+    }
+
+    #[test]
+    fn builds_skrifa_location_and_reads_kern_without_panic() {
+        let bytes = crate::fonts::resolve_bundled_orlo_font(None, 400, false);
+        let font = FontRef::new(bytes).expect("bundled font");
+        let axes = VariableAxisConfig::from_css(700, 110.0)
+            .with_italic(true)
+            .with_optical_size(18.0);
+        let _loc = axes.skrifa_location(&font);
+        let w = measure_shaped_width("AVATAR", Some(&font), 16.0, axes);
+        assert!(w.is_finite() && w > 0.0);
+        // kern lookup returns either a finite adjustment or None gracefully.
+        if let Some(k) = read_kern_pair_px(&font, 'A', 'V', 16.0) {
+            assert!(k.is_finite());
+        }
     }
 }

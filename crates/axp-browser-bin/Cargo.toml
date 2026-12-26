@@ -31,7 +31,7 @@ axp-browser-host = { workspace = true, default-features = false }
 axp-browser-ipc = { workspace = true }
 axp-browser-media = { workspace = true, optional = true }
 axp-browser-net = { workspace = true }
-axp-browser-offscreen = { path = "../axp-browser-offscreen", version = "0.1.0" }
+axp-browser-offscreen = { path = "../axp-browser-offscreen", version = "0.0.0-alpha.1" }
 axp-browser-present = { workspace = true, default-features = false }
 axp-browser-proto = { workspace = true }
 axp-browser-sandbox = { workspace = true }

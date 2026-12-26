@@ -65,7 +65,8 @@ pub async fn send_with_fds(
 
 /// Receive a payload and up to `MAX_FDS_PER_MSG` attached `SCM_RIGHTS` descriptors.
 ///
-/// Sets `MSG_CMSG_CLOEXEC` on received descriptors and immediately closes all
+/// Sets `FD_CLOEXEC` on received descriptors (`MSG_CMSG_CLOEXEC` on Linux,
+/// `fcntl(F_SETFD, FD_CLOEXEC)` on other Unix targets) and immediately closes all
 /// received descriptors before returning `IpcError::TooManyFds` when the peer
 /// sends more than `MAX_FDS_PER_MSG` descriptors or truncates ancillary data.
 pub async fn recv_with_fds(
@@ -174,9 +175,14 @@ fn recvmsg_raw(sock_fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd
     msg.msg_control = cmsg_words.as_mut_ptr().cast();
     msg.msg_controllen = cmsg_space as _;
 
+    #[cfg(target_os = "linux")]
+    let recv_flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let recv_flags = 0;
+
     // SAFETY: `sock_fd` is a live socket owned by the caller's `UnixStream`.
     // `msg`, `iov`, `buf`, and `cmsg_words` remain valid and exclusively borrowed for the call.
-    let recvd = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    let recvd = unsafe { libc::recvmsg(sock_fd, &mut msg, recv_flags) };
     if recvd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -184,6 +190,16 @@ fn recvmsg_raw(sock_fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd
     let truncated = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
     let fds = extract_rights_fds(&msg);
     Ok((recvd as usize, fds, truncated))
+}
+
+#[cfg(target_os = "linux")]
+fn cmsg_len_to_usize(len: usize) -> usize {
+    len
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cmsg_len_to_usize(len: libc::socklen_t) -> usize {
+    len as usize
 }
 
 fn extract_rights_fds(msg: &libc::msghdr) -> Vec<OwnedFd> {
@@ -198,6 +214,7 @@ fn extract_rights_fds(msg: &libc::msghdr) -> Vec<OwnedFd> {
         // SAFETY: `cmsg` is a valid aligned pointer returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
         let (level, ty, len) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len) };
         if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS {
+            let len = cmsg_len_to_usize(len);
             let data_bytes = len.saturating_sub(header_len);
             let fd_count = data_bytes / mem::size_of::<RawFd>();
             // SAFETY: `cmsg` is a valid `SCM_RIGHTS` control message with `data_bytes`
@@ -209,8 +226,16 @@ fn extract_rights_fds(msg: &libc::msghdr) -> Vec<OwnedFd> {
                 // handles any alignment within the `SCM_RIGHTS` control payload.
                 let raw_fd = unsafe { ptr::read_unaligned(data_ptr.add(offset).cast::<RawFd>()) };
                 if raw_fd >= 0 {
+                    // On non-Linux Unix, `recvmsg` lacks `MSG_CMSG_CLOEXEC`, so set
+                    // `FD_CLOEXEC` immediately after receiving each descriptor.
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        // SAFETY: `fcntl(F_SETFD)` sets integer descriptor flags on the
+                        // freshly received `raw_fd` without dereferencing pointers.
+                        let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                    }
                     // SAFETY: `raw_fd` was freshly duplicated by the kernel for this process
-                    // with `MSG_CMSG_CLOEXEC`, transferring unique ownership to `OwnedFd`.
+                    // with `FD_CLOEXEC`, transferring unique ownership to `OwnedFd`.
                     fds.push(unsafe { OwnedFd::from_raw_fd(raw_fd) });
                 }
             }

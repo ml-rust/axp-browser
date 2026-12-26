@@ -7,6 +7,7 @@ mod capture;
 mod error;
 mod hit_test;
 mod masking;
+mod pdf_encode;
 mod png_encode;
 mod pool;
 mod remote;
@@ -18,6 +19,8 @@ mod svg_surface;
 mod webgl2_surface;
 #[cfg(feature = "webrtc")]
 mod webrtc_stream;
+#[cfg(feature = "webrtc")]
+mod webrtc_udp;
 
 pub use adaptive::{AdaptiveFpsConfig, AdaptiveFpsController, merge_damage_rects};
 pub use axp_browser_ipc::SharedSurfaceTransport;
@@ -33,6 +36,7 @@ pub use masking::{
     SensitiveReason, SensitiveRect, classify_sensitive_field, mask_rgba_for_agent,
     mask_semantic_value,
 };
+pub use pdf_encode::encode_rgba_pdf;
 pub use png_encode::{
     DEFAULT_CAPTURE_MAX_SIDE, HARD_CAPTURE_MAX_SIDE, MAX_ENCODED_CAPTURE_BYTES, crop_rgba,
     decode_rgba_png, downscale_rgba_max_side, downscale_rgba_max_side_cow, encode_rgba_png,
@@ -68,5 +72,7 @@ pub use webgl2_surface::{
 #[cfg(feature = "webrtc")]
 pub use webrtc_stream::{
     DEFAULT_AUDIO_PAYLOAD_TYPE, DEFAULT_CONTROL_STREAM_ID, DEFAULT_VIDEO_PAYLOAD_TYPE,
-    WebRtcDatagram, WebRtcStreamConfig, WebRtcStreamTransport,
+    MediaTrackKind, WebRtcDatagram, WebRtcStreamConfig, WebRtcStreamTransport,
 };
+#[cfg(feature = "webrtc")]
+pub use webrtc_udp::LiveUdpWebRtcSession;

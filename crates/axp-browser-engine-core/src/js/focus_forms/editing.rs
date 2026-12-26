@@ -4,7 +4,7 @@
 
 use ecmar::{EcmaResult, Handle, JsValue, Vm};
 
-use super::dom_tools::{SelectionState, ensure_selection_root};
+use super::dom_tools::SelectionState;
 use super::focus::active_element_for_doc;
 use super::forms::attach_range_rect_methods;
 pub(super) use super::input_selection::evict_doc_input_selection;
@@ -14,6 +14,7 @@ use super::input_selection::{
     utf16_to_byte,
 };
 use super::range_ops::range_delete_contents;
+use super::selection::ensure_selection_root;
 use crate::dom::{NO_NODE, NodeKind, SlabDom};
 use crate::js::dom_ranges::{RangeInner, make_range_object, read_range};
 use crate::js::ecmar_rt::{
@@ -142,11 +143,14 @@ fn is_supported(cmd: &str) -> bool {
 /// Native `document.queryCommandSupported(commandId)`.
 pub(crate) fn document_query_command_supported(
     vm: &mut Vm,
-    _this: JsValue,
+    this: JsValue,
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let cmd = arg_str(vm, args, 0).to_ascii_lowercase();
-    Ok(js_bool(is_supported(&cmd)))
+    if !is_supported(&cmd) {
+        return crate::js::exec_command::document_query_command_supported(vm, this, args);
+    }
+    Ok(js_bool(true))
 }
 
 fn query_command_context(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<(bool, bool, bool, bool)> {
@@ -199,7 +203,7 @@ pub(crate) fn document_query_command_enabled(
 ) -> EcmaResult<JsValue> {
     let cmd = arg_str(vm, args, 0).to_ascii_lowercase();
     if !is_supported(&cmd) {
-        return Ok(js_bool(false));
+        return crate::js::exec_command::document_query_command_enabled(vm, this, args);
     }
     let doc_id = read_doc_id(vm, this);
     let (editable, has_selection, can_select_all, _) = query_command_context(vm, doc_id)?;
@@ -498,6 +502,26 @@ fn exec_dom_delete(vm: &mut Vm, dir: i8) -> EcmaResult<bool> {
     Ok(true)
 }
 
+fn find_editing_host(dom: &SlabDom, start_slot: u32) -> Option<u32> {
+    let mut cur = start_slot;
+    let mut host = None;
+    let mut hops = 0usize;
+    while cur != NO_NODE && hops < 256 {
+        let node = dom.get(cur)?;
+        if let Some(raw) = node.attr("contenteditable") {
+            let lower = raw.to_ascii_lowercase();
+            if lower.is_empty() || lower == "true" || lower == "plaintext-only" {
+                host = Some(cur);
+            } else if lower == "false" {
+                break;
+            }
+        }
+        cur = node.parent;
+        hops = hops.saturating_add(1);
+    }
+    host
+}
+
 fn exec_select_all(
     vm: &mut Vm,
     doc_id: Option<u32>,
@@ -509,6 +533,7 @@ fn exec_select_all(
         set_input_selection(vm, h, 0, len, len);
         return Ok(true);
     }
+    let sel_start = active_selection_range(vm)?.and_then(|(_, r)| r.start_container);
     let target = with_doc_dom(vm, doc_id, |state| {
         if let Some(ref h) = active
             && state.dom.get_checked(h.slot, h.generation).is_some()
@@ -516,6 +541,20 @@ fn exec_select_all(
         {
             let count = state.dom.get(h.slot).map_or(0, |n| n.children.len());
             return Some((h.clone(), count));
+        }
+        if let Some(ref sh) = sel_start
+            && state.dom.get_checked(sh.slot, sh.generation).is_some()
+            && let Some(ce) = find_editing_host(&state.dom, sh.slot)
+            && let Some(ce_node) = state.dom.get(ce)
+        {
+            return Some((
+                ElementHandle {
+                    slot: ce,
+                    generation: ce_node.generation,
+                    doc_id,
+                },
+                ce_node.children.len(),
+            ));
         }
         let body = find_first_matching(&state.dom, |slot| {
             slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("body"))
@@ -580,7 +619,7 @@ pub(crate) fn document_exec_command(
 ) -> EcmaResult<JsValue> {
     let cmd = arg_str(vm, args, 0).to_ascii_lowercase();
     if !is_supported(&cmd) {
-        return Ok(js_bool(false));
+        return crate::js::exec_command::document_exec_command(vm, this, args);
     }
     let value = arg_str(vm, args, 2);
     let doc_id = read_doc_id(vm, this);

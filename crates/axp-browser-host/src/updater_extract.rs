@@ -4,7 +4,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use axp_browser_proto::{check_path_not_symlink, unique_temp_path};
+use axp_browser_proto::check_path_not_symlink;
+#[cfg(unix)]
+use axp_browser_proto::unique_temp_path;
 use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 use zip::ZipArchive;

@@ -208,6 +208,15 @@ fn layout_split_panes(tree: &crate::model::SplitNode, content: PixelRect) -> Vec
         .collect()
 }
 
+pub(crate) use super::control_hit::{
+    ChromeControlOutcome, apply_chrome_control_click, apply_modal_dialog_left_click,
+    apply_popover_left_click, hit_test_shell_control,
+};
+#[cfg(test)]
+use super::control_hit::{
+    POPOVER_HEADER_H_PX, POPOVER_PAD_PX, POPOVER_ROW_H_PX, POPOVER_SEP_H_PX, ShellControlHit,
+    active_popover_rect, toolbar_control_rects,
+};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +415,188 @@ mod tests {
 
         let err = render_browser_frame(&state, 20_000, 20_000, None);
         assert!(matches!(err, Err(ShellError::Present(_))));
+    }
+
+    fn center(r: PixelRect) -> (f32, f32) {
+        (
+            r.x as f32 + r.width as f32 * 0.5,
+            r.y as f32 + r.height as f32 * 0.5,
+        )
+    }
+
+    fn popover_row_center(active_id: &str, layout: &ShellLayout, target: &str) -> (f32, f32) {
+        let spec = crate::popovers::menu_spec(active_id).expect("menu spec");
+        let rect = active_popover_rect(active_id, layout).expect("popover rect");
+        let header_h = if spec.title.is_empty() || spec.id == "tooltip" {
+            0
+        } else {
+            POPOVER_HEADER_H_PX
+        };
+        let mut y = rect.y + POPOVER_PAD_PX + header_h;
+        for row in spec.rows {
+            match *row {
+                crate::popovers::MenuRowKind::Action { target: t, .. } => {
+                    if t == target {
+                        return (
+                            rect.x as f32 + rect.width as f32 * 0.5,
+                            y as f32 + POPOVER_ROW_H_PX as f32 * 0.5,
+                        );
+                    }
+                    y += POPOVER_ROW_H_PX;
+                }
+                crate::popovers::MenuRowKind::Separator => y += POPOVER_SEP_H_PX,
+            }
+        }
+        panic!("target {target} not found in menu {active_id}");
+    }
+
+    #[test]
+    fn toolbar_control_clicks_open_popovers_and_emit_nav_commands() {
+        let mut state = ShellState::new("default", Some("https://example.com"));
+        state.apply_host_tab_sync(
+            &[(42, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(42),
+        );
+        let layout = compute_shell_layout(&state, 1280, 800);
+        let rects = toolbar_control_rects(&layout);
+
+        for (rect, expected_hit, expected_cmd) in [
+            (
+                rects.back.expect("back"),
+                ShellControlHit::Back,
+                axp_browser_proto::ShellControlCommand::Back { tab_id: 42 },
+            ),
+            (
+                rects.forward.expect("forward"),
+                ShellControlHit::Forward,
+                axp_browser_proto::ShellControlCommand::Forward { tab_id: 42 },
+            ),
+            (
+                rects.reload.expect("reload"),
+                ShellControlHit::Reload,
+                axp_browser_proto::ShellControlCommand::Reload { tab_id: 42 },
+            ),
+        ] {
+            let (x, y) = center(rect);
+            let hit = hit_test_shell_control(&layout, x, y).expect("control hit");
+            assert_eq!(hit, expected_hit);
+            assert_eq!(
+                apply_chrome_control_click(&mut state, hit),
+                ChromeControlOutcome::Command(expected_cmd)
+            );
+        }
+
+        for (rect, expected_id) in [
+            (rects.site_identity.expect("identity"), "identity"),
+            (rects.bookmark_star.expect("bookmark"), "bookmark-menu"),
+            (rects.extensions.expect("extensions"), "extensions-pop"),
+            (rects.app_menu.expect("menu"), "menu"),
+            (rects.space_switcher.expect("space"), "space"),
+            (
+                rects.sidebar_bookmarks.expect("sb bookmarks"),
+                "bookmark-menu",
+            ),
+            (
+                rects.sidebar_downloads.expect("sb downloads"),
+                "downloads-pop",
+            ),
+        ] {
+            let (x, y) = center(rect);
+            let hit = hit_test_shell_control(&layout, x, y).expect("control hit");
+            assert_eq!(
+                apply_chrome_control_click(&mut state, hit),
+                ChromeControlOutcome::Redraw
+            );
+            assert_eq!(state.popovers.active_id(), Some(expected_id));
+        }
+    }
+
+    #[test]
+    fn popover_item_clicks_open_submenu_dialog_or_emit_command() {
+        let mut state = ShellState::new("default", Some("https://example.com"));
+        state.apply_host_tab_sync(
+            &[(7, "Example".to_owned(), "https://example.com".to_owned())],
+            Some(7),
+        );
+        let layout = compute_shell_layout(&state, 1280, 800);
+
+        // Submenu row opens nested submenu
+        state.popovers.open("menu");
+        let (sx, sy) = popover_row_center("menu", &layout, "history-pop");
+        assert_eq!(
+            apply_popover_left_click(&mut state, &layout, sx, sy),
+            ChromeControlOutcome::Redraw
+        );
+        assert_eq!(state.popovers.active_id(), Some("history-pop"));
+        assert_eq!(state.popovers.depth(), 2);
+
+        // Action row emits ShellControlCommand::CreateTab
+        state.popovers.open("menu");
+        let (nx, ny) = popover_row_center("menu", &layout, "new");
+        assert_eq!(
+            apply_popover_left_click(&mut state, &layout, nx, ny),
+            ChromeControlOutcome::Command(axp_browser_proto::ShellControlCommand::CreateTab {
+                url: None,
+            })
+        );
+        assert!(!state.popovers.is_open());
+
+        // Dialog row opens modal dialog
+        state.popovers.open("extensions-pop");
+        let (dx, dy) = popover_row_center("extensions-pop", &layout, "extension-detail");
+        assert_eq!(
+            apply_popover_left_click(&mut state, &layout, dx, dy),
+            ChromeControlOutcome::Redraw
+        );
+        assert!(!state.popovers.is_open());
+        assert_eq!(state.modal_dialog.active_id(), Some("extension-detail"));
+
+        // Outside click dismisses popover
+        state.popovers.open("menu");
+        assert_eq!(
+            apply_popover_left_click(&mut state, &layout, 10.0, 10.0),
+            ChromeControlOutcome::Redraw
+        );
+        assert!(!state.popovers.is_open());
+    }
+
+    #[test]
+    fn modal_dialog_cancel_confirm_and_outside_clicks() {
+        let mut state = ShellState::new("default", Some("https://example.com"));
+        let viewport = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+        };
+
+        assert!(state.modal_dialog.open("create-profile"));
+        let spec = crate::dialog_specs::dialog_spec("create-profile").expect("spec");
+        let safety = state.modal_dialog.effective_safety(&spec);
+        let dlg = crate::dialogs::compute_dialog_layout(viewport, &spec, safety);
+
+        // Outside click swallowed, dialog stays open
+        assert_eq!(
+            apply_modal_dialog_left_click(&mut state, viewport, 5.0, 5.0),
+            ChromeControlOutcome::None
+        );
+        assert!(state.modal_dialog.is_open());
+
+        // Cancel click dismisses dialog
+        let (cx, cy) = center(dlg.cancel_btn);
+        assert_eq!(
+            apply_modal_dialog_left_click(&mut state, viewport, cx, cy),
+            ChromeControlOutcome::Redraw
+        );
+        assert!(!state.modal_dialog.is_open());
+
+        // Confirm click closes dialog and executes action
+        assert!(state.modal_dialog.open("create-profile"));
+        let (px, py) = center(dlg.primary_btn);
+        assert_eq!(
+            apply_modal_dialog_left_click(&mut state, viewport, px, py),
+            ChromeControlOutcome::Redraw
+        );
+        assert!(!state.modal_dialog.is_open());
     }
 }

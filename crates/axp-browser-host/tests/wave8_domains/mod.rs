@@ -392,3 +392,22 @@ async fn ai_approval_reject_and_unknown_id_fail_closed() -> TestResult {
     assert_eq!(final_queue[0]["status"], json!("rejected"));
     Ok(())
 }
+
+#[tokio::test]
+async fn ai_clear_approvals_and_clear_crashes_noop_keep_revision_unchanged() -> TestResult {
+    let state = test_state()?;
+    let opts = ExecOptions::default();
+    let actor = ActorContext::Agent { session_id: 1 };
+    let before = state.revision();
+
+    let cleared_ai = state.commands().ai_clear_approvals(&actor, &opts)?;
+    assert_eq!(cleared_ai["cleared_count"], json!(0));
+    assert_eq!(cleared_ai["revision"], json!(before));
+    assert_eq!(state.revision(), before);
+
+    let cleared_crashes = state.commands().clear_crashes(&actor, &opts)?;
+    assert_eq!(cleared_crashes.cleared_count, 0);
+    assert_eq!(cleared_crashes.revision, before);
+    assert_eq!(state.revision(), before);
+    Ok(())
+}

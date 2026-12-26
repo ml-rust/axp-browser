@@ -12,9 +12,12 @@ mod refs;
 mod sideband_loop;
 pub(crate) mod state;
 pub(crate) mod state_provider;
+mod state_snapshots;
 mod state_tabs;
 mod subsystem_hooks;
 mod subsystems;
+#[cfg(feature = "sync")]
+mod sync_live;
 pub(crate) mod tab_history;
 mod tab_snapshot;
 mod transport;
@@ -35,11 +38,14 @@ pub use state::{BrowserServerState, TabRecord};
 pub use state_provider::BrowserStateProvider;
 pub use subsystem_hooks::NavigationPlan;
 pub use subsystems::HostSubsystems;
+#[cfg(feature = "sync")]
+pub use sync_live::{LiveSyncEngine, SyncStatus};
 pub use tab_snapshot::TabSnapshot;
 pub use transport::{
     MCP_DEFAULT_BROWSER_CAPABILITIES, build_browser_app_state,
     build_browser_app_state_and_state_with_options, build_browser_app_state_with_options,
-    build_browser_runtime, build_browser_runtime_with_options, serve_browser_unix,
-    serve_browser_unix_with_shutdown,
+    build_browser_runtime, build_browser_runtime_with_options,
 };
+#[cfg(unix)]
+pub use transport::{serve_browser_unix, serve_browser_unix_with_shutdown};
 pub use ui_state::ui_sensitive_rects_to_present;

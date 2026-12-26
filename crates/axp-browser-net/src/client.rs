@@ -17,7 +17,7 @@ use crate::client_http::{RequestOptions, TargetUrl, build_request, parse_target_
 use crate::client_pool::H2Pool;
 use crate::client_privacy::{
     apply_cors_set_cookie_policy, apply_post_response_privacy, apply_pre_resolve_privacy,
-    apply_redirect_method_rewrite, find_header_value, is_hsts_host,
+    apply_redirect_method_rewrite, is_hsts_host,
 };
 use crate::client_proxy::{
     ProxyConfig, connect_checked_tcp, dial_proxy_stream, parse_proxy_url, with_proxy_auth,
@@ -28,7 +28,7 @@ use crate::client_tls::{
 };
 use crate::client_types::{NetworkClientConfig, NetworkRequest, NetworkResponse};
 use crate::content_encoding::decode_response_headers_and_body;
-use crate::cookies::{ClearSiteDataDirective, Cookie, CookieJar};
+use crate::cookies::{ClearSiteDataDirective, CookieJar};
 use crate::error::NetError;
 use crate::filter::FilterEngine;
 use crate::hsts::HstsStore;
@@ -639,101 +639,10 @@ impl NetworkClient {
         let (status, resp_headers, resp_body) = send_http1(tcp, req, max_body_bytes).await?;
         Ok((status, resp_headers, resp_body, None))
     }
-
-    pub(crate) fn headers_with_jar_cookies(
-        &self,
-        target: &TargetUrl,
-        cookie_context: Option<&(String, String)>,
-        base_headers: &[(String, String)],
-        is_top_level_safe_navigation: bool,
-    ) -> Vec<(String, String)> {
-        let mut hop_headers = base_headers.to_vec();
-        let (Some(jar), Some((profile_id, top_site))) = (self.cookie_jar.as_ref(), cookie_context)
-        else {
-            return hop_headers;
-        };
-        let guard = jar.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(cookie_val) = guard.cookie_header_for_request(
-            profile_id,
-            top_site,
-            &target.origin,
-            target.url.path(),
-            target.is_tls,
-            is_top_level_safe_navigation,
-        ) else {
-            return hop_headers;
-        };
-        if let Some((_, existing)) = hop_headers
-            .iter_mut()
-            .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-        {
-            existing.push_str("; ");
-            existing.push_str(&cookie_val);
-        } else {
-            hop_headers.push(("cookie".to_owned(), cookie_val));
-        }
-        hop_headers
-    }
-
-    pub(crate) fn store_response_cookies(
-        &self,
-        target: &TargetUrl,
-        cookie_context: Option<&(String, String)>,
-        resp_headers: &[(String, String)],
-    ) {
-        let (Some(jar), Some((profile_id, top_site))) = (self.cookie_jar.as_ref(), cookie_context)
-        else {
-            return;
-        };
-        if !resp_headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-        {
-            return;
-        }
-        let mut guard = jar.lock().unwrap_or_else(PoisonError::into_inner);
-        for (name, value) in resp_headers {
-            if !name.eq_ignore_ascii_case("set-cookie") {
-                continue;
-            }
-            if let Some(cookie) = Cookie::parse_set_cookie(value) {
-                let _ = guard.set_cookie(profile_id, top_site, &target.origin, cookie);
-            }
-        }
-    }
 }
 
-fn cached_network_response(
-    final_url: String,
-    cached: crate::http_cache::CachedResponse,
-    redirects_followed: usize,
-) -> NetworkResponse {
-    NetworkResponse {
-        final_url,
-        status: cached.status,
-        headers: cached.headers,
-        body: cached.body,
-        redirects_followed,
-        tls_summary: None,
-        clear_site_data: None,
-    }
-}
-
-pub(crate) fn redirect_location(status: u16, resp_headers: &[(String, String)]) -> Option<String> {
-    if is_redirect_status(status) {
-        find_header_value(resp_headers, "location").map(ToOwned::to_owned)
-    } else {
-        None
-    }
-}
-
-fn should_decode_body(method: &Method, status: u16) -> bool {
-    method != Method::HEAD && !(100..200).contains(&status) && !matches!(status, 204 | 206 | 304)
-}
-
-const fn is_redirect_status(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
+pub(crate) use crate::client_cookies::redirect_location;
+use crate::client_cookies::{cached_network_response, should_decode_body};
 
 #[cfg(test)]
 mod tests {

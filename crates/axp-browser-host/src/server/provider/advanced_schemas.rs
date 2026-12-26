@@ -119,17 +119,25 @@ fn register_extensions<A: EngineAdapter + 'static>(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["list"] }
+            "action": {
+                "type": "string",
+                "enum": ["list", "install_mv3", "uninstall", "check_url", "ext"]
+            },
+            "manifest_path": { "type": "string" },
+            "rules_path": { "type": "string" },
+            "id": { "type": "string" },
+            "url": { "type": "string" },
+            "data_dir": { "type": "string" }
         },
         "additionalProperties": false
     });
     builder.capability_with_meta(
         BROWSER_EXTENSIONS,
-        "List loaded extensions registered in the host broker.",
-        "browser.extensions(action?: string): object",
+        "Manage and inspect MV3 extensions registered in the host broker or data directory.",
+        "browser.extensions(action?: string, manifest_path?: string, rules_path?: string, id?: string, url?: string, data_dir?: string): object",
         schema,
         None,
-        Some(read_only_ann()),
+        Some(CapabilityAnnotations::new()),
         move |params, _ctx| {
             let state = Arc::clone(&state);
             Box::pin(async move { handle_extensions(&state, params).await })

@@ -4,6 +4,7 @@
 
 mod abort_sched;
 mod base64;
+mod cache_api;
 mod canvas;
 mod canvas_export;
 mod canvas_image;
@@ -27,6 +28,7 @@ pub(crate) use abort_sched::{
     cancel_doc_raf_and_microtasks, drain_animation_frames, drain_animation_frames_with_mode,
     drain_microtasks, drain_one_raf_wave, pending_raf_count, read_abort_signal_id,
 };
+pub(crate) use cache_api::install_cache_api;
 pub(crate) use canvas::{element_get_context, evict_doc_canvas_contexts, snapshot_canvas_frames};
 pub(crate) use canvas_export::{element_to_blob, element_to_data_url};
 pub(crate) use channel::{deliver_remote_port_message, materialize_remote_ports};

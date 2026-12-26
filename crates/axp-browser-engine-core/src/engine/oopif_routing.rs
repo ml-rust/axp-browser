@@ -702,6 +702,7 @@ fn build_child_frame_state(
         pending_dialogs: Vec::new(),
         pending_navigation: init.pending_navigation,
         cosmetic_selectors: Vec::new(),
+        font_faces: crate::font_face::FontFaceRegistry::new(),
     }
 }
 

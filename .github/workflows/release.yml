@@ -1,7 +1,7 @@
 name: Release
 
 permissions:
-  contents: write
+  contents: read
 
 on:
   push:
@@ -10,11 +10,12 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel for update manifests
+        description: Release channel override for update manifests (auto derives from tag/version)
         required: false
-        default: stable
+        default: auto
         type: choice
         options:
+          - auto
           - stable
           - beta
           - nightly
@@ -23,9 +24,135 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate-release:
+    name: Validate Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      channel: ${{ steps.meta.outputs.channel }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      published_at: ${{ steps.meta.outputs.published_at }}
+      has_release_notes: ${{ steps.changelog.outputs.has_notes }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel || 'auto' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as fh:
+              data = tomllib.load(fh)
+          version = data.get("workspace", {}).get("package", {}).get("version")
+          if not version:
+              raise SystemExit("error: workspace.package.version not found in Cargo.toml")
+          print(version)
+          PY
+          )"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            if [[ "${CARGO_VERSION}" != "${VERSION}" ]]; then
+              echo "error: tag version '${VERSION}' (${TAG}) does not match Cargo.toml workspace.package.version '${CARGO_VERSION}'" >&2
+              exit 1
+            fi
+          else
+            VERSION="${CARGO_VERSION}"
+            TAG="v${VERSION}"
+          fi
+
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          if [[ -n "${INPUT_CHANNEL}" && "${INPUT_CHANNEL}" != "auto" ]]; then
+            CHANNEL="${INPUT_CHANNEL}"
+          elif [[ "${TAG}" == *-nightly* ]]; then
+            CHANNEL="nightly"
+          elif [[ "${TAG}" == *-beta* || "${TAG}" == *-rc* || "${TAG}" == *-alpha* ]]; then
+            CHANNEL="beta"
+          else
+            CHANNEL="stable"
+          fi
+
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "published_at=${PUBLISHED_AT}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG} version=${VERSION} channel=${CHANNEL} is_prerelease=${IS_PRERELEASE}"
+
+      - name: Extract matching CHANGELOG.md section
+        id: changelog
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          HAS_NOTES="$(python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["VERSION"]
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          out_path = pathlib.Path("dist/RELEASE_NOTES.md")
+
+          if not changelog_path.is_file():
+              out_path.write_text("", encoding="utf-8")
+              print("false")
+              raise SystemExit(0)
+
+          text = changelog_path.read_text(encoding="utf-8")
+          header_re = re.compile(rf"^## \[{re.escape(version)}\](?:\s.*)?$", re.MULTILINE)
+          match = header_re.search(text)
+          if not match:
+              out_path.write_text("", encoding="utf-8")
+              print("false")
+              raise SystemExit(0)
+
+          rest = text[match.end():].lstrip("\r\n")
+          next_header = re.search(r"^## \[", rest, re.MULTILINE)
+          section = rest[:next_header.start()] if next_header else rest
+          section = section.strip()
+          if not section:
+              out_path.write_text("", encoding="utf-8")
+              print("false")
+              raise SystemExit(0)
+
+          out_path.write_text(section + "\n", encoding="utf-8")
+          print("true")
+          PY
+          )"
+          echo "has_notes=${HAS_NOTES}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: changelog-release-notes
+          path: dist/RELEASE_NOTES.md
+          if-no-files-found: error
+
   build-and-package:
     name: Build & Package (${{ matrix.target }})
+    needs: [validate-release]
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.validate-release.outputs.version }}
+      TAG: ${{ needs.validate-release.outputs.tag }}
+      CHANNEL: ${{ needs.validate-release.outputs.channel }}
+      PUBLISHED_AT: ${{ needs.validate-release.outputs.published_at }}
+      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+      WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,24 +184,6 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Resolve release metadata
-        id: meta
-        env:
-          INPUT_CHANNEL: ${{ inputs.channel || 'stable' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          fi
-          CHANNEL="${INPUT_CHANNEL}"
-          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
-          echo "published_at=${PUBLISHED_AT}" >> "$GITHUB_OUTPUT"
-
       - name: Build headless release binary
         env:
           MATRIX_TARGET: ${{ matrix.target }}
@@ -99,7 +208,6 @@ jobs:
       - name: Package Linux artifact
         if: matrix.os == 'ubuntu-latest'
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
           MATRIX_TARGET: ${{ matrix.target }}
         shell: bash
         run: |
@@ -117,7 +225,6 @@ jobs:
       - name: Package Linux .deb artifact
         if: matrix.os == 'ubuntu-latest'
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
           MATRIX_TARGET: ${{ matrix.target }}
         shell: bash
         run: |
@@ -145,28 +252,166 @@ jobs:
           printf "%s  %s\n" "$DEB_SHA256" "$DEB_ARTIFACT" > "dist/${DEB_ARTIFACT}.sha256"
           rm -rf "$DEB_ROOT"
 
-      - name: Package macOS artifact
-        if: matrix.os == 'macos-latest'
+      - name: Package Linux .AppImage artifact
+        if: matrix.os == 'ubuntu-latest'
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
           MATRIX_TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           set -euo pipefail
+          APPDIR="dist/Browsr.AppDir"
+          rm -rf "$APPDIR"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/64x64/apps"
+          cp dist/bin/axp-browser "$APPDIR/usr/bin/axp-browser"
+          cp dist/bin/axp-browser-headless "$APPDIR/usr/bin/axp-browser-headless"
+          chmod 755 "$APPDIR/usr/bin/axp-browser" "$APPDIR/usr/bin/axp-browser-headless"
+          ln -sf axp-browser "$APPDIR/usr/bin/browsr"
+          cp packaging/linux/browsr.desktop "$APPDIR/browsr.desktop"
+          cp packaging/linux/browsr.desktop "$APPDIR/usr/share/applications/browsr.desktop"
+          if [[ -f crates/axp-browser-shell/assets/icons/Browsr-64.png ]]; then
+            cp crates/axp-browser-shell/assets/icons/Browsr-64.png "$APPDIR/browsr.png"
+            cp crates/axp-browser-shell/assets/icons/Browsr-64.png "$APPDIR/usr/share/icons/hicolor/64x64/apps/browsr.png"
+          fi
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/axp-browser" "$@"
+          EOF
+          chmod 755 "$APPDIR/AppRun"
+
+          APPIMAGE_NAME="browsr-${VERSION}-${MATRIX_TARGET}.AppImage"
+          APPIMAGETOOL=""
+          if command -v appimagetool >/dev/null 2>&1; then
+            APPIMAGETOOL="$(command -v appimagetool)"
+          elif curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o /tmp/appimagetool; then
+            chmod +x /tmp/appimagetool
+            APPIMAGETOOL="/tmp/appimagetool"
+          fi
+
+          if [[ -n "$APPIMAGETOOL" ]] && APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$APPIMAGETOOL" "$APPDIR" "dist/${APPIMAGE_NAME}"; then
+            rm -f /tmp/appimagetool
+            APPIMAGE_SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "dist/${APPIMAGE_NAME}")"
+            printf "%s  %s\n" "$APPIMAGE_SHA256" "$APPIMAGE_NAME" > "dist/${APPIMAGE_NAME}.sha256"
+          else
+            echo "::warning::appimagetool unavailable; packaging self-contained AppDir tarball"
+            rm -f /tmp/appimagetool
+            APPDIR_TAR="browsr-${VERSION}-${MATRIX_TARGET}-AppDir.tar.gz"
+            tar -C dist -czf "dist/${APPDIR_TAR}" "Browsr.AppDir"
+            APPDIR_SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "dist/${APPDIR_TAR}")"
+            printf "%s  %s\n" "$APPDIR_SHA256" "$APPDIR_TAR" > "dist/${APPDIR_TAR}.sha256"
+          fi
+          rm -rf "$APPDIR"
+
+      - name: Assemble macOS Browsr.app bundle
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
           APP_DIR="dist/Browsr.app"
+          rm -rf "$APP_DIR"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp dist/bin/axp-browser "$APP_DIR/Contents/MacOS/axp-browser"
           cp dist/bin/axp-browser-headless "$APP_DIR/Contents/MacOS/axp-browser-headless"
+          chmod 755 "$APP_DIR/Contents/MacOS/axp-browser" "$APP_DIR/Contents/MacOS/axp-browser-headless"
           cp packaging/macos/Info.plist "$APP_DIR/Contents/Info.plist"
+
+      - name: Code sign macOS Browsr.app (Developer ID)
+        if: matrix.os == 'macos-latest' && env.APPLE_CERTIFICATE_P12 != ''
+        env:
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD || 'ephemeral-ci-keychain' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CERT_PATH="$(mktemp -t browsr-cert.XXXXXX.p12)"
+          KEYCHAIN_PATH="$(mktemp -t browsr-build.XXXXXX.keychain-db)"
+          trap 'rm -f "$CERT_PATH"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
+
+          printf "%s" "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          IDENTITY="${APPLE_SIGNING_IDENTITY:-Developer ID Application}"
+          codesign --force --options runtime --timestamp --sign "$IDENTITY" dist/Browsr.app/Contents/MacOS/axp-browser-headless
+          codesign --force --options runtime --timestamp --sign "$IDENTITY" dist/Browsr.app/Contents/MacOS/axp-browser
+          codesign --force --options runtime --timestamp --sign "$IDENTITY" dist/Browsr.app
+          codesign --verify --deep --strict dist/Browsr.app
+
+      - name: Package macOS .tar.gz and .dmg artifacts
+        if: matrix.os == 'macos-latest'
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
           ARTIFACT="browsr-${VERSION}-${MATRIX_TARGET}.tar.gz"
           tar -C dist -czf "dist/$ARTIFACT" "Browsr.app"
           echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+
+          DMG_ROOT="dist/dmg-root"
+          rm -rf "$DMG_ROOT"
+          mkdir -p "$DMG_ROOT"
+          cp -R dist/Browsr.app "$DMG_ROOT/Browsr.app"
+          ln -s /Applications "$DMG_ROOT/Applications"
+          DMG_ARTIFACT="browsr-${VERSION}-${MATRIX_TARGET}.dmg"
+          DMG_SIZE_MB="$(( $(du -sm "$DMG_ROOT" | awk '{print $1}') * 2 + 64 ))"
+          hdiutil create -volname "Browsr" -srcfolder "$DMG_ROOT" -size "${DMG_SIZE_MB}m" -fs HFS+ -ov -format UDZO "dist/${DMG_ARTIFACT}"
+          rm -rf "$DMG_ROOT"
+          DMG_SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "dist/${DMG_ARTIFACT}")"
+          printf "%s  %s\n" "$DMG_SHA256" "$DMG_ARTIFACT" > "dist/${DMG_ARTIFACT}.sha256"
         id: pkg_macos
 
-      - name: Package Windows artifact
+      - name: Notarize macOS .dmg artifact
+        if: matrix.os == 'macos-latest' && env.APPLE_CERTIFICATE_P12 != ''
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_ID}" || -z "${APPLE_TEAM_ID}" || -z "${APPLE_APP_PASSWORD}" ]]; then
+            echo "::warning::APPLE_ID, APPLE_TEAM_ID, or APPLE_APP_PASSWORD not set; skipping notarization"
+            exit 0
+          fi
+          DMG_ARTIFACT="browsr-${VERSION}-${MATRIX_TARGET}.dmg"
+          xcrun notarytool submit "dist/${DMG_ARTIFACT}" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --wait
+          xcrun stapler staple "dist/${DMG_ARTIFACT}"
+          DMG_SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "dist/${DMG_ARTIFACT}")"
+          printf "%s  %s\n" "$DMG_SHA256" "$DMG_ARTIFACT" > "dist/${DMG_ARTIFACT}.sha256"
+
+      - name: Authenticode sign Windows binaries
+        if: matrix.os == 'windows-latest' && env.WINDOWS_CERT_PFX != ''
+        env:
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: http://timestamp.digicert.com
+        shell: bash
+        run: |
+          set -euo pipefail
+          PFX_PATH="$(mktemp -t browsr-cert.XXXXXX.pfx)"
+          trap 'rm -f "$PFX_PATH"' EXIT
+          printf "%s" "$WINDOWS_CERT_PFX" | base64 --decode > "$PFX_PATH"
+          SIGNTOOL="$(command -v signtool || find "/c/Program Files (x86)/Windows Kits/10/bin" -name signtool.exe -path '*x64*' 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$SIGNTOOL" ]]; then
+            echo "::warning::signtool.exe not found; skipping Authenticode signing"
+            exit 0
+          fi
+          "$SIGNTOOL" sign /f "$PFX_PATH" /p "$WINDOWS_CERT_PASSWORD" /tr "$WINDOWS_TIMESTAMP_URL" /td sha256 /fd sha256 \
+            dist/bin/axp-browser.exe dist/bin/axp-browser-headless.exe
+
+      - name: Package Windows .zip artifact
         if: matrix.os == 'windows-latest'
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
           MATRIX_TARGET: ${{ matrix.target }}
         shell: bash
         run: |
@@ -182,14 +427,67 @@ jobs:
           echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
         id: pkg_windows
 
+      - name: Package Windows .msi artifact (best effort)
+        if: matrix.os == 'windows-latest'
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: http://timestamp.digicert.com
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v wix >/dev/null 2>&1; then
+            echo "::notice::WiX Toolset not available on runner; skipping .msi build"
+            exit 0
+          fi
+          MSI_VERSION="$(python3 - <<'PY'
+          import os, re
+          base = os.environ["VERSION"].split("-", 1)[0]
+          parts = [p for p in re.findall(r"\d+", base)]
+          while len(parts) < 4:
+              parts.append("0")
+          print(".".join(parts[:4]))
+          PY
+          )"
+          MSI_STAGE="dist/msi-stage"
+          rm -rf "$MSI_STAGE"
+          mkdir -p "$MSI_STAGE"
+          cp dist/bin/axp-browser.exe "$MSI_STAGE/axp-browser.exe"
+          cp packaging/windows/browsr.wxs "$MSI_STAGE/browsr.wxs"
+          ICON_ARGS=()
+          if [[ -f crates/axp-browser-shell/assets/icons/Browsr-64.png ]]; then
+            python3 - <<'PY'
+          import struct, pathlib
+          png = pathlib.Path("crates/axp-browser-shell/assets/icons/Browsr-64.png").read_bytes()
+          header = struct.pack("<HHH", 0, 1, 1)
+          entry = struct.pack("<BBBBHHII", 64, 64, 0, 0, 1, 32, len(png), 22)
+          pathlib.Path("dist/msi-stage/Browsr.ico").write_bytes(header + entry + png)
+          PY
+            ICON_ARGS=(-d "BrowsrIcon=${MSI_STAGE}/Browsr.ico")
+          fi
+          MSI_ARTIFACT="browsr-${VERSION}-${MATRIX_TARGET}.msi"
+          if wix build "${MSI_STAGE}/browsr.wxs" -arch x64 -d "Version=${MSI_VERSION}" "${ICON_ARGS[@]}" -o "dist/${MSI_ARTIFACT}"; then
+            if [[ -n "${WINDOWS_CERT_PFX:-}" ]]; then
+              SIGNTOOL="$(command -v signtool || find "/c/Program Files (x86)/Windows Kits/10/bin" -name signtool.exe -path '*x64*' 2>/dev/null | sort -V | tail -n 1 || true)"
+              if [[ -n "$SIGNTOOL" ]]; then
+                PFX_PATH="$(mktemp -t browsr-cert.XXXXXX.pfx)"
+                trap 'rm -f "$PFX_PATH"' EXIT
+                printf "%s" "$WINDOWS_CERT_PFX" | base64 --decode > "$PFX_PATH"
+                "$SIGNTOOL" sign /f "$PFX_PATH" /p "$WINDOWS_CERT_PASSWORD" /tr "$WINDOWS_TIMESTAMP_URL" /td sha256 /fd sha256 "dist/${MSI_ARTIFACT}" || echo "::warning::Failed to sign ${MSI_ARTIFACT}"
+              fi
+            fi
+            MSI_SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "dist/${MSI_ARTIFACT}")"
+            printf "%s  %s\n" "$MSI_SHA256" "$MSI_ARTIFACT" > "dist/${MSI_ARTIFACT}.sha256"
+          else
+            echo "::warning::WiX build failed; continuing without .msi artifact"
+          fi
+          rm -rf "$MSI_STAGE"
+
       - name: Compute SHA-256 checksum and generate update manifest
         env:
           BROWSR_UPDATE_SIGNING_KEY: ${{ secrets.BROWSR_UPDATE_SIGNING_KEY }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          CHANNEL: ${{ steps.meta.outputs.channel }}
           PLATFORM: ${{ matrix.target }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
-          PUBLISHED_AT: ${{ steps.meta.outputs.published_at }}
           GITHUB_REPO: ${{ github.repository }}
           REF_NAME: ${{ github.ref }}
         shell: bash
@@ -200,12 +498,16 @@ jobs:
           SHA256="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "$ARTIFACT_PATH")"
           printf "%s  %s\n" "$SHA256" "$ARTIFACT" > "dist/$ARTIFACT.sha256"
 
-          ARTIFACT_URL="https://github.com/${GITHUB_REPO}/releases/download/v${VERSION}/${ARTIFACT}"
+          ARTIFACT_URL="https://github.com/${GITHUB_REPO}/releases/download/${TAG}/${ARTIFACT}"
           export ARTIFACT_URL SHA256
 
           if [[ "${REF_NAME}" == refs/tags/v* && -z "${BROWSR_UPDATE_SIGNING_KEY}" ]]; then
-            echo "error: BROWSR_UPDATE_SIGNING_KEY must be set for tagged releases (${REF_NAME})" >&2
-            exit 1
+            if [[ "${REF_NAME}" == refs/tags/v*-alpha* ]]; then
+              echo "warning: BROWSR_UPDATE_SIGNING_KEY not set; emitting unsigned update manifest for alpha prerelease" >&2
+            else
+              echo "error: BROWSR_UPDATE_SIGNING_KEY must be set for tagged releases (${REF_NAME})" >&2
+              exit 1
+            fi
           fi
 
           if [[ -n "${BROWSR_UPDATE_SIGNING_KEY}" ]]; then
@@ -254,13 +556,54 @@ jobs:
               fh.write("\n")
           PY
 
+      - name: Smoke-test packaged archive
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_NAME="browsr-${VERSION}-${MATRIX_TARGET}"
+          ARTIFACT="${PKG_NAME}.${ARCHIVE_EXT}"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+
+          python3 - "dist/${ARTIFACT}" "dist/${ARTIFACT}.sha256" <<'PY'
+          import hashlib, pathlib, sys
+          artifact = pathlib.Path(sys.argv[1])
+          sha_line = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+          expected = sha_line.split()[0]
+          actual = hashlib.sha256(artifact.read_bytes()).hexdigest()
+          if actual != expected:
+              raise SystemExit(f"SHA-256 mismatch for {artifact.name}: expected {expected}, got {actual}")
+          print(f"Verified SHA-256 for {artifact.name}: {actual}")
+          PY
+
+          if [[ "${ARCHIVE_EXT}" == "zip" ]]; then
+            python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "dist/${ARTIFACT}" "$SMOKE_DIR"
+            HEADLESS_BIN="${SMOKE_DIR}/${PKG_NAME}/axp-browser-headless.exe"
+            DESKTOP_BIN="${SMOKE_DIR}/${PKG_NAME}/axp-browser.exe"
+          elif [[ "${MATRIX_OS}" == "macos-latest" ]]; then
+            tar -xzf "dist/${ARTIFACT}" -C "$SMOKE_DIR"
+            HEADLESS_BIN="${SMOKE_DIR}/Browsr.app/Contents/MacOS/axp-browser-headless"
+            DESKTOP_BIN="${SMOKE_DIR}/Browsr.app/Contents/MacOS/axp-browser"
+          else
+            tar -xzf "dist/${ARTIFACT}" -C "$SMOKE_DIR"
+            HEADLESS_BIN="${SMOKE_DIR}/${PKG_NAME}/axp-browser-headless"
+            DESKTOP_BIN="${SMOKE_DIR}/${PKG_NAME}/axp-browser"
+          fi
+
+          "$HEADLESS_BIN" --version
+          "$DESKTOP_BIN" --version
+
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: |
-            dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}
-            dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
             dist/update-manifest-${{ matrix.target }}.json
           if-no-files-found: error
 
@@ -270,24 +613,102 @@ jobs:
         with:
           name: release-${{ matrix.target }}-deb
           path: |
-            dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.deb
-            dist/browsr-${{ steps.meta.outputs.version }}-${{ matrix.target }}.deb.sha256
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.deb
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.deb.sha256
           if-no-files-found: error
+
+      - name: Upload Linux .AppImage artifacts
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}-appimage
+          path: |
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.AppImage
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.AppImage.sha256
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}-AppDir.tar.gz
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}-AppDir.tar.gz.sha256
+          if-no-files-found: warn
+
+      - name: Upload macOS .dmg artifacts
+        if: matrix.os == 'macos-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}-dmg
+          path: |
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.dmg
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.dmg.sha256
+          if-no-files-found: error
+
+      - name: Upload Windows .msi artifacts
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}-msi
+          path: |
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.msi
+            dist/browsr-${{ needs.validate-release.outputs.version }}-${{ matrix.target }}.msi.sha256
+          if-no-files-found: ignore
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-and-package]
+    needs: [validate-release, build-and-package]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
-      - name: Create GitHub release
+      - name: Download release notes artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: changelog-release-notes
+          path: release-notes
+
+      - name: Generate consolidated SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, pathlib
+
+          assets_dir = pathlib.Path("release-assets")
+          files = sorted(
+              p for p in assets_dir.iterdir()
+              if p.is_file() and p.name != "SHA256SUMS.txt" and not p.name.endswith(".sha256")
+          )
+          lines = []
+          for p in files:
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {p.name}")
+          (assets_dir / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Create GitHub release with changelog notes
+        if: needs.validate-release.outputs.has_release_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          body_path: release-notes/RELEASE_NOTES.md
+          generate_release_notes: true
+          prerelease: ${{ needs.validate-release.outputs.is_prerelease == 'true' }}
+
+      - name: Create GitHub release with generated notes
+        if: needs.validate-release.outputs.has_release_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
           generate_release_notes: true
+          prerelease: ${{ needs.validate-release.outputs.is_prerelease == 'true' }}

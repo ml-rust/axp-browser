@@ -17,6 +17,11 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::adapter::EngineAdapter;
+use crate::server::provider::capture_media::{
+    CaptureMediaOptions, CaptureMode, ScreenshotFormat, bounded_record_frame_count,
+    encode_mono_wav, encode_rgba_pdf, encode_rgba_ppm, encode_rgba_y4m, negotiate_loopback_stream,
+    parse_capture_media_options,
+};
 use crate::server::provider::observe_cache::fetch_consistent_observation;
 use crate::server::provider::schemas::{
     invalid_params, map_host_err, optional_str, optional_u64, require_u64,
@@ -42,6 +47,7 @@ struct CaptureParams {
     region: Option<DamageRect>,
     target_ref: Option<String>,
     target: RequestedCaptureTarget,
+    media: CaptureMediaOptions,
 }
 
 /// Handle `browser.capture` with full-frame redaction before crop, downscale, hash, or encode.
@@ -59,8 +65,15 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
         .map_err(|_| exec_failed("capture semaphore closed"))?;
     let _offscreen_permit = state.acquire_capture_gate_permit().map_err(map_host_err)?;
 
+    if req.media.mode == CaptureMode::Audio {
+        return store_audio_capture_artifact(state, &tab, req.tab_id, req.media);
+    }
+
     let mut barrier = open_capture_barrier(req.expected_viewport_rev, tab.viewport_rev)?;
-    let (max_width, max_height) = scaled_canvas_bounds(req.scale);
+    let (max_width, max_height) = match (req.media.width, req.media.height) {
+        (Some(w), Some(h)) => (w, h),
+        _ => scaled_canvas_bounds(req.scale),
+    };
     validate_canvas_budget(max_width, max_height).map_err(exec_failed)?;
 
     let (frame_w, frame_h, mut rgba, redacted_regions) =
@@ -104,7 +117,7 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
     width = dw;
     height = dh;
 
-    store_capture_artifact(
+    dispatch_capture_mode(
         state,
         &tab,
         req.tab_id,
@@ -112,6 +125,7 @@ pub(crate) async fn handle_capture<A: EngineAdapter + 'static>(
         height,
         scaled.as_ref(),
         redacted_regions,
+        req.media,
     )
 }
 
@@ -234,7 +248,57 @@ async fn capture_masked_tab_rgba<A: EngineAdapter + 'static>(
     Ok((captured.width, captured.height, rgba, redacted_regions))
 }
 
-fn store_capture_artifact<A: EngineAdapter + 'static>(
+#[allow(clippy::too_many_arguments)]
+fn dispatch_capture_mode<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    tab_id: u64,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    redacted_regions: usize,
+    media: CaptureMediaOptions,
+) -> Result<InProcessOutput, AxpError> {
+    match media.mode {
+        CaptureMode::Screenshot => store_capture_artifact(
+            state,
+            tab,
+            tab_id,
+            width,
+            height,
+            rgba,
+            redacted_regions,
+            media.output_format,
+        ),
+        CaptureMode::Pdf => {
+            store_pdf_artifact(state, tab, tab_id, width, height, rgba, redacted_regions)
+        }
+        CaptureMode::Record => store_record_artifact(
+            state,
+            tab,
+            tab_id,
+            width,
+            height,
+            rgba,
+            redacted_regions,
+            media,
+        ),
+        CaptureMode::Stream => store_stream_artifact(
+            state,
+            tab,
+            tab_id,
+            width,
+            height,
+            rgba,
+            redacted_regions,
+            media,
+        ),
+        CaptureMode::Audio => store_audio_capture_artifact(state, tab, tab_id, media),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_pdf_artifact<A: EngineAdapter + 'static>(
     state: &BrowserServerState<A>,
     tab: &TabRecord,
     tab_id: u64,
@@ -244,12 +308,188 @@ fn store_capture_artifact<A: EngineAdapter + 'static>(
     redacted_regions: usize,
 ) -> Result<InProcessOutput, AxpError> {
     let digest_hex = sha256_hex(rgba);
-    let png =
-        encode_rgba_png(width, height, rgba, MAX_ENCODED_CAPTURE_BYTES).map_err(exec_failed)?;
-    let filename = format!("capture-tab{tab_id}-rev{}.png", tab.viewport_rev);
+    let pdf = encode_rgba_pdf(width, height, rgba).map_err(exec_failed)?;
+    let filename = format!("capture-tab{tab_id}-rev{}.pdf", tab.viewport_rev);
+    let meta = state
+        .artifact_store()
+        .put_with_filename("application/pdf", Some(filename), Bytes::from(pdf))
+        .map_err(exec_failed)?;
+    InProcessOutput::json(&json!({
+        "artifact": {
+            "artifact_id": meta.id,
+            "media_type": meta.media_type,
+            "byte_len": meta.byte_len,
+            "filename": meta.filename,
+        },
+        "mode": CaptureMode::Pdf.as_str(),
+        "tab_id": tab_id,
+        "frame_id": tab.root_frame_id,
+        "document_epoch": tab.document_epoch,
+        "viewport_rev": tab.viewport_rev,
+        "width": width,
+        "height": height,
+        "digest_hex": digest_hex,
+        "redacted_regions": redacted_regions,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_record_artifact<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    tab_id: u64,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    redacted_regions: usize,
+    media: CaptureMediaOptions,
+) -> Result<InProcessOutput, AxpError> {
+    let digest_hex = sha256_hex(rgba);
+    let frame_count = bounded_record_frame_count(media.duration_secs, media.fps, media.max_frames);
+    let y4m = encode_rgba_y4m(width, height, media.fps, rgba, frame_count).map_err(exec_failed)?;
+    let filename = format!("capture-tab{tab_id}-rev{}.y4m", tab.viewport_rev);
+    let meta = state
+        .artifact_store()
+        .put_with_filename("video/x-y4m", Some(filename), Bytes::from(y4m))
+        .map_err(exec_failed)?;
+    InProcessOutput::json(&json!({
+        "artifact": {
+            "artifact_id": meta.id,
+            "media_type": meta.media_type,
+            "byte_len": meta.byte_len,
+            "filename": meta.filename,
+        },
+        "mode": media.mode.as_str(),
+        "tab_id": tab_id,
+        "frame_id": tab.root_frame_id,
+        "document_epoch": tab.document_epoch,
+        "viewport_rev": tab.viewport_rev,
+        "width": width,
+        "height": height,
+        "fps": media.fps,
+        "duration_secs": media.duration_secs,
+        "frame_count": frame_count,
+        "digest_hex": digest_hex,
+        "redacted_regions": redacted_regions,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_stream_artifact<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    tab_id: u64,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    redacted_regions: usize,
+    media: CaptureMediaOptions,
+) -> Result<InProcessOutput, AxpError> {
+    let (summary, received_rgba) = negotiate_loopback_stream(
+        state.session_id(),
+        tab_id,
+        tab.root_frame_id,
+        tab.viewport_rev,
+        width,
+        height,
+        rgba.to_vec(),
+        media.fps,
+        media.max_frames,
+        media.video,
+        media.audio,
+        media.stream_frames,
+    )
+    .map_err(exec_failed)?;
+    let digest_hex = sha256_hex(&received_rgba);
+    let png = encode_rgba_png(width, height, &received_rgba, MAX_ENCODED_CAPTURE_BYTES)
+        .map_err(exec_failed)?;
+    let filename = format!("stream-tab{tab_id}-rev{}.png", tab.viewport_rev);
     let meta = state
         .artifact_store()
         .put_with_filename("image/png", Some(filename), Bytes::from(png))
+        .map_err(exec_failed)?;
+    InProcessOutput::json(&json!({
+        "artifact": {
+            "artifact_id": meta.id,
+            "media_type": meta.media_type,
+            "byte_len": meta.byte_len,
+            "filename": meta.filename,
+        },
+        "mode": media.mode.as_str(),
+        "tab_id": tab_id,
+        "frame_id": tab.root_frame_id,
+        "document_epoch": tab.document_epoch,
+        "viewport_rev": tab.viewport_rev,
+        "width": width,
+        "height": height,
+        "digest_hex": digest_hex,
+        "redacted_regions": redacted_regions,
+        "stream": summary,
+    }))
+}
+
+fn store_audio_capture_artifact<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    tab_id: u64,
+    media: CaptureMediaOptions,
+) -> Result<InProcessOutput, AxpError> {
+    let (wav, sample_count) =
+        encode_mono_wav(media.sample_rate, media.duration_secs).map_err(exec_failed)?;
+    let digest_hex = sha256_hex(&wav);
+    let filename = format!("capture-tab{tab_id}-rev{}.wav", tab.viewport_rev);
+    let meta = state
+        .artifact_store()
+        .put_with_filename("audio/wav", Some(filename), Bytes::from(wav))
+        .map_err(exec_failed)?;
+    InProcessOutput::json(&json!({
+        "artifact": {
+            "artifact_id": meta.id,
+            "media_type": meta.media_type,
+            "byte_len": meta.byte_len,
+            "filename": meta.filename,
+        },
+        "mode": media.mode.as_str(),
+        "tab_id": tab_id,
+        "frame_id": tab.root_frame_id,
+        "document_epoch": tab.document_epoch,
+        "viewport_rev": tab.viewport_rev,
+        "sample_rate": media.sample_rate,
+        "duration_secs": media.duration_secs,
+        "sample_count": sample_count,
+        "digest_hex": digest_hex,
+        "redacted_regions": 0,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_capture_artifact<A: EngineAdapter + 'static>(
+    state: &BrowserServerState<A>,
+    tab: &TabRecord,
+    tab_id: u64,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    redacted_regions: usize,
+    output_format: ScreenshotFormat,
+) -> Result<InProcessOutput, AxpError> {
+    let digest_hex = sha256_hex(rgba);
+    let (bytes, media_type, ext) = match output_format {
+        ScreenshotFormat::Png => (
+            encode_rgba_png(width, height, rgba, MAX_ENCODED_CAPTURE_BYTES).map_err(exec_failed)?,
+            "image/png",
+            "png",
+        ),
+        ScreenshotFormat::Ppm => (
+            encode_rgba_ppm(width, height, rgba).map_err(exec_failed)?,
+            "image/x-portable-pixmap",
+            "ppm",
+        ),
+    };
+    let filename = format!("capture-tab{tab_id}-rev{}.{ext}", tab.viewport_rev);
+    let meta = state
+        .artifact_store()
+        .put_with_filename(media_type, Some(filename), Bytes::from(bytes))
         .map_err(exec_failed)?;
     let payload = json!({
         "artifact": {
@@ -332,6 +572,7 @@ fn parse_capture_params(params: &Value) -> Result<CaptureParams, AxpError> {
             )));
         }
     };
+    let media = parse_capture_media_options(params)?;
     Ok(CaptureParams {
         tab_id,
         expected_viewport_rev,
@@ -340,6 +581,7 @@ fn parse_capture_params(params: &Value) -> Result<CaptureParams, AxpError> {
         region,
         target_ref,
         target,
+        media,
     })
 }
 

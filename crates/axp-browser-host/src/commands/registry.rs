@@ -111,6 +111,27 @@ const fn rw(
     }
 }
 
+const fn rw_destructive(
+    name: &'static str,
+    group: &'static str,
+    exposure: ExposureClass,
+    authority_kind: AuthorityKind,
+    observed_state_uris: &'static [&'static str],
+    summary: &'static str,
+) -> OperationSpec {
+    OperationSpec {
+        name,
+        group,
+        read_only: false,
+        idempotent: false,
+        destructive: true,
+        exposure,
+        authority_kind,
+        observed_state_uris,
+        summary,
+    }
+}
+
 const TAB_SUMMARY: &[&str] = &["state://browser/tabs/{tab_id}/summary"];
 const TAB_SUMMARY_REV: &[&str] = &[
     "state://browser/tabs/{tab_id}/summary",
@@ -207,17 +228,14 @@ pub const OPERATION_REGISTRY: &[OperationSpec] = &[
         TAB_REV,
         "Wait until a tab settles or matches a predicate.",
     ),
-    OperationSpec {
-        name: BROWSER_CLOSE,
-        group: "core",
-        read_only: false,
-        idempotent: false,
-        destructive: true,
-        exposure: E::Expose,
-        authority_kind: A::Engine,
-        observed_state_uris: TABS_SESSION,
-        summary: "Close an open browser tab and release its frames.",
-    },
+    rw_destructive(
+        BROWSER_CLOSE,
+        "core",
+        E::Expose,
+        A::Engine,
+        TABS_SESSION,
+        "Close an open browser tab and release its frames.",
+    ),
     rw(
         BROWSER_CONTROL,
         "core",
@@ -458,17 +476,14 @@ pub const OPERATION_REGISTRY: &[OperationSpec] = &[
         AI_URIS,
         "Inspect AI router mode, summarize text, or manage approvals under policy.",
     ),
-    OperationSpec {
-        name: BROWSER_RECOVERY,
-        group: "wave8",
-        read_only: false,
-        idempotent: false,
-        destructive: true,
-        exposure: E::Restricted,
-        authority_kind: A::Subsystems,
-        observed_state_uris: RECOVERY_URI,
-        summary: "List or clear crash reports and inspect durable action receipts.",
-    },
+    rw_destructive(
+        BROWSER_RECOVERY,
+        "wave8",
+        E::Restricted,
+        A::Subsystems,
+        RECOVERY_URI,
+        "List or clear crash reports and inspect durable action receipts.",
+    ),
 ];
 
 /// Look up an [`OperationSpec`] by its canonical capability name.

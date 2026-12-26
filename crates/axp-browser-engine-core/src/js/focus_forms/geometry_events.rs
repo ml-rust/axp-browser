@@ -550,15 +550,12 @@ fn event_ctor_with_field(
 type EventCtorFn = fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
 
 fn install_editing_events(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let specs: [(&str, EventCtorFn); 3] = [
+    let specs: [(&str, EventCtorFn); 2] = [
         ("ClipboardEvent", |vm, _, a| {
             event_ctor_with_field(vm, a, "clipboardData", true)
         }),
         ("CompositionEvent", |vm, _, a| {
             event_ctor_with_field(vm, a, "data", false)
-        }),
-        ("DragEvent", |vm, _, a| {
-            event_ctor_with_field(vm, a, "dataTransfer", true)
         }),
     ];
     for (name, ctor_fn) in specs {

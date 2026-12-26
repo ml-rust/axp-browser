@@ -8,13 +8,18 @@ use crate::js::ecmar_rt::{
 use crate::js::fetch_response::ResponseBlobData;
 use crate::storage_engine::{DEFAULT_OPFS_QUOTA_BYTES, OpfsRoot};
 
-use super::files_codec::{file_ctor, file_reader_ctor, text_decoder_ctor, text_encoder_ctor};
+use super::credentials::install_credentials_api;
+use super::files_codec::{
+    file_ctor, file_reader_ctor, init_input_files_store, install_input_files_accessor,
+    text_decoder_ctor, text_encoder_ctor,
+};
 use super::geolocation::install_navigator_geolocation;
 use super::platform::{
     CookieStoreState, OpfsStateHolder, broadcast_channel_ctor, install_broadcast_registry,
     install_cookie_store, install_navigator_storage, reporting_observer_ctor,
 };
 use super::request::request_ctor;
+use super::service_worker::install_service_worker;
 use super::url_pattern::url_pattern_ctor;
 
 /// Register modern Web APIs on `window`, `doc`, `navigator`, and global scope.
@@ -84,7 +89,14 @@ pub(crate) fn install_modern_web_apis(vm: &mut Vm, window: Handle, doc: Handle) 
     )?;
     install_navigator_storage(vm, window)?;
     install_navigator_geolocation(vm, window)?;
+    install_service_worker(vm, window)?;
+    install_credentials_api(vm, window)?;
+    crate::js::web_std::install_cache_api(vm, window)?;
+    init_input_files_store(vm);
+    install_input_files_accessor(vm)?;
     crate::js::web_xr::install_webxr_apis(vm, window)?;
+    crate::js::webrtc::install_webrtc_api(vm, window)?;
+    crate::js::webrtc_tracks::install_media_stream_api(vm, window)?;
     define_accessor(
         vm,
         window,

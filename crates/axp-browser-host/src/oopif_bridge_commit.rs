@@ -5,16 +5,20 @@ use axp_browser_ipc::WireCrossProcessMessage;
 
 use crate::error::HostError;
 use crate::process_pool::{ProcessSlotId, SiteInstanceKey, origin_from_url};
+#[cfg(unix)]
 use crate::spawn::spawn_renderer_child_with_profile_and_storage;
 
+#[cfg(unix)]
+use super::oopif_bridge::LiveSiteProcess;
 use super::oopif_bridge::{
-    BridgeState, LiveSiteProcess, OopifFrameBinding, OopifProcessPoolBridge, OopifRouteDecision,
-    build_frame_entry, classify_child_frame_site, filter_cross_site_referrer,
+    BridgeState, OopifFrameBinding, OopifProcessPoolBridge, OopifRouteDecision, build_frame_entry,
+    classify_child_frame_site, filter_cross_site_referrer,
 };
 
 struct PreparedChildSlot {
     slot_id: ProcessSlotId,
     child_frame_id: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     need_spawn: bool,
     parent_pid: u32,
     parent_length: u32,
@@ -58,7 +62,7 @@ impl OopifProcessPoolBridge {
             .filter(|b| b.parent_frame_id == parent_frame_id && !b.crashed)
             .count()
             .max(1) as u32;
-        let need_spawn = self.config_clone().is_some() && !state.processes.contains_key(&slot_id);
+        let need_spawn = self.has_spawn_config() && !state.processes.contains_key(&slot_id);
         Ok(PreparedChildSlot {
             slot_id,
             child_frame_id,
@@ -92,6 +96,7 @@ impl OopifProcessPoolBridge {
             .prepare_oopif_child_slot(tab_id, parent_frame_id, iframe_slot, parent_url, &key)
             .await?;
 
+        #[cfg(unix)]
         if prep.need_spawn
             && let Some(cfg) = self.config_clone()
         {
@@ -230,7 +235,7 @@ impl OopifProcessPoolBridge {
                 .cloned()
                 .unwrap_or_else(|| referrer.to_owned());
             if let Some(proc) = state.processes.get(&slot_id) {
-                (Some((proc.adapter.clone(), proc.child.pid())), top_url)
+                (Some((proc.adapter().clone(), proc.pid())), top_url)
             } else {
                 let mut pid = state.alloc_synthetic_pid();
                 if pid == parent_pid {

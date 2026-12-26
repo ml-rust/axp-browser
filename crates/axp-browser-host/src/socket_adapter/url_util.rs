@@ -480,6 +480,7 @@ pub(crate) fn build_subresource_headers(
         WireSubresourceKind::Script => "script",
         WireSubresourceKind::Fetch => "fetch",
         WireSubresourceKind::Document => "document",
+        WireSubresourceKind::Font => "font",
     };
     let mut headers = vec![
         ("x-axp-url".to_owned(), item.raw_url.clone()),

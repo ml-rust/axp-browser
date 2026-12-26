@@ -3,8 +3,6 @@
 
 use std::sync::Arc;
 
-use url::Url;
-
 use crate::js::JsFetchResponse;
 use crate::subresource::CompletedSubresource;
 
@@ -17,6 +15,7 @@ use super::frame_state::{
 pub(super) use super::iframe_ingest::collect_iframe_missing_scripts;
 use super::iframe_ingest::{mark_iframe_script_completed, register_ingested_script_source};
 use super::renderer::CoreRenderer;
+use super::subresource_ingest_helpers::{mark_script_slots_executed, should_block_script_response};
 
 type SubresourceWrites = (
     Vec<(String, Option<String>)>,
@@ -51,6 +50,10 @@ impl CoreRenderer {
             Some(SubresourceKind::Script) => self.ingest_script_subresource(&completed),
             Some(SubresourceKind::Image) => {
                 self.ingest_image_subresource(&completed);
+                Vec::new()
+            }
+            Some(SubresourceKind::Font) => {
+                self.ingest_font_subresource(&completed);
                 Vec::new()
             }
             Some(SubresourceKind::Stylesheet) => {
@@ -277,6 +280,7 @@ impl CoreRenderer {
             });
             let effective_css = wrapped_css.as_deref().unwrap_or(css);
             append_external_stylesheet(&mut frame.dom, effective_css);
+            super::subresource_ingest_helpers::register_font_faces_from_css(frame, effective_css);
             frame.styles_dirty = true;
             frame.layout_dirty = true;
             frame.mutation_seq = frame.mutation_seq.saturating_add(1);
@@ -313,6 +317,43 @@ impl CoreRenderer {
             &origin,
             &mut self.pending_fetch_meta,
         );
+    }
+
+    fn ingest_font_subresource(&mut self, completed: &CompletedSubresource) {
+        let Some(frame_id) = target_frame_id(&completed.headers, self.last_active_frame_id) else {
+            return;
+        };
+        let Some(url_opt) = super::bench_subresources::subresource_url_header(&completed.headers)
+        else {
+            return;
+        };
+        let Some(frame) = self.frames.get_mut(&frame_id) else {
+            return;
+        };
+        let resolved = resolve_url_against_base(&frame.url, &url_opt);
+        let base_url = frame.url.clone();
+        let match_fn = |candidate: &str| {
+            candidate == url_opt || resolve_url_against_base(&base_url, candidate) == resolved
+        };
+        if !(200..300).contains(&completed.status) {
+            let _ = frame.font_faces.mark_error_by_url(match_fn);
+            return;
+        }
+        match crate::font_decode::decode_web_font(&completed.body) {
+            Ok(sfnt) => {
+                let updated = frame.font_faces.mark_loaded_by_url(match_fn, &sfnt);
+                if updated > 0 {
+                    frame.styles_dirty = true;
+                    frame.layout_dirty = true;
+                    frame.ensure_layout_fresh();
+                    frame.mutation_seq = frame.mutation_seq.saturating_add(1);
+                    frame.cursor = frame.cursor.saturating_add(1);
+                }
+            }
+            Err(_) => {
+                let _ = frame.font_faces.mark_error_by_url(match_fn);
+            }
+        }
     }
 
     fn ingest_failed_script_subresource(
@@ -633,143 +674,7 @@ impl CoreRenderer {
     }
 }
 
-/// Mark all connected `<script src=...>` slots matching `raw_url` as executed.
-/// Returns `(already_executed, current_script_slot)` where `current_script_slot`
-/// is the first newly-executed matching slot.
-fn mark_script_slots_executed(
-    frame: &mut super::frame_state::FrameState,
-    raw_url: &str,
-) -> (bool, Option<(u32, u32)>) {
-    let resolved = resolve_url_against_base(&frame.url, raw_url);
-    let matching_slots: Vec<(u32, u32)> = frame
-        .dom
-        .iter_slots()
-        .filter_map(|slot| {
-            if !slot.tag().is_some_and(|t| t.eq_ignore_ascii_case("script"))
-                || !frame.dom.is_connected(slot.slot_index)
-            {
-                return None;
-            }
-            let src = slot.attr("src")?.trim();
-            let slot_resolved = resolve_url_against_base(&frame.url, src);
-            (slot_resolved == resolved || src == raw_url)
-                .then_some((slot.slot_index, slot.generation))
-        })
-        .collect();
-    if matching_slots.is_empty() {
-        return (false, None);
-    }
-    let mut first_new = None;
-    for pair in matching_slots {
-        if frame.executed_script_slots.insert(pair) && first_new.is_none() {
-            first_new = Some(pair);
-        }
-    }
-    (first_new.is_none(), first_new)
-}
-
-/// Apply Fetch ORB, `nosniff`, and ES module MIME checks before executing a script response.
-fn should_block_script_response(
-    doc_url: &str,
-    url_opt: Option<&str>,
-    headers: &[(String, String)],
-    body: &str,
-    is_module: bool,
-) -> bool {
-    let mime = extract_mime_essence(headers);
-    if is_module {
-        return match mime.as_deref() {
-            Some(essence) => !is_js_mime_essence(essence),
-            None => has_nosniff_header(headers),
-        };
-    }
-    let Some(raw_url) = url_opt else {
-        return false;
-    };
-    if !is_cross_origin(doc_url, raw_url) {
-        return false;
-    }
-    let Some(essence) = mime.as_deref() else {
-        return false;
-    };
-    let is_json =
-        essence == "application/json" || essence == "text/json" || essence.ends_with("+json");
-    let is_html = essence == "text/html";
-    let is_xml = essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml");
-    if !(is_json || is_html || is_xml) {
-        return false;
-    }
-    if has_nosniff_header(headers) {
-        return true;
-    }
-    let trimmed = body.trim_start();
-    if is_json && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
-        return true;
-    }
-    (is_html || is_xml) && trimmed.starts_with('<')
-}
-
-fn is_cross_origin(doc_url: &str, script_url: &str) -> bool {
-    let resolved = resolve_url_against_base(doc_url, script_url);
-    let (Ok(doc), Ok(script)) = (Url::parse(doc_url), Url::parse(&resolved)) else {
-        return false;
-    };
-    (doc.scheme(), doc.host_str(), doc.port_or_known_default())
-        != (
-            script.scheme(),
-            script.host_str(),
-            script.port_or_known_default(),
-        )
-}
-
-fn extract_mime_essence(headers: &[(String, String)]) -> Option<String> {
-    let raw = headers
-        .iter()
-        .find_map(|(k, v)| k.eq_ignore_ascii_case("content-type").then_some(v.as_str()))?;
-    let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
-    (!essence.is_empty()).then_some(essence)
-}
-
-fn has_nosniff_header(headers: &[(String, String)]) -> bool {
-    headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("x-content-type-options") && v.trim().eq_ignore_ascii_case("nosniff")
-    })
-}
-
-fn is_js_mime_essence(mime: &str) -> bool {
-    matches!(
-        mime,
-        "text/javascript"
-            | "application/javascript"
-            | "application/ecmascript"
-            | "text/ecmascript"
-            | "application/x-javascript"
-            | "text/x-javascript"
-            | "application/x-ecmascript"
-            | "text/x-ecmascript"
-            | "text/javascript1.0"
-            | "text/javascript1.1"
-            | "text/javascript1.2"
-            | "text/javascript1.3"
-            | "text/javascript1.4"
-            | "text/javascript1.5"
-            | "text/jscript"
-            | "text/livescript"
-    )
-}
-
-/// Resolve `raw` against `base_url` if possible, falling back to `raw`.
-pub(super) fn resolve_url_against_base(base_url: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if Url::parse(trimmed).is_ok() {
-        return trimmed.to_owned();
-    }
-    Url::parse(base_url)
-        .ok()
-        .and_then(|base| base.join(trimmed).ok())
-        .map_or_else(|| trimmed.to_owned(), |u| u.to_string())
-}
-
+pub(super) use super::subresource_ingest_helpers::resolve_url_against_base;
 pub(super) use crate::js::http_cache::strip_url_fragment;
 
 #[cfg(test)]

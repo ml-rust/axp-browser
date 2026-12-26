@@ -23,14 +23,12 @@ mod reflect_attrs;
 mod reflect_attrs_tests;
 mod reflect_parse;
 mod reflect_table;
+mod selection;
 mod window_env;
 
 pub(crate) use animate::element_animate;
 pub(crate) use dialogs::{MAX_DIALOG_EVENTS, drain_vm_dialogs};
 pub(crate) use dom_tools::{document_create_tree_walker, set_tree_walker_proto};
-pub(crate) use editing::{
-    document_exec_command, document_query_command_enabled, document_query_command_supported,
-};
 #[cfg(test)]
 pub(crate) use focus::focus_active_count;
 pub(crate) use focus::{evict_doc_focus, evict_doc_selection};
@@ -67,4 +65,5 @@ pub(crate) use range_static::{
 pub(crate) use reflect_attrs::{
     mark_script_force_async, read_dirty_checked, resolve_url_attr, set_dirty_checked,
 };
+pub(crate) use selection::{active_selection_range, set_selection_range};
 pub(crate) use window_env::{cancel_doc_idle_callbacks, install_section5_apis};

@@ -1,17 +1,21 @@
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ecmar::{EcmaResult, Handle, HostData, JsValue, Vm};
 
+use crate::dom::NodeKind;
 use crate::js::blob::BlobData;
 use crate::js::ecmar_rt::{
-    alloc_object, arg, arg_str, define_method, define_readonly_prop, dom_exception, get_prop,
-    get_this_data, get_vm_data, install_host_data_object, js_bool, js_null, js_num, js_str,
-    js_undef, make_resolved_promise, pin_internal_gc_root, range_error, set_prop, set_vm_data,
-    type_error,
+    alloc_object, arg, arg_str, define_accessor, define_method, define_readonly_prop,
+    dom_exception, get_prop, get_this_data, get_vm_data, get_vm_data_mut, install_host_data_object,
+    js_bool, js_null, js_num, js_str, js_undef, make_resolved_promise, pin_internal_gc_root,
+    range_error, set_prop, set_vm_data, type_error,
 };
+use crate::js::element::ElementHandle;
 use crate::js::fetch_response::{alloc_array_buffer, alloc_uint8_array};
+use crate::js::iframe::with_target_dom;
 use crate::js::iframe_lifecycle::{active_doc_id, call_in_doc};
 use crate::js::streams::make_byte_readable_stream;
 
@@ -603,9 +607,198 @@ fn decode_utf16_chunk(
     Ok((text, tail))
 }
 
+const MAX_INPUT_FILES_PER_SLOT: usize = 64;
+
+/// Backing file metadata attached to an `<input type="file">` slot.
+#[derive(Clone, Debug)]
+pub(crate) struct InputFileRecord {
+    pub(crate) name: String,
+    pub(crate) mime: String,
+    pub(crate) last_modified: f64,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct InputFilesStore {
+    slots: BTreeMap<u32, Vec<InputFileRecord>>,
+}
+
+struct FileListData {
+    files: Vec<Handle>,
+}
+
+impl HostData for FileListData {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for &h in &self.files {
+            visitor(JsValue::from_handle(h));
+        }
+    }
+}
+
+/// Initialize the per-realm `<input type="file">` attachment store.
+pub(super) fn init_input_files_store(vm: &mut Vm) {
+    set_vm_data(vm, InputFilesStore::default());
+}
+
+/// Attach `files` to the given DOM element `slot` for `<input type="file">.files`.
+#[allow(dead_code)]
+pub(crate) fn set_input_files(vm: &mut Vm, slot: u32, mut files: Vec<InputFileRecord>) {
+    files.truncate(MAX_INPUT_FILES_PER_SLOT);
+    if let Some(store) = get_vm_data_mut::<InputFilesStore>(vm) {
+        if files.is_empty() {
+            store.slots.remove(&slot);
+        } else {
+            store.slots.insert(slot, files);
+        }
+    }
+}
+
+/// Build a `FileList`-shaped JS object with `length`, `item(i)`, and numeric indexing `0..length`.
+pub(crate) fn build_file_list(vm: &mut Vm, files: Vec<Handle>) -> EcmaResult<Handle> {
+    let len = files.len();
+    let list = install_host_data_object(vm, vm.object_proto(), FileListData { files })?;
+    define_readonly_prop(vm, list, "length", js_num(len as f64))?;
+    let handles: Vec<Handle> = vm
+        .host_data::<FileListData>(list)
+        .map(|d| d.files.clone())
+        .unwrap_or_default();
+    for (idx, h) in handles.into_iter().enumerate() {
+        define_readonly_prop(vm, list, &idx.to_string(), JsValue::from_handle(h))?;
+    }
+    define_method(
+        vm,
+        list,
+        "item",
+        Box::new(|vm, this, args| {
+            let idx_num = vm.to_number(arg(args, 0));
+            if !idx_num.is_finite() || idx_num < 0.0 {
+                return Ok(js_null());
+            }
+            let idx = idx_num as usize;
+            let found =
+                get_this_data::<FileListData>(vm, this).and_then(|d| d.files.get(idx).copied());
+            Ok(found.map_or_else(js_null, JsValue::from_handle))
+        }),
+    )?;
+    Ok(list)
+}
+
+/// Install the `files` getter on `HTMLInputElement.prototype` returning a `FileList` for `<input type="file">`.
+pub(super) fn install_input_files_accessor(vm: &mut Vm) -> EcmaResult<()> {
+    let Some(proto) = crate::js::dom_constructors::html_proto_for_ctor(vm, "HTMLInputElement")
+    else {
+        return Ok(());
+    };
+    define_accessor(vm, proto, "files", Some(Box::new(input_get_files)), None)?;
+    Ok(())
+}
+
+fn input_get_files(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(eh) = this
+        .as_handle()
+        .and_then(|h| vm.host_data::<ElementHandle>(h).cloned())
+    else {
+        return Ok(js_null());
+    };
+    let is_file_input = with_target_dom(vm, eh.doc_id, |dom, _limits, _has_frames| {
+        let Some(node) = dom.get(eh.slot) else {
+            return false;
+        };
+        if node.generation != eh.generation {
+            return false;
+        }
+        let is_input =
+            matches!(&node.kind, NodeKind::Element { tag } if tag.eq_ignore_ascii_case("input"));
+        is_input
+            && node
+                .attr("type")
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("file"))
+    })
+    .unwrap_or(false);
+    if !is_file_input {
+        return Ok(js_null());
+    }
+    let records = get_vm_data::<InputFilesStore>(vm)
+        .and_then(|s| s.slots.get(&eh.slot).cloned())
+        .unwrap_or_default();
+    let mut handles = Vec::with_capacity(records.len());
+    for rec in records {
+        let file = make_file_object(vm, rec.bytes, rec.name, rec.mime, rec.last_modified)?;
+        handles.push(file);
+    }
+    let list = build_file_list(vm, handles)?;
+    Ok(JsValue::from_handle(list))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode_utf8_chunk, decode_utf16_chunk};
+    use super::{
+        InputFileRecord, build_file_list, decode_utf8_chunk, decode_utf16_chunk,
+        init_input_files_store, make_file_object, set_input_files,
+    };
+    use crate::js::ecmar_rt::{alloc_object, set_prop};
+    use ecmar::{JsValue, Realm};
+
+    #[test]
+    fn file_list_drag_event_and_data_transfer_files() {
+        let mut realm = Realm::new().unwrap();
+        let (win, doc) = (
+            alloc_object(realm.vm_mut()).unwrap(),
+            alloc_object(realm.vm_mut()).unwrap(),
+        );
+        let el_proto = alloc_object(realm.vm_mut()).unwrap();
+        crate::js::event_ctors::install_event_constructors(realm.vm_mut(), win).unwrap();
+        crate::js::focus_forms::install_section5_apis(realm.vm_mut(), win, doc, el_proto).unwrap();
+        init_input_files_store(realm.vm_mut());
+
+        // Exercise per-slot input file attachment store directly.
+        set_input_files(
+            realm.vm_mut(),
+            42,
+            vec![InputFileRecord {
+                name: "a.txt".to_owned(),
+                mime: "text/plain".to_owned(),
+                last_modified: 123.0,
+                bytes: b"hello".to_vec(),
+            }],
+        );
+        let f = make_file_object(
+            realm.vm_mut(),
+            b"world".to_vec(),
+            "b.txt".to_owned(),
+            "text/plain".to_owned(),
+            456.0,
+        )
+        .unwrap();
+        let fl = build_file_list(realm.vm_mut(), vec![f]).unwrap();
+        realm.vm_mut().set_global("fl", JsValue::from_handle(fl));
+        set_prop(realm.vm_mut(), win, "fl", JsValue::from_handle(fl)).unwrap();
+
+        realm
+            .eval(
+                r#"
+                var dt = new DataTransfer();
+                var emptyDtOk = (dt.files.length === 0 && dt.files.item(0) === null);
+                var evDefault = new DragEvent("dragover");
+                var defaultNull = (evDefault.dataTransfer === null);
+                var ev = new DragEvent("drop", { bubbles: true, dataTransfer: dt });
+                var dragOk = (ev instanceof DragEvent) && (ev instanceof Event) && (ev.dataTransfer === dt);
+                var flOk = (fl.length === 1 && fl[0].name === "b.txt" && fl.item(0).name === "b.txt" && fl.item(1) === null && fl.item(-1) === null);
+                var result = emptyDtOk + ":" + defaultNull + ":" + dragOk + ":" + flOk;
+                "#,
+            )
+            .unwrap();
+        let result = realm.vm_mut().get_global("result").unwrap();
+        assert_eq!(realm.vm_mut().format_value(result), "true:true:true:true");
+    }
 
     #[test]
     fn utf8_stream_decodes_split_2_3_and_4_byte_sequences() {
