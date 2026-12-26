@@ -249,9 +249,7 @@ pub(crate) fn install_specific_element_proto_members(vm: &mut Vm) -> EcmaResult<
             define_stateless_method(vm, proto, "setDisabled", element_set_disabled)?;
         }
     }
-    if let Some(proto) = html_proto_for_ctor(vm, "HTMLFormElement") {
-        define_stateless_method(vm, proto, "submit", element_submit)?;
-    }
+    install_form_and_svg_proto_members(vm)?;
     if let Some(proto) = html_proto_for_ctor(vm, "HTMLCanvasElement") {
         define_stateless_method(vm, proto, "getContext", element_get_context)?;
         define_stateless_method(vm, proto, "toDataURL", element_to_data_url)?;
@@ -294,4 +292,248 @@ pub(crate) fn install_specific_element_proto_members(vm: &mut Vm) -> EcmaResult<
         }
     }
     Ok(())
+}
+
+fn install_form_and_svg_proto_members(vm: &mut Vm) -> EcmaResult<()> {
+    use crate::js::dom_constructors::html_proto_for_ctor;
+
+    if let Some(proto) = html_proto_for_ctor(vm, "HTMLFormElement") {
+        define_stateless_method(vm, proto, "submit", element_submit)?;
+        if let Some(sym_key) = crate::js::live_collections::collection_sym_iterator_key(vm)
+            && let Some(values_fn) = crate::js::live_collections::collection_array_values(vm)
+        {
+            vm.define_property(
+                proto,
+                &sym_key,
+                values_fn,
+                ecmar::PropertyAttributes::new(true, false, true),
+            )?;
+        }
+    }
+    if let Some(proto) = html_proto_for_ctor(vm, "SVGElement") {
+        define_stateless_accessor(vm, proto, "className", Some(svg_get_class_name), None)?;
+    }
+    Ok(())
+}
+
+fn svg_get_class_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::js::ecmar_rt::{alloc_object, js_str, js_undef};
+    use crate::js::element::{ElementHandle, require_live_handle};
+    use crate::js::iframe::with_doc_dom;
+    let handle = require_live_handle(vm, this)?;
+    let anim = alloc_object(vm)?;
+    vm.set_host_data(anim, Box::new(handle))?;
+    let get_class = |vm: &mut Vm, obj: JsValue, _args: &[JsValue]| -> EcmaResult<JsValue> {
+        let Some(h) = crate::js::ecmar_rt::get_this_data::<ElementHandle>(vm, obj).cloned() else {
+            return js_str(vm, "");
+        };
+        let cls = with_doc_dom(vm, h.doc_id, |state| {
+            state
+                .dom
+                .get_checked(h.slot, h.generation)
+                .and_then(|n| n.attr("class"))
+                .unwrap_or("")
+                .to_owned()
+        })?;
+        js_str(vm, &cls)
+    };
+    let set_class = |vm: &mut Vm, obj: JsValue, args: &[JsValue]| -> EcmaResult<JsValue> {
+        let Some(h) = crate::js::ecmar_rt::get_this_data::<ElementHandle>(vm, obj).cloned() else {
+            return Ok(js_undef());
+        };
+        let val = crate::js::ecmar_rt::arg_str(vm, args, 0);
+        with_doc_dom(vm, h.doc_id, |state| {
+            if let Some(n) = state
+                .dom
+                .get_mut(h.slot)
+                .filter(|n| n.generation == h.generation)
+            {
+                let old_val = n.attr("class").map(str::to_owned);
+                n.set_attr("class", val.clone());
+                state
+                    .dom
+                    .note_index_attr_change(h.slot, "class", old_val, Some(val));
+                state.dom_mutated = true;
+            }
+        })?;
+        Ok(js_undef())
+    };
+    define_stateless_accessor(vm, anim, "baseVal", Some(get_class), Some(set_class))?;
+    define_stateless_accessor(vm, anim, "animVal", Some(get_class), None)?;
+    Ok(JsValue::from_handle(anim))
+}
+
+#[derive(Clone, Copy)]
+struct FormProxyHandlerRoot(Handle);
+
+fn form_parse_index(prop: &str) -> Option<usize> {
+    if prop.is_empty() || !prop.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if prop.len() > 1 && prop.starts_with('0') {
+        return None;
+    }
+    prop.parse::<usize>().ok()
+}
+
+fn form_is_symbol(val: JsValue) -> bool {
+    val.as_handle()
+        .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
+}
+
+fn form_symbol_key(vm: &Vm, val: JsValue) -> Option<String> {
+    let h = val.as_handle()?;
+    let sym = vm.heap.symbol(h)?;
+    Some(format!("\u{0001}__sym_{}", sym.id))
+}
+
+fn form_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::js::ecmar_rt::{arg, js_undef};
+    use crate::js::element::{ElementHandle, make_element_object};
+    use crate::js::focus_forms::collect_listed_form_controls;
+    use crate::js::iframe::with_doc_dom;
+    use crate::js::live_collections::{
+        LiveCollectionKind, LiveCollectionSpec, make_live_collection_proxy,
+    };
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    if form_is_symbol(key_val) {
+        let Some(sym_key) = form_symbol_key(vm, key_val) else {
+            return Ok(js_undef());
+        };
+        return vm.get_property(target, &sym_key);
+    }
+    let Some(target_h) = target.as_handle() else {
+        return Ok(js_undef());
+    };
+    let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+        return Ok(js_undef());
+    };
+    let prop_cow = crate::js::web_apis::arg_str_cow(vm, args, 1);
+    let prop = prop_cow.as_ref();
+    if let Some(idx) = form_parse_index(prop) {
+        let found = with_doc_dom(vm, h.doc_id, |state| {
+            collect_listed_form_controls(&state.dom, h.slot, h.doc_id)
+                .into_iter()
+                .nth(idx)
+                .map(|(ch, _, _)| ch)
+        })?;
+        return match found {
+            Some(ch) => Ok(JsValue::from_handle(make_element_object(ch, vm)?)),
+            None => Ok(js_undef()),
+        };
+    }
+    let prop_owned = prop_cow.into_owned();
+    let from_target = vm.get_property(target, &prop_owned)?;
+    if !from_target.is_undefined() {
+        return Ok(from_target);
+    }
+    if prop_owned.is_empty() {
+        return Ok(js_undef());
+    }
+    let matches = with_doc_dom(vm, h.doc_id, |state| {
+        collect_listed_form_controls(&state.dom, h.slot, h.doc_id)
+            .into_iter()
+            .filter(|(_, name, id)| {
+                name.as_deref() == Some(prop_owned.as_str())
+                    || id.as_deref() == Some(prop_owned.as_str())
+            })
+            .map(|(ch, _, _)| ch)
+            .collect::<Vec<_>>()
+    })?;
+    match matches.as_slice() {
+        [] => Ok(js_undef()),
+        [only] => Ok(JsValue::from_handle(make_element_object(only.clone(), vm)?)),
+        _ => {
+            let spec = LiveCollectionSpec::new(
+                h.doc_id,
+                h.slot,
+                h.generation,
+                LiveCollectionKind::FormNamedControls(prop_owned),
+            );
+            Ok(JsValue::from_handle(make_live_collection_proxy(vm, spec)?))
+        }
+    }
+}
+
+fn form_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    use crate::js::ecmar_rt::{arg, js_bool};
+    use crate::js::element::ElementHandle;
+    use crate::js::focus_forms::collect_listed_form_controls;
+    use crate::js::iframe::with_doc_dom;
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    let Some(target_h) = target.as_handle() else {
+        return Ok(js_bool(false));
+    };
+    if form_is_symbol(key_val) {
+        let Some(sym_key) = form_symbol_key(vm, key_val) else {
+            return Ok(js_bool(false));
+        };
+        let mut cur = Some(target_h);
+        for _ in 0..64 {
+            let Some(c) = cur else { break };
+            if vm
+                .heap
+                .get_property_descriptor(c, &sym_key, &vm.shapes)
+                .is_some()
+            {
+                return Ok(js_bool(true));
+            }
+            cur = vm.heap.obj(c).and_then(|o| o.proto());
+        }
+        return Ok(js_bool(false));
+    }
+    let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
+        return Ok(js_bool(false));
+    };
+    let prop = crate::js::ecmar_rt::arg_str(vm, args, 1);
+    let mut cur = Some(target_h);
+    for _ in 0..64 {
+        let Some(c) = cur else { break };
+        if vm
+            .heap
+            .get_property_descriptor(c, &prop, &vm.shapes)
+            .is_some()
+        {
+            return Ok(js_bool(true));
+        }
+        cur = vm.heap.obj(c).and_then(|o| o.proto());
+    }
+    let found = with_doc_dom(vm, h.doc_id, |state| {
+        let list = collect_listed_form_controls(&state.dom, h.slot, h.doc_id);
+        if let Some(idx) = form_parse_index(&prop) {
+            idx < list.len()
+        } else {
+            list.iter().any(|(_, name, id)| {
+                name.as_deref() == Some(prop.as_str()) || id.as_deref() == Some(prop.as_str())
+            })
+        }
+    })?;
+    Ok(js_bool(found))
+}
+
+fn ensure_form_proxy_handler(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(root) = get_vm_data::<FormProxyHandlerRoot>(vm).copied() {
+        return Ok(root.0);
+    }
+    let handler = crate::js::ecmar_rt::alloc_object(vm)?;
+    define_stateless_method(vm, handler, "get", form_proxy_get)?;
+    define_stateless_method(vm, handler, "has", form_proxy_has)?;
+    pin_internal_gc_root(vm, handler);
+    set_vm_data(vm, FormProxyHandlerRoot(handler));
+    Ok(handler)
+}
+
+/// Wrap an `HTMLFormElement` target object in a `Proxy` providing indexed and named control access.
+pub(crate) fn wrap_form_proxy(vm: &mut Vm, target: Handle) -> EcmaResult<Handle> {
+    let handler = ensure_form_proxy_handler(vm)?;
+    vm.heap
+        .alloc(ecmar::heap::HeapObject::Proxy(ecmar::heap::JsProxy {
+            target: JsValue::from_handle(target),
+            handler: JsValue::from_handle(handler),
+            revoked: false,
+            callable: false,
+            private_bag: None,
+        }))
 }

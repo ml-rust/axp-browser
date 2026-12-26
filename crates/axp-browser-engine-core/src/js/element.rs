@@ -77,8 +77,13 @@ pub(crate) fn wrap_new_html_element(
         .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
     vm.set_host_data(obj, Box::new(handle))?;
-    cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
-    Ok(obj)
+    let wrapped = if tag.eq_ignore_ascii_case("form") {
+        super::element_proto::wrap_form_proxy(vm, obj)?
+    } else {
+        obj
+    };
+    cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
+    Ok(wrapped)
 }
 
 /// Construct or reuse a cached JS element wrapper backed by [`ElementHandle`] data.
@@ -149,9 +154,33 @@ pub(crate) fn make_element_object(handle: ElementHandle, vm: &mut Vm) -> EcmaRes
     .or_else(|| vm.object_proto());
     let obj = alloc_object_with_proto(vm, proto)?;
     vm.set_host_data(obj, Box::new(handle))?;
+    let wrapped = if matches!(
+        kind,
+        NodeProtoKind::Html(crate::js::dom_constructors::HtmlProtoId::Form)
+    ) {
+        super::element_proto::wrap_form_proxy(vm, obj)?
+    } else {
+        obj
+    };
 
-    cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, obj)?;
-    Ok(obj)
+    cache_element_wrapper(vm, cache_key.0, cache_key.1, cache_key.2, wrapped)?;
+    Ok(wrapped)
+}
+
+/// Unwrap nested non-revoked `Proxy` handles to reach the backing target object.
+#[must_use]
+pub(crate) fn unwrap_proxy_target(vm: &Vm, mut obj: Handle) -> Handle {
+    for _ in 0..8 {
+        if let Some(p) = vm.heap.proxy(obj)
+            && !p.revoked
+            && let Some(next) = p.target.as_handle()
+        {
+            obj = next;
+        } else {
+            break;
+        }
+    }
+    obj
 }
 
 /// Read an [`ElementHandle`] (or `DocumentHandle`) attached to `this` via [`HostData`].
