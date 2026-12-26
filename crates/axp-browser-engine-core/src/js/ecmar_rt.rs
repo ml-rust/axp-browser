@@ -96,6 +96,23 @@ pub fn get_prop(vm: &mut Vm, obj: Handle, key: &str) -> EcmaResult<JsValue> {
     vm.get_property(JsValue::from_handle(obj), key)
 }
 
+/// Walk `target` and its prototype chain to look up `key` without invoking getters.
+pub(crate) fn find_property_in_chain(
+    vm: &Vm,
+    target: Handle,
+    key: &str,
+) -> Option<(JsValue, ecmar::PropertyDescriptor)> {
+    let mut cur = Some(target);
+    for _ in 0..64 {
+        let c = cur?;
+        if let Some(found) = vm.heap.get_property_descriptor(c, key, &vm.shapes) {
+            return Some(found);
+        }
+        cur = vm.heap.obj(c).and_then(|o| o.proto());
+    }
+    None
+}
+
 /// Walk `target` and its prototype chain to read `key`, invoking any accessor getter with `receiver`.
 pub(crate) fn get_property_with_receiver(
     vm: &mut Vm,

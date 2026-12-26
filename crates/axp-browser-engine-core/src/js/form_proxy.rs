@@ -1,14 +1,15 @@
 //! `HTMLFormElement` `Proxy` handler implementing indexed access, named element visibility,
 //! past names map, own-key enumeration, and proper `receiver` forwarding.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use ecmar::{EcmaResult, Handle, JsValue, PropertyKind, Vm};
 
 use crate::js::ecmar_rt::{
-    alloc_array, alloc_object, arg, arg_str, define_stateless_method,
-    get_own_property_with_receiver, get_property_with_receiver, get_vm_data, get_vm_data_mut,
-    js_bool, js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
+    alloc_array, alloc_object, arg, arg_str, define_stateless_method, find_property_in_chain,
+    get_vm_data, get_vm_data_mut, js_bool, js_str, js_undef, pin_internal_gc_root, set_prop,
+    set_vm_data,
 };
 use crate::js::element::{ElementHandle, make_element_object};
 use crate::js::focus_forms::{
@@ -19,9 +20,88 @@ use crate::js::iframe::with_doc_dom;
 use crate::js::live_collections::{
     LiveCollectionKind, LiveCollectionSpec, make_live_collection_proxy,
 };
+use crate::js::web_apis::arg_str_cow;
+
+const MAX_FORM_NAMED_CACHE_ENTRIES: usize = 128;
 
 #[derive(Clone, Copy)]
 struct FormProxyHandlerRoot(Handle);
+
+#[derive(Clone)]
+enum CachedNamedMatch {
+    Single(ElementHandle),
+    Multiple,
+}
+
+struct CachedFormEntry {
+    epoch: u64,
+    named: HashMap<String, CachedNamedMatch>,
+}
+
+#[derive(Default)]
+struct FormNamedCache {
+    entries: HashMap<(Option<u32>, u32, u32), CachedFormEntry>,
+}
+
+fn insert_named_match(
+    map: &mut HashMap<String, CachedNamedMatch>,
+    key: String,
+    el: &ElementHandle,
+) {
+    match map.entry(key) {
+        Entry::Vacant(v) => {
+            v.insert(CachedNamedMatch::Single(el.clone()));
+        }
+        Entry::Occupied(mut o) => {
+            o.insert(CachedNamedMatch::Multiple);
+        }
+    }
+}
+
+fn build_form_named_map(
+    dom: &crate::dom::SlabDom,
+    form: &ElementHandle,
+) -> HashMap<String, CachedNamedMatch> {
+    let mut map = HashMap::new();
+    for (ch, name, id) in collect_form_named_elements(dom, form.slot, form.doc_id) {
+        let same = name.is_some() && name == id;
+        if let Some(n) = name {
+            insert_named_match(&mut map, n, &ch);
+        }
+        if !same && let Some(i) = id {
+            insert_named_match(&mut map, i, &ch);
+        }
+    }
+    map
+}
+
+fn ensure_form_named_cache(vm: &mut Vm, form: &ElementHandle, epoch: u64) -> EcmaResult<()> {
+    let key = form_key(form);
+    let named = with_doc_dom(vm, form.doc_id, |state| {
+        build_form_named_map(&state.dom, form)
+    })?;
+    if let Some(cache) = get_vm_data_mut::<FormNamedCache>(vm) {
+        if cache.entries.len() >= MAX_FORM_NAMED_CACHE_ENTRIES && !cache.entries.contains_key(&key)
+        {
+            cache.entries.clear();
+        }
+        cache.entries.insert(key, CachedFormEntry { epoch, named });
+    } else {
+        let mut entries = HashMap::new();
+        entries.insert(key, CachedFormEntry { epoch, named });
+        set_vm_data(vm, FormNamedCache { entries });
+    }
+    Ok(())
+}
+
+fn has_past_name_entry(vm: &Vm, form: &ElementHandle, name: &str, el: &ElementHandle) -> bool {
+    get_vm_data::<FormPastNames>(vm)
+        .and_then(|m| m.entries.get(&form_key(form)))
+        .and_then(|inner| inner.get(name))
+        .is_some_and(|saved| {
+            saved.doc_id == el.doc_id && saved.slot == el.slot && saved.generation == el.generation
+        })
+}
 
 #[derive(Default)]
 struct FormPastNames {
@@ -74,10 +154,11 @@ fn lookup_past_name(
 }
 
 fn form_parse_index(prop: &str) -> Option<usize> {
-    if prop.is_empty() || !prop.bytes().all(|b| b.is_ascii_digit()) {
+    let first = prop.as_bytes().first()?;
+    if !first.is_ascii_digit() || !prop.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if prop.len() > 1 && prop.starts_with('0') {
+    if prop.len() > 1 && *first == b'0' {
         return None;
     }
     prop.parse::<usize>().ok()
@@ -126,6 +207,23 @@ fn has_prop_in_chain(vm: &Vm, mut cur: Handle, key: &str) -> bool {
     false
 }
 
+fn finish_prop_lookup(
+    vm: &mut Vm,
+    found: Option<(JsValue, ecmar::PropertyDescriptor)>,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    match found {
+        Some((val, desc)) => match desc.kind {
+            PropertyKind::Data => Ok(val),
+            PropertyKind::Accessor {
+                getter: Some(g), ..
+            } => vm.call_value(g, receiver, &[]),
+            PropertyKind::Accessor { getter: None, .. } => Ok(js_undef()),
+        },
+        None => Ok(js_undef()),
+    }
+}
+
 fn resolve_named_form_value(
     vm: &mut Vm,
     form: &ElementHandle,
@@ -134,26 +232,31 @@ fn resolve_named_form_value(
     if prop.is_empty() {
         return Ok(None);
     }
-    let matches = with_doc_dom(vm, form.doc_id, |state| {
-        collect_form_named_elements(&state.dom, form.slot, form.doc_id)
-            .into_iter()
-            .filter(|(_, name, id)| name.as_deref() == Some(prop) || id.as_deref() == Some(prop))
-            .map(|(ch, _, _)| ch)
-            .collect::<Vec<_>>()
-    })?;
-    match matches.as_slice() {
-        [] => match lookup_past_name(vm, form, prop)? {
+    let key = form_key(form);
+    let epoch = with_doc_dom(vm, form.doc_id, |state| state.dom.mutation_epoch())?;
+    let hit = if let Some(cache) = get_vm_data::<FormNamedCache>(vm)
+        && let Some(entry) = cache.entries.get(&key)
+        && entry.epoch == epoch
+    {
+        entry.named.get(prop).cloned()
+    } else {
+        ensure_form_named_cache(vm, form, epoch)?;
+        get_vm_data::<FormNamedCache>(vm)
+            .and_then(|c| c.entries.get(&key))
+            .and_then(|e| e.named.get(prop).cloned())
+    };
+    match hit {
+        None => match lookup_past_name(vm, form, prop)? {
             Some(past) => Ok(Some(JsValue::from_handle(make_element_object(past, vm)?))),
             None => Ok(None),
         },
-        [only] => {
-            record_past_name(vm, form, prop, only.clone());
-            Ok(Some(JsValue::from_handle(make_element_object(
-                only.clone(),
-                vm,
-            )?)))
+        Some(CachedNamedMatch::Single(only)) => {
+            if !has_past_name_entry(vm, form, prop, &only) {
+                record_past_name(vm, form, prop, only.clone());
+            }
+            Ok(Some(JsValue::from_handle(make_element_object(only, vm)?)))
         }
-        _ => {
+        Some(CachedNamedMatch::Multiple) => {
             let spec = LiveCollectionSpec::new(
                 form.doc_id,
                 form.slot,
@@ -164,6 +267,25 @@ fn resolve_named_form_value(
                 vm, spec,
             )?)))
         }
+    }
+}
+
+fn form_proxy_get_index(
+    vm: &mut Vm,
+    form: ElementHandle,
+    idx: usize,
+    proto_hit: Option<(JsValue, ecmar::PropertyDescriptor)>,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    let found = with_doc_dom(vm, form.doc_id, |state| {
+        collect_listed_form_controls(&state.dom, form.slot, form.doc_id)
+            .into_iter()
+            .nth(idx)
+            .map(|(ch, _, _)| ch)
+    })?;
+    match found {
+        Some(ch) => Ok(JsValue::from_handle(make_element_object(ch, vm)?)),
+        None => finish_prop_lookup(vm, proto_hit, receiver),
     }
 }
 
@@ -178,36 +300,94 @@ fn form_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         let Some(sym_key) = form_symbol_key(vm, key_val) else {
             return Ok(js_undef());
         };
-        return get_property_with_receiver(vm, target_h, &sym_key, receiver);
+        let found = find_property_in_chain(vm, target_h, &sym_key);
+        return finish_prop_lookup(vm, found, receiver);
     }
-    let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
-        return Ok(js_undef());
-    };
-    let prop_cow = crate::js::web_apis::arg_str_cow(vm, args, 1);
-    let prop_owned = prop_cow.into_owned();
+    let prop_cow = arg_str_cow(vm, args, 1);
+    let prop = prop_cow.as_ref();
     // 1. Own expando / accessor properties win over named form elements.
-    if let Some(own_val) = get_own_property_with_receiver(vm, target_h, &prop_owned, receiver)? {
-        return Ok(own_val);
-    }
-    // 2. Numeric index access returns listed form controls in tree order.
-    if let Some(idx) = form_parse_index(&prop_owned) {
-        let found = with_doc_dom(vm, h.doc_id, |state| {
-            collect_listed_form_controls(&state.dom, h.slot, h.doc_id)
-                .into_iter()
-                .nth(idx)
-                .map(|(ch, _, _)| ch)
-        })?;
-        return match found {
-            Some(ch) => Ok(JsValue::from_handle(make_element_object(ch, vm)?)),
-            None => get_property_with_receiver(vm, target_h, &prop_owned, receiver),
+    if let Some((val, desc)) = vm.heap.get_property_descriptor(target_h, prop, &vm.shapes) {
+        let kind = desc.kind;
+        drop(prop_cow);
+        return match kind {
+            PropertyKind::Data => Ok(val),
+            PropertyKind::Accessor {
+                getter: Some(g), ..
+            } => vm.call_value(g, receiver, &[]),
+            PropertyKind::Accessor { getter: None, .. } => Ok(js_undef()),
         };
     }
-    // 3. Named properties (and past names map) beat prototype properties.
+    let Some(h) = vm.host_data::<ElementHandle>(target_h) else {
+        return Ok(js_undef());
+    };
+    // 2. Numeric index access returns listed form controls in tree order.
+    if let Some(idx) = form_parse_index(prop) {
+        let h = h.clone();
+        let proto_hit = vm
+            .heap
+            .obj(target_h)
+            .and_then(|o| o.proto())
+            .and_then(|p| find_property_in_chain(vm, p, prop));
+        drop(prop_cow);
+        return form_proxy_get_index(vm, h, idx, proto_hit, receiver);
+    }
+    // 3. Cached named lookup (zero DOM walk on epoch match) before prototype chain.
+    if !prop.is_empty() {
+        let epoch = with_doc_dom(vm, h.doc_id, |state| state.dom.mutation_epoch())?;
+        let key = form_key(h);
+        if let Some(cache) = get_vm_data::<FormNamedCache>(vm)
+            && let Some(entry) = cache.entries.get(&key)
+            && entry.epoch == epoch
+        {
+            match entry.named.get(prop) {
+                Some(CachedNamedMatch::Single(only)) => {
+                    let only = only.clone();
+                    let form_clone = h.clone();
+                    let prop_owned = (!has_past_name_entry(vm, &form_clone, prop, &only))
+                        .then(|| prop_cow.into_owned());
+                    if let Some(p) = prop_owned {
+                        record_past_name(vm, &form_clone, &p, only.clone());
+                    }
+                    return Ok(JsValue::from_handle(make_element_object(only, vm)?));
+                }
+                Some(CachedNamedMatch::Multiple) => {
+                    let form_clone = h.clone();
+                    let prop_owned = prop_cow.into_owned();
+                    let spec = LiveCollectionSpec::new(
+                        form_clone.doc_id,
+                        form_clone.slot,
+                        form_clone.generation,
+                        LiveCollectionKind::FormNamedControls(prop_owned),
+                    );
+                    return Ok(JsValue::from_handle(make_live_collection_proxy(vm, spec)?));
+                }
+                None => {
+                    if let Some(past) = lookup_past_name(vm, h, prop)? {
+                        drop(prop_cow);
+                        return Ok(JsValue::from_handle(make_element_object(past, vm)?));
+                    }
+                    let proto_hit = vm
+                        .heap
+                        .obj(target_h)
+                        .and_then(|o| o.proto())
+                        .and_then(|p| find_property_in_chain(vm, p, prop));
+                    drop(prop_cow);
+                    return finish_prop_lookup(vm, proto_hit, receiver);
+                }
+            }
+        }
+    }
+    let h = h.clone();
+    let prop_owned = prop_cow.into_owned();
     if let Some(named_val) = resolve_named_form_value(vm, &h, &prop_owned)? {
         return Ok(named_val);
     }
-    // 4. Prototype chain lookup with receiver preserved as `this`.
-    get_property_with_receiver(vm, target_h, &prop_owned, receiver)
+    let proto_hit = vm
+        .heap
+        .obj(target_h)
+        .and_then(|o| o.proto())
+        .and_then(|p| find_property_in_chain(vm, p, &prop_owned));
+    finish_prop_lookup(vm, proto_hit, receiver)
 }
 
 fn form_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -222,28 +402,48 @@ fn form_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         };
         return Ok(js_bool(has_prop_in_chain(vm, target_h, &sym_key)));
     }
-    let Some(h) = vm.host_data::<ElementHandle>(target_h).cloned() else {
-        return Ok(js_bool(false));
-    };
-    let prop = arg_str(vm, args, 1);
-    if has_prop_in_chain(vm, target_h, &prop) {
+    let prop_cow = arg_str_cow(vm, args, 1);
+    let prop = prop_cow.as_ref();
+    if has_prop_in_chain(vm, target_h, prop) {
         return Ok(js_bool(true));
     }
-    let found = with_doc_dom(vm, h.doc_id, |state| {
-        if let Some(idx) = form_parse_index(&prop) {
-            idx < collect_listed_form_controls(&state.dom, h.slot, h.doc_id).len()
-        } else {
-            collect_form_named_elements(&state.dom, h.slot, h.doc_id)
-                .iter()
-                .any(|(_, name, id)| {
-                    name.as_deref() == Some(prop.as_str()) || id.as_deref() == Some(prop.as_str())
-                })
+    let Some(h) = vm.host_data::<ElementHandle>(target_h) else {
+        return Ok(js_bool(false));
+    };
+    if let Some(idx) = form_parse_index(prop) {
+        let len = with_doc_dom(vm, h.doc_id, |state| {
+            collect_listed_form_controls(&state.dom, h.slot, h.doc_id).len()
+        })?;
+        return Ok(js_bool(idx < len));
+    }
+    let h = h.clone();
+    let epoch = with_doc_dom(vm, h.doc_id, |state| state.dom.mutation_epoch())?;
+    let key = form_key(&h);
+    let cached_hit = if let Some(cache) = get_vm_data::<FormNamedCache>(vm)
+        && let Some(entry) = cache.entries.get(&key)
+        && entry.epoch == epoch
+    {
+        Some(entry.named.contains_key(prop))
+    } else {
+        None
+    };
+    let found = match cached_hit {
+        Some(hit) => hit,
+        None => {
+            let prop_owned = prop_cow.into_owned();
+            ensure_form_named_cache(vm, &h, epoch)?;
+            let hit = get_vm_data::<FormNamedCache>(vm)
+                .and_then(|c| c.entries.get(&key))
+                .is_some_and(|e| e.named.contains_key(&prop_owned));
+            return Ok(js_bool(
+                hit || lookup_past_name(vm, &h, &prop_owned)?.is_some(),
+            ));
         }
-    })?;
+    };
     if found {
         return Ok(js_bool(true));
     }
-    Ok(js_bool(lookup_past_name(vm, &h, &prop)?.is_some()))
+    Ok(js_bool(lookup_past_name(vm, &h, prop)?.is_some()))
 }
 
 fn form_proxy_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

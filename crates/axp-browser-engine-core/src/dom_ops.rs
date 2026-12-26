@@ -322,6 +322,9 @@ impl SlabDom {
         }
         let is_id = name.eq_ignore_ascii_case("id");
         let is_class = !is_id && name.eq_ignore_ascii_case("class");
+        if is_id || name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("form") {
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        }
         if !is_id && !is_class {
             return;
         }

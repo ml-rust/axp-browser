@@ -263,6 +263,8 @@ pub(crate) struct DomBridgeState {
     pub(crate) unhandled_rejections: Vec<(Option<u32>, String)>,
     pub(crate) scroll_to: Option<(f32, f32)>,
     pub(crate) base_url: Option<String>,
+    /// Single-entry cache of `(base_url, serialized_origin)` to skip re-parsing on storage hot paths.
+    cached_origin: Option<(String, String)>,
     pub(crate) last_url: Option<String>,
     pub(crate) history_entries: Vec<String>,
     pub(crate) next_timer_id: u64,
@@ -319,7 +321,8 @@ impl DomBridgeState {
             &mut local_storage,
         );
         local_storage_by_origin.insert(top_origin.clone(), local_storage);
-        session_storage_by_origin.insert(top_origin, session_storage);
+        session_storage_by_origin.insert(top_origin.clone(), session_storage);
+        let cached_origin = base_url.as_ref().map(|u| (u.clone(), top_origin));
         Self {
             dom,
             limits,
@@ -329,6 +332,7 @@ impl DomBridgeState {
             unhandled_rejections: Vec::new(),
             scroll_to: None,
             base_url,
+            cached_origin,
             last_url: None,
             history_entries: Vec::new(),
             next_timer_id: 1,
@@ -522,6 +526,70 @@ impl DomBridgeState {
     /// Return the serialized origin of the currently executing document.
     pub(crate) fn active_document_origin(&self) -> String {
         self.document_origin_for(self.active_doc)
+    }
+
+    /// Populate `cached_origin` for the active document and return `true` when populated.
+    pub(crate) fn ensure_cached_origin(&mut self) -> bool {
+        let Some(url_hit) = self
+            .document_base_url_for(self.active_doc)
+            .map(|url| self.cached_origin.as_ref().is_some_and(|(cu, _)| cu == url))
+        else {
+            return false;
+        };
+        if !url_hit {
+            let Some(url_owned) = self
+                .document_base_url_for(self.active_doc)
+                .map(str::to_owned)
+            else {
+                return false;
+            };
+            let parsed = super::dom_bridge_doc::origin_from_url_str(Some(&url_owned));
+            self.cached_origin = Some((url_owned, parsed));
+        }
+        true
+    }
+
+    /// Look up the active document's storage map without re-parsing the URL or allocating on hit.
+    pub(crate) fn storage_map_ref(&mut self, is_local: bool) -> Option<&HashMap<String, String>> {
+        let has_cached = self.ensure_cached_origin();
+        let origin = if has_cached {
+            self.cached_origin
+                .as_ref()
+                .map_or("null", |(_, o)| o.as_str())
+        } else {
+            "null"
+        };
+        if is_local {
+            self.local_storage_by_origin.get(origin)
+        } else {
+            self.session_storage_by_origin.get(origin)
+        }
+    }
+
+    /// Mutate the active document's storage map using the cached origin without re-parsing the URL.
+    pub(crate) fn with_storage_map_mut<R>(
+        &mut self,
+        is_local: bool,
+        f: impl FnOnce(&mut HashMap<String, String>) -> R,
+    ) -> R {
+        let has_cached = self.ensure_cached_origin();
+        let origin = if has_cached {
+            self.cached_origin
+                .as_ref()
+                .map_or("null", |(_, o)| o.as_str())
+        } else {
+            "null"
+        };
+        let by_origin = if is_local {
+            &mut self.local_storage_by_origin
+        } else {
+            &mut self.session_storage_by_origin
+        };
+        if let Some(map) = by_origin.get_mut(origin) {
+            return f(map);
+        }
+        let map = by_origin.entry(origin.to_owned()).or_default();
+        f(map)
     }
 
     /// Return `true` when `doc_a` and `doc_b` are same-origin per the HTML standard.

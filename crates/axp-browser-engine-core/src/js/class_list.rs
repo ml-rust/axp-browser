@@ -9,10 +9,9 @@ use crate::dom::NodeSlot;
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
     EcmarWrapperCache, MAX_ELEMENT_WRAPPERS, StatelessMethodFn, WrapperCacheKey, alloc_array,
-    alloc_object_with_proto, arg, arg_bool, arg_str, define_stateless_accessor,
-    define_stateless_method, dom_exception, get_this_data, get_vm_data, js_bool, js_null, js_num,
-    js_str, js_undef, pin_internal_gc_root, range_error, set_prop, set_vm_data,
-    throw_dom_exception, type_error,
+    alloc_object_with_proto, arg, arg_str, define_stateless_accessor, define_stateless_method,
+    dom_exception, get_this_data, get_vm_data, js_bool, js_null, js_num, js_str, js_undef,
+    pin_internal_gc_root, range_error, set_prop, set_vm_data, throw_dom_exception, type_error,
 };
 use crate::js::element::{ElementHandle, require_live_handle};
 use crate::js::iframe::with_doc_dom;
@@ -142,7 +141,7 @@ pub(crate) fn ensure_dom_token_list_proto(vm: &mut Vm) -> EcmaResult<Handle> {
     let methods: &[(&str, StatelessMethodFn)] = &[
         ("add", class_list_add),
         ("remove", class_list_remove),
-        ("toggle", class_list_toggle),
+        ("toggle", crate::js::class_list_proxy::class_list_toggle),
         ("replace", class_list_replace),
         ("contains", class_list_contains),
         ("item", class_list_item),
@@ -278,27 +277,64 @@ pub(crate) fn element_get_class_list(
     Ok(JsValue::from_handle(obj))
 }
 
-fn validate_class_token(vm: &mut Vm, token: &str, max_bytes: usize) -> EcmaResult<()> {
-    check_string_limit(token, max_bytes, "class token")?;
+pub(super) fn validate_class_token_err(
+    token: &str,
+    max_bytes: usize,
+) -> Result<(), (&'static str, &'static str)> {
+    if token.len() > max_bytes {
+        return Err(("RangeError", "class token exceeded maximum length"));
+    }
     if token.is_empty() {
-        return Err(throw_dom_exception(
-            vm,
-            "SyntaxError",
-            "The token provided must not be empty.",
-        ));
+        return Err(("SyntaxError", "The token provided must not be empty."));
     }
     if token
-        .chars()
-        .any(|ch| matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r'))
+        .bytes()
+        .any(|b| matches!(b, b' ' | b'\t' | b'\n' | 0x0C | b'\r'))
     {
-        return Err(throw_dom_exception(
-            vm,
+        return Err((
             "InvalidCharacterError",
             "The token provided contains HTML space characters, which are not valid in tokens.",
         ));
     }
     Ok(())
 }
+
+fn validate_class_token(vm: &mut Vm, token: &str, max_bytes: usize) -> EcmaResult<()> {
+    check_string_limit(token, max_bytes, "class token")?;
+    match validate_class_token_err(token, max_bytes) {
+        Ok(()) => Ok(()),
+        Err((name, msg)) => Err(throw_dom_exception(vm, name, msg)),
+    }
+}
+
+pub(super) fn read_token_list_attr<R>(
+    vm: &Vm,
+    this: JsValue,
+    f: impl FnOnce(&str) -> R,
+) -> EcmaResult<R> {
+    if let Some(tl) = get_this_data::<TokenListHandle>(vm, this) {
+        let h = &tl.element;
+        let attr = tl.attr;
+        return with_doc_dom(vm, h.doc_id, |state| {
+            state
+                .dom
+                .get_checked(h.slot, h.generation)
+                .map(|node| f(node.attr(attr).unwrap_or("")))
+        })?
+        .ok_or_else(|| type_error("stale or removed DOM element handle"));
+    }
+    let handle = require_live_handle(vm, this)?;
+    with_doc_dom(vm, handle.doc_id, |state| {
+        let raw = state
+            .dom
+            .get_checked(handle.slot, handle.generation)
+            .and_then(|node| node.attr("class"))
+            .unwrap_or("");
+        f(raw)
+    })
+}
+
+pub(super) use super::class_list_proxy::{class_list_count, class_list_nth};
 
 fn read_attr_tokens(node: &NodeSlot, attr: &str) -> Vec<String> {
     let Some(raw) = node.attr(attr) else {
@@ -327,11 +363,21 @@ impl From<ClassListError> for EcmaError {
     }
 }
 
-fn push_joined_token(out: &mut String, token: &str) {
+pub(super) fn push_joined_token(out: &mut String, token: &str) {
     if !out.is_empty() {
         out.push(' ');
     }
     out.push_str(token);
+}
+
+pub(super) fn check_and_set_token_attr_pub(
+    dom: &mut crate::dom::SlabDom,
+    slot: u32,
+    attr: &str,
+    joined: String,
+    max_bytes: usize,
+) -> EcmaResult<()> {
+    check_and_set_token_attr(dom, slot, attr, joined, max_bytes).map_err(Into::into)
 }
 
 fn check_and_set_token_attr(
@@ -400,11 +446,13 @@ fn token_list_set_value(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 }
 
 fn token_list_get_length(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
-    let tokens = class_list_snapshot(vm, this)?;
-    Ok(js_num(tokens.len() as f64))
+    Ok(js_num(class_list_count(vm, this)? as f64))
 }
 
 fn class_list_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if args.len() == 1 {
+        return super::class_list_proxy::class_list_add_single(vm, this, args);
+    }
     let tl = require_token_list_handle(vm, this)?;
     let handle = tl.element;
     let attr = tl.attr;
@@ -470,6 +518,9 @@ fn class_list_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 }
 
 fn class_list_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if args.len() == 1 {
+        return super::class_list_proxy::class_list_remove_single(vm, this, args);
+    }
     let tl = require_token_list_handle(vm, this)?;
     let handle = tl.element;
     let attr = tl.attr;
@@ -512,70 +563,6 @@ fn class_list_remove(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         record_attribute_mutation(vm, handle, attr);
     }
     Ok(js_undef())
-}
-
-fn class_list_toggle(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let tl = require_token_list_handle(vm, this)?;
-    let handle = tl.element;
-    let attr = tl.attr;
-    let token = arg_str(vm, args, 0);
-    let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    validate_class_token(vm, &token, max_bytes)?;
-    let force = if arg(args, 1).is_undefined() {
-        None
-    } else {
-        Some(arg_bool(vm, args, 1))
-    };
-
-    let outcome = with_doc_dom(vm, handle.doc_id, |state| {
-        if handle.slot == state.dom.document_slot() {
-            return Err(ClassListError::Hierarchy(
-                "cannot mutate classList on document node",
-            ));
-        }
-        let Some(node) = state.dom.get_checked(handle.slot, handle.generation) else {
-            return Ok((false, false));
-        };
-        let raw = node.attr(attr).unwrap_or("");
-        let present = raw
-            .split_ascii_whitespace()
-            .any(|existing| existing == token);
-        let should_add = force.unwrap_or(!present);
-        if should_add == present {
-            return Ok((should_add, false));
-        }
-        let out = if should_add {
-            let mut s = String::with_capacity(raw.len() + token.len() + 1);
-            for existing in raw.split_ascii_whitespace() {
-                push_joined_token(&mut s, existing);
-            }
-            push_joined_token(&mut s, &token);
-            s
-        } else {
-            let mut s = String::with_capacity(raw.len());
-            for existing in raw.split_ascii_whitespace() {
-                if existing != token {
-                    push_joined_token(&mut s, existing);
-                }
-            }
-            s
-        };
-        if out.len() > max_bytes {
-            return Err(ClassListError::Range(
-                "class attribute exceeded maximum length",
-            ));
-        }
-        if state.dom.get(handle.slot).is_some() {
-            check_and_set_token_attr(&mut state.dom, handle.slot, attr, out, max_bytes)?;
-            state.dom_mutated = true;
-        }
-        Ok((should_add, true))
-    })?;
-    let (present, changed) = outcome?;
-    if changed {
-        record_attribute_mutation(vm, handle, attr);
-    }
-    Ok(js_bool(present))
 }
 
 fn class_list_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -644,18 +631,12 @@ fn class_list_replace(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 }
 
 fn class_list_contains(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let tl = require_token_list_handle(vm, this)?;
-    let handle = tl.element;
-    let attr = tl.attr;
-    let token = arg_str(vm, args, 0);
+    let token = crate::js::web_apis::arg_str_cow(vm, args, 0);
+    let token_str = token.as_ref();
     let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
-    check_string_limit(&token, max_bytes, "class token")?;
-    let contains = with_doc_dom(vm, handle.doc_id, |state| {
-        state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .and_then(|node| node.attr(attr))
-            .is_some_and(|classes| classes.split_ascii_whitespace().any(|tok| tok == token))
+    check_string_limit(token_str, max_bytes, "class token")?;
+    let contains = read_token_list_attr(vm, this, |raw| {
+        raw.split_ascii_whitespace().any(|tok| tok == token_str)
     })?;
     Ok(js_bool(contains))
 }
@@ -693,9 +674,8 @@ fn class_list_item(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         return Ok(js_null());
     }
     let idx = num.trunc() as usize;
-    let tokens = class_list_snapshot(vm, this)?;
-    match tokens.get(idx) {
-        Some(tok) => js_str(vm, tok),
+    match class_list_nth(vm, this, idx)? {
+        Some(tok) => js_str(vm, &tok),
         None => Ok(js_null()),
     }
 }
