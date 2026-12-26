@@ -218,7 +218,8 @@ fn remove_session_handle(vm: &mut Vm, id: u64) {
 /// Register the `WebTransport` constructor on `window` and global scope.
 pub(crate) fn install_webtransport_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let _ = ensure_store(vm)?;
-    let (ctor, _proto) = vm.create_constructor(Box::new(webtransport_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(webtransport_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "WebTransport")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "WebTransport", val)?;
     vm.set_global("WebTransport", val);

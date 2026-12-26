@@ -131,6 +131,7 @@ impl HostData for WorkerData {
 /// Register the global `Worker` constructor on `window` and global scope.
 pub(crate) fn install_worker_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, proto) = vm.create_constructor(Box::new(worker_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "Worker")?;
     let registry_holder = vm.heap.alloc_object(None)?;
     vm.set_host_data(registry_holder, Box::new(WorkerRegistry::default()))?;
     pin_internal_gc_root(vm, proto);

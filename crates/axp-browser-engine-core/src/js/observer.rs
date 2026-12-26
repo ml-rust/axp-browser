@@ -125,6 +125,7 @@ fn is_callable(val: JsValue) -> bool {
 /// Register the `MutationObserver` constructor on globals and `window`.
 pub(crate) fn install_mutation_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, proto) = vm.create_constructor(Box::new(mutation_observer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "MutationObserver")?;
     define_method(vm, proto, "observe", Box::new(observer_observe))?;
     define_method(vm, proto, "disconnect", Box::new(observer_disconnect))?;
     define_method(vm, proto, "takeRecords", Box::new(observer_take_records))?;
@@ -187,7 +188,8 @@ fn observer_take_records(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaR
 
 /// Register the `ResizeObserver` constructor on globals and `window`.
 pub(crate) fn install_resize_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(resize_observer_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(resize_observer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "ResizeObserver")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "ResizeObserver", val)?;
     vm.set_global("ResizeObserver", val);

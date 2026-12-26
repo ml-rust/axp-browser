@@ -63,8 +63,26 @@ fn is_invalid_dataset_key(prop: &str) -> bool {
     false
 }
 
+fn dataset_symbol_key(vm: &Vm, val: JsValue) -> Option<String> {
+    let h = val.as_handle()?;
+    if h.kind() != ecmar::HeapKind::Symbol {
+        return None;
+    }
+    let sym = vm.heap.symbol(h)?;
+    Some(format!("\u{0001}__sym_{}", sym.id))
+}
+
 fn dataset_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    if let Some(sym_key) = dataset_symbol_key(vm, key_val) {
+        let Some(target_h) = target.as_handle() else {
+            return Ok(js_undef());
+        };
+        let receiver = args.get(2).copied().unwrap_or(target);
+        return crate::js::ecmar_rt::get_property_with_receiver(vm, target_h, &sym_key, receiver);
+    }
+    let Some(h) = read_handle_from_value(vm, target) else {
         return Ok(js_undef());
     };
     let prop = arg_str(vm, args, 1);
@@ -85,7 +103,14 @@ fn dataset_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn dataset_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    if let Some(sym_key) = dataset_symbol_key(vm, key_val) {
+        let val = arg(args, 2);
+        vm.set_property(target, &sym_key, val)?;
+        return Ok(js_bool(true));
+    }
+    let Some(h) = read_handle_from_value(vm, target) else {
         return Ok(js_bool(false));
     };
     let prop = arg_str(vm, args, 1);
@@ -131,7 +156,15 @@ fn attr_to_dataset_key(attr: &str) -> Option<String> {
 }
 
 fn dataset_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    if key_val
+        .as_handle()
+        .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
+    {
+        return Ok(js_bool(false));
+    }
+    let Some(h) = read_handle_from_value(vm, target) else {
         return Ok(js_bool(false));
     };
     let prop = arg_str(vm, args, 1);
@@ -148,7 +181,15 @@ fn dataset_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 }
 
 fn dataset_delete(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    if key_val
+        .as_handle()
+        .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
+    {
+        return Ok(js_bool(true));
+    }
+    let Some(h) = read_handle_from_value(vm, target) else {
         return Ok(js_bool(false));
     };
     let attr = data_attr_key(&arg_str(vm, args, 1));
@@ -188,7 +229,15 @@ fn dataset_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
 }
 
 fn dataset_get_own_prop_desc(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let Some(h) = read_handle_from_value(vm, arg(args, 0)) else {
+    let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    if key_val
+        .as_handle()
+        .is_some_and(|h| h.kind() == ecmar::HeapKind::Symbol)
+    {
+        return Ok(js_undef());
+    }
+    let Some(h) = read_handle_from_value(vm, target) else {
         return Ok(js_undef());
     };
     let prop = arg_str(vm, args, 1);
@@ -264,7 +313,10 @@ pub(super) fn el_get_dataset(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> E
     {
         return Ok(JsValue::from_handle(cached));
     }
-    let target = install_host_data_object(vm, vm.object_proto(), handle)?;
+    let proto = crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.dom_string_map_proto)
+        .or_else(|| vm.object_proto());
+    let target = install_host_data_object(vm, proto, handle)?;
     let handler = ensure_dataset_handler(vm)?;
     let proxy = vm.heap.alloc(HeapObject::Proxy(JsProxy {
         target: JsValue::from_handle(target),

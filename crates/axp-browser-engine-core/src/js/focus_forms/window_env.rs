@@ -224,7 +224,8 @@ pub(crate) fn set_data_transfer_files(vm: &mut Vm, dt_obj: Handle, files: Vec<Ha
 }
 
 fn install_data_transfer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _) = vm.create_constructor(Box::new(data_transfer_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(data_transfer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "DataTransfer")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "DataTransfer", val)?;
     vm.set_global("DataTransfer", val);

@@ -83,6 +83,7 @@ pub(crate) fn install_cssom_and_geometry_apis(
     let (ctor, proto) = vm.create_constructor(Box::new(|vm, _, _| {
         build_css_stylesheet(vm, Vec::new(), None).map(JsValue::from_handle)
     }))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "CSSStyleSheet")?;
     pin_internal_gc_root(vm, proto);
     set_vm_data(vm, CssStyleSheetProto(proto));
     let val = JsValue::from_handle(ctor);

@@ -59,7 +59,8 @@ pub(crate) fn install_modern_web_apis(vm: &mut Vm, window: Handle, doc: Handle) 
             Box::new(broadcast_channel_ctor) as ecmar::HostMethodFn,
         ),
     ] {
-        let (h, _proto) = vm.create_constructor(ctor)?;
+        let (h, proto) = vm.create_constructor(ctor)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         let val = JsValue::from_handle(h);
         set_prop(vm, window, name, val)?;
         vm.set_global(name, val);

@@ -150,7 +150,8 @@ impl HostData for SourceBufferHandle {
 
 /// Register the global `MediaSource` constructor and `MediaSource.isTypeSupported`.
 pub(crate) fn install_media_source_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor_handle, _proto) = vm.create_constructor(Box::new(ms_ctor))?;
+    let (ctor_handle, proto) = vm.create_constructor(Box::new(ms_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "MediaSource")?;
     define_method(
         vm,
         ctor_handle,

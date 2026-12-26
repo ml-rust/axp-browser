@@ -535,7 +535,8 @@ pub(crate) fn install_dom_ranges_globals(
     window: Handle,
     doc: Handle,
 ) -> EcmaResult<()> {
-    let (c, _proto) = vm.create_constructor(Box::new(xml_serializer_ctor))?;
+    let (c, proto) = vm.create_constructor(Box::new(xml_serializer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "XMLSerializer")?;
     let val = JsValue::from_handle(c);
     set_prop(vm, window, "XMLSerializer", val)?;
     vm.set_global("XMLSerializer", val);

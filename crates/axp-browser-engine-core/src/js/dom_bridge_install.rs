@@ -92,12 +92,13 @@ pub(crate) fn install_dom_globals(
         set_prop(vm, window_obj, k, JsValue::from_handle(v))?;
     }
 
-    if let Some(doc_proto) =
-        crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.document_proto)
+    if let Some(doc_proto) = crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.html_document_proto.or(p.document_proto))
         && let Some(mut obj) = vm.heap.obj_mut(document_obj)
     {
         obj.set_proto(Some(doc_proto));
     }
+    crate::js::ecmar_rt::define_to_string_tag(vm, window_obj, "Window")?;
     install_dom_parser_api(vm, window_obj)?;
     install_post_message_queue(vm);
     install_event_constructors(vm, window_obj)?;
@@ -267,8 +268,22 @@ fn install_specialized_interface_protos(vm: &mut Vm) -> EcmaResult<()> {
     Ok(())
 }
 
+fn window_symbol_key(vm: &Vm, val: JsValue) -> Option<String> {
+    let h = val.as_handle()?;
+    let sym = vm.heap.symbol(h)?;
+    Some(format!("\u{0001}__sym_{}", sym.id))
+}
+
 fn window_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(js_undef);
+    let key_val = args.get(1).copied().unwrap_or_else(js_undef);
+    let receiver = args.get(2).copied().unwrap_or(target);
+    if let Some(sym_key) = window_symbol_key(vm, key_val) {
+        return match target.as_handle() {
+            Some(th) => crate::js::ecmar_rt::get_property_with_receiver(vm, th, &sym_key, receiver),
+            None => vm.get_property(target, &sym_key),
+        };
+    }
     let key = arg_str(vm, args, 1);
     if key == "length" {
         let count = crate::js::cross_origin::connected_iframe_count(vm, None)?;
@@ -280,7 +295,10 @@ fn window_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     {
         return crate::js::cross_origin::connected_iframe_window_at(vm, None, idx);
     }
-    let val = vm.get_property(target, &key)?;
+    let val = match target.as_handle() {
+        Some(th) => crate::js::ecmar_rt::get_property_with_receiver(vm, th, &key, receiver)?,
+        None => vm.get_property(target, &key)?,
+    };
     if !val.is_undefined() {
         return Ok(val);
     }
@@ -292,8 +310,13 @@ fn window_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
 
 fn window_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(js_undef);
-    let key = arg_str(vm, args, 1);
+    let key_val = args.get(1).copied().unwrap_or_else(js_undef);
     let val = args.get(2).copied().unwrap_or_else(js_undef);
+    if let Some(sym_key) = window_symbol_key(vm, key_val) {
+        vm.set_property(target, &sym_key, val)?;
+        return Ok(js_bool(true));
+    }
+    let key = arg_str(vm, args, 1);
     vm.set_property(target, &key, val)?;
     if key != "location" && !key.starts_with("__axp_") {
         vm.set_global(key, val);
@@ -303,6 +326,10 @@ fn window_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
 
 fn window_proxy_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(js_undef);
+    let key_val = args.get(1).copied().unwrap_or_else(js_undef);
+    if let Some(sym_key) = window_symbol_key(vm, key_val) {
+        return Ok(js_bool(!vm.get_property(target, &sym_key)?.is_undefined()));
+    }
     let key = arg_str(vm, args, 1);
     if !vm.get_property(target, &key)?.is_undefined() {
         return Ok(js_bool(true));

@@ -2,6 +2,7 @@
 
 mod ctor_table;
 mod html_protos;
+mod interface_protos;
 mod interfaces;
 mod lifecycle;
 mod option_ctor;
@@ -12,9 +13,10 @@ pub(crate) use html_protos::{
     HtmlProtoId, SvgProtoId, html_ctor_name_for_tag, html_proto_for_ctor, html_proto_for_id,
     html_proto_for_tag, html_proto_id_for_tag, svg_proto_for_id, svg_proto_id_for_tag,
 };
+pub(crate) use interface_protos::dom_interface_protos;
 
 pub(crate) use interfaces::{
-    char_data_after, char_data_before, char_data_replace_with, dom_interface_protos, node_prepend,
+    char_data_after, char_data_before, char_data_replace_with, node_prepend,
 };
 pub(crate) use lifecycle::{
     LifecycleListenerStore, dispatch_lifecycle_event, dispatch_window_event_obj,

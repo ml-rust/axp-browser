@@ -117,8 +117,9 @@ impl HostData for CssStyleSheetData {
 
 /// Install the `CSSStyleSheet` constructor on `window` and the global scope.
 pub(crate) fn install_css_stylesheet_api(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(css_stylesheet_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(css_stylesheet_ctor))?;
     crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "CSSStyleSheet", 0)?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "CSSStyleSheet")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "CSSStyleSheet", val)?;
     vm.set_global("CSSStyleSheet", val);
@@ -596,6 +597,7 @@ pub(crate) fn install_custom_elements_api(vm: &mut Vm, window: Handle) -> EcmaRe
     let (ce_ctor, ce_proto) =
         vm.create_constructor(Box::new(crate::js::dom_constructors::illegal_dom_ctor))?;
     crate::js::ecmar_rt::define_ctor_meta(vm, ce_ctor, "CustomElementRegistry", 0)?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, ce_proto, "CustomElementRegistry")?;
     let ce_ctor_val = JsValue::from_handle(ce_ctor);
     let _ = set_prop(vm, ce_proto, "constructor", ce_ctor_val);
     set_prop(vm, window, "CustomElementRegistry", ce_ctor_val)?;

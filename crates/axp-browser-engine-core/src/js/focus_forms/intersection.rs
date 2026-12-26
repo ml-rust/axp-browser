@@ -27,7 +27,8 @@ fn is_callable(val: JsValue) -> bool {
 
 /// Register the `IntersectionObserver` constructor on globals and `window`.
 pub(crate) fn install_intersection_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(intersection_observer_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(intersection_observer_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "IntersectionObserver")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "IntersectionObserver", val)?;
     vm.set_global("IntersectionObserver", val);

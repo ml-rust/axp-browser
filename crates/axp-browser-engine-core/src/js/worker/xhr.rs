@@ -54,7 +54,7 @@ impl HostData for WorkerXhrData {
 }
 
 pub(super) fn install_worker_progress_event(vm: &mut Vm, global: Handle) -> EcmaResult<()> {
-    let (ctor, _) = vm.create_constructor(Box::new(|vm, _this, args| {
+    let (ctor, proto) = vm.create_constructor(Box::new(|vm, _this, args| {
         let (ev_type, init, ev) = (arg_str(vm, args, 0), arg(args, 1), alloc_object(vm)?);
         let init_h = init.as_handle();
         let tv = js_str(vm, &ev_type)?;
@@ -78,6 +78,7 @@ pub(super) fn install_worker_progress_event(vm: &mut Vm, global: Handle) -> Ecma
         define_readonly_prop(vm, ev, "currentTarget", js_null())?;
         Ok(JsValue::from_handle(ev))
     }))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "ProgressEvent")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, global, "ProgressEvent", val)?;
     vm.set_global("ProgressEvent", val);
@@ -148,6 +149,7 @@ pub(super) fn install_worker_xhr(vm: &mut Vm, global: Handle) -> EcmaResult<()> 
         set_prop(vm, proto, name, js_num(v))?;
     }
     let val = JsValue::from_handle(ctor);
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "XMLHttpRequest")?;
     set_prop(vm, global, "XMLHttpRequest", val)?;
     vm.set_global("XMLHttpRequest", val);
     Ok(())

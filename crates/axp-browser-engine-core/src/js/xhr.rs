@@ -80,6 +80,7 @@ pub(crate) fn install_xml_http_request(vm: &mut Vm, window_obj: Handle) -> EcmaR
     let (xhr_et_ctor, xhr_et_proto) = vm.create_constructor(Box::new(|_vm, _this, _args| {
         Err(type_error("Illegal constructor"))
     }))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, xhr_et_proto, "XMLHttpRequestEventTarget")?;
     let event_target_proto = crate::js::element::dom_prototypes(vm)
         .map(|p| p.event_target_proto)
         .or_else(|| {
@@ -97,6 +98,7 @@ pub(crate) fn install_xml_http_request(vm: &mut Vm, window_obj: Handle) -> EcmaR
     vm.set_global("XMLHttpRequestEventTarget", xhr_et_val);
 
     let (ctor_handle, proto) = vm.create_constructor(Box::new(xhr_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "XMLHttpRequest")?;
     if let Some(mut obj) = vm.heap.obj_mut(proto) {
         obj.set_proto(Some(xhr_et_proto));
     }

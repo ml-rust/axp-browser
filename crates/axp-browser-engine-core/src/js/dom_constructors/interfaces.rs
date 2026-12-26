@@ -5,71 +5,17 @@ use ecmar::{EcmaResult, Handle, JsValue, Vm};
 use crate::dom::{NO_NODE, NodeKind};
 use crate::js::dom_bridge::{check_string_limit, with_bridge};
 use crate::js::ecmar_rt::{
-    arg, arg_bool, arg_str, define_accessor, define_method, get_prop, get_vm_data, js_bool, js_num,
-    js_str, js_undef, pin_internal_gc_root, set_prop, set_vm_data,
+    arg, arg_bool, arg_str, define_accessor, define_method, get_prop, js_bool, js_num, js_str,
+    js_undef, set_prop,
 };
 use crate::js::element::{ElementHandle, read_element_handle, require_live_handle};
 use crate::js::events::dispatch_event_on_handle;
 use crate::js::iframe::with_doc_dom;
 use crate::js::iframe_lifecycle::active_doc_id;
 
-/// Cached interface prototypes used when wrapping specific DOM node kinds.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DomInterfaceProtos {
-    pub(crate) dialog_proto: Option<Handle>,
-    pub(crate) text_proto: Option<Handle>,
-    pub(crate) cdata_section_proto: Option<Handle>,
-    pub(crate) processing_instruction_proto: Option<Handle>,
-    pub(crate) comment_proto: Option<Handle>,
-    pub(crate) document_proto: Option<Handle>,
-    pub(crate) doc_fragment_proto: Option<Handle>,
-    pub(crate) doc_type_proto: Option<Handle>,
-    pub(crate) node_list_proto: Option<Handle>,
-    pub(crate) radio_node_list_proto: Option<Handle>,
-    pub(crate) html_collection_proto: Option<Handle>,
-}
-
-/// Store interface prototypes installed during `install_dom_constructors`.
-pub(super) fn store_interface_protos(vm: &mut Vm, protos: DomInterfaceProtos) {
-    crate::js::dom_extras::install_std_node_protos(
-        vm,
-        protos.document_proto,
-        protos.doc_type_proto,
-        protos.text_proto,
-        protos.doc_fragment_proto,
-    );
-    let _ = crate::js::live_collections::install_collection_protos(
-        vm,
-        protos.node_list_proto,
-        protos.radio_node_list_proto,
-        protos.html_collection_proto,
-    );
-    for h in [
-        protos.dialog_proto,
-        protos.text_proto,
-        protos.cdata_section_proto,
-        protos.processing_instruction_proto,
-        protos.comment_proto,
-        protos.document_proto,
-        protos.doc_fragment_proto,
-        protos.doc_type_proto,
-        protos.node_list_proto,
-        protos.radio_node_list_proto,
-        protos.html_collection_proto,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        pin_internal_gc_root(vm, h);
-    }
-    set_vm_data(vm, protos);
-    crate::js::dom_html_insert::attach_doc_fragment_html_methods(vm);
-}
-
-/// Retrieve cached interface prototypes, if installed.
-pub(crate) fn dom_interface_protos(vm: &Vm) -> Option<DomInterfaceProtos> {
-    get_vm_data::<DomInterfaceProtos>(vm).copied()
-}
+pub(super) use super::interface_protos::{
+    DomInterfaceProtos, dom_interface_protos, store_interface_protos,
+};
 
 /// Install `HTMLDialogElement.prototype` members (`open`, `returnValue`, `show`, `showModal`, `close`).
 pub(super) fn install_dialog_proto(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {

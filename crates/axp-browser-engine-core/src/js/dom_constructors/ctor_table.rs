@@ -9,6 +9,7 @@ pub(super) const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("Node", Some("EventTarget")),
     ("CharacterData", Some("Node")),
     ("Document", Some("Node")),
+    ("HTMLDocument", Some("Document")),
     ("DocumentFragment", Some("Node")),
     ("DocumentType", Some("Node")),
     ("ShadowRoot", Some("Node")),
@@ -137,6 +138,7 @@ pub(super) const DOM_CTORS: &[(&str, Option<&str>)] = &[
     ("DOMTokenList", None),
     ("CSSStyleDeclaration", None),
     ("NamedNodeMap", None),
+    ("DOMStringMap", None),
     ("AbstractRange", None),
     ("Range", Some("AbstractRange")),
     ("StaticRange", Some("AbstractRange")),
@@ -524,5 +526,46 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "true|0,3,true");
+    }
+
+    #[test]
+    fn symbol_to_string_tag_on_dom_and_web_idl_prototypes() {
+        let res = eval_out(
+            "<!doctype html><html><body><div id='d' class='k' data-x-y='1'></div><form id='f'></form><div id='out'></div></body></html>",
+            r#"
+            var D = document, T = x => Object.prototype.toString.call(x), d = D.getElementById('d');
+            var tags = ['div','form','a','input','select','table','option','svg']
+                .map(x => T(D.createElement(x))).join(',');
+            var svgNs = T(D.createElementNS('http://www.w3.org/2000/svg', 'svg'));
+            var objs = [
+                T(D),
+                T(new Document()),
+                T(window),
+                T(new Event('x')),
+                T(D.createTextNode('')),
+                T(d.childNodes),
+                T(d.style),
+                T(d.attributes),
+                T(d.dataset),
+                T(d.classList),
+                T(localStorage)
+            ].join(',');
+            var desc = Object.getOwnPropertyDescriptor(HTMLDivElement.prototype, Symbol.toStringTag);
+            var propsOk = [
+                HTMLFormElement.prototype[Symbol.toStringTag] === 'HTMLFormElement',
+                HTMLDivElement.prototype[Symbol.toStringTag] === 'HTMLDivElement',
+                desc.writable === false,
+                desc.enumerable === false,
+                desc.configurable === true,
+                D instanceof HTMLDocument,
+                D instanceof Document
+            ].every(Boolean);
+            D.getElementById('out').textContent = [tags, svgNs, objs, propsOk].join('|');
+            "#,
+        );
+        assert_eq!(
+            res,
+            "[object HTMLDivElement],[object HTMLFormElement],[object HTMLAnchorElement],[object HTMLInputElement],[object HTMLSelectElement],[object HTMLTableElement],[object HTMLOptionElement],[object HTMLUnknownElement]|[object SVGSVGElement]|[object HTMLDocument],[object Document],[object Window],[object Event],[object Text],[object NodeList],[object CSSStyleDeclaration],[object NamedNodeMap],[object DOMStringMap],[object DOMTokenList],[object Storage]|true"
+        );
     }
 }

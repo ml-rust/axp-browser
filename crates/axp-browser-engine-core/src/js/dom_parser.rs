@@ -13,7 +13,8 @@ use crate::js::location::current_url_string;
 
 /// Register the global `DOMParser` constructor on `window` and global scope.
 pub(crate) fn install_dom_parser_api(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
-    let (ctor_h, _proto) = vm.create_constructor(Box::new(dom_parser_ctor))?;
+    let (ctor_h, proto) = vm.create_constructor(Box::new(dom_parser_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "DOMParser")?;
     let ctor = JsValue::from_handle(ctor_h);
     set_prop(vm, window_obj, "DOMParser", ctor)?;
     vm.set_global("DOMParser", ctor);
@@ -213,8 +214,14 @@ pub(crate) fn create_synthetic_parsed_document(
         store.synthetic_doc_owners.insert(new_doc_id, owner_doc_id);
     }
     let doc_h = crate::js::dom_bridge::build_document_object_for(vm, Some(new_doc_id))?;
-    if let Some(proto_h) =
-        crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| p.document_proto)
+    let proto_opt = crate::js::dom_constructors::dom_interface_protos(vm).and_then(|p| {
+        if mime == "text/html" {
+            p.html_document_proto.or(p.document_proto)
+        } else {
+            p.document_proto
+        }
+    });
+    if let Some(proto_h) = proto_opt
         && let Some(mut obj) = vm.heap.obj_mut(doc_h)
     {
         obj.set_proto(Some(proto_h));

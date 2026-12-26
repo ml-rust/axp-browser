@@ -163,16 +163,13 @@ fn install_document_proto_once(vm: &mut Vm, doc_proto: Handle) -> EcmaResult<()>
 
 /// Construct a JS `document` object bound to `doc_id` (`None` = main document, `Some(slot)` = iframe).
 pub(crate) fn build_document_object_for(vm: &mut Vm, doc_id: Option<u32>) -> EcmaResult<Handle> {
-    let doc_proto = crate::js::dom_constructors::dom_interface_protos(vm)
-        .and_then(|p| p.document_proto)
-        .or_else(|| vm.object_proto());
-    if let Some(proto) = doc_proto
-        && crate::js::dom_constructors::dom_interface_protos(vm)
-            .and_then(|p| p.document_proto)
-            .is_some()
-    {
+    let iface_protos = crate::js::dom_constructors::dom_interface_protos(vm);
+    if let Some(proto) = iface_protos.and_then(|p| p.document_proto) {
         install_document_proto_once(vm, proto)?;
     }
+    let doc_proto = iface_protos
+        .and_then(|p| p.html_document_proto.or(p.document_proto))
+        .or_else(|| vm.object_proto());
     let doc_obj = install_host_data_object(vm, doc_proto, DocumentHandle { doc_id })?;
     define_accessor(
         vm,

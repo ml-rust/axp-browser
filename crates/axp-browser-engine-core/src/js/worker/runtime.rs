@@ -237,7 +237,8 @@ fn install_worker_globals(vm: &mut Vm, base_url: Option<&str>) -> EcmaResult<()>
         ("TextEncoder", Box::new(worker_text_encoder_ctor)),
         ("TextDecoder", Box::new(worker_text_decoder_ctor)),
     ] {
-        let (h, _proto) = vm.create_constructor(ctor)?;
+        let (h, proto) = vm.create_constructor(ctor)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         let val = JsValue::from_handle(h);
         set_prop(vm, global, name, val)?;
         vm.set_global(name, val);

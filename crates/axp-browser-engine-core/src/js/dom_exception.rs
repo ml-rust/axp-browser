@@ -68,6 +68,7 @@ pub(crate) fn dom_exception_code(name: &str) -> u16 {
 
 pub(crate) fn install_dom_exception(vm: &mut Vm, window_obj: Handle) -> EcmaResult<()> {
     let (ctor_h, proto) = vm.create_constructor(Box::new(dom_exception_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "DOMException")?;
     if let Some(err_proto) = vm
         .get_global("Error")
         .and_then(|v| vm.get_property(v, "prototype").ok())

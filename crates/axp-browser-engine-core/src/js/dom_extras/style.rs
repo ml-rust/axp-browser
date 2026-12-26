@@ -65,7 +65,13 @@ fn ensure_style_shared(vm: &mut Vm) -> EcmaResult<StyleShared> {
     {
         return Ok(shared);
     }
-    let proto = alloc_object(vm)?;
+    let proto = match crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.css_style_declaration_proto)
+    {
+        Some(p) => p,
+        None => alloc_object(vm)?,
+    };
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "CSSStyleDeclaration")?;
     define_readonly_prop(vm, proto, "length", js_num(0.0))?;
     define_method(
         vm,
@@ -130,6 +136,17 @@ fn style_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
     let Some(target_obj) = target.as_handle() else {
         return Ok(js_undef());
     };
+    let key_val = arg(args, 1);
+    if let Some(h) = key_val.as_handle()
+        && h.kind() == ecmar::HeapKind::Symbol
+    {
+        let receiver = args.get(2).copied().unwrap_or(target);
+        let Some(sym) = vm.heap.symbol(h) else {
+            return Ok(js_undef());
+        };
+        let sym_key = format!("\u{0001}__sym_{}", sym.id);
+        return crate::js::ecmar_rt::get_property_with_receiver(vm, target_obj, &sym_key, receiver);
+    }
     let prop_str = arg_str(vm, args, 1);
     if matches!(
         prop_str.as_str(),
@@ -156,6 +173,18 @@ fn style_proxy_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn style_proxy_set(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = arg(args, 0);
+    let key_val = arg(args, 1);
+    if let Some(h) = key_val.as_handle()
+        && h.kind() == ecmar::HeapKind::Symbol
+    {
+        let Some(sym) = vm.heap.symbol(h) else {
+            return Ok(js_bool(false));
+        };
+        let sym_key = format!("\u{0001}__sym_{}", sym.id);
+        let val = arg(args, 2);
+        vm.set_property(target, &sym_key, val)?;
+        return Ok(js_bool(true));
+    }
     let Some(handle) = read_handle_from_value(vm, target) else {
         return Ok(js_bool(false));
     };

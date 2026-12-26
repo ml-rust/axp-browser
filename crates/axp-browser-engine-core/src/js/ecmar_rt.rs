@@ -151,6 +151,31 @@ pub fn define_ctor_meta(vm: &mut Vm, ctor: Handle, name: &str, length: u32) -> E
     vm.define_property(ctor, "length", js_num(f64::from(length)), attrs)
 }
 
+/// Define `[Symbol.toStringTag]` on `proto` with Web IDL attributes
+/// (non-writable, non-enumerable, configurable).
+pub fn define_to_string_tag(vm: &mut Vm, proto: Handle, tag: &str) -> EcmaResult<()> {
+    let key = crate::js::live_collections::collection_sym_to_string_tag_key(vm).or_else(|| {
+        let sym_ctor = vm.get_global("Symbol")?;
+        let sym_val = vm.get_property(sym_ctor, "toStringTag").ok()?;
+        let h = sym_val.as_handle()?;
+        if h.kind() != ecmar::HeapKind::Symbol {
+            return None;
+        }
+        let sym = vm.heap.symbol(h)?;
+        Some(format!("\u{0001}__sym_{}", sym.id))
+    });
+    if let Some(tag_key) = key {
+        let tag_val = js_str(vm, tag)?;
+        vm.define_property(
+            proto,
+            &tag_key,
+            tag_val,
+            PropertyAttributes::new(false, false, true),
+        )?;
+    }
+    Ok(())
+}
+
 /// Attach a `this`-receiving host method onto `obj`.
 pub fn define_method(vm: &mut Vm, obj: Handle, name: &str, f: HostMethodFn) -> EcmaResult<()> {
     vm.register_host_method(obj, name, f)

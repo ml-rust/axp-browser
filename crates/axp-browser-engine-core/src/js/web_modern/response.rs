@@ -37,6 +37,7 @@ pub(crate) fn response_proto(vm: &Vm) -> Option<Handle> {
 /// Register the global `Response` constructor and static helpers (`json`, `error`, `redirect`).
 pub(crate) fn install_response_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, proto) = vm.create_constructor(Box::new(response_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "Response")?;
     pin_internal_gc_root(vm, proto);
     set_vm_data(vm, ResponseCtorProto { proto });
     define_method(vm, ctor, "json", Box::new(response_static_json))?;

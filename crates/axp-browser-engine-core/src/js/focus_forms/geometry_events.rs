@@ -106,7 +106,8 @@ fn dom_point_from_point(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRe
 
 fn install_dom_point(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     for name in ["DOMPoint", "DOMPointReadOnly"] {
-        let (ctor, _) = vm.create_constructor(Box::new(dom_point_ctor))?;
+        let (ctor, proto) = vm.create_constructor(Box::new(dom_point_ctor))?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         define_method(vm, ctor, "fromPoint", Box::new(dom_point_from_point))?;
         let val = JsValue::from_handle(ctor);
         set_prop(vm, window, name, val)?;
@@ -228,7 +229,8 @@ fn dom_quad_from_rect(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
 }
 
 fn install_dom_quad(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _) = vm.create_constructor(Box::new(dom_quad_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(dom_quad_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "DOMQuad")?;
     define_method(vm, ctor, "fromRect", Box::new(dom_quad_from_rect))?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "DOMQuad", val)?;
@@ -497,7 +499,8 @@ fn dom_matrix_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
 
 fn install_dom_matrix(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     for name in ["DOMMatrix", "DOMMatrixReadOnly"] {
-        let (ctor, _) = vm.create_constructor(Box::new(dom_matrix_ctor))?;
+        let (ctor, proto) = vm.create_constructor(Box::new(dom_matrix_ctor))?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         let val = JsValue::from_handle(ctor);
         set_prop(vm, window, name, val)?;
         vm.set_global(name, val);
@@ -559,8 +562,9 @@ fn install_editing_events(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
         }),
     ];
     for (name, ctor_fn) in specs {
-        let (ctor, _) = vm.create_constructor(Box::new(ctor_fn))?;
+        let (ctor, proto) = vm.create_constructor(Box::new(ctor_fn))?;
         crate::js::ecmar_rt::define_ctor_meta(vm, ctor, name, 1)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         let val = JsValue::from_handle(ctor);
         set_prop(vm, window, name, val)?;
         vm.set_global(name, val);
@@ -592,8 +596,9 @@ fn perf_observer_ctor(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaRes
 }
 
 fn install_performance_observer(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _) = vm.create_constructor(Box::new(perf_observer_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(perf_observer_ctor))?;
     crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "PerformanceObserver", 1)?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "PerformanceObserver")?;
     let mut types = Vec::with_capacity(6);
     for t in [
         "mark",

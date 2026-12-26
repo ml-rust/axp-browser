@@ -219,6 +219,15 @@ pub(crate) fn install_wasm_api(vm: &mut Vm, window: Handle, allow_jit: bool) -> 
     let (mod_ctor, module_proto) = vm.create_constructor(Box::new(wasm_module_ctor))?;
     let (inst_ctor, instance_proto) = vm.create_constructor(Box::new(wasm_instance_ctor))?;
     let (glb_ctor, global_proto) = vm.create_constructor(Box::new(wasm_global_ctor))?;
+    for (proto, tag) in [
+        (memory_proto, "WebAssembly.Memory"),
+        (table_proto, "WebAssembly.Table"),
+        (module_proto, "WebAssembly.Module"),
+        (instance_proto, "WebAssembly.Instance"),
+        (global_proto, "WebAssembly.Global"),
+    ] {
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, tag)?;
+    }
 
     for proto in [
         memory_proto,

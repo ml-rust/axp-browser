@@ -40,12 +40,14 @@ impl HostData for FontFaceData {
 
 /// Install `FontFace` and `document.fonts` (`FontFaceSet`).
 pub(super) fn install_font_apis(vm: &mut Vm, window: Handle, doc: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(font_face_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(font_face_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "FontFace")?;
     let ctor_val = JsValue::from_handle(ctor);
     set_prop(vm, window, "FontFace", ctor_val)?;
     vm.set_global("FontFace", ctor_val);
 
     let set_obj = install_host_data_object(vm, vm.object_proto(), FontSetState::default())?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, set_obj, "FontFaceSet")?;
     define_accessor(vm, set_obj, "size", Some(Box::new(fonts_get_size)), None)?;
     define_accessor(
         vm,

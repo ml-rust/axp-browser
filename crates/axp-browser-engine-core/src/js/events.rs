@@ -455,6 +455,7 @@ fn install_extra_event_ctor(
 ) -> EcmaResult<()> {
     let (ctor_h, proto) = vm.create_constructor(Box::new(ctor_fn))?;
     let ctor_val = JsValue::from_handle(ctor_h);
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
     let _ = crate::js::ecmar_rt::set_prop(vm, proto, "constructor", ctor_val);
     let _ = crate::js::ecmar_rt::set_prop(vm, ctor_h, "prototype", JsValue::from_handle(proto));
     if let Some(base) = event_proto

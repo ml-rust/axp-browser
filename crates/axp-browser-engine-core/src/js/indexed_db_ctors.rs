@@ -371,6 +371,7 @@ pub(super) fn install_idb_ctors(vm: &mut Vm, window_obj: Handle) -> EcmaResult<(
         }
         let ctor_val = JsValue::from_handle(ctor_h);
         crate::js::ecmar_rt::define_ctor_meta(vm, ctor_h, name, 0)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto_h, name)?;
         let _ = vm.define_property(
             proto_h,
             "constructor",

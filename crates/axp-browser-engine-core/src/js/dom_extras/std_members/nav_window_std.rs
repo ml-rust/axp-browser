@@ -67,6 +67,7 @@ fn install_interface_stub_ctor(
     }
     let val = JsValue::from_handle(ctor);
     crate::js::ecmar_rt::define_ctor_meta(vm, ctor, name, 0)?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
     set_prop(vm, window, name, val)?;
     vm.set_global(name, val);
     Ok(proto)
@@ -220,7 +221,8 @@ fn window_report_error(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
 }
 
 fn install_image_data_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(image_data_ctor))?;
+    let (ctor, proto) = vm.create_constructor(Box::new(image_data_ctor))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "ImageData")?;
     let val = JsValue::from_handle(ctor);
     set_prop(vm, window, "ImageData", val)?;
     vm.set_global("ImageData", val);
@@ -418,13 +420,14 @@ fn make_dom_rect(vm: &mut Vm, x: f64, y: f64, w: f64, h: f64) -> EcmaResult<JsVa
 }
 
 fn install_dom_rect_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(|vm, _, args| {
+    let (ctor, proto) = vm.create_constructor(Box::new(|vm, _, args| {
         let x = read_opt_num(vm, arg(args, 0));
         let y = read_opt_num(vm, arg(args, 1));
         let w = read_opt_num(vm, arg(args, 2));
         let h = read_opt_num(vm, arg(args, 3));
         make_dom_rect(vm, x, y, w, h)
     }))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "DOMRect")?;
     define_method(
         vm,
         ctor,
@@ -454,6 +457,7 @@ fn install_dom_rect_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
 fn install_style_sheet_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, ss_proto) =
         vm.create_constructor(Box::new(|_, _, _| Err(type_error("Illegal constructor"))))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, ss_proto, "StyleSheet")?;
     if let Some(css_ctor) = vm.get_global("CSSStyleSheet").and_then(|v| v.as_handle())
         && let Ok(css_proto_val) = get_prop(vm, css_ctor, "prototype")
         && let Some(css_proto) = css_proto_val.as_handle()
@@ -471,6 +475,7 @@ fn install_style_sheet_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
 fn install_tree_walker_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     let (ctor, proto) =
         vm.create_constructor(Box::new(|_, _, _| Err(type_error("Illegal constructor"))))?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "TreeWalker")?;
     crate::js::focus_forms::set_tree_walker_proto(vm, proto);
     let val = JsValue::from_handle(ctor);
     crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "TreeWalker", 0)?;
@@ -480,7 +485,7 @@ fn install_tree_walker_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
 }
 
 fn install_text_decoder_stream_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
-    let (ctor, _proto) = vm.create_constructor(Box::new(|vm, _, args| {
+    let (ctor, proto) = vm.create_constructor(Box::new(|vm, _, args| {
         let Some(td_ctor) = vm.get_global("TextDecoder") else {
             return Err(type_error("TextDecoder is not available"));
         };
@@ -551,6 +556,7 @@ fn install_text_decoder_stream_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<(
     }))?;
     let val = JsValue::from_handle(ctor);
     crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "TextDecoderStream", 0)?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "TextDecoderStream")?;
     set_prop(vm, window, "TextDecoderStream", val)?;
     vm.set_global("TextDecoderStream", val);
     Ok(())
@@ -638,6 +644,7 @@ fn install_toggle_event_ctor(vm: &mut Vm, window: Handle) -> EcmaResult<()> {
     }
     let val = JsValue::from_handle(ctor);
     crate::js::ecmar_rt::define_ctor_meta(vm, ctor, "ToggleEvent", 1)?;
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "ToggleEvent")?;
     set_prop(vm, window, "ToggleEvent", val)?;
     vm.set_global("ToggleEvent", val);
     Ok(())

@@ -68,7 +68,13 @@ fn named_node_map_shared(vm: &mut Vm) -> EcmaResult<NamedNodeMapShared> {
     if let Some(shared) = get_vm_data::<NamedNodeMapShared>(vm).copied() {
         return Ok(shared);
     }
-    let proto = alloc_object(vm)?;
+    let proto = match crate::js::dom_constructors::dom_interface_protos(vm)
+        .and_then(|p| p.named_node_map_proto)
+    {
+        Some(p) => p,
+        None => alloc_object(vm)?,
+    };
+    crate::js::ecmar_rt::define_to_string_tag(vm, proto, "NamedNodeMap")?;
     define_stateless_method(vm, proto, "item", named_node_map_item)?;
     define_stateless_method(vm, proto, "getNamedItem", named_node_map_get_named_item)?;
     define_stateless_method(

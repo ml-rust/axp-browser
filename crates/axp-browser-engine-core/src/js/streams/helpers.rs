@@ -110,6 +110,7 @@ pub(crate) fn install_streams_apis(vm: &mut Vm, window: Handle) -> EcmaResult<()
         ),
     ] {
         let (h, proto) = vm.create_constructor(ctor)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         match name {
             "ReadableStream" => {
                 pin_internal_gc_root(vm, proto);

@@ -198,6 +198,7 @@ pub(crate) fn install_event_constructors(vm: &mut Vm, window: Handle) -> EcmaRes
         }))?;
         let ctor_val = JsValue::from_handle(ctor_handle);
         crate::js::ecmar_rt::define_ctor_meta(vm, ctor_handle, name, 1)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         let _ = set_prop(vm, proto, "constructor", ctor_val);
         let _ = set_prop(vm, ctor_handle, "prototype", JsValue::from_handle(proto));
         if let Some(base_proto) = event_proto {

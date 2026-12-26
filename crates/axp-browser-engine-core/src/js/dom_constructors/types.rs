@@ -182,6 +182,7 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             obj.set_proto(Some(parent_proto));
         }
         install_ctor_extras(vm, name, ctor, proto)?;
+        crate::js::ecmar_rt::define_to_string_tag(vm, proto, name)?;
         protos.insert(name, proto);
         set_prop(vm, window, name, ctor_val)?;
         vm.set_global(name, ctor_val);
@@ -210,11 +211,15 @@ pub(crate) fn install_dom_constructors(vm: &mut Vm, window: Handle) -> EcmaResul
             processing_instruction_proto: protos.get("ProcessingInstruction").copied(),
             comment_proto: protos.get("Comment").copied(),
             document_proto: protos.get("Document").copied(),
+            html_document_proto: protos.get("HTMLDocument").copied(),
             doc_fragment_proto: protos.get("DocumentFragment").copied(),
             doc_type_proto: protos.get("DocumentType").copied(),
             node_list_proto: protos.get("NodeList").copied(),
             radio_node_list_proto: protos.get("RadioNodeList").copied(),
             html_collection_proto: protos.get("HTMLCollection").copied(),
+            css_style_declaration_proto: protos.get("CSSStyleDeclaration").copied(),
+            named_node_map_proto: protos.get("NamedNodeMap").copied(),
+            dom_string_map_proto: protos.get("DOMStringMap").copied(),
         },
     );
     let _ = crate::js::class_list::ensure_dom_token_list_proto(vm);
