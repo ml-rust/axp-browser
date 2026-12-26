@@ -477,6 +477,9 @@ pub(crate) fn element_remove_child(
         parent_connected,
         child.slot,
     );
+    if crate::js::observer::has_active_child_list_observer(vm) {
+        crate::js::observer::record_child_list_mutation(vm, parent, Vec::new(), vec![child]);
+    }
     Ok(child_val)
 }
 
@@ -506,9 +509,16 @@ pub(crate) fn element_append(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
 
 fn element_get_inner_html(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    let (target_slot, target_gen) = crate::js::focus_forms::template_content_slot(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        handle.generation,
+    )
+    .unwrap_or((handle.slot, handle.generation));
     let html = with_doc_dom(vm, handle.doc_id, |state| {
         let mut out = String::new();
-        if let Some(node) = state.dom.get_checked(handle.slot, handle.generation) {
+        if let Some(node) = state.dom.get_checked(target_slot, target_gen) {
             let children = node.children.clone();
             for child in children {
                 super::outer_html::serialize_node(&state.dom, child, &mut out, 0);
@@ -526,15 +536,18 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
     check_string_limit(&html, max_bytes, "innerHTML")?;
     let is_empty = html.is_empty();
     let is_plain_text = !is_empty && !html.contains('<') && !html.contains('&');
+    let (target_slot, target_gen) = crate::js::focus_forms::template_content_slot(
+        vm,
+        handle.doc_id,
+        handle.slot,
+        handle.generation,
+    )
+    .unwrap_or((handle.slot, handle.generation));
     let removed_iframes = with_doc_dom(vm, handle.doc_id, |state| {
-        if state
-            .dom
-            .get_checked(handle.slot, handle.generation)
-            .is_none()
-        {
+        if state.dom.get_checked(target_slot, target_gen).is_none() {
             return Vec::new();
         }
-        let existing_children = state.dom.clear_children(handle.slot);
+        let existing_children = state.dom.clear_children(target_slot);
         let iframes = if !state.child_frames.is_empty() && !existing_children.is_empty() {
             crate::js::iframe_globals::collect_removed_iframes(&state.dom, &existing_children)
         } else {
@@ -547,7 +560,7 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             let txt_slot = state
                 .dom
                 .alloc_slot(NodeKind::Text(html.into_owned()), Vec::new());
-            state.dom.append_child(handle.slot, txt_slot);
+            state.dom.append_child(target_slot, txt_slot);
         } else if !is_empty {
             let mut tag_buf = [0u8; 32];
             let mut tag_owned = String::new();
@@ -567,14 +580,21 @@ fn element_set_inner_html(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaR
             };
             state
                 .dom
-                .parse_html_fragment_into(handle.slot, context_tag, html.as_ref());
+                .parse_html_fragment_into(target_slot, context_tag, html.as_ref());
         }
         state.dom_mutated = true;
         iframes
     })?;
     crate::js::iframe_globals::cleanup_removed_iframes(vm, handle.doc_id, &removed_iframes);
     if !is_empty && !is_plain_text {
-        upgrade_custom_elements_in_subtree(vm, handle)?;
+        upgrade_custom_elements_in_subtree(
+            vm,
+            ElementHandle {
+                slot: target_slot,
+                generation: target_gen,
+                doc_id: handle.doc_id,
+            },
+        )?;
     }
     Ok(js_undef())
 }
@@ -1179,5 +1199,54 @@ mod tests {
             .find(|s| s.attr("id") == Some("out"))
             .expect("out div");
         assert_eq!(dom.text_content(out_slot.slot_index), "true|true|true|true");
+    }
+
+    #[test]
+    fn detached_mutation_observer_and_template_inner_html() {
+        let mut dom = parse_html_chunked(r#"<!doctype html><body><div id="out"></div></body>"#);
+        let mut realm = FrameJsRealm::new(1);
+        let cache = crate::js::FetchCacheMap::default();
+        realm
+            .eval_script(
+                &mut dom,
+                r#"
+                var tp = document.createElement("template");
+                tp.innerHTML = "<u><s>x</s></u>";
+                tp.content.firstChild.mark = "tpl";
+                var tplAfterRead = tp.innerHTML;
+                tp.innerHTML = "<b>y</b>";
+                var tplUpdated = tp.content.firstChild.tagName + ":" + tp.innerHTML;
+
+                var d = document.createElement("div");
+                d.innerHTML = "<p></p>";
+                var m = [];
+                new MutationObserver(function (r) {
+                    m = m.concat(r);
+                    document.getElementById("out").textContent = [
+                        tplAfterRead,
+                        tplUpdated,
+                        m.length,
+                        m[0].target.tagName,
+                        m[0].removedNodes[0].mark
+                    ].join("|");
+                }).observe(d, { childList: true });
+                var p = d.firstChild;
+                p.mark = "mo";
+                d.removeChild(p);
+                "#,
+                JsLimits::default(),
+                Some("https://example.test/"),
+                None,
+                &cache,
+            )
+            .expect("eval detached MutationObserver and template innerHTML");
+        let out_slot = dom
+            .iter_slots()
+            .find(|s| s.attr("id") == Some("out"))
+            .expect("out div");
+        assert_eq!(
+            dom.text_content(out_slot.slot_index),
+            "<u><s>x</s></u>|B:<b>y</b>|1|DIV|mo"
+        );
     }
 }

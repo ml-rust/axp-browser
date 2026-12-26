@@ -620,7 +620,7 @@ function check(p){
  var h0=hits.li||0;t(p+' listener',()=>{r.querySelectorAll('li')[2].dispatchEvent(new Event('ping'));return hits.li-h0},1);
  t(p+' parent through child',()=>[keep.child.parentNode.ex,keep.child.ex,keep.child.parentNode.firstChild===keep.child],['root2','b2',true]);
  t(p+' fragment',()=>[].map.call(keep.frag.childNodes,x=>x.k).reduce((a,b)=>a+b,0),1225);
- t(p+' template',()=>keep.tpl.content.firstChild.mark,'tpl');
+ t(p+' template',()=>[keep.tpl.content.firstChild.mark,keep.tpl.innerHTML],['tpl','<u><s>x</s></u>']);
  t(p+' shadow',()=>[keep.shadowRootOnly.firstChild.mark,keep.shadowRootOnly.host.tagName,keep.shadowRootOnly.host.shadowRoot===keep.shadowRootOnly],['sh','DIV',true]);
  t(p+' childNodes list',()=>[keep.list.length,keep.list[0].mark,keep.list[0].parentNode.childNodes===keep.list],[3,'nl',true]);
  t(p+' live collection',()=>[keep.live.length,keep.live[1].mark],[2,'hc']);

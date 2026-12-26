@@ -263,7 +263,7 @@ fn el_set_rows(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let Some(spec) = lookup_reflect_spec("rows", tag.as_deref()) else {
         return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
     };
-    set_by_spec(vm, &handle, args, spec)
+    set_by_spec(vm, this, &handle, args, spec)
 }
 
 fn get_bool_attr_any(vm: &mut Vm, this: JsValue, attr: &str) -> EcmaResult<JsValue> {
@@ -541,6 +541,7 @@ fn get_by_spec(vm: &mut Vm, handle: &ElementHandle, spec: &ReflectSpec) -> EcmaR
 
 fn set_by_spec(
     vm: &mut Vm,
+    this: JsValue,
     handle: &ElementHandle,
     args: &[JsValue],
     spec: &ReflectSpec,
@@ -617,6 +618,7 @@ fn set_by_spec(
         let max_bytes = with_bridge(vm, |state| state.limits.max_string_bytes)?;
         check_string_limit(s, max_bytes, spec.attr)?;
     }
+    let img_src_for_load = (spec.attr == "src").then(|| next.clone()).flatten();
     with_doc_dom(vm, handle.doc_id, |state| {
         if let Some(node) = state.dom.get_mut(handle.slot)
             && node.generation == handle.generation
@@ -631,6 +633,14 @@ fn set_by_spec(
             state.dom_mutated = true;
         }
     })?;
+    if let Some(ref url) = img_src_for_load
+        && read_element_tag(vm, handle)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.eq_ignore_ascii_case("img"))
+    {
+        super::image_data::schedule_image_data_url_load(vm, this, handle, url)?;
+    }
     Ok(js_undef())
 }
 
@@ -665,7 +675,7 @@ fn install_table_accessor(vm: &mut Vm, proto: Handle, prop: &'static str) -> Ecm
             let Some(spec) = lookup_reflect_spec(prop, tag.as_deref()) else {
                 return Err(crate::js::ecmar_rt::type_error("Illegal invocation"));
             };
-            set_by_spec(vm, &handle, args, spec)
+            set_by_spec(vm, this, &handle, args, spec)
         })),
     )
 }

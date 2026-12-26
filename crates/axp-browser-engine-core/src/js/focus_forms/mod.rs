@@ -10,6 +10,7 @@ mod forms;
 mod geometry_events;
 mod html_forms;
 mod html_tables;
+mod image_data;
 mod input_selection;
 mod interaction;
 mod intersection;

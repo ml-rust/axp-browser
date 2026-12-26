@@ -29,6 +29,7 @@ pub(crate) fn evict_doc_form_control_state(vm: &mut Vm, doc_id: u32) {
         st.fragment_to_template.retain(|k, _| k.0 != Some(doc_id));
         st.custom_validity.retain(|k, _| k.0 != Some(doc_id));
     }
+    super::image_data::evict_doc_image_data_state(vm, doc_id);
 }
 
 /// Return the `(slot, generation)` of a `<template>` element's `.content` fragment, if created.
@@ -662,16 +663,25 @@ fn read_img_dim(vm: &Vm, handle: &ElementHandle, attr: &str) -> EcmaResult<f64> 
 
 fn img_get_natural_width(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    if let Some((w, _)) = super::image_data::read_image_natural_dims(vm, &handle) {
+        return Ok(js_num(f64::from(w)));
+    }
     Ok(js_num(read_img_dim(vm, &handle, "width")?))
 }
 
 fn img_get_natural_height(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    if let Some((_, h)) = super::image_data::read_image_natural_dims(vm, &handle) {
+        return Ok(js_num(f64::from(h)));
+    }
     Ok(js_num(read_img_dim(vm, &handle, "height")?))
 }
 
 fn img_get_complete(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let handle = require_live_handle(vm, this)?;
+    if let Some(done) = super::image_data::read_image_load_complete(vm, &handle) {
+        return Ok(js_bool(done));
+    }
     let done = with_doc_dom(vm, handle.doc_id, |state| {
         state
             .dom
