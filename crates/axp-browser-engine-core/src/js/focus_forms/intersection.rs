@@ -154,6 +154,7 @@ fn io_observe(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     let r_rect = build_dom_rect(vm, 0.0, 0.0, 1280.0, 720.0)?;
     let t_val = JsValue::from_handle(make_element_object(target.clone(), vm)?);
     let entry = alloc_object(vm)?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, entry, "IntersectionObserverEntry");
     define_readonly_prop(vm, entry, "target", t_val)?;
     define_readonly_prop(
         vm,

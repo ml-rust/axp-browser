@@ -212,6 +212,7 @@ fn ensure_canvas_ctx_proto(vm: &mut Vm) -> EcmaResult<Handle> {
         return Ok(proto);
     }
     let proto = alloc_object(vm)?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, proto, "CanvasRenderingContext2D");
     let accessors: &[(&str, StatelessMethodFn, StatelessMethodFn)] = &[
         ("fillStyle", c2d_get_fill_style, c2d_set_fill_style),
         ("strokeStyle", c2d_get_stroke_style, c2d_set_stroke_style),

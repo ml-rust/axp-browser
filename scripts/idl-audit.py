@@ -966,11 +966,11 @@ def print_audit_summary(report: Dict[str, object], top_n: int) -> None:
 
 def format_rust_table(interfaces: Dict[str, InterfaceDef]) -> str:
     """Emit a compact sorted Rust lookup table of Window-exposed IDL interfaces."""
-    entries: List[Tuple[str, int]] = []
+    entries: List[Tuple[str, Optional[str], int, bool]] = []
     for name, iface in sorted(interfaces.items()):
         if iface.exposed_on_window is True:
             ctor_len = min(max(iface.expected_ctor_length, 0), 255)
-            entries.append((name, ctor_len))
+            entries.append((name, iface.parent, ctor_len, iface.has_constructor))
 
     lines: List[str] = [
         "//! Generated Web IDL Window-exposed interface constructor metadata.",
@@ -978,15 +978,21 @@ def format_rust_table(interfaces: Dict[str, InterfaceDef]) -> str:
         "//! Regenerate with:",
         "//! `python3 scripts/idl-audit.py --emit-rust crates/axp-browser-engine-core/src/js/idl_ctor_meta.rs`",
         "",
-        "/// Sorted `(interface_name, expected_ctor_length)` pairs for Window-exposed Web IDL interfaces.",
+        "/// Sorted `(interface_name, parent_interface, expected_ctor_length, has_constructor)` tuples",
+        "/// for Window-exposed Web IDL interfaces.",
         "#[rustfmt::skip]",
-        "pub(crate) const IDL_WINDOW_INTERFACES: &[(&str, u8)] = &[",
+        "pub(crate) const IDL_WINDOW_INTERFACES: &[(&str, Option<&str>, u8, bool)] = &[",
     ]
 
-    chunk_size = 4
+    chunk_size = 2
     for idx in range(0, len(entries), chunk_size):
         chunk = entries[idx : idx + chunk_size]
-        row = ", ".join(f'("{name}", {length})' for name, length in chunk)
+        parts: List[str] = []
+        for name, parent, length, has_ctor in chunk:
+            parent_rs = f'Some("{parent}")' if parent else "None"
+            ctor_rs = "true" if has_ctor else "false"
+            parts.append(f'("{name}", {parent_rs}, {length}, {ctor_rs})')
+        row = ", ".join(parts)
         lines.append(f"    {row},")
 
     lines.append("];")

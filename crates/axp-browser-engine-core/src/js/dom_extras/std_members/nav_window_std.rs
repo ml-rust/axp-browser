@@ -416,6 +416,7 @@ fn make_dom_rect(vm: &mut Vm, x: f64, y: f64, w: f64, h: f64) -> EcmaResult<JsVa
             Ok(JsValue::from_handle(out))
         }),
     )?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, rect, "DOMRect");
     Ok(JsValue::from_handle(rect))
 }
 

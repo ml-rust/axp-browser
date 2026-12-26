@@ -251,9 +251,11 @@ pub(crate) fn document_create_node_iterator(
             (root_handle.doc_id, root_handle.slot, root_handle.generation),
         )
     });
+    let iter_proto = crate::js::idl_core_ctors::core_iface_proto(vm, "NodeIterator")
+        .or_else(|| vm.object_proto());
     let obj = install_host_data_object(
         vm,
-        vm.object_proto(),
+        iter_proto,
         NodeIteratorState {
             root: root_handle.clone(),
             root_wrapper,

@@ -266,6 +266,7 @@ pub(crate) fn document_create_document(
         store.synthetic_doc_owners.insert(new_doc_id, owner_doc_id);
     }
     let doc = build_document_object_for(vm, Some(new_doc_id))?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, doc, "XMLDocument");
     let _ = crate::js::ecmar_rt::define_readonly_prop(vm, doc, "doctype", doctype_val);
     if let Some(dt_h) = doctype_val.as_handle() {
         let _ = crate::js::ecmar_rt::define_readonly_prop(

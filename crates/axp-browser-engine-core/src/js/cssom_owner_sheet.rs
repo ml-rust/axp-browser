@@ -135,6 +135,6 @@ pub(super) fn doc_get_stylesheets(
         )?));
     }
     Ok(JsValue::from_handle(
-        crate::js::class_list::alloc_dom_collection(vm, vals)?,
+        crate::js::idl_core_ctors::alloc_dom_list(vm, vals, "StyleSheetList")?,
     ))
 }

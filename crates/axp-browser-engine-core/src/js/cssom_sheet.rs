@@ -313,13 +313,19 @@ fn sheet_get_rules(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
     for css_text in rules {
         let obj = alloc_object(vm)?;
         let sel = extract_selector_text(&css_text).to_owned();
+        let rule_iface = if !sel.is_empty() && !sel.starts_with('@') {
+            "CSSStyleRule"
+        } else {
+            "CSSRule"
+        };
+        crate::js::idl_core_ctors::set_instance_proto(vm, obj, rule_iface);
         let css_val = js_str(vm, &css_text)?;
         let sel_val = js_str(vm, &sel)?;
         define_readonly_prop(vm, obj, "cssText", css_val)?;
         define_readonly_prop(vm, obj, "selectorText", sel_val)?;
         items.push(JsValue::from_handle(obj));
     }
-    let arr = crate::js::class_list::alloc_dom_collection(vm, items)?;
+    let arr = crate::js::idl_core_ctors::alloc_dom_list(vm, items, "CSSRuleList")?;
     Ok(JsValue::from_handle(arr))
 }
 

@@ -370,6 +370,7 @@ fn build_resize_entry(vm: &mut Vm, target: ElementHandle) -> EcmaResult<JsValue>
     let b_arr = build_size_box(vm, w, h)?;
     let c_arr = build_size_box(vm, w, h)?;
     let entry = alloc_object(vm)?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, entry, "ResizeObserverEntry");
     let t_val = JsValue::from_handle(make_element_object(target, vm)?);
     define_readonly_prop(vm, entry, "target", t_val)?;
     define_readonly_prop(vm, entry, "contentRect", JsValue::from_handle(content_rect))?;
@@ -686,6 +687,7 @@ fn build_record_array(vm: &mut Vm, records: Vec<MutationRecordData>) -> EcmaResu
         let target_val = JsValue::from_handle(make_element_object(rec.target, vm)?);
         let type_val = js_str(vm, rec.record_type)?;
         let obj = alloc_object(vm)?;
+        crate::js::idl_core_ctors::set_instance_proto(vm, obj, "MutationRecord");
         define_readonly_prop(vm, obj, "type", type_val)?;
         define_readonly_prop(vm, obj, "target", target_val)?;
         define_readonly_prop(vm, obj, "attributeName", attr_val)?;

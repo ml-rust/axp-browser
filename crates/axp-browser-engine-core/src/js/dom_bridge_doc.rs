@@ -70,6 +70,7 @@ struct DocumentProtoInstalled;
 
 fn doc_get_implementation(vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let impl_obj = alloc_object(vm)?;
+    crate::js::idl_core_ctors::set_instance_proto(vm, impl_obj, "DOMImplementation");
     define_method(
         vm,
         impl_obj,
